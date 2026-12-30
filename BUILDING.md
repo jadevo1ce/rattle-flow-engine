@@ -15,7 +15,7 @@ node kernel/tools/check-engine-wasm.mjs .
 node kernel/tools/search-oracle.mjs .
 ```
 
-For an offline build with a warm pnpm store, use `pnpm install --offline --frozen-lockfile` and `node scripts/restore-wasm.mjs /path/to/rattle-flow-engine-0.6.2.tgz`. The script verifies the archive against [release.json](release.json), reads only the runtime modules and checks them against [wasm.lock](kernel/tools/wasm.lock) before installing them. Handwritten source files stay untouched.
+For an offline build with a warm pnpm store, use `pnpm install --offline --frozen-lockfile` and `node scripts/restore-wasm.mjs /path/to/rattle-flow-engine-0.6.2.tgz`. The script verifies the archive against [release.json](release.json), reads only the runtime modules and checks them against [wasm.lock](kernel/tools/wasm.lock) before installing them. Handwritten source files stay untouched. Downloads use curl 7.71 or later with up to two retries and a two-minute limit. The local archive option also works without curl.
 
 ## Build everything from source
 
@@ -83,8 +83,12 @@ The package has 124 generated TypeScript modules and 123 WebAssembly programs in
 
 1. [verify.sh](kernel/verify.sh) checks the AnTT library and named conclusions, including their axiom reports, then builds the native Rattle programs with contract checks and runs their tests. Each theorem applies under its stated hypotheses. The checks allow the upstream native extension for natural numbers.
 2. [check-embedding.sh](kernel/tools/check-embedding.sh) rebuilds 209 programs. The compiler, library files, native verdict, per-crate MIR, backend output, public export table and embedded source have separate checks. Unsupported statements compiled to traps cause the build to stop.
-3. The [release lock](kernel/tools/wasm.lock) records a module name and five SHA-256 hashes per line, in order for whole-program verdict MIR, crate MIR, raw Wasm, exported Wasm and the TypeScript wrapper. For 0.6.2, the raw output of the stock backend matched the result from the checked MIR input mode in [upstream contribution #36](https://github.com/mikamika06/rattle-wasm/pull/36) for each of the 209 modules. The build uses the stock per-crate interface.
+3. The [release lock](kernel/tools/wasm.lock) records a module name and five SHA-256 hashes per line, in order for whole-program verdict MIR, crate MIR, raw Wasm, exported Wasm and the TypeScript wrapper. For 0.6.2, we compared the pinned backend's per-crate output with the whole-program input mode at [the original PR head](https://github.com/mikamika06/rattle-wasm/commit/4d14d69d61895386b4bee18cbd0f469046034a9b). All 209 raw modules matched byte for byte.
 4. The public tests exercise the host, exact quantities, budgets, properties and worker protocol. The backend, export changes, host and callers remain outside the scope of the mathematical proofs. Agreement of the two compilation routes is evidence for these pinned inputs only.
+
+### Reproducing 0.6.2 after the upstream merge
+
+Upstream merged [#36](https://github.com/mikamika06/rattle-wasm/pull/36) at [f95a6f01](https://github.com/mikamika06/rattle-wasm/commit/f95a6f01d54891301b55f56020343a4d5b3ec087). That commit also includes other compiler and runtime changes. At that revision the two input modes agreed on all 209 modules in a separate build. Each raw module differed from its 0.6.2 counterpart. Use the pinned upstream revision above to reproduce the release. Treat a compiler update as a separate release change.
 
 ### Changing a Rattle program
 

@@ -4,6 +4,8 @@
 
 把配方、固定数量和交付要求写成一张图，算出各个工序的规模、物料缺口和剩余量。它可在 Node.js、浏览器或 Web Worker 中使用。调用方负责把自己的数据和单位翻译成计算图。包中不包含画布界面、游戏数据库或网络服务。
 
+**完整应用示例** · [缺氧计算画布（ONI Canvas）](https://github.com/jadevo1ce/onicanvas)把游戏配方和用户输入翻译成计算图，交给 Web Worker 中的内核求解，再把结果标在画布上。可以按[接入说明](https://github.com/jadevo1ce/onicanvas/blob/main/docs/flow-engine.zh-CN.md)打开[电解器画布](https://github.com/jadevo1ce/onicanvas/blob/main/docs/examples/electrolyzer.canvas.json)，或运行[示例代码](https://github.com/jadevo1ce/onicanvas/blob/main/src/examples/electrolyzer.check.ts)。将供水量从每秒 1,000 克减到 500 克，氧气产量会从每秒 888 克降到 444 克。示例逐项核对水、氧气和氢气的精确值。画布在独立仓库维护，采用 AGPL-3.0-only。
+
 ## 试一张图
 
 一台机器每周期产出两件，订单至少要交付三件。允许剩余时需要几台机器？用整数设备求解，结果为两台。把订单改成只交付两件，再跑一次就只需要一台。

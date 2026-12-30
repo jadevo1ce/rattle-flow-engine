@@ -4,6 +4,8 @@
 
 Turn recipes, fixed quantities and delivery constraints into a process plan. The engine handles continuous flows, whole-machine counts, surpluses, recirculation and properties that depend on flows. It runs in a browser, Web Worker or Node.js. Your application supplies the graph, units and domain data.
 
+**Full application example** · [ONI Canvas](https://github.com/jadevo1ce/onicanvas) turns game recipes and user input into a flow graph, solves it in a Web Worker and shows the results on a canvas. Open the [sample canvas](https://github.com/jadevo1ce/onicanvas/blob/main/docs/examples/electrolyzer.canvas.json) using the [integration guide](https://github.com/jadevo1ce/onicanvas/blob/main/docs/flow-engine.md), or run the [example code](https://github.com/jadevo1ce/onicanvas/blob/main/src/examples/electrolyzer.check.ts). Halving the water supply from 1,000 to 500 g/s reduces oxygen output from 888 to 444 g/s. The example checks the exact quantities for all three materials. The application lives in its own AGPL-3.0-only repository.
+
 ## Try it
 
 One machine produces two units per cycle. An order needs at least three. When a spare unit is acceptable, the smallest whole-machine plan uses two machines.
