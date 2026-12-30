@@ -1,0 +1,811 @@
+-- One material, one nonzero reference coordinate. All raw observations
+-- below share an arbitrary positive denominator u. In particular one
+-- can take u = 2^1074 for *actual* nonnegative binary64 numbers, without
+-- replacing the reference or any nonintegral rate by a decimal value.
+use BoxDistanceSpec as S
+use Flow.PruneGuard as G
+use Flow.QueueSearch as Q
+use Flow.Projection as P
+use Flow.QRoundNearest as R
+use native.Nat as N
+use native.Int as Z
+use native.Rat as A
+from Prim.Native.Nat use ℕ, zero, suc, min, max, ◌≤◌, ◌<◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from native.List use length
+from native.Rat use ℚ, 𝟘, neg, ◌//◌, ◌<◌ as ◌<ᵣ◌
+from std.Logic use ◌⊎◌, inl, inr, ◌↔◌
+from std.Option use Option, some
+from native.Decide use dec_lt, dec_le
+from std.Path use ◌≡◌, subst, sym, ap, ap₂, refl, ◌∙◌
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub Axis : Type 0
+Axis = ℕ → ℕ
+
+abbrev pub sum : Axis → ℕ → ℕ
+sum v zero = 0
+sum v (suc i) = sum v i + v i
+
+abbrev pub dot : Axis → Axis → ℕ → ℕ
+dot rate x = sum (λ i. rate i * x i)
+
+abbrev pub incumbent : List S.Row → Axis
+incumbent rows i = (S.at rows i).3
+
+abbrev pub Original : List S.Row → ℕ → Axis → ℕ → Type 0
+Original rows u rate k = (i : ℕ) → i < k →
+    (u * (S.at rows i).0 ≤ rate i) × (rate i ≤ u * (S.at rows i).1)
+
+abbrev pub Minimum : List S.Row → Axis → ℕ → Type 0
+Minimum rows x k = (i : ℕ) → i < k → (S.at rows i).2 ≤ x i
+
+-- Only a zero count allows an inexact rate in the incumbent.
+-- In particular its exact throughput is obtained
+-- without relying on a tolerance comparison with the packed total.
+inc-term : (u a : ℕ) (r : S.Row) → S.Valid r →
+    (u * r.0 ≤ a) × (a ≤ u * r.1) → a * r.3 ≡ u * (r.0 * r.3)
+inc-term u a r valid h = elim valid.6 [
+    inl z ↦ rw z omega
+  | inr same ↦ let eq : a ≡ u * r.0 = omega only (h.0,h.1,ap (u *◌) same) in
+      ap (◌* r.3) eq ∙ N.mul_assoc u r.0 r.3 ]
+
+pub active : (rows : List S.Row) (u : ℕ) (rate : Axis) (k : ℕ) →
+    S.Rows rows k → Original rows u rate k →
+    (sum (incumbent rows) k ≡ (S.scan rows k).3) ×
+    (dot rate (incumbent rows) k ≡ u * (S.scan rows k).4)
+active rows u rate zero valid orig = (refl,omega)
+active rows u rate (suc k) valid orig =
+    let r = S.at rows k in
+    let tail = active rows u rate k valid.0 (λ i hi. orig i (omega only hi)) in
+    (ap (◌+ r.3) tail.0,ap₂ (◌+◌) tail.1 (inc-term u (rate k) r valid.1 (orig k omega))
+      ∙ sym (N.mul-add u (S.scan rows k).4 (r.0 * r.3)))
+
+-- Reserve the minimum at its own upper price, then charge only the
+-- excess at the greatest upper price encountered so far.
+term : (u a x lo hi lower : ℕ) → u * lo ≤ a → a ≤ u * hi → lower ≤ x →
+    (u * (lo * lower) ≤ a * x) ×
+    (a * x ≤ u * (hi * lower) + u * (hi * (x - lower)))
+term u a x lo hi lower h g l =
+    let xs : lower + (x - lower) ≡ x = omega only l in
+    (omega only (N.mul-le-mul h l,N.mul_assoc u lo lower),
+     omega only (N.mul-le-mul_right x g,ap ((u * hi) *◌) xs,
+       N.mul-add (u * hi) lower (x - lower),N.mul_assoc u hi lower,N.mul_assoc u hi (x - lower)))
+
+greatest : (a b : ℕ) →
+    (a ≤ cond (ltb a b) b a) × (b ≤ cond (ltb a b) b a)
+greatest a b = elim (dec_lt a b) [
+    yes h ↦ rw ((ltb-eq-true_iff a b).1 h) (omega,omega)
+  | no h ↦ rw ((ltb-eq-false_iff a b).1 (omega only h)) (omega,omega) ]
+
+pool : (u p q w m d e : ℕ) → p ≤ w → q ≤ w → d + e ≡ m →
+    u * (p * d) + u * (q * e) ≤ u * (w * m)
+pool u p q w m d e h g join =
+    let bound : p * d + q * e ≤ w * m =
+        omega only (N.mul-le-mul_right d h,N.mul-le-mul_right e g,N.mul-add w d e,
+          ap (w *◌) join) in
+    omega only (N.mul-le-mul_left u bound,N.mul-add u (p * d) (q * e))
+
+pub envelope : (rows : List S.Row) (u : ℕ) (rate x : Axis) (k : ℕ) →
+    Original rows u rate k → Minimum rows x k →
+    let s = S.scan rows k in
+    (s.2 ≤ sum x k) × (u * s.0 ≤ dot rate x k) ×
+    (dot rate x k ≤ u * s.1 + u * (s.5 * (sum x k - s.2)))
+envelope rows u rate x zero orig minimum = (omega,omega,omega)
+envelope rows u rate x (suc k) orig minimum =
+    let r = S.at rows k in
+    let s = S.scan rows k in
+    let prev = envelope rows u rate x k (λ i h. orig i (omega only h)) (λ i h. minimum i (omega only h)) in
+    let read = orig k omega in
+    let here = minimum k omega in
+    let item = term u (rate k) (x k) r.0 r.1 r.2 read.0 read.1 here in
+    let high = greatest s.5 r.1 in
+    let combine = pool u s.5 r.1 (S.add s r).5 (sum x (suc k) - (S.add s r).2)
+          (sum x k - s.2) (x k - r.2) high.0 high.1 (omega only (prev.0,here)) in
+    (omega only (prev.0,here),omega only (prev.1,item.0,N.mul-add u s.0 (r.0 * r.2)),
+     omega only (prev.2,item.1,combine,N.mul-add u s.1 (r.1 * r.2)))
+
+-- The lead rate is an exact integer. z is the lead count and x
+-- the vector of all the other nonfixed integer counts.
+abbrev pub flow : List S.Row → ℕ → ℕ → Axis → ℕ → Axis → ℕ
+flow rows u lead rate z x = (u * lead) * z + dot rate x (length rows)
+
+abbrev pub distance : List S.Row → ℕ → ℕ → ℕ → Axis → ℕ
+distance rows u r z x = u * sum x (length rows) + P.gap r (u * z)
+
+-- Convert the original L1: at every nonlead index the raw reference
+-- really is zero. No integrality assumption is made on r/u.
+pub reference : (x : Axis) (u k : ℕ) →
+    sum (λ i. P.gap 0 (u * x i)) k ≡ u * sum x k
+reference x u zero = omega
+reference x u (suc k) = omega only (reference x u k,N.mul-add u (sum x k) (x k))
+
+pub full : (rows : List S.Row) (lead pinned cap code u : ℕ) (rate : Axis) →
+    S.Accepted rows lead pinned cap code → Original rows u rate (length rows) →
+    flow rows u lead rate pinned (incumbent rows) ≡ u * cap
+full rows lead pinned cap code u rate cert orig =
+    let check = active rows u rate (length rows) cert.1 orig in
+    omega only (check.1,N.mul_assoc u lead pinned,
+      N.mul-add u (lead * pinned) (S.scan rows (length rows)).4,ap (u *◌) cert.2.1)
+
+-- The quotient is an upper bound; it is not a replacement bound for
+-- the search. The inequality here is over the original coefficients.
+pub quotient : (rows : List S.Row) (lead pinned cap code u : ℕ) (rate x : Axis) (z : ℕ) →
+    S.Accepted rows lead pinned cap code → 0 < u →
+    Original rows u rate (length rows) → Minimum rows x (length rows) →
+    flow rows u lead rate z x ≤ u * cap → z < code
+quotient rows lead pinned cap code u rate x z cert pos orig minimum bound =
+    let s = S.scan rows (length rows) in
+    let reserve = (envelope rows u rate x (length rows) orig minimum).1 in
+    let exact : u * (lead * z + s.0) ≤ u * cap =
+        omega only (bound,reserve,N.mul-add u (lead * z) s.0,N.mul_assoc u lead z) in
+    let lower = N.le_of_mul-le-mul_left exact pos in
+    let fit : z ≤ (cap - s.0) / lead = (N.le-div_iff_mul-le cert.0.2).1
+        (omega only (lower,N.mul_comm z lead)) in
+    omega only (fit,cert.2.2)
+
+-- Integral margin in the reference score. This also covers crossing
+-- the kink at r: only the incumbent has to be on its left.
+pub increment : (u r pin best z count : ℕ) → u * pin ≤ r → z + best < pin + count →
+    u * best + P.gap r (u * pin) + u ≤ u * count + P.gap r (u * z)
+increment u r pin best z count onLeft more =
+    let next : z + best + 1 ≤ pin + count = omega only more in
+    omega only (onLeft,N.mul-le-mul_left u next,N.mul-add u z best,
+      N.mul-add u (z + best) 1,N.mul-add u pin count)
+
+-- A whole unit of the material is lost whenever the count test
+-- alone does not show a strict loss. This is stronger than F < cap.
+room : (s : S.Acc) (lead pin cap code z count : ℕ) →
+    S.Cut s lead pin cap code → z < code → s.2 ≤ count → pin + count ≤ z + s.3 →
+    lead * z + s.1 + s.5 * (count - s.2) < cap
+room s lead pin cap code z count cert upper more cheap =
+    let q = (cap - s.0) / lead in
+    let zq : z ≤ q = omega only (upper,cert.2) in
+    let extra : count - s.2 ≤ q + s.3 - (pin + s.2) = omega only (zq,cheap) in
+    elim cert.3 [
+      inl lost ↦ absurd (omega only (cheap,more,zq,lost))
+    | inr small ↦ omega only (small,N.mul-le-mul_left s.5 extra,
+         N.mul-le-mul_left lead zq,N.mul_comm lead q) ]
+
+pub margin : (rows : List S.Row) (lead pinned cap code u r : ℕ) (rate x : Axis) (z : ℕ) →
+    S.Accepted rows lead pinned cap code → 0 < u → u * pinned ≤ r →
+    Original rows u rate (length rows) → Minimum rows x (length rows) →
+    flow rows u lead rate z x ≤ u * cap →
+    (flow rows u lead rate z x + u ≤ u * cap) ⊎
+    (distance rows u r pinned (incumbent rows) + u ≤ distance rows u r z x)
+margin rows lead pinned cap code u r rate x z cert pos onLeft orig minimum bound =
+    let k = length rows in
+    let s = S.scan rows k in
+    let best = (active rows u rate k cert.1 orig).0 in
+    elim (dec_le (pinned + sum x k) (z + s.3)) [
+      no lost ↦ inr (increment u r pinned (sum (incumbent rows) k) z (sum x k)
+          onLeft (omega only (best,lost)))
+    | yes cheap ↦
+        let upper = quotient rows lead pinned cap code u rate x z cert pos orig minimum bound in
+        let above = envelope rows u rate x k orig minimum in
+        let gap = room s lead pinned cap code z (sum x k) cert.2 upper above.0 cheap in
+        let extra = s.5 * (sum x k - s.2) in
+        let raw : lead * z + s.1 + extra + 1 ≤ cap = omega only gap in
+        inl (omega only (above.2,N.mul-le-mul_left u raw,N.mul_assoc u lead z,
+          N.mul-add u (lead * z) s.1,N.mul-add u (lead * z + s.1) extra,
+          N.mul-add u (lead * z + s.1 + extra) 1)) ]
+
+-- Eleven keys in comparison order. The last two (sinkPriority, main)
+-- are deliberately unrestricted. This specialization requires the
+-- remaining six non-supply prefix keys to be zero for *every* feasible
+-- point in the box. Flow is nonnegative and capped, so clamping to
+-- [0,1] leaves the single supply ratio unchanged.
+abbrev pub price : Bool → ℕ → ℕ → ℚ
+price supply f total = cond supply (neg (f // total)) 𝟘
+
+abbrev pub key : ℚ → ℚ → ℚ → ℚ → Q.Key
+key p d last main = 𝟘 ∷ 𝟘 ∷ 𝟘 ∷ p ∷ p ∷ 𝟘 ∷ 𝟘 ∷ 𝟘 ∷ d ∷ last ∷ main ∷ []
+
+abbrev pub score : Bool → ℕ → ℕ → ℕ → ℕ → ℚ → ℚ → Q.Key
+score supply u cap f d = key (price supply f (u * cap)) ((2 * d) // (2 * u))
+
+abbrev pub lower : Bool → ℕ → ℕ → ℕ → Q.Key
+lower supply u cap d =
+    key (price supply (u * cap) (u * cap)) ((2 * d + u) // (2 * u)) 𝟘 𝟘
+
+ratio : (x y d : ℕ) → x < y → 0 < d → x // d <ᵣ y // d
+ratio x y d lt pos =
+    rw (sym (A.fraction-of_nat x d),sym (A.fraction-of_nat y d))
+      ((A.fraction-<_iff (Z.of_nat x) (Z.of_nat y) pos pos).1
+        (Z.mul-lt-mul_right (Z.of_nat-<.1 lt) (Z.of_nat-<.1 pos)))
+
+earlier : (x y d : ℕ) → x < y → 0 < d → neg (y // d) <ᵣ neg (x // d)
+earlier x y d lt pos =
+    rw (sym (A.fraction-of_nat x d),sym (A.fraction-of_nat y d),
+        A.neg-fraction (Z.of_nat y) d,A.neg-fraction (Z.of_nat x) d)
+      ((A.fraction-<_iff (Z.neg (Z.of_nat y)) (Z.neg (Z.of_nat x)) pos pos).1
+        (Z.mul-lt-mul_right (Z.neg-lt-neg (Z.of_nat-<.1 lt)) (Z.of_nat-<.1 pos)))
+
+reference-gap : (p a b c d e f : ℚ) → a <ᵣ b → G.Gap (key p a c d) (key p b e f)
+reference-gap p a b c d e f gap =
+    inr (refl,inr (refl,inr (refl,inr (refl,inr (refl,
+      inr (refl,inr (refl,inr (refl,inl gap))))))))
+
+pub first : (supply : Bool) (u cap d : ℕ) (last main : ℚ) → 0 < u →
+    G.Gap (score supply u cap (u * cap) d last main) (lower supply u cap d)
+first supply u cap d last main pos =
+    reference-gap _ _ _ _ _ _ _ (ratio (2 * d) (2 * d + u) (2 * u) (omega only pos) (omega only pos))
+
+second : (supply : Bool) (u cap f d e : ℕ) (last main : ℚ) →
+    0 < u → 0 < cap → f ≤ u * cap → (supply ≡ false → f ≡ u * cap) →
+    (f + u ≤ u * cap) ⊎ (d + u ≤ e) →
+    G.Gap (lower supply u cap d) (score supply u cap f e last main)
+second supply u cap f d e last main pos demand small closed gap =
+    elim (dec_lt f (u * cap)) [
+      yes lt ↦
+        let yesSupply : supply ≡ true = grind_qf only (lt,closed) in
+        rw yesSupply (inr (refl,inr (refl,inr (refl,inl
+            (earlier f (u * cap) (u * cap) lt (N.mul-pos pos demand))))))
+    | no ge ↦
+        let eq : f ≡ u * cap = omega only (small,ge) in
+        let far : d + u ≤ e = elim gap [ inl bad ↦ absurd (omega only (bad,pos,eq)) | inr ok ↦ ok ] in
+        rw eq (reference-gap _ _ _ _ _ _ _ (ratio (2 * d + u) (2 * e) (2 * u)
+          (omega only (pos,far)) (omega only pos))) ]
+
+-- "supply = false" is the genuinely closed row. In particular it does
+-- not authorize a spill, an extra breakpoint port or a loose equality.
+abbrev pub Feasible : Bool → List S.Row → ℕ → ℕ → ℕ → Axis → ℕ → Axis → Type 0
+Feasible supply rows u lead cap rate z x =
+    Minimum rows x (length rows) ×
+    (flow rows u lead rate z x ≤ u * cap) ×
+    (supply ≡ false → flow rows u lead rate z x ≡ u * cap)
+
+pub dominates : (supply : Bool) (rows : List S.Row) (lead pinned cap code u r : ℕ)
+    (rate x : Axis) (z : ℕ) (last main : ℚ) →
+    S.Accepted rows lead pinned cap code → 0 < u → u * pinned ≤ r →
+    Original rows u rate (length rows) → Feasible supply rows u lead cap rate z x →
+    G.Gap (lower supply u cap (distance rows u r pinned (incumbent rows)))
+      (score supply u cap (flow rows u lead rate z x) (distance rows u r z x) last main)
+dominates supply rows lead pinned cap code u r rate x z last main cert pos onLeft orig legal =
+    second supply u cap _ _ _ last main pos cert.0.5 legal.1 legal.2
+      (margin rows lead pinned cap code u r rate x z cert pos onLeft orig legal.0 legal.1)
+
+-- Model extraction and authorization are separate obligations. The
+-- caller maps every feasible assignment of the ORIGINAL box to the
+-- displayed integer counts and truthful keys. Neither feasibility of
+-- the proposal alone nor stability of one probe supplies that map.
+mod _ {C X : Type 0} (legal : X → Type 0) (objective : X → Q.Key)
+    (inside : C → X → Type 0) (hint : C → Q.Key) (b : C)
+    (supply : Bool) (rows : List S.Row) (lead pinned cap code u r : ℕ)
+    (rate : Axis) where
+
+  abbrev pub Represents : Type 0
+  Represents = (y : X) → legal y → inside b y →
+      (z : ℕ) × (x : Axis) × (last : ℚ) × (main : ℚ) ×
+      Feasible supply rows u lead cap rate z x ×
+      (objective y ≡ score supply u cap (flow rows u lead rate z x)
+          (distance rows u r z x) last main)
+
+  pub ticket : S.Accepted rows lead pinned cap code → 0 < u → u * pinned ≤ r →
+      Original rows u rate (length rows) → Represents →
+      Q.Lower legal objective inside hint b
+          (lower supply u cap (distance rows u r pinned (incumbent rows)))
+  ticket cert pos onLeft orig repr y ok node =
+      let t = repr y ok node in
+      let result = dominates supply rows lead pinned cap code u r rate
+          t.1 t.0 t.2 t.3 cert pos onLeft orig t.4 in
+      let k = lower supply u cap (distance rows u r pinned (incumbent rows)) in
+      let candidate = score supply u cap (flow rows u lead rate t.0 t.1)
+             (distance rows u r t.0 t.1) t.2 t.3 in
+      rw t.5 (Q.reverse candidate k (G.strict k candidate result))
+
+  pub discard : (i : X) (last main : ℚ) (stable worse : Bool)
+      (gate raw : Option ℕ) (tail : List C) (p : Option Q.Key) →
+      S.Accepted rows lead pinned cap code → 0 < u → u * pinned ≤ r →
+      Original rows u rate (length rows) → Represents → legal i →
+      objective i ≡ score supply u cap (flow rows u lead rate pinned (incumbent rows))
+         (distance rows u r pinned (incumbent rows)) last main →
+      G.run true stable true worse gate raw ≡ some 0 →
+      (stable ≡ true) × Q.Valid legal objective (some i) ×
+      Q.Move legal objective inside hint b tail (some i) p tail p ×
+      ((y : X) → legal y → inside b y →
+          Q.Beats legal objective (some i) (objective y) × (¬ Q.Le (objective y) (objective i))) ×
+      ((y : X) → legal y → Q.Covered legal objective inside hint (b ∷ tail) (some i) p y →
+          Q.Covered legal objective inside hint tail (some i) p y)
+  discard i last main stable worse gate raw tail p cert pos onLeft orig repr ok cost taken =
+      let d = distance rows u r pinned (incumbent rows) in
+      let bound = lower supply u cap d in
+      let low = ticket cert pos onLeft orig repr in
+      let separate : G.Gap (objective i) bound =
+          rw (cost,full rows lead pinned cap code u rate cert orig)
+             (first supply u cap d last main pos) in
+      let move = G.discard legal objective inside hint b i stable worse
+          (some (bound,low)) gate raw tail p ok (λ _. separate) taken in
+      (move.0,move.1,move.4,move.5,move.6)
+
+-- Missing proof (including a denied, mismatched or out-of-domain
+-- request) means lower=false. For a successfully decoded next command
+-- this forces Select, even with an incumbent and an asserted loss.
+pub uncertified : (stable worse : Bool) (gate raw : Option ℕ) (k : ℕ) →
+    G.run true stable false worse gate raw ≡ some k →
+    (gate ≡ some 0) × (raw ≡ some 3) × (k ≡ 3)
+uncertified stable worse gate raw k ok =
+    let valid = (G.fast true stable worse gate raw k).0 ok in
+    (valid.0 refl,valid.1,valid.2)
+
+-- Independent host verification. q is code-1, checked via inequalities,
+-- with the returned words matched to the original rows. If the first
+-- strict comparison fails the remaining count is nonnegative.
+abbrev pub Authorized : S.Acc → ℕ → ℕ → ℕ → ℕ → Type 0
+Authorized s lead pin cap q =
+    (pin * lead + s.4 ≡ cap) ×
+    (s.0 + q * lead ≤ cap) × (cap < s.0 + (q + 1) * lead) ×
+    ((s.3 + q < pin + s.2) ⊎
+     (s.1 + q * lead + (s.3 + q - (pin + s.2)) * s.5 < cap))
+
+accepted : (s : S.Acc) (lead pin cap q : ℕ) → 0 < lead →
+    Authorized s lead pin cap q ↔ S.Cut s lead pin cap (q + 1)
+accepted s lead pin cap q pos =
+    let swap = N.mul_comm (s.3 + q - (pin + s.2)) s.5 in
+    let exchange : s.3 + q - (pin + s.2) ≡ q + s.3 - (pin + s.2) = omega in
+    let pair = swap ∙ ap (s.5 *◌) exchange in
+    (λ h.
+       let q1 : q ≤ (cap - s.0) / lead = (N.le-div_iff_mul-le pos).1 (omega only h.1) in
+       let q2 : (cap - s.0) / lead < q + 1 = (N.div-lt_iff_lt-mul pos).1 (omega only (h.1,h.2)) in
+       let exact : (cap - s.0) / lead ≡ q = omega only (q1,q2) in
+       (omega only h.1,omega only (h.0,N.mul_comm pin lead),omega only exact,
+         rw exact (elim h.3 [ inl lose ↦ inl (omega only lose)
+                           | inr low ↦ inr (omega only (pair,low)) ])),
+     λ h.
+       let exact : (cap - s.0) / lead ≡ q = omega only h.2 in
+       let lt : (cap - s.0) / lead < q + 1 = omega only exact in
+       let le : q ≤ (cap - s.0) / lead = omega only exact in
+       (omega only (h.1,N.mul_comm pin lead),
+        omega only (h.0,(N.le-div_iff_mul-le pos).0 le),
+        omega only (h.0,(N.div-lt_iff_lt-mul pos).0
+          lt),
+        elim h.3 [
+          inl lose ↦ inl (omega only (exact,lose))
+        | inr low ↦
+          let rewrite : q * lead + s.1 + s.5 * (q + s.3 - (pin + s.2)) < cap =
+            subst (λ k. k * lead + s.1 + s.5 * (k + s.3 - (pin + s.2)) < cap) exact low in
+          inr (omega only (pair,rewrite)) ]))
+
+pub audited : (rows : List S.Row) (lead pin cap q : ℕ) →
+    S.Shape rows lead pin cap → S.Rows rows (length rows) →
+    Authorized (S.scan rows (length rows)) lead pin cap q ↔
+      S.Accepted rows lead pin cap (q + 1)
+audited rows lead pin cap q shape valid =
+    let h = accepted (S.scan rows (length rows)) lead pin cap q shape.2 in
+    (λ ok. (shape,valid,h.0 ok),λ receipt. h.1 receipt.2)
+
+pub unique : (rows : List S.Row) (lead pin cap a b : ℕ) →
+    S.Accepted rows lead pin cap a → S.Accepted rows lead pin cap b →
+    (a ≡ b) × (1 ≤ a) × (a ≤ cap + 1)
+unique rows lead pin cap a b x y =
+    let h = N.le-mul_of_pos_right ((cap - (S.scan rows (length rows)).0) / lead) x.0.2 in
+    (x.2.2 ∙ sym y.2.2,omega only x.2.2,
+        omega only (h,x.2.2,N.div-mul-le_self (cap - (S.scan rows (length rows)).0) lead))
+
+-- Numerical limits for the independent check, including inputs that
+-- have the right shape but do not satisfy either strict cut.
+scan-limit : (rows : List S.Row) (k : ℕ) → S.Rows rows k →
+    let s = S.scan rows k in
+    (s.0 ≤ k * 16777216) × (s.1 ≤ k * 16777216) × (s.2 ≤ k * 4096) ×
+    (s.3 ≤ k * 4096) × (s.4 ≤ k * 16777216) × (s.5 ≤ 4096)
+scan-limit rows zero valid = (omega,omega,omega,omega,omega,omega)
+scan-limit rows (suc k) valid =
+    let s = S.scan rows k in
+    let r = S.at rows k in
+    let h = scan-limit rows k valid.0 in
+    let lo : r.0 ≤ 4096 = omega only (valid.1.1,valid.1.3) in
+    let hi = valid.1.3 in
+    let q = valid.1.4 in
+    let b = valid.1.5 in
+    let max : (S.add s r).5 ≤ 4096 = elim (dec_lt s.5 r.1) [
+        yes lt ↦ rw ((ltb-eq-true_iff s.5 r.1).1 lt) hi
+      | no le ↦ rw ((ltb-eq-false_iff s.5 r.1).1 (omega only le)) h.5 ] in
+    (omega only (h.0,N.mul-le-mul lo q), omega only (h.1,N.mul-le-mul hi q),
+     omega only (h.2,q), omega only (h.3,b),omega only (h.4,N.mul-le-mul lo b),max)
+
+pub words : (rows : List S.Row) (lead pin cap q : ℕ) →
+    S.Shape rows lead pin cap → S.Rows rows (length rows) → q ≤ cap →
+    let s = S.scan rows (length rows) in
+    (pin * lead + s.4 < 2147483648) × (s.0 + (q + 1) * lead < 2147483648) ×
+    (pin + s.2 < 2147483648) × (s.3 + q < 2147483648) ×
+    (s.1 + q * lead + (s.3 + q - (pin + s.2)) * s.5 < 2147483648)
+words rows lead pin cap q shape valid limit =
+    let s = S.scan rows (length rows) in
+    let a = scan-limit rows (length rows) valid in
+    let b = shape.1 in
+    let e : q ≤ 4096 = omega only (shape.6,limit) in
+    let f : q + 1 ≤ 4097 = omega only e in
+    let c : s.3 + q - (pin + s.2) ≤ 135168 = omega only (b,e,a.3) in
+    (omega only (b,a.4,N.mul-le-mul shape.4 shape.3),
+     omega only (b,a.0,N.mul-le-mul f shape.3),
+     omega only (b,a.2,shape.4),omega only (b,a.3,e),
+     omega only (b,a.1,N.mul-le-mul e shape.3,N.mul-le-mul c a.5))
+
+consumption : (rows : List S.Row) (u : ℕ) (rate x : Axis) (k : ℕ) →
+    S.Rows rows k → Original rows u rate k → u * sum x k ≤ dot rate x k
+consumption rows u rate x zero valid orig = omega
+consumption rows u rate x (suc k) valid orig =
+    let r = S.at rows k in
+    let inc : u ≤ rate k = omega only (N.le-mul_of_pos_right u valid.1.0,(orig k omega).0) in
+    let prior = consumption rows u rate x k valid.0 (λ i h. orig i (omega only h)) in
+    omega only (prior,N.mul-le-mul_right (x k) inc,N.mul-add u (sum x k) (x k))
+
+pub limited : (rows : List S.Row) (lead pinned cap code u r : ℕ) (rate x : Axis) (z : ℕ) →
+    S.Accepted rows lead pinned cap code → 0 < u → r ≤ 4096 * u →
+    Original rows u rate (length rows) → flow rows u lead rate z x ≤ u * cap →
+    (sum x (length rows) + z ≤ cap) × (distance rows u r z x ≤ 8192 * u)
+limited rows lead pinned cap code u r rate x z cert pos small orig bound =
+    let k = length rows in
+    let consumed = consumption rows u rate x k cert.1 orig in
+    let weight = N.mul-le-mul_right z (N.le-mul_of_pos_right u cert.0.2) in
+    let amount : u * (sum x k + z) ≤ u * cap =
+        omega only (consumed,weight,bound,N.mul-add u (sum x k) z) in
+    (N.le_of_mul-le-mul_left amount pos,
+     omega only (consumed,weight,bound,small,N.mul-le-mul_left u cert.0.6))
+
+-- Quantitative bridge. A positive word represents R.value 1 w units of
+-- 2^-1074. QRoundNearest guarantees nearest-even on the original ratio.
+-- The spacing at 16384 is a conservative upper bound even when a sum
+-- crosses a binade. We use a whole spacing, not just half a spacing.
+abbrev pub unit : ℕ
+unit = 2 ^ 1074
+
+abbrev pub ulp : ℕ
+ulp = 2 ^ 1036
+
+value-scale : (d w : ℕ) → R.value d w ≡ d * R.value 1 w
+value-scale d w =
+    N.mul_left_comm (R.mantissa w) d (2 ^ R.shift w)
+    ∙ ap (λ t. d * (R.mantissa w * t)) (sym (N.one-mul (2 ^ R.shift w)))
+
+pub spacing : (n d w : ℕ) → 0 < d → n ≤ 16384 * d → R.Nearest n d w →
+    (w < R.inf) × (P.gap (n * unit) (d * R.value 1 w) ≤ d * ulp)
+spacing n d w pos small near =
+    let edge = 1037 * R.width in
+    let exact : R.Nearest 16384 1 edge = R.representable 16384 1 edge omega omega refl in
+    let lim = R.order n d 16384 1 w edge pos omega (omega only small) near exact in
+    let real : w < R.inf = omega only lim in
+    let shifts : R.shift w ≤ 1036 = omega only (lim,(R.digits w).0) in
+    let s = N.pow-le-pow_right {n = 2} omega shifts in
+    let ceiling = N.mul-le-mul_left d s in
+    let h = R.necessary (P.scaled n) d w (R.bracket n d w pos near) in
+    (real,rw (sym (value-scale d w)) (elim h.1 [
+          inl inf ↦ absurd (omega only (inf.0,real))
+        | inr rounded ↦ omega only (rounded.1.0,ceiling) ]))
+
+scale-gap : (d x y : ℕ) → d * P.gap x y ≡ P.gap (d * x) (d * y)
+scale-gap d x y =
+    N.mul-add d (x - y) (y - x) ∙ ap₂ (◌+◌) (N.mul-sub d x y) (N.mul-sub d y x)
+
+abbrev pub Rounded : ℕ → ℕ → Type 0
+Rounded x y = (w : ℕ) × R.Nearest x unit w × (y ≡ R.value 1 w)
+
+pub close : (x y : ℕ) → x ≤ 16384 * unit → Rounded x y → P.gap x y ≤ ulp
+close x y small h =
+    let w = h.0 in
+    let pos : 0 < unit = omega in
+    let e = (spacing x unit w pos small h.1).1 in
+    let a : unit * P.gap x y ≡ P.gap (x * unit) (unit * R.value 1 w) =
+        scale-gap unit x y ∙ ap₂ P.gap (N.mul_comm unit x) (ap (unit *◌) h.2) in
+    N.le_of_mul-le-mul_left (subst (◌≤ unit * ulp) (sym a) e) pos
+
+-- Absolute differences (or nonnegative rate products) and then a left
+-- fold. A prefix is no larger than the exact total, so the range guard
+-- for every single rounding follows by induction, not by hypothesis.
+abbrev pub Summed : Axis → ℕ → ℕ → Type 0
+Summed x zero y = y ≡ 0
+Summed x (suc k) y =
+    (prev : ℕ) × (part : ℕ) × Summed x k prev × Rounded (x k) part × Rounded (prev + part) y
+
+pub accumulated : (x : Axis) (k y : ℕ) → k ≤ 33 → sum x k ≤ 8192 * unit →
+    Summed x k y → P.gap (sum x k) y ≤ 2 * k * ulp
+accumulated x zero y short small h = omega only h
+accumulated x (suc k) y short small h =
+    let prev = accumulated x k h.0 (omega only short) (omega only small) h.2 in
+    let part = close (x k) h.1 (omega only small) h.3 in
+    let partial = close (h.0 + h.1) y (omega only (prev,part,short,small)) h.4 in
+    omega only (prev,part,partial)
+
+abbrev pub Reading : ℕ → ℕ → ℕ → Type 0
+Reading n exact observed =
+    (terms : Axis) × (sum terms n ≡ exact) × Summed terms n observed
+
+pub nearby : (n exact observed : ℕ) → n ≤ 33 → exact ≤ 8192 * unit →
+    Reading n exact observed → P.gap exact observed ≤ 66 * ulp
+nearby n exact observed short small h =
+    let a = accumulated h.0 n observed short (omega only (h.1,small)) h.2 in
+    omega only (h.1,a,short)
+
+-- The external amount need not come from the above fold. It suffices
+-- to have an independent bound on its error (a single correctly rounded
+-- conversion suffices too). Merely having a finite reading does not.
+abbrev pub SupplyReading : ℕ → ℕ → ℕ → Type 0
+SupplyReading cap amount actual =
+    (raw : ℕ) × (word : ℕ) × (P.gap amount raw ≤ 66 * ulp) ×
+    R.Nearest raw (unit * cap) word × (actual ≡ min unit (R.value 1 word))
+
+pub saturated : (cap w : ℕ) → 0 < cap → R.Nearest (unit * cap) (unit * cap) w →
+    min unit (R.value 1 w) ≡ unit
+saturated cap w pos near =
+    let one = 1023 * R.width in
+    let eq : R.value 1 one ≡ unit = refl in
+    let hp : 0 < unit * cap = N.mul-pos (omega) pos in
+    let other = R.representable (unit * cap) (unit * cap) one hp omega
+          (sym (value-scale (unit * cap) one ∙ ap ((unit * cap) *◌) eq)) in
+    rw (R.unique _ _ _ _ near other,eq) refl
+
+pub supply-loss : (cap amount actual : ℕ) → 0 < cap → cap ≤ 4096 →
+    amount + unit ≤ unit * cap → SupplyReading cap amount actual →
+    8192 * actual + unit < 8192 * unit
+supply-loss cap amount actual pos small gap h =
+    let raw = h.0 in
+    let w = h.1 in
+    let hp : 0 < unit * cap = N.mul-pos (omega) pos in
+    let far : raw + unit ≤ unit * cap + 66 * ulp = omega only (gap,h.2) in
+    let lim : raw ≤ 16384 * (unit * cap) = omega only (far,pos) in
+    let e = (spacing raw (unit * cap) w hp lim h.3).1 in
+    let y = R.value 1 w in
+    let before : unit * (cap * y) ≤ unit * (raw + cap * ulp) =
+        omega only (e,N.mul_assoc unit cap y,N.mul_assoc unit cap ulp,
+            N.mul-add unit raw (cap * ulp),N.mul_comm unit raw) in
+    let rounded = N.le_of_mul-le-mul_left before (omega) in
+    let clip : actual ≤ y = omega only (h.4,N.min-le_right unit y) in
+    let used : cap * actual + unit ≤ unit * cap + 4162 * ulp =
+        omega only (far,rounded,N.mul-le-mul_left cap clip,small) in
+    N.lt_of_mul-lt-mul_left cap {m = 8192 * actual + unit} {n = 8192 * unit} (omega only (used,small,
+        N.mul-add cap (8192 * actual) unit,N.mul_left_comm cap 8192 actual,
+        N.mul_left_comm cap 8192 unit,N.mul_comm cap unit))
+
+-- These are the positive magnitudes of the words relative, minimum
+-- and relaxed used by priority. The product with the largest distance
+-- is rounded once. The two orientations of each comparison round
+-- separately again, rather than comparing a rounded difference.
+abbrev pub relative : ℕ
+relative = 4835703278458517 * 2 ^ 992
+
+abbrev pub relaxed : ℕ
+relaxed = R.value 1 4502148214488346440
+
+abbrev pub ordinary : ℕ
+ordinary = 3022314549036573 * 2 ^ 996
+
+abbrev pub Tolerance : Bool → ℕ → ℕ → ℕ → Type 0
+Tolerance bound a b t =
+    (w : ℕ) × R.Nearest (max a b * relative) (unit * unit) w ×
+        (t ≡ max (cond bound relaxed ordinary) (R.value 1 w))
+
+floors : (bound : Bool) →
+    (cond bound relaxed ordinary ≤ 2 ^ 1059) × (1000000 * cond bound relaxed relative ≤ unit) ×
+    (ulp ≤ cond bound relaxed relative) × (cond bound relaxed relative ≤ unit)
+floors false = (omega,omega,omega,omega)
+floors true = (omega,omega,omega,omega)
+
+pub guard : (bound : Bool) (a b t : ℕ) → a ≤ 8193 * unit → b ≤ 8193 * unit →
+    Tolerance bound a b t → 32768 * t ≤ unit
+guard bound a b t left right checked =
+    let w = checked.0 in
+    let lim : max a b * relative ≤ 16384 * (unit * unit) =
+        omega only (N.max-le left right) in
+    let h = (spacing (max a b * relative) (unit * unit) w omega lim checked.1).1 in
+    let ok : R.value 1 w ≤ 2 ^ 1059 = omega only (h,N.max-le left right) in
+    let base : cond bound relaxed ordinary ≤ 2 ^ 1059 =
+        (floors bound).0 in
+    omega only (checked.2,N.max-le base ok)
+
+-- Successful rounding at the two deciding comparisons. Extra conditions
+-- on other keys, later count tie breaks and the proposal are unnecessary.
+pub distant : (bound : Bool) (a b t aPlus bMinus : ℕ) →
+    a ≤ 8193 * unit → b ≤ 8193 * unit → 4 * a + unit ≤ 4 * b →
+    Tolerance bound a b t → Rounded (a + t) aPlus → Rounded (b - t) bMinus →
+    (aPlus < b) × (a < bMinus)
+distant bound a b t aPlus bMinus left right far marginT outside inside =
+    let cap = guard bound a b t left right marginT in
+    let up = close (a + t) aPlus (omega only (left,cap)) outside in
+    let down = close (b - t) bMinus (omega only right) inside in
+    (omega only (up,cap,far),omega only (down,cap,far))
+
+-- Supply scores are negative. For a strict loss compare -actual
+-- against -1+t, or compare -1 against -actual-t in the reverse order.
+pub shortfall : (bound : Bool) (actual subtract add : ℕ) →
+    let t = cond bound relaxed relative in
+    8192 * actual + unit < 8192 * unit →
+    Rounded (unit - t) subtract → Rounded (actual + t) add →
+    (actual < subtract) × (add < unit)
+shortfall bound actual subtract add far left right =
+    let t = cond bound relaxed relative in
+    let small : 1000000 * t ≤ unit = (floors bound).1 in
+    let a = close (unit - t) subtract omega left in
+    let b = close (actual + t) add (omega only (small,far)) right in
+    (omega only (small,far,a),omega only (small,far,b))
+
+-- For a clamped ratio, even a comparison within tolerance can never
+-- make the candidate better than a fully supplied incumbent. Exact
+-- matches and uncertain probe prices do not create a pruning receipt.
+pub no-upside : (bound : Bool) (actual add subtractMagnitude : ℕ) →
+    let t = cond bound relaxed relative in
+    actual ≤ unit → Rounded (unit + t) add →
+    Rounded (actual - t) subtractMagnitude →
+    (actual ≤ add) × (subtractMagnitude ≤ unit)
+no-upside bound actual add subtractMagnitude ok left right =
+    let t = cond bound relaxed relative in
+    let safe : (ulp ≤ t) × (t ≤ unit) = ((floors bound).2,(floors bound).3) in
+    let a = close (unit + t) add (omega only safe.1) left in
+    let b = close (actual - t) subtractMagnitude (omega only ok) right in
+    (omega only (a,ok,safe.0), omega only (b,ok,safe.0))
+
+-- Take a positive magnitude as read by supplyAmounts; the objective
+-- negates both copies of it. Closed graphs use zero in both positions.
+abbrev pub Metric : Bool → ℕ → ℕ → ℕ → Type 0
+Metric false cap amount actual = actual ≡ 0
+Metric true cap amount actual = SupplyReading cap amount actual
+
+metric-upper : (supply : Bool) (cap amount actual : ℕ) →
+    Metric supply cap amount actual → actual ≤ cond supply unit 0
+metric-upper false cap amount actual h = omega only h
+metric-upper true cap amount actual h = omega only (h.4,N.min-le_left unit (R.value 1 h.1))
+
+-- The loss is strict before the last two keys. For the second alternative
+-- a candidate cannot improve on the saturated supply score; a tolerance
+-- tie there still loses at reference. This is not a license to skip an
+-- uncertain price when comparing the *probe* as a bound.
+pub machine : (supply : Bool) (rows : List S.Row) (lead pinned cap code r : ℕ)
+    (rate x : Axis) (z actual a b : ℕ) →
+    S.Accepted rows lead pinned cap code →
+    unit * pinned ≤ r → r ≤ 4096 * unit →
+    Original rows unit rate (length rows) → Feasible supply rows unit lead cap rate z x →
+    Reading (suc (length rows)) (distance rows unit r pinned (incumbent rows)) a →
+    Reading (suc (length rows)) (distance rows unit r z x) b →
+    Metric supply cap (flow rows unit lead rate z x) actual →
+    (a ≤ 8193 * unit) × (b ≤ 8193 * unit) ×
+    (actual ≤ cond supply unit 0) ×
+    (((supply ≡ true) × (8192 * actual + unit < 8192 * unit)) ⊎ (4 * a + unit ≤ 4 * b))
+machine supply rows lead pinned cap code r rate x z actual a b cert onLeft small orig legal hA hB observed =
+    let k = length rows in
+    let short : suc k ≤ 33 = omega only cert.0.1 in
+    let best = incumbent rows in
+    let f = flow rows unit lead rate z x in
+    let eq = full rows lead pinned cap code unit rate cert orig in
+    let bestSize = (limited rows lead pinned cap code unit r rate best pinned
+           cert omega small orig (omega only eq)).1 in
+    let otherSize = (limited rows lead pinned cap code unit r rate x z
+           cert omega small orig legal.1).1 in
+    let nearA = nearby (suc k) (distance rows unit r pinned best) a short bestSize hA in
+    let nearB = nearby (suc k) (distance rows unit r z x) b short otherSize hB in
+    let gap = margin rows lead pinned cap code unit r rate x z cert omega onLeft orig legal.0 legal.1 in
+    (omega only (bestSize,nearA),omega only (otherSize,nearB),
+     metric-upper supply cap f actual observed,elim gap [
+        inl deficit ↦
+          let closed = legal.2 in
+          let openSupply : supply ≡ true = grind_qf only (deficit,closed) in
+          let reading = subst (λ v. Metric v cap f actual) openSupply observed in
+          inl (openSupply,supply-loss cap f actual cert.0.5 cert.0.6 deficit reading)
+      | inr away ↦ inr (omega only (nearA,nearB,away)) ])
+
+-- A single rounding of the true external value suffices for the
+-- required error bound. There is no corresponding claim for an
+-- unconstrained approximation or a different external material.
+pub external : (cap amount raw w : ℕ) → cap ≤ 4096 → amount ≤ unit * cap →
+    Rounded amount raw → R.Nearest raw (unit * cap) w →
+    SupplyReading cap amount (min unit (R.value 1 w))
+external cap amount raw w small limitedAmount h nearest =
+    (raw,w,omega only (close amount raw (omega only (small,limitedAmount)) h),nearest,refl)
+
+-- Regression rows. The production predicate does not read a node's
+-- proposed upper bound for the lead. Both successful examples below
+-- use just the capacity and the nonlead minima.
+abbrev pub closed-row : List S.Row
+closed-row = (3,3,0,3) ∷ (5,5,0,0) ∷ (7,7,2,0) ∷ []
+
+-- Q=1, best+Q=pin+minimum. Only the strict amount test (25<31)
+-- works here, even though the box contains other feasible points.
+pub closed-example : S.Accepted closed-row 11 2 31 2
+closed-example =
+    ((omega,omega,omega,omega,omega,omega,omega),
+     (((tt,(omega,omega,omega,omega,omega,omega,inr refl)),
+        (omega,omega,omega,omega,omega,omega,inl refl)),
+        (omega,omega,omega,omega,omega,omega,inl refl)),
+     (omega,refl,refl,inr omega))
+
+abbrev pub feed : ℕ → ℕ → List S.Row
+feed b c = (3,4,b,0) ∷ (2,2,c,2) ∷ []
+
+abbrev pub feed-rate : Axis
+feed-rate zero = R.value 1 4616189616928858493
+feed-rate (suc i) = 2 * unit
+
+-- Exact word of the binary64 literal 3.9999995, not the rational
+-- 39999995/10000000. The original coefficient is strictly between
+-- the two integer bounds used in the packing.
+pub raw-feed : (b c : ℕ) → Original (feed b c) unit feed-rate 2
+raw-feed b c zero h = (omega,omega)
+raw-feed b c (suc zero) h = (omega,omega)
+raw-feed b c (suc (suc i)) h = absurd (omega only h)
+
+-- B ≥ 2 or B ≥ 1 and C ≥ 1. Both give Q=0 and a strict count loss.
+pub feed-example : S.Accepted (feed 2 0) 6 1 10 1 × S.Accepted (feed 1 1) 6 1 10 1
+feed-example =
+    (((omega,omega,omega,omega,omega,omega,omega),
+      ((tt,(omega,omega,omega,omega,omega,omega,inl refl)),
+           (omega,omega,omega,omega,omega,omega,inr refl)),
+      (omega,refl,refl,inl omega)),
+     ((omega,omega,omega,omega,omega,omega,omega),
+      ((tt,(omega,omega,omega,omega,omega,omega,inl refl)),
+           (omega,omega,omega,omega,omega,omega,inr refl)),
+      (omega,refl,refl,inl omega)))
+
+abbrev pub near : Axis
+near zero = 1
+near (suc i) = 0
+
+-- A=1, B=1, C=0 in the B≥1 branch. An improvement in distance
+-- coexists with a slight supply loss. This box cannot use lower().
+pub retained :
+    Feasible true (feed 1 0) unit 6 10 feed-rate 1 near ×
+    (distance (feed 1 0) unit (R.value 1 4610184818551597739) 1 near <
+      distance (feed 1 0) unit (R.value 1 4610184818551597739) 1 (incumbent (feed 1 0))) ×
+    ((code : ℕ) → ¬ S.Accepted (feed 1 0) 6 1 10 code)
+retained =
+    ((here,omega,λ bad. absurd (grind_qf only bad)),omega,
+      λ code claim. elim claim.2.3 [ inl h ↦ absurd (omega only h) | inr h ↦ absurd (omega only h) ])
+  where
+    here : Minimum (feed 1 0) near 2
+    here zero ok = omega
+    here (suc zero) ok = omega
+    here (suc (suc i)) ok = absurd (omega only ok)
+
+-- Round the original external, then its ratio. The ratio is above
+-- RN(1-1e-7) and below RN(1-1e-9). An uncertain bound must stay
+-- distinct from the certified-candidate comparison.
+pub tolerances :
+    let f = flow (feed 1 0) unit 6 feed-rate 1 near in
+    let amount = R.value 1 4621819117307496543 in
+    let rate = R.value 1 4607182418349657445 in
+    let bound = R.value 1 4607182417899297483 in
+    let final = R.value 1 4607182418791010209 in
+    Rounded f amount × Rounded (unit - relaxed) bound × Rounded (unit - relative) final ×
+    SupplyReading 10 f rate × (bound < rate) × (rate < final)
+unfolding dec_lt native.Decide.ℕ_discrete
+tolerances =
+    let f = flow (feed 1 0) unit 6 feed-rate 1 near in
+    let amt = R.value 1 4621819117307496543 in
+    let once : Rounded f amt = (4621819117307496543,R.complete f unit omega,refl) in
+    (once,(4607182417899297483,R.complete (unit - relaxed) unit omega,refl),
+       (4607182418791010209,R.complete (unit - relative) unit omega,refl),
+       external 10 f amt 4607182418349657445 omega omega once (R.complete amt (unit * 10) omega),
+       omega,omega)
+
+-- The strict signs are essential. The incumbent itself is still in
+-- this box: the count comparison ties and U=cap. Neither comparison
+-- may be relaxed to ≤.
+pub equality :
+    let rows = (2,2,2,2) ∷ [] in
+    let s = S.scan rows 1 in
+    let q = (10 - s.0) / 6 in
+    (q + s.3 ≡ 1 + s.2) ×
+    (q * 6 + s.1 + s.5 * (q + s.3 - (1 + s.2)) ≡ 10) ×
+    ((code : ℕ) → ¬ S.Accepted rows 6 1 10 code)
+equality = (refl,refl,λ code h. elim h.2.3 [
+    inl left ↦ absurd (omega only left) | inr right ↦ absurd (omega only right) ])
+
+-- A valid arithmetic response does not by itself authorize pruning.
+-- If pinned=4 but the reference is only 1, reducing the lead count
+-- to two and increasing the other count to one *improves* distance.
+pub left-required :
+    let rows = (2,2,1,0) ∷ [] in
+    let rate : Axis = λ i. 2 in
+    let alt : Axis = λ i. 1 in
+    S.Accepted rows 1 4 4 3 × Original rows 1 rate 1 ×
+    Feasible false rows 1 1 4 rate 2 alt ×
+    (distance rows 1 1 2 alt < distance rows 1 1 4 (incumbent rows))
+left-required =
+    (((omega,omega,omega,omega,omega,omega,omega),
+      (tt,(omega,omega,omega,omega,omega,omega,inl refl)),(omega,refl,refl,inl omega)),
+      exact,(legal,omega,λ _. refl),omega)
+  where
+    exact : Original ((2,2,1,0) ∷ []) 1 (λ i. 2) 1
+    exact zero h = (omega,omega)
+    exact (suc i) h = absurd (omega only h)
+    legal : Minimum ((2,2,1,0) ∷ []) (λ i. 1) 1
+    legal zero h = omega
+    legal (suc i) h = absurd (omega only h)

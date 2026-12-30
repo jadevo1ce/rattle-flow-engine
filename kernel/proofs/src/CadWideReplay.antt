@@ -1,0 +1,613 @@
+-- cadSolve.allowsPrefix: the narrow batch has priority, followed by
+-- the wide attempt and then a fresh evaluation on the host. The guard
+-- consumes a complete batch in all three cases.
+use CadBandSpec as R
+use CadGuardSpec as G
+use Flow.CadBandChecked as N
+use Flow.CadBandReceipt as A
+use Flow.CadBox as B
+use Flow.CadBoxPrune as P
+use Flow.CadGuardBands as W
+use Flow.CadGuardChecked as E
+use Flow.CadGuardPrefix as X
+use Flow.CadLiftChecked as D
+use Flow.CadPivot as C
+use Flow.CadSigns as U
+use Flow.CadWideChecked as K
+use Flow.CadWideValue as V
+use Flow.RootRowChecked as J
+use CadWideSpec as T
+use Flow.PscBand as H
+from Flow.GlobalAttainment use Listed
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌
+from native.List use length, length-append, get_or, ext_get_or
+use native.Int as Z
+from native.Int use ℤ, linear, ◌≤◌ as ◌≤ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌+◌ as ◌+ᶻ◌
+use native.Nat as Nat
+from native.Bool use eqb, ltb
+from reals.Dedekind use ℝ
+from std.Bool use Bool, true, false, cond, ◌&&◌, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+abbrev pub Tags : Type 0
+Tags = List H.Range
+
+abbrev pub Fetch : Type 0
+Fetch = ℕ → B.Box
+
+-- Read only operands of actual monomials. Inactive slots of the
+-- scratch table can be stale or unset, including after backtracking.
+abbrev pub Linked : Fetch → Fetch → List H.Term → Type 0
+Linked f g [] = Unit
+Linked f g (t ∷ ts) = (f t.1 ≡ g t.1) × (f t.2 ≡ g t.2) × Linked f g ts
+
+connect : (f g h : Fetch) (ts : List H.Term) → Linked f g ts →
+    ((i : P.Axis) → g (H.slot i) ≡ h (H.slot i)) → Linked f h ts
+connect f g h [] used slots = tt
+connect f g h (t ∷ ts) used slots =
+    (used.0 ∙ position t.1,used.1 ∙ position t.2,connect f g h ts used.2 slots)
+  where
+    position : (i : ℕ) → g i ≡ h i
+    position zero = slots P.constant
+    position (suc i) = slots (P.coordinate i)
+
+pub indexed : (f g : Fetch) (ts : List H.Term) (i : ℕ) →
+    Linked f g ts → i < length ts →
+    let t = get_or ts i (Z.𝟘,0,0) in (f t.1 ≡ g t.1) × (f t.2 ≡ g t.2)
+indexed f g [] i used lt = absurd omega
+indexed f g (t ∷ ts) zero used lt = (used.0,used.1)
+indexed f g (t ∷ ts) (suc i) used lt = indexed f g ts i used.2 omega
+
+-- A fixed slot is copied once from the domain. Prefix slots are
+-- overwritten from the current assignment, even on a cache hit.
+abbrev pub Cached : List Bool → ℕ → B.Boxes → Fetch → Type 0
+Cached m d boxes v = (i : ℕ) → N.fixed m d i ≡ true → v i ≡ H.choose d [] boxes i
+
+abbrev pub prepare : List Bool → ℕ → B.Boxes → Fetch → Fetch
+prepare m d boxes v i = cond (N.fixed m d i) (H.choose d [] boxes i) (v i)
+
+abbrev pub refresh : List Bool → ℕ → B.Boxes → Fetch → Fetch
+refresh m d buf v i = cond (N.dynamic m d i) (H.choose d buf [] i) (v i)
+
+pub fixed : (m : List Bool) (d : ℕ) (boxes : B.Boxes) (v : Fetch) →
+    Cached m d boxes (prepare m d boxes v)
+fixed m d boxes v i h = rw h refl
+
+pub reuse : (m : List Bool) (d : ℕ) (buf boxes : B.Boxes) (v : Fetch) →
+    Cached m d boxes v → Cached m d boxes (refresh m d buf v)
+reuse m d buf boxes v cache zero h = cache zero h
+reuse m d buf boxes v cache (suc i) h =
+    let k : N.dynamic m d (suc i) ≡ false = grind_qf in rw k (cache (suc i) h)
+
+active : (m : List Bool) (d : ℕ) (buf boxes : B.Boxes) (v : Fetch) →
+    Cached m d boxes v → (i : ℕ) → get_or m i false ≡ true →
+    refresh m d buf v i ≡ H.choose d buf boxes i
+active m d buf boxes v cache zero h = cache zero refl
+active m d buf boxes v cache (suc i) h =
+    let branches : (ltb i d ≡ true) ⊎ (ltb i d ≡ false) = grind_qf in
+    elim branches [
+      inl live ↦ rw (live,h) refl
+    | inr tail ↦
+        let got = cache (suc i) (rw tail h) in
+        let eq : refresh m d buf v (suc i) ≡ v (suc i) = rw tail refl in
+        eq ∙ got ∙ rw tail refl ]
+
+pub snapshot : (n d : ℕ) (rs : List P.Entry) (buf boxes : B.Boxes) (v : Fetch) →
+    let m = N.mask n (H.flat rs) in
+    H.Valid n rs → Cached m d boxes v →
+    Linked (refresh m d buf v) (H.choose d buf boxes) (H.flat rs)
+snapshot n d rs buf boxes v valid cache =
+    let m = N.mask n (H.flat rs) in
+    let live = active m d buf boxes v cache in
+    let on = N.enabled n rs valid in
+    points (refresh m d buf v) (H.choose d buf boxes) (H.flat rs)
+       (λ t h. (live t.1 (on t h).1,live t.2 (on t h).3))
+  where
+    points : (f g : Fetch) (ts : List H.Term) →
+        ((t : H.Term) → Listed ts t → (f t.1 ≡ g t.1) × (f t.2 ≡ g t.2)) → Linked f g ts
+    points f g [] law = tt
+    points f g (t ∷ ts) law =
+        let k = law t (inl refl) in (k.0,k.1,points f g ts (λ u h. law u (inr h)))
+
+pub sibling : (ws gone : List H.Window) (pre : List ℝ) (w : H.Window)
+    (stale skip bs : B.Boxes) (rs : List P.Entry) (v : Fetch) →
+    let d = suc (length pre) in
+    let n = d + length bs in
+    let m = N.mask n (H.flat rs) in
+    let buf = X.write (length pre) (H.enclose w) (H.assigned (gone ++ ws) ++ stale) in
+    H.Tracks ws pre → length skip ≡ d → H.Valid n rs → Cached m d (skip ++ P.scale-boxes bs) v →
+    Linked (refresh m d buf v) (K.At (P.frame (H.assigned (w ∷ ws)) bs)) (H.flat rs)
+sibling ws gone pre w stale skip bs rs v track pos valid cache =
+    let d = suc (length pre) in
+    let n = d + length bs in
+    let m = N.mask n (H.flat rs) in
+    let buf = X.write (length pre) (H.enclose w) (H.assigned (gone ++ ws) ++ stale) in
+    let boxes = skip ++ P.scale-boxes bs in
+    let frame = P.frame (H.assigned (w ∷ ws)) bs in
+    connect (refresh m d buf v) (H.choose d buf boxes) (K.At frame) (H.flat rs)
+       (snapshot n d rs buf boxes v valid cache)
+       (λ i. X.sibling ws gone pre w stale skip bs track pos i ∙ sym (K.at-slot frame i))
+
+-- The link to the wide ABI is on input writes, not on a purported
+-- decoded output. The snapshot may contain unused old endpoints.
+pub source : (ws : List H.Window) (stale skip bs : B.Boxes) (pre : List ℝ) →
+    H.Tracks ws pre → length skip ≡ length pre → (i : ℕ) →
+    H.source ws stale skip bs i ≡ K.At (P.frame (H.assigned ws) bs) i
+source ws stale skip bs pre tracks pos i =
+    let live = H.assigned ws in
+    let slot = H.current (length live) live stale skip bs refl (pos ∙ sym (H.prefix ws pre tracks).1) in
+    let at = λ (j : P.Axis). slot j ∙ sym (K.at-slot (P.frame live bs) j) in
+    elim i as (λ j. H.source ws stale skip bs j ≡ K.At (P.frame live bs) j) [
+      zero ↦ at P.constant
+    | suc j ↦ at (P.coordinate j) ]
+
+abbrev pub Writes : Fetch → List H.Term → Tags → T.Vec → T.Vec → ℕ → ℕ → Type 0
+Writes f ts tags scales weights s k =
+    (length tags ≡ length ts) ×
+    ((i : ℕ) → i < length ts → let t = get_or ts i (Z.𝟘,0,0) in
+        (T.index tags i ≡ (t.1,t.2)) × J.WritesCell weights k i t.0 ×
+        K.WritesBox scales s t.1 (f t.1) × K.WritesBox scales s t.2 (f t.2))
+
+pub machine : (bs : B.Boxes) (rs : List P.Entry) (f : Fetch)
+    (tags out : Tags) (scales weights : T.Vec) (s k : ℕ) →
+    Linked f (K.At bs) (H.flat rs) → T.axes scales s ≡ suc (length bs) →
+    Writes f (H.flat rs) tags scales weights s k →
+    T.Accepted (H.ranges 0 rs) tags scales weights out s k → K.Batch bs rs out
+machine bs rs f tags out scales weights s k used axes written done =
+    let ts = H.flat rs in
+    let witness : K.Writes bs ts tags scales weights s k =
+        (axes,written.0,λ i lt.
+          let t = get_or ts i (Z.𝟘,0,0) in
+          let h = written.1 i lt in
+          let e = indexed f (K.At bs) ts i used lt in
+          (h.0,h.1,subst (K.WritesBox scales s t.1) e.0 h.2,
+             subst (K.WritesBox scales s t.2) e.1 h.3)) in
+    (tags,scales,weights,s,k,K.packed bs ts tags scales weights s k witness,done)
+
+
+-- cadwide.verify recomputes every sign from the original bigint arrays.
+-- Multiplication by a negative coefficient reverses the two extrema.
+abbrev flip : ℤ → ℤ → ℤ → B.Box
+flip k l h = (k *ᶻ cond (Z.ltb k Z.𝟘) h l,k *ᶻ cond (Z.ltb k Z.𝟘) l h)
+
+ordered : (k l h : ℤ) → l ≤ᶻ h → flip k l h ≡
+    (Z.min (k *ᶻ l) (k *ᶻ h),Z.max (k *ᶻ l) (k *ᶻ h))
+ordered k l h order = elim (Z.≤-or-< Z.𝟘 k) [
+    inl pos ↦
+      let f = Z.mul-le-mul_left order pos in
+      rw ((Z.ltb-eq-false_iff k Z.𝟘).1 pos,Z.min-eq_left f,Z.max-eq_right f) refl
+  | inr neg ↦
+      let p : Z.𝟘 ≤ᶻ Z.neg k = omega linear in
+      let f : k *ᶻ h ≤ᶻ k *ᶻ l =
+          omega (linear,Z.mul-le-mul_left order p,Z.neg-mul k l,Z.neg-mul k h) in
+      rw ((Z.ltb-eq-true_iff k Z.𝟘).1 neg,Z.min-eq_right f,Z.max-eq_left f) refl ]
+
+abbrev full : B.Box → B.Box → ℤ → B.Box
+full x y k =
+    let a = x.0 *ᶻ y.0 in let b = x.0 *ᶻ y.1 in
+    let c = x.1 *ᶻ y.0 in let d = x.1 *ᶻ y.1 in
+    flip k (Z.min (Z.min a b) (Z.min c d)) (Z.max (Z.max a b) (Z.max c d))
+
+full-law : (x y : B.Box) (k : ℤ) → full x y k ≡ H.product x y k
+full-law x y k =
+    let a = x.0 *ᶻ y.0 in let b = x.0 *ᶻ y.1 in
+    let c = x.1 *ᶻ y.0 in let d = x.1 *ᶻ y.1 in
+    ordered k (Z.min (Z.min a b) (Z.min c d)) (Z.max (Z.max a b) (Z.max c d))
+      (Z.≤_trans (Z.min-≤_left _ _) (Z.≤_trans (Z.min-≤_left a b)
+          (Z.≤_trans (Z.≤-max_left a b) (Z.≤-max_left _ _))))
+
+abbrev cases : (x y : B.Box) (k : ℤ) →
+    Dec (k ≡ Z.𝟘) → Dec (x.0 ≡ x.1) → Dec (y.0 ≡ y.1) → B.Box
+cases x y k (yes _) _ _ = (Z.𝟘,Z.𝟘)
+cases x y k (no _) (no _) _ = full x y k
+cases x y k (no _) (yes _) (no _) = full x y k
+cases x y k (no _) (yes _) (yes _) = let v = x.0 *ᶻ y.0 *ᶻ k in (v,v)
+
+abbrev pub term : B.Box → B.Box → ℤ → B.Box
+term x y k = cases x y k (Z.ℤ_discrete k Z.𝟘) (Z.ℤ_discrete x.0 x.1) (Z.ℤ_discrete y.0 y.1)
+
+constant : (v : ℤ) → ◌≡◌ {A = B.Box} (v,v)
+    (Z.min (Z.min v v) (Z.min v v), Z.max (Z.max v v) (Z.max v v))
+constant v =
+    let same : v ≤ᶻ v = omega linear in
+    let low = Z.min-eq_left same in
+    let high = Z.max-eq_left same in
+    let l = ap₂ Z.min low low ∙ low in
+    let u = ap₂ Z.max high high ∙ high in
+    sym (λ j. (l j,u j))
+
+pub shortcut : (x y : B.Box) (k : ℤ) → term x y k ≡ H.product x y k
+shortcut x y k = law (Z.ℤ_discrete k Z.𝟘) (Z.ℤ_discrete x.0 x.1) (Z.ℤ_discrete y.0 y.1)
+  where
+    law : (a : Dec (k ≡ Z.𝟘)) (b : Dec (x.0 ≡ x.1)) (c : Dec (y.0 ≡ y.1)) →
+        cases x y k a b c ≡ H.product x y k
+    law (yes h) _ _ =
+      let e = H.extremes k (x.0 *ᶻ y.0) (x.0 *ᶻ y.1) (x.1 *ᶻ y.0) (x.1 *ᶻ y.1) in
+      rw (e,h,Z.mul-zero (x.0 *ᶻ y.0),Z.mul-zero (x.0 *ᶻ y.1),
+           Z.mul-zero (x.1 *ᶻ y.0),Z.mul-zero (x.1 *ᶻ y.1)) (constant Z.𝟘)
+    law (no _) (no _) _ = full-law x y k
+    law (no _) (yes _) (no _) = full-law x y k
+    law (no _) (yes ex) (yes ey) =
+      let e = H.extremes k (x.0 *ᶻ y.0) (x.0 *ᶻ y.1) (x.1 *ᶻ y.0) (x.1 *ᶻ y.1) in
+      rw (e,sym ex,sym ey) (constant (x.0 *ᶻ y.0 *ᶻ k))
+
+abbrev pub total : Fetch → List H.Term → ℕ → ℕ → B.Box
+total f ts start zero = (Z.𝟘,Z.𝟘)
+total f ts start (suc i) =
+    let t = get_or ts (start + i) (Z.𝟘,0,0) in
+    let edge = term (f t.1) (f t.2) t.0 in
+    let old = total f ts start i in
+    (old.0 +ᶻ edge.0,old.1 +ᶻ edge.1)
+
+pub sum : (f g : Fetch) (ts : List H.Term) (start n : ℕ) →
+    Linked f g ts → start + n ≤ length ts → total f ts start n ≡ H.sum g ts start n
+sum f g ts start zero used le = refl
+sum f g ts start (suc i) used le =
+    let j = start + i in let t = get_or ts j (Z.𝟘,0,0) in
+    let h = indexed f g ts j used (omega only le) in
+    let e = shortcut (f t.1) (f t.2) t.0 ∙ ap₂ (λ a b. H.product a b t.0) h.0 h.1 in
+    let old = sum f g ts start i used omega in
+    λ u. ((old u).0 +ᶻ (e u).0,(old u).1 +ᶻ (e u).1)
+
+
+abbrev pub probe : Fetch → List P.Entry → ℕ → H.Range
+probe f rs i =
+    let r = T.index (H.ranges 0 rs) i in
+    H.signs (total f (H.flat rs) r.0 r.1)
+
+pub expected : (f : Fetch) (bs : B.Boxes) (rs : List P.Entry) →
+    Linked f (K.At bs) (H.flat rs) → (i : ℕ) → i < length rs →
+    probe f rs i ≡ T.index (H.reference bs rs) i
+expected f bs rs used i lt =
+    let r = T.index (H.ranges 0 rs) i in
+    ap H.signs (sum f (K.At bs) (H.flat rs) r.0 r.1 used (omega only (K.range 0 rs i lt)))
+      ∙ K.layout bs rs i lt
+
+abbrev pub matches : Fetch → List P.Entry → Tags → ℕ → Bool
+matches f rs out zero = true
+matches f rs out (suc i) =
+    let got = T.index out i in let want = probe f rs i in
+    matches f rs out i && eqb got.0 want.0 && eqb got.1 want.1
+
+pub compared : (f : Fetch) (rs : List P.Entry) (out : Tags) (n : ℕ) →
+    matches f rs out n ≡ true ↔ ((i : ℕ) → i < n → T.index out i ≡ probe f rs i)
+compared f rs out zero = ((λ _ i lt. absurd omega),λ _. refl)
+compared f rs out (suc n) =
+    let ih = compared f rs out n in
+    let got = T.index out n in let want = probe f rs n in
+    ((λ ok i lt.
+       let lo : got.0 ≡ want.0 = grind_qf in
+       let hi : got.1 ≡ want.1 = grind_qf in
+       let done : got ≡ want = λ j. (lo j,hi j) in
+       let cases : (i ≡ n) ⊎ (i < n) = grind_qf in
+       elim cases [ inl e ↦ rw e done | inr small ↦ ih.0 (grind_qf) i small ]),
+     λ all. let p = ih.1 (λ i lt. all i omega) in
+        let e = all n omega in grind_qf (p,ap (λ u. u.0) e,ap (λ u. u.1) e))
+
+abbrev pub same : T.Vec → T.Vec → Bool
+same [] [] = true
+same [] (v ∷ vs) = false
+same (u ∷ us) [] = false
+same (u ∷ us) (v ∷ vs) = eqb u v && same us vs
+
+pub unmodified : (src seen : T.Vec) → same src seen ≡ true ↔ src ≡ seen
+unmodified [] [] = ((λ _. refl),λ _. refl)
+unmodified [] (v ∷ vs) = ((λ h. absurd (false≢true h)),λ e. absurd (omega only (ap length e)))
+unmodified (u ∷ us) [] = ((λ h. absurd (false≢true h)),λ e. absurd (omega only (ap length e)))
+unmodified (u ∷ us) (v ∷ vs) =
+    let old = unmodified us vs in
+    ((λ h. ap₂ ◌∷◌ (grind_qf) (old.0 (grind_qf))),
+     λ eq. let first = ap (λ xs. get_or xs 0 0) eq in
+        let rest = old.1 (ap tail eq) in grind_qf (first,rest))
+  where
+    tail : T.Vec → T.Vec
+    tail [] = []
+    tail (a ∷ rest) = rest
+
+-- Raw payload consists of the scalar return, observed input words and
+-- all output pairs. A trap, disabled route or failed preflight is none.
+abbrev pub Wire : Type 0
+Wire = ℕ × T.Vec × Tags
+
+abbrev pub audit : Fetch → List P.Entry → T.Vec → Wire → Bool
+audit f rs src t =
+    eqb t.0 1 && same src t.1 && eqb (length t.2) (length rs) && matches f rs t.2 (length rs)
+
+pub inspected : (f : Fetch) (bs : B.Boxes) (rs : List P.Entry) (src : T.Vec) (t : Wire) →
+    Linked f (K.At bs) (H.flat rs) →
+    audit f rs src t ≡ true ↔ ((t.0 ≡ 1) × (src ≡ t.1) × (t.2 ≡ H.reference bs rs))
+inspected f bs rs src t used =
+    let size = K.length-reference bs rs in
+    let hit = compared f rs t.2 (length rs) in
+    let e = expected f bs rs used in
+    ((λ ok.
+        let len : length t.2 ≡ length rs = grind_qf in
+        let row = hit.0 (grind_qf) in
+        (grind_qf,(unmodified src t.1).0 (grind_qf),
+          ext_get_or (0,0) t.2 (H.reference bs rs) (len ∙ sym size)
+             (λ i lt. let h : i < length rs = omega only (lt,len) in row i h ∙ e i h))),
+     λ h.
+        let copy = (unmodified src t.1).1 h.1 in
+        let ps = hit.1 (λ i lt. ap (λ u. T.index u i) h.2 ∙ sym (e i lt)) in
+        let len = ap length h.2 ∙ size in grind_qf (h.0,copy,ps,len))
+
+pub honest : (f : Fetch) (bs : B.Boxes) (rs : List P.Entry) (src : T.Vec) (out : Tags) →
+    Linked f (K.At bs) (H.flat rs) → K.Batch bs rs out →
+    audit f rs src (1,src,out) ≡ true
+honest f bs rs src out used b =
+    (inspected f bs rs src (1,src,out) used).1 (refl,refl,K.accepted bs rs out b)
+
+
+-- Stage both endpoint arrays privately. No write to the old arrays is
+-- represented by the false branch, even if only the very last tag failed.
+abbrev pub publish : Fetch → List P.Entry → T.Vec → Option Wire → Tags → Bool × Tags
+publish f rs src none old = (false,old)
+publish f rs src (some t) old = cond (audit f rs src t) (true,t.2) (false,old)
+
+pub atomic : (f : Fetch) (bs : B.Boxes) (rs : List P.Entry) (src : T.Vec)
+    (wire : Option Wire) (old : Tags) → Linked f (K.At bs) (H.flat rs) →
+    let reply = publish f rs src wire old in
+    (reply ≡ (false,old)) ⊎ (reply ≡ (true,H.reference bs rs))
+atomic f bs rs src none old used = inl refl
+atomic f bs rs src (some t) old used =
+    let ok = audit f rs src t in
+    let cases : (ok ≡ true) ⊎ (ok ≡ false) = grind_qf in
+    elim cases [
+    inl accept ↦ let v = (inspected f bs rs src t used).0 accept in
+          inr (rw accept (ap (λ out. (true,out)) v.2))
+    | inr reject ↦ inl (rw reject refl) ]
+
+-- On a narrow success use its certified words, including any exact
+-- common shift. Otherwise audit the wide reply or take the host branch
+-- directly. There is no correctness assumption on the wide reply.
+pub data Attempt (bs : B.Boxes) (rs : List P.Entry) : Type 1 where
+  direct : Attempt bs rs
+  narrow : (ws : List H.Window) (stale skip tail : B.Boxes) (pre : List ℝ) →
+      H.Tracks ws pre → length skip ≡ length pre → P.frame (H.assigned ws) tail ≡ bs →
+      (vs : List R.Box) (old out : Tags) (ok : Bool) → N.Success rs vs old out ok →
+      (mode : H.Mode) →
+      H.Active mode (N.buffer vs) (H.source ws stale skip tail) (H.flat rs) → Attempt bs rs
+  wide : (f : Fetch) (src : T.Vec) (wire : Option Wire) (old : Tags) →
+      Linked f (K.At bs) (H.flat rs) → Attempt bs rs
+
+abbrev pub deliver : B.Boxes → List P.Entry → Bool × Tags → Tags
+deliver bs rs pair = cond pair.0 pair.1 (V.Codes bs rs)
+
+abbrev pub output : (bs : B.Boxes) (rs : List P.Entry) → Attempt bs rs → Tags
+output bs rs direct = V.Codes bs rs
+output bs rs (narrow _ _ _ _ _ _ _ _ _ _ out _ _ _ _) = out
+output bs rs (wide f src wire old _) = deliver bs rs (publish f rs src wire old)
+
+pub replay : (bs : B.Boxes) (rs : List P.Entry) (a : Attempt bs rs) →
+    output bs rs a ≡ H.reference bs rs
+replay bs rs direct = V.reference bs rs
+replay bs rs (narrow ws stale skip tail pre trace pos e vs old out ok done mode used) =
+    N.accepted ws stale skip tail pre trace pos rs vs old out ok done mode used
+      ∙ ap (λ boxes. H.reference boxes rs) e
+replay bs rs (wide f src wire old used) = elim (atomic f bs rs src wire old used) [
+    inl fallback ↦ ap (deliver bs rs) fallback ∙ V.reference bs rs
+  | inr valid ↦ ap (deliver bs rs) valid ]
+
+pub lifted : (bs : B.Boxes) (rs : List P.Entry) (a : Attempt bs rs) →
+    let out = output bs rs a in
+    A.bands (H.ops rs) (H.lows out) (H.highs out) ≡ P.classify bs rs
+lifted bs rs a =
+    let out = output bs rs a in
+    A.exact-bands (H.ops rs) (H.lows out) (H.highs out) ∙ D.decoded bs rs out (replay bs rs a)
+
+abbrev pub execute : (bs : B.Boxes) (ms : List D.Mark) (d : ℕ) →
+    Attempt bs (D.entries ms) → ℕ → List G.Pair → Option A.Wire → E.Oracle → E.Outcome
+execute bs ms d a budget old plan oracle =
+    let out = output bs (D.entries ms) a in
+    A.route (W.pack ms (W.charge d) out) budget old plan oracle
+
+-- Equal outcomes include the debit on rejection/exhaustion and the
+-- ordered (row, cumulative cost) trace, even for a failing exact oracle.
+pub unchanged : (bs : B.Boxes) (ms : List D.Mark) (d : ℕ)
+    (a : Attempt bs (D.entries ms)) (budget : ℕ) (old : List G.Pair)
+    (plan : Option A.Wire) (oracle : E.Oracle) →
+    execute bs ms d a budget old plan oracle ≡ E.legacy (W.input bs ms (W.charge d)) budget oracle
+unchanged bs ms d a budget old plan oracle =
+    rw (replay bs (D.entries ms) a) (A.arbitrary (W.input bs ms (W.charge d)) budget old plan oracle)
+
+-- Recover both guard preconditions from the actual row and term
+-- counts. The flat storage count includes duplicate and cancelling terms.
+abbrev pub Limits : List D.Mark → ℕ → Type 0
+Limits ms d = (d ≤ 80) × (length ms ≤ 656) × (length (H.flat (D.entries ms)) ≤ 16384)
+
+pub limits : (live bs : B.Boxes) (ms : List D.Mark) (out : Tags) →
+    K.Batch (P.frame live bs) (D.entries ms) out → Limits ms (length live)
+limits live bs ms out b =
+    let width = K.axes (P.frame live bs) (D.entries ms) out b in
+    let count = K.work (P.frame live bs) (D.entries ms) out b in
+    (omega only (width,length-append live (P.scale-boxes bs)),omega only (count.0,size ms),count.1)
+  where
+    size : (xs : List D.Mark) → length (D.entries xs) ≡ length xs
+    size [] = refl
+    size (x ∷ xs) = ap suc (size xs)
+
+per-row : (ms : List D.Mark) (m : D.Mark) → Listed ms m →
+    length m.0.2 ≤ length (H.flat (D.entries ms))
+per-row [] m h = absurd h
+per-row (a ∷ ms) m h =
+    let t = H.pack a.0.2 in
+    let n = length-append t (H.flat (D.entries ms)) in
+    elim h [
+      inl eq ↦ rw eq (omega only (n,size a.0.2))
+    | inr later ↦ omega only (n,per-row ms m later) ]
+  where
+    size : (p : P.Terms) → length (H.pack p) ≡ length p
+    size [] = refl
+    size (x ∷ xs) = ap suc (size xs)
+
+pub prices : (ms : List D.Mark) (d n : ℕ) → Limits ms d →
+    (m : D.Mark) → Listed ms m →
+    (W.charge d m ≡ suc d * length (P.compile n m.0.2)) × (W.charge d m ≤ 1327104)
+prices ms d n h m member =
+    let len : length m.0.2 ≤ 16384 = omega only (h.2,per-row ms m member) in
+    (W.price d n m,omega only (h.0,Nat.mul-le-mul_left (suc d) len))
+
+pub gate : (bs : B.Boxes) (ms : List D.Mark) (d : ℕ) → Limits ms d →
+    let x = W.input bs ms (W.charge d) in G.gate x (length x.0) ≢ 0
+gate bs ms d h =
+    let bound : (m : D.Mark) → Listed ms m → W.charge d m ≤ 1073741824 =
+        λ m member. omega only ((prices ms d 0 h m member).1) in
+    let e = W.gate bs ms (W.charge d) bound in
+    λ bad. absurd (grind_qf (e,bad))
+
+-- Any guard receipt, including a malformed one, either passes the
+-- independent audit or takes the same scalar path.
+pub plan : (bs : B.Boxes) (ms : List D.Mark) (d : ℕ)
+    (a : Attempt bs (D.entries ms)) (budget : ℕ) (old : List G.Pair)
+    (wire : Option A.Wire) (oracle : E.Oracle) →
+    Limits ms d → budget ≤ 2000000 → length old ≡ length ms →
+    execute bs ms d a budget old wire oracle ≡ E.plan (W.input bs ms (W.charge d)) budget old oracle
+plan bs ms d a budget old wire oracle h bound size =
+    let x = W.input bs ms (W.charge d) in
+    let shape = W.shape bs ms (W.charge d) budget old (omega only h.1) bound size in
+    rw (replay bs (D.entries ms) a) (A.same-plan x budget old wire oracle shape (gate bs ms d h))
+
+
+-- A level of allowsPrefix. The depth-specific marks come from changed
+-- rows, so an actual callback can be traced to a source occurrence.
+pub record Level (rs : List X.Row) (ws : List H.Window) (bs : B.Boxes) (pre : List ℝ)
+    (start : ℕ) : Type 1 where
+  pub signs : X.Row → U.Sign
+  pub attempt : Attempt (P.frame (H.assigned ws) bs) (D.entries (X.batch (length pre) signs rs))
+  pub old : List G.Pair
+  pub wire : Option A.Wire
+  pub oracle : E.Oracle
+  pub cap : Limits (X.batch (length pre) signs rs) (length pre)
+  pub size : length old ≡ length (X.batch (length pre) signs rs)
+  pub funded : start ≤ 2000000
+
+mod _ (rs : List X.Row) (ws : List H.Window) (bs : B.Boxes) (pre : List ℝ)
+    (start : ℕ) (l : Level rs ws bs pre start) where
+  abbrev d : ℕ
+  d = length pre
+  abbrev ms : List D.Mark
+  ms = X.batch d l.signs rs
+  abbrev frame : B.Boxes
+  frame = P.frame (H.assigned ws) bs
+  abbrev budget : ℕ
+  budget = 2000000 - start
+  abbrev x : G.Input
+  x = W.input frame ms (W.charge d)
+
+  abbrev pub outcome : E.Outcome
+  outcome = execute frame ms d l.attempt budget l.old l.wire l.oracle
+
+  abbrev pub Answers : Type 1
+  Answers = X.Signs rs pre l.signs l.oracle outcome.2
+
+  shape : G.shape x budget l.old ≡ true
+  shape = W.shape frame ms (W.charge d) budget l.old (omega only l.cap.1) omega l.size
+
+  trace : outcome ≡ E.plan x budget l.old l.oracle
+  trace = plan frame ms d l.attempt budget l.old l.wire l.oracle l.cap omega l.size
+
+  pub dispatch : H.Tracks ws pre → Answers →
+      (outcome.0 ≡ 3 → X.Pass rs ws pre bs) ×
+      (outcome.0 ≡ 1 → ¬ B.Solution bs (X.compile (P.width pre bs) rs) pre)
+  dispatch tracks ok =
+      let tested = subst (λ t. X.Signs rs pre l.signs l.oracle t.2) trace ok in
+      rw trace (X.dispatch rs ws bs pre l.signs budget l.old l.oracle tracks shape tested)
+
+  pub requested : (i v : ℕ) → E.Hit outcome.2 i v →
+      X.Origin rs ws bs pre l.signs budget l.old l.oracle i v × (start + v ≤ 2000000)
+  requested i v hit =
+      let h = subst (λ t. E.Hit t.2 i v) trace hit in
+      let row = X.queried rs ws bs pre l.signs budget l.old l.oracle shape i v h in
+      (row,(E.absolute start v l.funded).0.0 row.7)
+
+  abbrev pub due : ℕ
+  due = W.work d (P.width pre bs) (D.Prefix frame ms (H.reference frame (D.entries ms))).1
+
+  pub charged : X.Valid (P.width pre bs) rs → Answers → outcome.0 ≡ 3 →
+      (outcome.1 ≡ due) × (start + outcome.1 ≤ 2000000)
+  charged valid ok pass =
+      let replies = X.calls rs pre l.signs l.oracle outcome.2 ok in
+      let seen = subst (λ t. W.Calls pre ms l.oracle t.2) trace replies in
+      let tag = sym (ap (λ t. t.0) trace) ∙ pass in
+      let q = W.charged (H.assigned ws) bs pre ms budget l.old l.oracle shape seen
+          (X.tagged _ d l.signs rs valid) tag in
+      (ap (λ t. t.1) trace ∙ q.0,rw trace ((E.absolute start _ l.funded).0.0 q.1))
+
+
+-- Between two visited prefixes there may be charges for projections,
+-- other siblings and root isolation. Reserve the entire gap. Only the
+-- debit from a completed prefix can be used in a successful path.
+pub data Path (rs : List X.Row) :
+    List H.Window → B.Boxes → List ℝ → ℕ → ℕ → Type 1 where
+  root : (bs : B.Boxes) (start : ℕ) (l : Level rs [] bs [] start) →
+      X.Valid (length bs) rs → Answers rs [] bs [] start l →
+      (outcome rs [] bs [] start l).0 ≡ 3 →
+      Path rs [] bs [] (start + (outcome rs [] bs [] start l).1) (start + due rs [] bs [] start l)
+  push : (ws : List H.Window) (bs : B.Boxes) (pre : List ℝ) (b : B.Box) (w : H.Window) (x : ℝ)
+      (paid prior gap : ℕ) (l : Level rs (w ∷ ws) bs (x ∷ pre) (paid + gap)) →
+      Path rs ws (b ∷ bs) pre paid prior → B.Inside b x → H.Covers w x →
+      Answers rs (w ∷ ws) bs (x ∷ pre) (paid + gap) l →
+      (outcome rs (w ∷ ws) bs (x ∷ pre) (paid + gap) l).0 ≡ 3 →
+      Path rs (w ∷ ws) bs (x ∷ pre)
+        (paid + gap + (outcome rs (w ∷ ws) bs (x ∷ pre) (paid + gap) l).1)
+        (prior + gap + due rs (w ∷ ws) bs (x ∷ pre) (paid + gap) l)
+
+pub ancestors : {rs : List X.Row} {ws : List H.Window} {bs : B.Boxes}
+    {pre : List ℝ} {paid prior : ℕ} → Path rs ws bs pre paid prior →
+    X.Path rs ws pre bs × (paid ≡ prior) × (paid ≤ 2000000)
+ancestors {rs = rs} (root bs start l valid answers pass) =
+    let ok = (dispatch rs [] bs [] start l tt answers).0 pass in
+    let well = subst (λ n. X.Valid n rs) (show-width bs) valid in
+    let cost = charged rs [] bs [] start l well answers pass in
+    ((valid,ok),ap (start +◌) cost.0,cost.1)
+  where
+    show-width : (bs : B.Boxes) → length bs ≡ P.width [] bs
+    show-width bs = omega
+ancestors {rs = rs} (push ws bs pre b w x paid prior gap l path inside covers answers pass) =
+    let h = ancestors path in
+    let prev = X.ancestors rs ws pre (b ∷ bs) h.0 in
+    let size : P.width pre (b ∷ bs) ≡ P.width (x ∷ pre) bs = omega in
+    let well = subst (λ n. X.Valid n rs) size prev.1 in
+    let ok = (dispatch rs (w ∷ ws) bs (x ∷ pre) (paid + gap) l (covers,prev.0) answers).0 pass in
+    let cost = charged rs (w ∷ ws) bs (x ∷ pre) (paid + gap) l well answers pass in
+    ((b,inside,covers,h.0,ok),ap₂ ◌+◌ (ap (◌+ gap) h.1) cost.0,cost.1)
+
+pub complete : (rs : List X.Row) (ws : List H.Window) (pre : List ℝ) (paid prior : ℕ) →
+    Path rs ws [] pre paid prior →
+    C.feasible (X.compile (length pre) rs) pre × (paid ≡ prior) × (paid ≤ 2000000)
+complete rs ws pre paid prior path =
+    let h = ancestors path in (X.complete rs ws pre h.0,h.1,h.2)
+
+
+-- A valid source system supplies the mask and range assumptions for
+-- this exact depth's selected batch, independently of the sign replies.
+pub selected : (n d : ℕ) (rs : List X.Row) (s : X.Row → U.Sign) →
+    X.Valid n rs → H.Valid n (D.entries (X.batch d s rs))
+selected n d rs s h = build (X.batch d s rs) (λ m j.
+    let v = X.member d s rs m j in
+    subst (λ a. D.depth a.0.2 ≤ n) (sym v.3) (h v.0 v.1).1)
+  where
+    build : (ms : List D.Mark) → ((m : D.Mark) → Listed ms m → D.depth m.0.2 ≤ n) →
+        H.Valid n (D.entries ms)
+    build [] ok = tt
+    build (m ∷ ms) ok = (D.closed m.0.2 n (ok m (inl refl)),build ms (λ u i. ok u (inr i)))
+
+pub ready : (ws : List H.Window) (stale skip bs : B.Boxes) (pre : List ℝ)
+    (rs : List X.Row) (s : X.Row → U.Sign) (v : Fetch) →
+    let d = length pre in let n = P.width pre bs in
+    let rows = D.entries (X.batch d s rs) in let m = N.mask n (H.flat rows) in
+    let buf = H.assigned ws ++ stale in let boxes = skip ++ P.scale-boxes bs in
+    X.Valid n rs → H.Tracks ws pre → length skip ≡ d → Cached m d boxes v →
+    Linked (refresh m d buf v) (K.At (P.frame (H.assigned ws) bs)) (H.flat rows)
+ready ws stale skip bs pre rs s v valid track pos cache =
+    let d = length pre in let n = P.width pre bs in
+    let rows = D.entries (X.batch d s rs) in let m = N.mask n (H.flat rows) in
+    let buf = H.assigned ws ++ stale in let boxes = skip ++ P.scale-boxes bs in
+    let frame = P.frame (H.assigned ws) bs in
+    connect (refresh m d buf v) (H.choose d buf boxes) (K.At frame) (H.flat rows)
+      (snapshot n d rows buf boxes v (selected n d rs s valid) cache)
+      (λ i. H.current d (H.assigned ws) stale skip bs (H.prefix ws pre track).1 pos i
+         ∙ sym (K.at-slot frame i))

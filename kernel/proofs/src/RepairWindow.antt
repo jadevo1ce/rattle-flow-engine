@@ -1,0 +1,416 @@
+-- LP dual-repair windows. Separate a pricing batch from authorization
+-- to use its rows to select a pivot. The latter additionally requires
+-- prepayment capacity and checked positive-residual and ratio receipts.
+use LimbCrossSpec as G
+use Flow.LimbCross as L
+use native.Int as Z
+from native.Int use ℤ, of_nat, 𝟘, nat_abs, neg, ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌
+use Flow.RepairBudget as B
+use Flow.RepairCandidates as R
+use Flow.ResidualColumns as C
+use Flow.PriceBatch as P
+use Flow.RatioPick as Q
+use RattleIntegers.Integer as T
+use native.Nat as N
+use native.Bits as Bits
+from native.Decide use dec_lt, dec_le
+from Prim.Native.Nat use ℕ, zero, suc, log2, max, ◌/◌, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, decide, cond, ◌&&◌, ◌||◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ite, if_pos, if_neg
+from std.Option use Option, none, some, none-ne-some, some_inj
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+
+pub reserve : (cs : List C.Column) (m : ℕ) → P.Width cs m →
+    B.bill cs 0 ≤ G.charge (length cs) m (length cs)
+reserve = R.reserve
+
+abbrev pub Size : ℕ → Type 0
+Size m = (0 < m) × (m ≤ 192)
+
+abbrev pub pricing : ℕ → ℕ → Bool → ℕ
+pricing m k active = G.repair_window 0 m k 0 0 0 active false
+
+-- 1 scalar; 2 batch prices only; 3 permits trying inverse repair.
+-- The short-panel branch is used only in strict execution. The old
+-- compatibility code can skip pricing-only batches.
+pub price : (m k : ℕ) (active : Bool) → Size m →
+    ((pricing m k active ≡ 3) ↔ ((active ≡ true) × (8 ≤ k) × (k ≤ 4096))) ×
+    ((pricing m k active ≡ 2) ↔
+        ((active ≡ true) × (8 ≤ m) × (3 ≤ k) × (k < 8))) ×
+    ((pricing m k active ≡ 1) ⊎ (pricing m k active ≡ 2) ⊎ (pricing m k active ≡ 3))
+price m k active valid =
+    let h : eqb m 0 || ltb 192 m ≡ false = grind_qf (valid.0,valid.1) in
+    rw h ((λ e. (grind_qf,grind_qf,grind_qf),λ t. grind_qf (t.0,t.1,t.2)),
+          (λ e. (grind_qf,grind_qf,grind_qf,grind_qf),λ t. grind_qf (t.0,t.1,t.2,t.3)),
+          grind_qf)
+
+abbrev pub admission : B.Audit → List C.Column → ℕ
+admission a cs = G.repair_window 1 a.size a.count a.start a.cap
+    (length cs) a.enabled a.exhausted
+
+pub inverse : (a : B.Audit) (cs : List C.Column) → Size a.size →
+    (admission a cs ≡ 2) ↔
+    ((a.enabled ≡ true) × (a.exhausted ≡ false) × (a.count ≡ length cs)
+     × (2 ≤ a.count) × (a.count ≤ 4096)
+     × (a.start + G.charge a.count a.size a.count ≤ a.cap))
+inverse a cs valid =
+    let h : eqb a.size 0 || ltb 192 a.size ≡ false = grind_qf (valid.0,valid.1) in
+    rw h (λ e. (grind_qf,grind_qf,grind_qf,grind_qf,grind_qf,grind_qf),
+          λ t. grind_qf (t.0,t.1,t.2,t.3,t.4,t.5))
+
+abbrev pub permit : Bool → B.Audit → List C.Column → Bool
+permit active a cs = eqb (pricing a.size a.count active) 3 && eqb (admission a cs) 2
+
+pub ready : (active : Bool) (a : B.Audit) (cs : List C.Column) → Size a.size →
+    (permit active a cs ≡ true) ↔ ((active ≡ true) × B.Ready a cs)
+ready active a cs valid =
+    let h = (price a.size a.count active valid).0 in
+    let t = inverse a cs valid in
+    (λ ok.
+        let p = h.0 grind_qf in let q = t.0 grind_qf in
+        (p.0,(q.0,q.1,p.1,p.2,sym q.2,rw (← q.2) q.5)),
+     λ on. let u = on.1 in
+        let p = h.1 (on.0,u.2,u.3) in
+        let q = t.1 (u.0,u.1,sym u.4,omega only u.2,u.3,rw u.4 at u.5) in
+        rw (p,q) refl)
+
+-- Admission uses ALL nonbasic columns as possible contenders.
+-- The real fee uses only the positives. The difference stays available.
+pub budget : (active : Bool) (a : B.Audit) (cs : List C.Column) →
+    Size a.size → P.Width cs a.size → permit active a cs ≡ true →
+    let k = length cs in let p = length (B.pick cs) in
+    (R.paid a cs ≡ a.start + B.bill cs 0) ×
+    (a.start + G.charge k a.size k ≤ a.cap) ×
+    (R.paid a cs ≤ a.cap) ×
+    (a.cap - R.paid a cs ≡ a.cap - (a.start + G.charge k a.size k)
+        + (B.fees k - B.fees p))
+budget active a cs valid width yes' =
+    let on = ((ready active a cs valid).0 yes').1 in
+    let bill = B.reserve cs a.size width in
+    (omega only bill.0,on.5,R.cap a cs on width,omega only (on.5,bill.0,bill.1))
+
+-- With no usable window (including a short pricing-only panel), run
+-- the original reader from a.current. In particular no provisional
+-- ledger is installed. An untrusted ratio reply still needs the same
+-- independent audit on the admitted route.
+abbrev pub route : Bool → B.Audit → List C.Column → (ℕ → ℕ) →
+    Option (List T.ℤ) → Option R.Reply → Option Q.Reply → C.Plan → P.Reply → B.State
+route active a cs local shadow raw ratio plan reply =
+    cond (permit active a cs)
+        (R.repair a cs local shadow raw ratio plan reply)
+        (B.fallback a cs local plan reply)
+
+pub preserve : (active : Bool) (a : B.Audit) (cs : List C.Column) (local : ℕ → ℕ)
+    (shadow : Option (List T.ℤ)) (raw : Option R.Reply) (ratio : Option Q.Reply)
+    (plan : C.Plan) (reply : P.Reply) →
+    B.Prices cs → P.Width cs a.size → B.ZeroCosts cs → R.Confirmed cs shadow →
+    B.Allowed a cs plan reply →
+    route active a cs local shadow raw ratio plan reply ≡ B.legacy cs 0 a.cap a.current none
+preserve active a cs local shadow raw ratio plan reply prices w zeros cert allowed =
+    let batch = R.preserve a cs local shadow raw ratio plan reply prices w zeros cert allowed in
+    let slow = R.preserve a cs local none raw ratio plan reply prices w zeros tt allowed in
+    by-bit (permit active a cs) batch slow
+  where
+    by-bit : (b : Bool) {x y z : B.State} → x ≡ z → y ≡ z → cond b x y ≡ z
+    by-bit true yes' no' = yes'
+    by-bit false yes' no' = no'
+
+-- A nonpositive inverse residual cannot enter. Its denominator in
+-- the packed segment is zero, and does not consume a width group.
+-- The magnitude of a cost is already nonnegative in the repair map.
+abbrev pub peak : ℕ → ℕ → ℕ → ℕ → ℕ
+peak r s r' s' = max (max r s) (max r' s')
+
+abbrev pub group : ℕ → ℕ
+group x = log2 x / 512
+
+pub bucket : (x k : ℕ) → 0 < k →
+    (group x < k) ↔ (x < 2 ^ (k * 512))
+bucket x k pos =
+    let h = N.div-lt_iff_lt-mul {k = 512} {x = log2 x} {y = k} omega in
+    ((λ small. omega only (Bits.lt-log2_self x,
+        Bits.two-pow-le-two-pow (suc (log2 x)) (k * 512) (omega only (h.0 small)))),
+     λ small. h.1 (elim (dec_lt 0 x) [
+       yes live ↦ elim (dec_lt (log2 x) (k * 512)) [
+          yes ok ↦ ok
+        | no large ↦ absurd (omega only (Bits.log2_self-le x live,small,
+             Bits.two-pow-le-two-pow (k * 512) (log2 x) (omega only large))) ]
+     | no empty ↦ let eq : x ≡ 0 = omega only empty in rw eq (omega only pos) ]))
+
+pub factors : (r s r' s' : ℕ) →
+    (group (peak r s r' s') < 16) ↔
+    ((r < 2 ^ 8192) × (s < 2 ^ 8192) × (r' < 2 ^ 8192) × (s' < 2 ^ 8192))
+factors r s r' s' =
+    let both = bucket (peak r s r' s') 16 omega in
+    (λ h. omega only (both.0 h),λ lo. both.1 (omega only (lo.0,lo.1,lo.2,lo.3)))
+
+pub width : (x : ℕ) → x < 2 ^ 16384 → group x < 32
+width x = (bucket x 32 omega).1
+
+abbrev pub close : ℕ → ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+close m n used cap g last = G.repair_window 2 m n used cap g last false
+
+abbrev pub Window : ℕ → ℕ → ℕ → Type 0
+Window m n g = Size m × (1 ≤ n) × (n ≤ 128) × (g < 32)
+
+-- In the old order, width and count were checked at append time,
+-- and available credit was checked on the next loop entry. The last
+-- panel was settled unconditionally. The same used counter occurs
+-- on both sides: there is no intervening debit.
+abbrev pub old : ℕ → ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+old m n used cap x last =
+    cond (eqb n 128 || leb (2 ^ 8192) x) 2
+       (cond last 2 (cond (ltb cap (used + m + 2 * n)) 2 1))
+
+pub same : (m n used cap x : ℕ) (last : Bool) → Size m →
+    1 ≤ n → n ≤ 128 → x < 2 ^ 16384 →
+    close m n used cap (group x) last ≡ old m n used cap x last
+same m n used cap x last sz lo hi fit =
+    let w = bucket x 16 omega in
+    let a : eqb m 0 || ltb 192 m ≡ false = grind_qf (sz.0,sz.1) in
+    let b : eqb 2 2 && leb 1 n && leb n 128 && ltb (group x) 32 ≡ true =
+              grind_qf (width x fit) in
+    let eq : leb 16 (group x) ≡ leb (2 ^ 8192) x = grind_qf (w.0,w.1) in
+    rw (a,b,eq) grind_qf
+
+pub continue : (m n used cap g : ℕ) (last : Bool) → Window m n g →
+    (close m n used cap g last ≡ 1) ↔
+    ((last ≡ false) × (n < 128) × (g < 16) × (used + m + 2 * n ≤ cap))
+continue m n used cap g last h =
+    let a : eqb m 0 || ltb 192 m ≡ false = grind_qf (h.0.0,h.0.1) in
+    let b : eqb 2 2 && leb 1 n && leb n 128 && ltb g 32 ≡ true =
+              grind_qf (h.1,h.2,h.3) in
+    rw (a,b) (λ ok. (grind_qf,grind_qf (h.2),grind_qf,grind_qf),
+              λ t. grind_qf (t.0,t.1,t.2,t.3))
+
+-- Connect the actual five splits on thresholds(512) to the group
+-- passed to repair_window, including the all-zero first bucket.
+empty : (k hi : ℕ) → L.search k 512 0 0 hi ≡ 0
+unfolding decide
+empty zero hi = refl
+empty (suc k) hi =
+    let m = (hi + 0) / 2 in
+    miss m (dec_le (2 ^ (m * 512)) 0) (empty k m)
+  where
+    miss : (m : ℕ) (d : Dec (2 ^ (m * 512) ≤ 0)) →
+        L.search k 512 0 0 m ≡ 0 →
+        cond (decide d) (L.search k 512 0 m hi) (L.search k 512 0 0 m) ≡ 0
+    miss m (yes h) lower = absurd (omega only (h,Bits.two-pow-pos (m * 512)))
+    miss m (no _) lower = lower
+
+pub lookup : (x : ℕ) → x < 2 ^ 16384 → L.bucket 512 x ≡ group x
+lookup zero fit = empty 5 32
+lookup (suc x) fit =
+    let z = suc x in let k = L.bucket 512 z in
+    let h = L.bucket-exact 512 z omega fit in
+    let above = (bucket z (k + 1) omega).1 h.2 in
+    elim (dec_lt (group z) k) [
+       yes below ↦ absurd (omega only (h.1,(bucket z k (omega below)).0 below))
+     | no above' ↦ omega only (above,above') ]
+
+-- Clamp -coefficient at zero before the max. Even a very large
+-- ineligible coefficient cannot enter a comparison; its cost still
+-- matters for the historical width test.
+abbrev pub denominator : ℤ → ℕ
+denominator c = ite (Z.dec_lt c 𝟘) (nat_abs c) 0
+
+pub coefficient : (c : ℤ) →
+    (denominator c < 2 ^ 8192) ↔ (neg (of_nat (2 ^ 8192)) <ᶻ c)
+coefficient c = elim (Z.dec_lt c 𝟘) [
+    yes h ↦ rw (if_pos (Z.dec_lt c 𝟘) h _ _)
+       (λ ok. omega (Z.linear,ok,h),λ ok. omega (Z.linear,ok,h))
+  | no h ↦ rw (if_neg (Z.dec_lt c 𝟘) h _ _)
+       (λ ok. omega (Z.linear,h),λ ok. omega) ]
+
+pub append : (m n used cap r r' : ℕ) (c c' : ℤ) (last : Bool) →
+    Size m → 1 ≤ n → n ≤ 128 →
+    let x = peak r (denominator c) r' (denominator c') in
+    x < 2 ^ 16384 →
+    (close m n used cap (L.bucket 512 x) last ≡ 1) ↔
+    ((last ≡ false) × (n < 128) × (used + m + 2 * n ≤ cap)
+      × (r < 2 ^ 8192) × (neg (of_nat (2 ^ 8192)) <ᶻ c)
+      × (r' < 2 ^ 8192) × (neg (of_nat (2 ^ 8192)) <ᶻ c'))
+append m n used cap r r' c c' last sz lo hi fit =
+    let x = peak r (denominator c) r' (denominator c') in
+    let h = continue m n used cap (group x) last (sz,lo,hi,width x fit) in
+    let f = factors r (denominator c) r' (denominator c') in
+    rw (lookup x fit)
+      (λ ok. let a = h.0 ok in let b = f.0 a.2 in
+            (a.0,a.1,a.3,b.0,(coefficient c).0 b.1,b.2,(coefficient c').0 b.3),
+       λ p. h.1 (p.0,p.1,f.1 (p.3,(coefficient c).1 p.4,p.5,(coefficient c').1 p.6),p.2))
+
+-- Only compare two finite ratios, never the carried winner against
+-- itself. The sentinel 1/0 does not appear in the billed products.
+abbrev pub pairs : List ℕ → List ℕ → ℕ → ℕ → ℕ
+pairs xs ys w zero = 0
+pairs xs ys w (suc i) =
+    let k = G.pick xs ys w i in
+    let pay = ltb 0 i && ltb 0 (G.block ys w k) && ltb 0 (G.block ys w i) in
+    pairs xs ys w i + cond pay 2 0
+
+pub bound : (xs ys : List ℕ) (w n : ℕ) → pairs xs ys w n ≤ B.fees n
+bound xs ys w zero = omega
+bound xs ys w (suc zero) = omega
+bound xs ys w (suc (suc i)) =
+    let j = suc i in let k = G.pick xs ys w j in
+    let live = ltb 0 j && ltb 0 (G.block ys w k) && ltb 0 (G.block ys w j) in
+    let ok : cond live 2 0 ≤ 2 = grind_qf in
+    omega only (ok,bound xs ys w (suc i))
+
+-- Every accepted continuation requires BOTH the next column and
+-- space for even the most expensive prefix, including that challenger.
+-- This is a reserve, not a debit.
+pub headroom : (xs ys : List ℕ) (w m n used cap g : ℕ) (last : Bool) →
+    Window m n g → close m n used cap g last ≡ 1 →
+    (suc n ≤ 128) × (used + pairs xs ys w n + m ≤ cap) ×
+    (used + m + pairs xs ys w (suc n) ≤ cap)
+headroom xs ys w m n used cap g last h more =
+    let info = (continue m n used cap g last h).0 more in
+    (omega only info.1,omega only (info.3,bound xs ys w n),
+     omega only (info.3,bound xs ys w (suc n)))
+
+abbrev pub settle : ℕ → C.Result → C.Result
+settle cost result = (result.0 + cost,result.1)
+
+-- Moving the dot before the pending comparisons even preserves the
+-- position of a magnitude failure inside the dot. The partial failed
+-- work and the subsequent flush are both charged. No Small premise.
+pub commute : (cap paid cost : ℕ) (x : ℤ) (ps : C.Terms) →
+    paid + cost + length ps ≤ cap →
+    C.loop true cap B.limit (paid + cost) x ps ≡
+       settle cost (C.loop true cap B.limit paid x ps)
+commute cap paid cost x [] room = refl
+commute cap paid cost x (p ∷ ps) room =
+    let y = C.next true x (C.product p) in
+    let prior = C.debit cap B.limit paid y in
+    let after = C.debit cap B.limit (paid + cost) y in
+    let a : suc paid + cost ≡ suc (paid + cost) = omega in
+    elim (C.debit cap B.limit paid y) [
+       yes fine ↦
+         if_pos after (omega only room,fine.1) _ _ ∙
+           ap (λ n. C.loop true cap B.limit n y ps) (sym a) ∙
+           commute cap (suc paid) cost y ps (omega only room) ∙
+           ap (settle cost) (sym (if_pos prior fine _ _))
+     | no bad ↦
+         if_neg after (λ good. bad (omega only room,good.1)) _ _ ∙
+           ap (λ n. (n,none)) (sym a) ∙
+           ap (settle cost) (sym (if_neg prior bad _ _)) ]
+
+pub next-read : (xs ys : List ℕ) (w m n used cap g : ℕ) (last : Bool)
+    (j : C.Job) (v : Option ℤ) →
+    Window m n g → close m n used cap g last ≡ 1 → length j.1 ≡ m →
+    C.Enough B.limit → C.Trusted j v →
+    let cost = pairs xs ys w n in
+    C.dense true cap B.limit (used + cost) j ≡ settle cost (C.read true cap B.limit used j v)
+next-read xs ys w m n used cap g last j v h more length' enough trust =
+    let cost = pairs xs ys w n in
+    let space = (headroom xs ys w m n used cap g last h more).1 in
+    commute cap used cost 𝟘 j.1 (rw length' space) ∙
+      ap (settle cost) (sym (C.access true cap B.limit used j v enough trust))
+
+-- A packed entry is either an eligible numerator/positive denominator
+-- or the sentinel. All positions before the first closing entry have
+-- passed the width guard, including any carried slot zero.
+abbrev pub Encoded : ℕ → ℤ → ℕ → ℕ → Type 0
+Encoded r c a b = ((c <ᶻ 𝟘) × (a ≡ r) × (b ≡ denominator c))
+                   ⊎ ((𝟘 ≤ᶻ c) × (a ≡ 1) × (b ≡ 0))
+
+pub slot : (r : ℕ) (c : ℤ) (a b : ℕ) →
+    r < 2 ^ 8192 → neg (of_nat (2 ^ 8192)) <ᶻ c → Encoded r c a b →
+    (a < 2 ^ 8192) × (b < 2 ^ 8192)
+slot r c a b small signed h =
+    elim h [
+      inl live ↦ (rw live.1 small,rw live.2 ((coefficient c).1 signed))
+    | inr skip ↦ omega only (skip.1,skip.2) ]
+
+abbrev pub Fits : List ℕ → List ℕ → ℕ → ℕ → Type 0
+Fits xs ys w n = (i : ℕ) → i < n →
+    (G.block xs w i < 2 ^ 8192) × (G.block ys w i < 2 ^ 8192)
+
+pub grow : (xs ys : List ℕ) (w m i used cap r r' : ℕ) (c c' : ℤ) (last : Bool) →
+    Size m → suc i ≤ 128 → Fits xs ys w i →
+    Encoded r c (G.block xs w i) (G.block ys w i) →
+    let x = peak r (denominator c) r' (denominator c') in
+    x < 2 ^ 16384 → close m (suc i) used cap (L.bucket 512 x) last ≡ 1 →
+    Fits xs ys w (suc i)
+grow xs ys w m i used cap r r' c c' last sz size before item fit more j lt =
+    let h = (append m (suc i) used cap r r' c c' last sz omega size fit).0 more in
+    let bound : (j < i) ⊎ (j ≡ i) = omega only lt in
+    elim bound [
+      inl prev ↦ before j prev
+    | inr here ↦ rw here (slot r c _ _ h.3 h.4 item) ]
+
+pair : (x y : ℕ) → x < 2 ^ 8192 → y < 2 ^ 8192 → x * y < 2 ^ 16384
+pair x y u v = omega only (N.mul-le-mul_right y (N.le_of_lt u),
+                    N.mul-lt-mul_of_pos_left v (Bits.two-pow-pos 8192))
+
+-- Conditioned on a verified repair_scan path, every deferred comparison
+-- uses the prefix winner, and both products are strictly inside the
+-- operation limit. The strict test keeps the previous item on equality.
+-- The possibly wide *closing* challenger needs the ordinary two debits
+-- with their own magnitude guards, and is deliberately not covered.
+pub deferred : (xs ys path : List ℕ) (w n i : ℕ) →
+    G.Picks xs ys path w n → Fits xs ys w n → 0 < i → i < n →
+    let k = G.pick xs ys w i in
+    let a = G.block xs w i * G.block ys w k in
+    let b = G.block xs w k * G.block ys w i in
+    (k < i) × (a < 2 ^ 16384) × (b < 2 ^ 16384)
+      × (G.at path i ≡ cond (ltb a b) i k) × (a ≡ b → G.at path i ≡ k)
+deferred xs ys path w n zero trace fits pos lt = absurd (omega only pos)
+deferred xs ys path w n (suc j) trace fits pos lt =
+    let k = G.pick xs ys w (suc j) in
+    let prior = G.prefix xs ys path w n j trace (omega only lt) in
+    let earlier : k < suc j = omega only (prior.0,prior.1) in
+    let old' = fits k (omega only (earlier,lt)) in let new = fits (suc j) lt in
+    let hit = (G.prefix xs ys path w n (suc j) trace lt).0 in
+    (earlier,pair _ _ new.0 old'.1,pair _ _ old'.0 new.1,hit,
+     λ tie. hit ∙ G.tied xs ys w (suc j) k refl (sym tie))
+
+-- Reject a missing, invalid or disagreeing raw receipt. A rejected
+-- scheduler is not an empty scan. The strict caller blocks publication.
+abbrev pub checked : ℕ → Option ℕ → Option ℕ
+checked expected none = none
+checked expected (some code) = cond (ltb 0 expected && eqb code expected) (some code) none
+
+pub accepted : (expected : ℕ) (raw : Option ℕ) (command : ℕ) →
+    (checked expected raw ≡ some command) ↔
+    ((raw ≡ some command) × (0 < expected) × (command ≡ expected))
+accepted expected none command = (λ h. absurd (none-ne-some command h),λ p. absurd (none-ne-some command p.0))
+accepted expected (some code) command =
+    let test = ltb 0 expected && eqb code expected in
+    ((λ hit. let valid : test ≡ true ⊎ test ≡ false = grind_qf in
+         elim valid [
+            inr bad ↦ absurd (none-ne-some command (rw bad at hit))
+          | inl ok ↦ let eq : code ≡ command = some_inj.0 (rw ok at hit) in
+              (ap some eq,grind_qf,grind_qf) ]),
+     λ p. let eq : code ≡ command = some_inj.0 p.0 in
+          let ok : test ≡ true = grind_qf (p.1,p.2) in rw ok p.0)
+
+-- Compose the actual table lookup and both old guard sites with the
+-- receipt test. The width, loop termination and reserve alternatives
+-- are exhaustive, so the host never treats a zero code as permission.
+pub schedule : (m n used cap x : ℕ) (last : Bool) (raw : Option ℕ) (command : ℕ) →
+    Size m → 1 ≤ n → n ≤ 128 → x < 2 ^ 16384 →
+    let expected = close m n used cap (L.bucket 512 x) last in
+    (checked expected raw ≡ some command) ↔
+    ((raw ≡ some command) × (command ≡ old m n used cap x last))
+schedule m n used cap x last raw command sz lo hi fit =
+    let expected = close m n used cap (L.bucket 512 x) last in
+    let eq : expected ≡ old m n used cap x last =
+        rw (lookup x fit) (same m n used cap x last sz lo hi fit) in
+    let pos : 0 < expected = rw eq grind_qf in
+    let law = accepted expected raw command in
+    (λ h. ((law.0 h).0,(law.0 h).2 ∙ eq),λ h. law.1 (h.0,pos,h.1 ∙ sym eq))
+
+-- Exact fits remain admitted. Losing one unit, hitting a new width
+-- group, reaching 128 or finishing a map forces settlement immediately.
+pub thresholds :
+    (G.repair_window 1 2 8 40 70 8 true false ≡ 2) ×
+    (G.repair_window 1 2 8 40 69 8 true false ≡ 1) ×
+    (close 2 2 3 9 15 false ≡ 1) × (close 2 2 3 8 15 false ≡ 2) ×
+    (close 2 2 3 9 16 false ≡ 2) × (close 2 128 3 261 0 false ≡ 2) ×
+    (close 2 1 28 500000 0 true ≡ 2)
+thresholds = (refl,refl,refl,refl,refl,refl,refl)

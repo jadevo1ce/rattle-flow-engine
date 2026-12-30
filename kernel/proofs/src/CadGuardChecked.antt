@@ -1,0 +1,757 @@
+-- The kernel speculates past unknown signs. Only the short-circuiting
+-- replay may commit work or consume the caller's exact sign oracle.
+-- Tag 3 continues, 1 rejects, 2 exhausts the budget. An exceptional
+-- callback can use any separate code, e.g. 4. The oracle observes the
+-- row number and the cumulative work charged before the sign test.
+use CadGuardSpec as G
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length, length-set, get_or, get_or-set-ne, get_or-set_same, set,
+    length-append, get_or-append, get_or-append_right, take, get_or-take
+from std.Option use Option, some, none
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, false≢true
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌, ◌↔◌
+from std.Path use ap, ap₂, subst, sym, refl, ◌≡◌, ◌∙◌
+
+abbrev pub Oracle : Type 0
+Oracle = ℕ → ℕ → ℕ
+
+abbrev pub Outcome : Type 0
+Outcome = ℕ × ℕ × List G.Pair
+
+abbrev pub issue : Oracle → G.Pair → Outcome → Outcome
+issue f q t = cond (eqb t.0 3) (f q.0 q.1,q.1,t.2 ++ [ q ]) t
+
+abbrev pub ask : Oracle → List G.Pair → ℕ → Outcome
+ask f out zero = (3,0,[])
+ask f out (suc i) = issue f (get_or out i (0,0)) (ask f out i)
+
+abbrev pub commit : ℕ → ℕ → Outcome → Outcome
+commit code total t = cond (eqb t.0 3) (code,total,t.2) t
+
+abbrev pub run : Oracle → G.State → Outcome
+run f s = commit s.0 s.1 (ask f s.3 s.2)
+
+abbrev pub plan : G.Input → ℕ → List G.Pair → Oracle → Outcome
+plan xs budget out f = run f (G.plan xs budget out)
+
+-- Sequential reference. The screening pass accounts for ordinary
+-- constraints at zero charge. A closed row then always pays its full
+-- cost, even if it is an immediately rejected bound or a cache hit.
+abbrev pub debit : ℕ → ℕ → G.Row → Oracle → Outcome → Outcome
+debit budget i r f t =
+    let v = t.1 + r.4 in
+    let b = G.band r.0 r.2 r.3 in
+    cond (ltb budget v) (2,v,t.2)
+      (cond (eqb b 1) (1,v,t.2)
+        (cond (eqb b 2) (f i v,v,t.2 ++ [ (i,v) ]) (3,v,t.2)))
+
+abbrev pub visit : ℕ → ℕ → G.Row → Oracle → Outcome → Outcome
+visit budget i r f t =
+    cond (eqb t.0 3 && ltb r.0 3) (debit budget i r f t) t
+
+abbrev pub sequential : G.Input → ℕ → Oracle → ℕ → Outcome
+sequential xs budget f zero = (3,0,[])
+sequential xs budget f (suc i) =
+    visit budget i (G.row xs i) f (sequential xs budget f i)
+
+abbrev pub reference : G.Input → ℕ → Oracle → Outcome
+reference xs budget f =
+    let n = length xs.0 in
+    let code = G.gate xs n in
+    cond (eqb code 3) (sequential xs budget f n) (code,0,[])
+
+pub frozen : (budget i : ℕ) (r : G.Row) (f : Oracle) (t : Outcome) →
+    t.0 ≢ 3 → visit budget i r f t ≡ t
+frozen budget i r f t h = rw ((eqb-eq-false_iff _ _).1 h) refl
+
+pub untouched : (f : Oracle) (out : List G.Pair) (q : G.Pair) (j n : ℕ) →
+    n ≤ j → ask f (set out j q) n ≡ ask f out n
+untouched f out q j zero h = refl
+untouched f out q j (suc n) h =
+    ap₂ (issue f) (get_or-set-ne out j n q (0,0) (λ e. omega)) (untouched f out q j n omega)
+
+pub inserted : (f : Oracle) (out : List G.Pair) (q : G.Pair) (j : ℕ) →
+    j < length out → ask f (set out j q) (suc j) ≡ issue f q (ask f out j)
+inserted f out q j size =
+    ap₂ (issue f) (get_or-set_same out j q (0,0) size) (untouched f out q j j omega)
+
+-- For any code produced by the exact call, even a trap, a prospective
+-- success at the same charge cannot overwrite that call's outcome.
+settle : (f : Oracle) (q : G.Pair) (t : Outcome) →
+    commit 3 q.1 (issue f q t) ≡ issue f q t
+settle f q t = elim (ℕ_discrete t.0 3) [
+    no bad ↦ rw ((eqb-eq-false_iff _ _).1 bad,(eqb-eq-false_iff _ _).1 bad) refl
+  | yes ok ↦ rw ((eqb-eq-true_iff _ _).1 ok) (finish (f q.0 q.1)) ]
+  where
+    finish : (k : ℕ) → commit 3 q.1 (k,q.1,t.2 ++ [ q ]) ≡ (k,q.1,t.2 ++ [ q ])
+    finish k = elim (ℕ_discrete k 3) [
+        no bad ↦ rw ((eqb-eq-false_iff _ _).1 bad) refl
+      | yes ok ↦ rw ok refl ]
+
+dispatch : (f : Oracle) (out : List G.Pair) (j i v : ℕ) → j < length out →
+    (over reject query : Bool) →
+    let t = ask f out j in
+    run f (cond over (2,v,j,out)
+           (cond reject (1,v,j,out)
+             (cond query (3,v,suc j,set out j (i,v)) (3,v,j,out)))) ≡
+    cond (eqb t.0 3) (cond over (2,v,t.2) (cond reject (1,v,t.2)
+          (cond query (f i v,v,t.2 ++ [ (i,v) ]) (3,v,t.2)))) t
+dispatch f out j i v h true _ _ = refl
+dispatch f out j i v h false true _ = refl
+dispatch f out j i v h false false false = refl
+dispatch f out j i v h false false true =
+    ap (commit 3 v) (inserted f out (i,v) j h) ∙ settle f (i,v) (ask f out j)
+
+active : (budget i : ℕ) (r : G.Row) (f : Oracle) (total : ℕ) (t : Outcome) →
+    r.0 < 3 → visit budget i r f (commit 3 total t) ≡
+       cond (eqb t.0 3) (debit budget i r f (3,total,t.2)) t
+active budget i r f total t closed = elim (ℕ_discrete t.0 3) [
+    no bad ↦ rw ((eqb-eq-false_iff _ _).1 bad,(eqb-eq-false_iff _ _).1 bad) refl
+  | yes ok ↦ rw ((eqb-eq-true_iff _ _).1 ok,(ltb-eq-true_iff _ _).1 closed) refl ]
+
+stopped : (code total : ℕ) (t : Outcome) → code ≢ 3 → (commit code total t).0 ≢ 3
+stopped code total t bad = elim (ℕ_discrete t.0 3) [
+    no reject ↦ rw ((eqb-eq-false_iff _ _).1 reject) reject
+  | yes ok ↦ rw ((eqb-eq-true_iff _ _).1 ok) bad ]
+
+off : (b : Bool) → b && false ≡ false
+off true = refl
+off false = refl
+
+pub step : (budget i : ℕ) (r : G.Row) (f : Oracle) (s : G.State) →
+    s.2 < length s.3 → run f (G.step budget i r s) ≡ visit budget i r f (run f s)
+step budget i r f s room = elim (ℕ_discrete s.0 3) [
+    no bad ↦ rw ((eqb-eq-false_iff _ _).1 bad)
+        (sym (frozen budget i r f (run f s) (stopped s.0 s.1 (ask f s.3 s.2) bad)))
+  | yes ok ↦ elim (dec_lt r.0 3) [
+      no openRow ↦ rw ((eqb-eq-true_iff _ _).1 ok,(ltb-eq-false_iff _ _).1 (omega only openRow),off (eqb (run f s).0 3)) refl
+    | yes closed ↦
+      let b = G.band r.0 r.2 r.3 in
+      let v = s.1 + r.4 in
+      let effect = dispatch f s.3 s.2 i v room (ltb budget v) (eqb b 1) (eqb b 2) in
+      let done = active budget i r f s.1 (ask f s.3 s.2) closed in
+      let e = ap (λ bit. run f (cond bit (G.advance budget i r s) (3,s.1,s.2,s.3))) ((ltb-eq-true_iff _ _).1 closed) in
+      rw ok (e ∙ effect ∙ sym done) ] ]
+
+abbrev pub Size : ℕ → ℕ → G.State → Type 0
+Size n m s = (s.2 ≤ n) × (length s.3 ≡ m)
+
+pub size-step : (budget i : ℕ) (r : G.Row) (s : G.State) (m : ℕ) →
+    Size i m s → Size (suc i) m (G.step budget i r s)
+size-step budget i r s m h =
+    let b = G.band r.0 r.2 r.3 in
+    bounds (eqb s.0 3 && ltb r.0 3) (ltb budget (s.1 + r.4)) (eqb b 1) (eqb b 2)
+  where
+    bounds : (go over noRow query : Bool) →
+        let v = s.1 + r.4 in
+        Size (suc i) m (cond go (cond over (2,v,s.2,s.3) (cond noRow (1,v,s.2,s.3)
+          (cond query (3,v,suc s.2,set s.3 s.2 (i,v)) (3,v,s.2,s.3)))) s)
+    bounds false _ _ _ = (omega only h.0,h.1)
+    bounds true true _ _ = (omega only h.0,h.1)
+    bounds true false true _ = (omega only h.0,h.1)
+    bounds true false false false = (omega only h.0,h.1)
+    bounds true false false true = (omega only h.0,length-set _ _ _ ∙ h.1)
+
+mod _ (xs : G.Input) (budget : ℕ) (out : List G.Pair) where
+  pub size : (n : ℕ) → Size n (length out) (G.scan xs budget out n)
+  size zero = (omega,refl)
+  size (suc i) = size-step budget i (G.row xs i) (G.scan xs budget out i) (length out) (size i)
+
+  pub scan : (f : Oracle) (n : ℕ) → n ≤ length out →
+      run f (G.scan xs budget out n) ≡ sequential xs budget f n
+  scan f zero h = refl
+  scan f (suc i) h =
+      let ok = size i in
+      step budget i (G.row xs i) f (G.scan xs budget out i) (omega only (h,ok.0,ok.1)) ∙
+      ap (visit budget i (G.row xs i) f) (scan f i omega)
+
+  pub width : G.shape xs budget out ≡ true → length xs.0 ≡ length out
+  width h = (eqb-eq-true_iff _ _).0 (right _ _ h)
+    where
+      right : (a b : Bool) → a && b ≡ true → b ≡ true
+      right false b e = absurd (false≢true e)
+      right true b e = e
+
+  pub equivalent : (f : Oracle) → G.shape xs budget out ≡ true →
+      plan xs budget out f ≡ reference xs budget f
+  equivalent f h =
+      let n = length xs.0 in
+      let code = G.gate xs n in
+      elim (ℕ_discrete code 3) [
+        yes pass ↦ rw (h,(eqb-eq-true_iff _ _).1 pass) (scan f n (omega only (width h)))
+      | no stop ↦ rw (h,(eqb-eq-false_iff _ _).1 stop) refl ]
+
+-- Evidence uses the observed prefix of exact calls, not the longer
+-- speculative output array. Its index is valid even for a zero charge.
+abbrev pub Hit : List G.Pair → ℕ → ℕ → Type 0
+Hit trace i v = (k : ℕ) × (k < length trace) × (get_or trace k (0,0) ≡ (i,v))
+
+pub last : (trace : List G.Pair) (i v : ℕ) → Hit (trace ++ [ (i,v) ]) i v
+last trace i v =
+    let e : length trace - length trace ≡ 0 = omega in
+    (length trace,omega only (length-append trace [ (i,v) ]),
+     get_or-append_right trace [ (i,v) ] (0,0) (length trace) omega ∙ rw e refl)
+
+abbrev pub Extends : List G.Pair → List G.Pair → Type 0
+Extends before after = (i v : ℕ) → Hit before i v → Hit after i v
+
+pub still : (trace : List G.Pair) (p : G.Pair) → Extends trace (trace ++ [ p ])
+still trace p i v h =
+    (h.0,omega only (h.1,length-append trace [ p ]),get_or-append trace [ p ] (0,0) h.0 h.1 ∙ h.2)
+
+abbrev pub Clear : G.Row → Oracle → List G.Pair → ℕ → Type 0
+Clear r f trace i =
+    (r.0 < 3 → G.band r.0 r.2 r.3 ≢ 1) ×
+    (r.0 < 3 → G.band r.0 r.2 r.3 ≡ 2 → (v : ℕ) × (f i v ≡ 3) × Hit trace i v)
+
+abbrev pub Cause : G.Row → Oracle → List G.Pair → ℕ → Type 0
+Cause r f trace i = (G.band r.0 r.2 r.3 ≡ 1) ⊎
+    ((r.0 < 3) × (G.band r.0 r.2 r.3 ≡ 2) × (v : ℕ) × (f i v ≡ 1) × Hit trace i v)
+
+abbrev pub Evidence : G.Input → Oracle → ℕ → Outcome → Type 0
+Evidence xs f n t =
+    (t.0 ≡ 3 → (i : ℕ) → i < n → Clear (G.row xs i) f t.2 i) ×
+    (t.0 ≡ 1 → (i : ℕ) × (i < n) × Cause (G.row xs i) f t.2 i)
+
+mod _ (xs : G.Input) (f : Oracle) where
+  grow : (n : ℕ) (t : Outcome) → Evidence xs f n t → t.0 ≡ 3 →
+      (u : Outcome) → Extends t.2 u.2 →
+      (u.0 ≡ 3 → Clear (G.row xs n) f u.2 n) →
+      (u.0 ≡ 1 → Cause (G.row xs n) f u.2 n) → Evidence xs f (suc n) u
+  grow n t e ok u later pass fail =
+      ((λ p i lt. elim (dec_lt i n) [
+          yes old ↦ let c = e.0 ok i old in
+              (c.0,λ closed eq. let h = c.1 closed eq in (h.0,h.1,later i h.0 h.2))
+        | no end ↦ let same : i ≡ n = omega in rw same (pass p) ]),
+       λ r. (n,omega,fail r))
+
+  pub visit-evidence : (budget n : ℕ) (t : Outcome) → Evidence xs f n t →
+      Evidence xs f (suc n) (visit budget n (G.row xs n) f t)
+  visit-evidence budget n t e =
+      let r = G.row xs n in
+      elim (ℕ_discrete t.0 3) [
+        no stopped ↦ rw (frozen budget n r f t stopped)
+          ((λ q. absurd (stopped q)),λ q. let old = e.1 q in (old.0,omega only old.1,old.2))
+      | yes live ↦ elim (dec_lt r.0 3) [
+          no openRow ↦ rw ((eqb-eq-true_iff _ _).1 live,
+              (ltb-eq-false_iff _ _).1 (omega only openRow))
+            (grow n t e live t (λ i w h. h)
+              (λ _. ((λ h. absurd (openRow h)),λ h. absurd (openRow h)))
+              (λ q. absurd (omega only (live,q))))
+        | yes close ↦ rw ((eqb-eq-true_iff _ _).1 live,(ltb-eq-true_iff _ _).1 close)
+            (debit-law live close) ] ]
+    where
+      debit-law : t.0 ≡ 3 → (G.row xs n).0 < 3 →
+          Evidence xs f (suc n) (debit budget n (G.row xs n) f t)
+      debit-law live close =
+          let r = G.row xs n in
+          let v = t.1 + r.4 in
+          let b = G.band r.0 r.2 r.3 in
+          elim (dec_lt budget v) [
+            yes over ↦ rw ((ltb-eq-true_iff _ _).1 over)
+              ((λ h. absurd (omega only h)),λ h. absurd (omega only h))
+          | no room ↦ elim (ℕ_discrete b 1) [
+              yes bad ↦ rw ((ltb-eq-false_iff _ _).1 (omega only room),(eqb-eq-true_iff _ _).1 bad)
+                (grow n t e live (1,v,t.2) (λ i w h. h) (λ q. absurd (omega only q)) (λ _. inl bad))
+            | no good ↦ elim (ℕ_discrete b 2) [
+                yes query ↦ rw ((ltb-eq-false_iff _ _).1 (omega only room),
+                    (eqb-eq-false_iff _ _).1 good,(eqb-eq-true_iff _ _).1 query)
+                  (grow n t e live (f n v,v,t.2 ++ [ (n,v) ]) (still t.2 (n,v))
+                    (λ ok. ((λ _. good),λ _ _. (v,ok,last t.2 n v)))
+                    (λ bad. inr (close,query,v,bad,last t.2 n v)))
+              | no skip ↦ rw ((ltb-eq-false_iff _ _).1 (omega only room),
+                    (eqb-eq-false_iff _ _).1 good,(eqb-eq-false_iff _ _).1 skip)
+                  (grow n t e live (3,v,t.2) (λ i w h. h)
+                    (λ _. ((λ _. good),λ _ ask. absurd (skip ask)))
+                    (λ q. absurd (omega only q))) ] ] ]
+
+  pub evidence : (budget n : ℕ) → Evidence xs f n (sequential xs budget f n)
+  evidence budget zero =
+      ((λ _ i k. absurd (omega only k)),λ h. absurd (omega only h))
+  evidence budget (suc i) = visit-evidence budget i (sequential xs budget f i) (evidence budget i)
+
+-- Screening uses a minimum: invalid input takes precedence over
+-- ordinary rejection. A rejecting screen must be a non-box row.
+pub screen : (r : G.Row) → (G.screen r ≤ 3) ×
+    (G.screen r ≡ 1 → (r.1 ≡ 0) × (G.band r.0 r.2 r.3 ≡ 1))
+screen r =
+    let b = G.band r.0 r.2 r.3 in
+    test (ltb 1 r.1 || ltb 1073741824 r.4 || eqb b 0) r.1 b
+  where
+    test : (bad : Bool) (bound b : ℕ) →
+        let z = cond bad 0 (cond (eqb bound 0 && eqb b 1) 1 3) in
+        (z ≤ 3) × (z ≡ 1 → (bound ≡ 0) × (b ≡ 1))
+    test true bound b = (omega,λ e. absurd (omega only e))
+    test false bound b = elim (ℕ_discrete bound 0) [
+        no box ↦ rw ((eqb-eq-false_iff _ _).1 box) (omega,λ e. absurd (omega only e))
+      | yes normal ↦ elim (ℕ_discrete b 1) [
+          no good ↦ rw ((eqb-eq-true_iff _ _).1 normal,(eqb-eq-false_iff _ _).1 good)
+              (omega,λ e. absurd (omega only e))
+        | yes bad ↦ rw (normal,bad) (omega,λ _. (refl,refl)) ] ]
+
+minimum : (a b : ℕ) → (G.combine a b ≤ a) × (G.combine a b ≤ b) ×
+    ((G.combine a b ≡ a) ⊎ (G.combine a b ≡ b))
+minimum a b = elim (dec_lt b a) [
+    yes lt ↦ rw ((ltb-eq-true_iff _ _).1 lt) (omega,omega,inr refl)
+  | no ge ↦ rw ((ltb-eq-false_iff _ _).1 (omega only ge)) (omega,omega,inl refl) ]
+
+pub screened : (xs : G.Input) (n i : ℕ) → i < n → G.gate xs n ≤ G.screen (G.row xs i)
+screened xs zero i h = absurd omega
+screened xs (suc n) i h =
+    let p = minimum (G.gate xs n) (G.screen (G.row xs n)) in
+    elim (dec_lt i n) [
+      yes lt ↦ omega only (p.0,screened xs n i lt)
+    | no end ↦ let eq : i ≡ n = omega in rw eq p.1 ]
+
+pub ordinary : (xs : G.Input) (n : ℕ) → G.gate xs n ≡ 1 →
+    (i : ℕ) × (i < n) × ((G.row xs i).1 ≡ 0) ×
+    (G.band (G.row xs i).0 (G.row xs i).2 (G.row xs i).3 ≡ 1)
+ordinary xs zero e = absurd (omega only e)
+ordinary xs (suc n) e =
+    let r = G.row xs n in
+    elim (minimum (G.gate xs n) (G.screen r)).2 [
+      inl old ↦ let h = ordinary xs n (sym old ∙ e) in (h.0,omega only h.1,h.2,h.3)
+    | inr this ↦ let h = (screen r).1 (sym this ∙ e) in (n,omega,h.0,h.1) ]
+
+mod _ (xs : G.Input) (budget : ℕ) (out : List G.Pair) (f : Oracle)
+    (shape : G.shape xs budget out ≡ true) where
+  abbrev n : ℕ
+  n = length xs.0
+
+  abbrev t : Outcome
+  t = plan xs budget out f
+
+  pub passed-trace : t.0 ≡ 3 → (i : ℕ) → i < n →
+      (G.screen (G.row xs i) ≡ 3) ×
+      ((G.row xs i).0 < 3 → G.band (G.row xs i).0 (G.row xs i).2 (G.row xs i).3 ≢ 1) ×
+      ((G.row xs i).0 < 3 → G.band (G.row xs i).0 (G.row xs i).2 (G.row xs i).3 ≡ 2 →
+         (v : ℕ) × (f i v ≡ 3) × Hit t.2 i v)
+  passed-trace pass i hi =
+      let eq = equivalent xs budget out f shape in
+      let done = sym (ap (λ z. z.0) eq) ∙ pass in
+      elim (ℕ_discrete (G.gate xs n) 3) [
+        no bad ↦ absurd (bad (rw ((eqb-eq-false_iff _ _).1 bad) at done))
+      | yes ok ↦
+        let law : t ≡ sequential xs budget f n = eq ∙ ap (λ k. cond k (sequential xs budget f n) (G.gate xs n,0,[])) ((eqb-eq-true_iff _ _).1 ok) in
+        let calls = subst (Evidence xs f n) (sym law) (evidence xs f budget n) in
+        let proof = calls.0 pass i hi in
+        (omega only ((screen (G.row xs i)).0,screened xs n i hi,ok),proof.0,proof.1) ]
+
+  pub failed-trace : t.0 ≡ 1 → (i : ℕ) × (i < n) × Cause (G.row xs i) f t.2 i
+  failed-trace reject =
+      let eq = equivalent xs budget out f shape in
+      elim (ℕ_discrete (G.gate xs n) 3) [
+        no bad ↦
+          let law : t ≡ (G.gate xs n,0,[]) = eq ∙ ap (λ k. cond k (sequential xs budget f n) (G.gate xs n,0,[])) ((eqb-eq-false_iff _ _).1 bad) in
+          let p = ordinary xs n (sym (ap (λ z. z.0) law) ∙ reject) in
+          (p.0,p.1,inl p.3)
+      | yes ok ↦
+        let law : t ≡ sequential xs budget f n = eq ∙ ap (λ k. cond k (sequential xs budget f n) (G.gate xs n,0,[])) ((eqb-eq-true_iff _ _).1 ok) in
+        (subst (Evidence xs f n) (sym law) (evidence xs f budget n)).1 reject ]
+
+  pub passed : t.0 ≡ 3 → (i : ℕ) → i < n →
+      let r = G.row xs i in
+      (G.screen r ≡ 3) ×
+      (r.0 < 3 → G.band r.0 r.2 r.3 ≢ 1) ×
+      (r.0 < 3 → G.band r.0 r.2 r.3 ≡ 2 → (v : ℕ) × (f i v ≡ 3))
+  passed h i hi =
+      let p = passed-trace h i hi in
+      (p.0,p.1,λ k b. let q = p.2 k b in (q.0,q.1))
+
+  pub failed : t.0 ≡ 1 →
+      (i : ℕ) × (i < n) ×
+      (let r = G.row xs i in (G.band r.0 r.2 r.3 ≡ 1) ⊎
+       ((r.0 < 3) × (G.band r.0 r.2 r.3 ≡ 2) × (v : ℕ) × (f i v ≡ 1)))
+  failed h =
+      let z = failed-trace h in
+      (z.0,z.1,elim z.2 [ inl b ↦ inl b | inr q ↦ inr (q.0,q.1,q.2,q.3) ])
+
+-- Charges refer to the unprojected input terms. The host precomputes
+-- (depth + 1) * poly.length for each closed row. The debit is made even
+-- when a shortcut answers its sign without an exact callback.
+abbrev pub paid : G.Input → ℕ → ℕ
+paid xs zero = 0
+paid xs (suc i) =
+    let r = G.row xs i in
+    cond (ltb r.0 3) (paid xs i + r.4) (paid xs i)
+
+mod _ (xs : G.Input) (budget : ℕ) (f : Oracle) where
+  abbrev state : ℕ → Outcome
+  state = sequential xs budget f
+
+  pub suffix : (n k : ℕ) → k ≤ n → (state k).0 ≢ 3 → state n ≡ state k
+  suffix zero k h bad = let e : 0 ≡ k = omega only h in ap state e
+  suffix (suc n) k h bad = elim (dec_lt n k) [
+      yes end ↦ let e : suc n ≡ k = omega only (h,end) in ap state e
+    | no lt ↦ let e = suffix n k (omega only lt) bad in
+        frozen budget n (G.row xs n) f (state n) (λ ok. bad (sym (ap (λ s. s.0) e) ∙ ok)) ∙ e ]
+
+  pub earlier : (n k : ℕ) → k ≤ n → (state n).0 ≡ 3 → (state k).0 ≡ 3
+  earlier n k h ok = elim (ℕ_discrete (state k).0 3) [
+      yes good ↦ good
+    | no bad ↦ sym (ap (λ s. s.0) (suffix n k h bad)) ∙ ok ]
+
+  pub charged : (n : ℕ) → (state n).0 ≡ 3 →
+      ((state n).1 ≡ paid xs n) × (paid xs n ≤ budget)
+  charged zero pass = (refl,omega)
+  charged (suc i) pass =
+      let prev = earlier (suc i) i omega pass in
+      let p = charged i prev in
+      let r = G.row xs i in
+      let v = (state i).1 + r.4 in
+      let b = G.band r.0 r.2 r.3 in
+      elim (dec_lt r.0 3) [
+        no openRow ↦ rw ((eqb-eq-true_iff _ _).1 prev,(ltb-eq-false_iff _ _).1 (omega only openRow)) p
+      | yes closed ↦
+        let ok : (debit budget i r f (state i)).0 ≡ 3 =
+            rw ((eqb-eq-true_iff _ _).1 prev,(ltb-eq-true_iff _ _).1 closed) at pass in
+        elim (dec_lt budget v) [
+          yes over ↦ let bad : 2 ≡ 3 = rw ((ltb-eq-true_iff _ _).1 over) at ok in
+              absurd (omega only bad)
+        | no room ↦ rw ((eqb-eq-true_iff _ _).1 prev,(ltb-eq-true_iff _ _).1 closed,
+              (ltb-eq-false_iff _ _).1 (omega only room))
+            (value (eqb b 1) (eqb b 2) ∙ ap (◌+ r.4) p.0,omega only (room,p.0)) ] ]
+    where
+      value : (bad query : Bool) →
+          let v = (state i).1 + (G.row xs i).4 in
+          let trace = (state i).2 in
+          (cond {A = Outcome} bad (1,v,trace) (cond query (f i v,v,trace ++ [ (i,v) ]) (3,v,trace))).1 ≡ v
+      value true _ = refl
+      value false true = refl
+      value false false = refl
+
+  pub closed : (i : ℕ) → (state i).0 ≡ 3 → (G.row xs i).0 < 3 →
+      state (suc i) ≡ debit budget i (G.row xs i) f (state i)
+  closed i live row = rw ((eqb-eq-true_iff _ _).1 live,(ltb-eq-true_iff _ _).1 row) refl
+
+  -- The sign of an unaffordable row is never requested. The charge
+  -- includes that row, rather than saturating at the available budget.
+  pub overrun : (i n : ℕ) → i < n → (state i).0 ≡ 3 → (G.row xs i).0 < 3 →
+      budget < paid xs i + (G.row xs i).4 →
+      state n ≡ (2,paid xs i + (G.row xs i).4,(state i).2)
+  overrun i n hit live close over =
+      let v = (charged i live).0 in
+      let e = closed i live close in
+      let stop : state (suc i) ≡ (2,paid xs i + (G.row xs i).4,(state i).2) =
+          e ∙ rw (v,(ltb-eq-true_iff _ _).1 over) refl in
+      suffix n (suc i) omega (λ pass. absurd (omega only (pass,ap (λ s. s.0) stop))) ∙ stop
+
+  -- Any non-success result, including a caller-side exception, fixes
+  -- the observed status, total work and exact list of calls on entry.
+  pub interrupted : (i n : ℕ) → i < n → (state i).0 ≡ 3 →
+      let r = G.row xs i in
+      let v = paid xs i + r.4 in
+      r.0 < 3 → v ≤ budget → G.band r.0 r.2 r.3 ≡ 2 → f i v ≢ 3 →
+      state n ≡ (f i v,v,(state i).2 ++ [ (i,v) ])
+  interrupted i n hit live close room query bad =
+      let v = paid xs i + (G.row xs i).4 in
+      let stop : state (suc i) ≡ (f i v,v,(state i).2 ++ [ (i,v) ]) =
+          closed i live close ∙ rw ((charged i live).0,(ltb-eq-false_iff _ _).1 room,query) refl in
+      suffix n (suc i) omega (λ p. bad (sym (ap (λ s. s.0) stop) ∙ p)) ∙ stop
+
+-- Characterize exactly which callbacks can be observed. A backend that
+-- is different on every unrequested row is indistinguishable here.
+abbrev pub Agree : Oracle → Oracle → List G.Pair → Type 0
+Agree f g trace = (i v : ℕ) → Hit trace i v → f i v ≡ g i v
+
+pub unchanged : (f g : Oracle) (out : List G.Pair) (n : ℕ) →
+    Agree f g (ask f out n).2 → ask f out n ≡ ask g out n
+unchanged f g out zero eq = refl
+unchanged f g out (suc n) eq =
+    let t = ask f out n in
+    let q = get_or out n (0,0) in
+    elim (ℕ_discrete t.0 3) [
+      no bad ↦
+        let prev : Agree f g t.2 = rw ((eqb-eq-false_iff _ _).1 bad) at eq in
+        let same = unchanged f g out n prev in
+        ap (issue f q) same ∙ rw (← same,(eqb-eq-false_iff _ _).1 bad) refl
+    | yes good ↦
+        let here : Agree f g (t.2 ++ [ q ]) = rw ((eqb-eq-true_iff _ _).1 good) at eq in
+        let same = unchanged f g out n (λ i v h. here i v (still t.2 q i v h)) in
+        let current = here q.0 q.1 (last t.2 q.0 q.1) in
+        ap (issue f q) same ∙ rw (← same,(eqb-eq-true_iff _ _).1 good,current) refl ]
+
+pub observed : (f g : Oracle) (s : G.State) →
+    Agree f g (run f s).2 → run f s ≡ run g s
+observed f g s h =
+    let t = ask f s.3 s.2 in
+    let e = same s.0 s.1 t (eqb t.0 3) in
+    ap (commit s.0 s.1) (unchanged f g s.3 s.2 (subst (Agree f g) e h))
+  where
+    same : (code total : ℕ) (t : Outcome) (b : Bool) →
+        (cond {A = Outcome} b (code,total,t.2) t).2 ≡ t.2
+    same code total t true = refl
+    same code total t false = refl
+
+pub unlast : (trace : List G.Pair) (q : G.Pair) (i v : ℕ) →
+    Hit (trace ++ [ q ]) i v → Hit trace i v ⊎ (q ≡ (i,v))
+unlast trace q i v h = elim (dec_lt h.0 (length trace)) [
+    yes old ↦ inl (h.0,old,sym (get_or-append trace [ q ] (0,0) h.0 old) ∙ h.2)
+  | no end ↦
+      let back : h.0 - length trace ≡ 0 =
+          omega only (h.1,end,length-append trace [ q ]) in
+      let e : get_or (trace ++ [ q ]) h.0 (0,0) ≡ q =
+          get_or-append_right trace [ q ] (0,0) h.0 (omega only end) ∙ rw back refl in
+      inr (sym e ∙ h.2) ]
+
+abbrev pub Requested : G.Input → ℕ → Oracle → ℕ → ℕ → Type 0
+Requested xs budget f i v =
+    let r = G.row xs i in
+    (r.0 < 3) × (G.band r.0 r.2 r.3 ≡ 2) × (v ≡ paid xs i + r.4) ×
+    (v ≤ budget) × ((sequential xs budget f i).0 ≡ 3)
+
+mod _ (xs : G.Input) (budget : ℕ) (f : Oracle) where
+  pub reached : (n i v : ℕ) → Hit (sequential xs budget f n).2 i v →
+      (i < n) × Requested xs budget f i v
+  reached zero i v h = absurd (omega only h.1)
+  reached (suc n) i v h =
+      let t = sequential xs budget f n in
+      let r = G.row xs n in
+      let same = old (reached n i v) in
+      elim (ℕ_discrete t.0 3) [
+        no stop ↦ same (rw (frozen budget n r f t stop) at h)
+      | yes live ↦ elim (dec_lt r.0 3) [
+          no openRow ↦ same (rw ((eqb-eq-true_iff _ _).1 live,
+              (ltb-eq-false_iff _ _).1 (omega only openRow)) at h)
+        | yes close ↦ step-trace live close same
+            (rw (closed xs budget f n live close) at h) ] ]
+    where
+      old : (Hit (sequential xs budget f n).2 i v → (i < n) × Requested xs budget f i v) →
+          Hit (sequential xs budget f n).2 i v → (i < suc n) × Requested xs budget f i v
+      old ih hit = let p = ih hit in (omega only p.0,p.1)
+      step-trace : (sequential xs budget f n).0 ≡ 3 → (G.row xs n).0 < 3 →
+          (Hit (sequential xs budget f n).2 i v → (i < suc n) × Requested xs budget f i v) →
+          Hit (debit budget n (G.row xs n) f (sequential xs budget f n)).2 i v →
+          (i < suc n) × Requested xs budget f i v
+      step-trace live close ih hit =
+          let t = sequential xs budget f n in
+          let r = G.row xs n in
+          let b = G.band r.0 r.2 r.3 in
+          let u = t.1 + r.4 in
+          elim (dec_lt budget u) [
+            yes over ↦ ih (rw ((ltb-eq-true_iff _ _).1 over) at hit)
+          | no room ↦ elim (ℕ_discrete b 1) [
+              yes bad ↦ ih (rw ((ltb-eq-false_iff _ _).1 (omega only room),
+                  (eqb-eq-true_iff _ _).1 bad) at hit)
+            | no good ↦ elim (ℕ_discrete b 2) [
+                no skip ↦ ih (rw ((ltb-eq-false_iff _ _).1 (omega only room),
+                    (eqb-eq-false_iff _ _).1 good,(eqb-eq-false_iff _ _).1 skip) at hit)
+              | yes query ↦
+                  let ext : Hit (t.2 ++ [ (n,u) ]) i v =
+                      rw ((ltb-eq-false_iff _ _).1 (omega only room),
+                        (eqb-eq-false_iff _ _).1 good,(eqb-eq-true_iff _ _).1 query) at hit in
+                  elim (unlast t.2 (n,u) i v ext) [
+                    inl h ↦ ih h
+                  | inr e ↦
+                      let charge = (charged xs budget f n live).0 in
+                      subst (λ (p : G.Pair). (p.0 < suc n) × Requested xs budget f p.0 p.1) e
+                        (omega,(close,query,ap (◌+ r.4) charge,omega only room,live)) ] ] ] ]
+
+pub asked : (xs : G.Input) (budget : ℕ) (out : List G.Pair) (f : Oracle) →
+    G.shape xs budget out ≡ true → (i v : ℕ) → Hit (plan xs budget out f).2 i v →
+    let r = G.row xs i in
+    (i < length xs.0) × (r.0 < 3) × (G.band r.0 r.2 r.3 ≡ 2) × (v ≡ paid xs i + r.4) ×
+    (v ≤ budget) × ((sequential xs budget f i).0 ≡ 3)
+asked xs budget out f shape i v hit =
+    let e = equivalent xs budget out f shape in
+    let h = subst (λ t. Hit t.2 i v) e hit in
+    let n = length xs.0 in
+    elim (ℕ_discrete (G.gate xs n) 3) [
+      no noRows ↦ let bad : Hit [] i v = rw ((eqb-eq-false_iff _ _).1 noRows) at h in
+          absurd (omega only bad.1)
+    | yes allow ↦ let q = reached xs budget f n i v (rw ((eqb-eq-true_iff _ _).1 allow) at h) in
+        (q.0,q.1.0,q.1.1,q.1.2,q.1.3,q.1.4) ]
+
+-- The pre-batch path checks non-box interval rejections before
+-- considering the closed subsequence. Descriptor limits belong only
+-- to the fast path. In particular a declined price must not suppress
+-- any visit on the fallback path.
+abbrev pub rejects : G.Row → Bool
+rejects r = eqb r.1 0 && eqb (G.band r.0 r.2 r.3) 1
+
+abbrev pub conflict : G.Input → ℕ → Bool
+conflict xs zero = false
+conflict xs (suc i) = conflict xs i || rejects (G.row xs i)
+
+abbrev pub legacy : G.Input → ℕ → Oracle → Outcome
+legacy xs budget f =
+    let n = length xs.0 in
+    cond (conflict xs n) (1,0,[]) (sequential xs budget f n)
+
+pub screening : (xs : G.Input) (n : ℕ) →
+    (G.gate xs n ≡ 0) ⊎ (G.gate xs n ≡ cond (conflict xs n) 1 3)
+screening xs zero = inr refl
+screening xs (suc i) =
+    let r = G.row xs i in
+    let b = G.band r.0 r.2 r.3 in
+    join (G.gate xs i) (conflict xs i) (rejects r)
+       (ltb 1 r.1 || ltb 1073741824 r.4 || eqb b 0) (screening xs i)
+  where
+    join : (tag : ℕ) (old new bad : Bool) → (tag ≡ 0) ⊎ (tag ≡ cond old 1 3) →
+        let next = G.combine tag (cond bad 0 (cond new 1 3)) in
+        (next ≡ 0) ⊎ (next ≡ cond (old || new) 1 3)
+    join tag old new bad (inl zeroTag) =
+        inl (omega only (zeroTag,(minimum tag (cond bad 0 (cond new 1 3))).0))
+    join tag old new true (inr e) = inl (omega only (minimum tag 0).1)
+    join tag true true false (inr e) = inr (rw e refl)
+    join tag true false false (inr e) = inr (rw e refl)
+    join tag false true false (inr e) = inr (rw e refl)
+    join tag false false false (inr e) = inr (rw e refl)
+
+pub matched : (xs : G.Input) (budget : ℕ) (f : Oracle) →
+    G.gate xs (length xs.0) ≢ 0 → reference xs budget f ≡ legacy xs budget f
+matched xs budget f valid =
+    let n = length xs.0 in
+    elim (screening xs n) [
+      inl bad ↦ absurd (valid bad)
+    | inr e ↦ rw e (prior (conflict xs n) (sequential xs budget f n)) ]
+  where
+    prior : (b : Bool) (t : Outcome) →
+        cond (eqb (cond b 1 3) 3) t (cond b 1 3,0,[]) ≡ cond b (1,0,[]) t
+    prior true t = refl
+    prior false t = refl
+
+-- A successful return certifies both input checks. The only proof
+-- consumed from the Rattle contract below is cad_guard.exact.
+abbrev pub Returned : G.Input → ℕ → List G.Pair → G.State → Type 0
+Returned xs budget old s = s ≡ G.plan xs budget old
+
+pub accepted : (xs : G.Input) (budget : ℕ) (old : List G.Pair) (s : G.State) →
+    Returned xs budget old s → s.0 ≢ 0 →
+    (G.shape xs budget old ≡ true) × (G.gate xs (length xs.0) ≢ 0)
+accepted xs budget old s exact ok =
+    let code = G.gate xs (length xs.0) in
+    let check : (G.plan xs budget old).0 ≢ 0 = λ bad. ok (ap (λ z. z.0) exact ∙ bad) in
+    let sh = required (G.shape xs budget old) (cond (eqb code 3)
+        (G.scan xs budget old (length xs.0)) (code,0,0,old)) check in
+    (sh,λ h. check (rw (sh,h) refl))
+  where
+    required : (b : Bool) (v : G.State) →
+        (cond {A = G.State} b v (0,0,0,old)).0 ≢ 0 → b ≡ true
+    required true v h = refl
+    required false v h = absurd (h refl)
+
+pub slice : (f : Oracle) (out : List G.Pair) (k i : ℕ) → i ≤ k →
+    ask f (take k out) i ≡ ask f out i
+slice f out k zero h = refl
+slice f out k (suc i) h =
+    ap₂ (issue f) (get_or-take k out i (0,0) omega) (slice f out k i omega)
+
+abbrev pub consume : Oracle → G.State → Outcome
+consume f s = commit s.0 s.1 (ask f (take s.2 s.3) s.2)
+
+pub returned : (xs : G.Input) (budget : ℕ) (old : List G.Pair) (s : G.State) →
+    Returned xs budget old s → s.0 ≢ 0 → (f : Oracle) → consume f s ≡ legacy xs budget f
+returned xs budget old s exact ok f =
+    let proof = accepted xs budget old s exact ok in
+    ap (commit s.0 s.1) (slice f s.3 s.2 s.2 omega) ∙ ap (run f) exact ∙
+        equivalent xs budget old f proof.0 ∙ matched xs budget f proof.1
+
+-- A disabled module, trap or failed host audit gives none. Scratch
+-- arrays have no observable effect and the host starts at zero debit.
+abbrev pub Accepted : G.Input → ℕ → List G.Pair → Type 0
+Accepted xs budget old = (s : G.State) × Returned xs budget old s × (s.0 ≢ 0)
+
+abbrev pub execute : (xs : G.Input) (budget : ℕ) (old : List G.Pair) →
+    Option (Accepted xs budget old) → Oracle → Outcome
+execute xs budget old none f = legacy xs budget f
+execute xs budget old (some h) f = consume f h.0
+
+pub fallback : (xs : G.Input) (budget : ℕ) (old : List G.Pair)
+    (reply : Option (Accepted xs budget old)) (f : Oracle) →
+    execute xs budget old reply f ≡ legacy xs budget f
+fallback xs budget old none f = refl
+fallback xs budget old (some h) f = returned xs budget old h.0 h.1 h.2 f
+
+-- Conversely, every affordable exact test after a successful prefix
+-- occurs, including the one that ended the attempt. Together with
+-- asked this characterizes all observed calls and their charges.
+pub kept : (budget n : ℕ) (r : G.Row) (f : Oracle) (t : Outcome) →
+    Extends t.2 (visit budget n r f t).2
+kept budget n r f t =
+    let v = t.1 + r.4 in
+    let b = G.band r.0 r.2 r.3 in
+    action (eqb t.0 3 && ltb r.0 3) (ltb budget v) (eqb b 1) (eqb b 2)
+  where
+    action : (go over reject query : Bool) →
+        let v = t.1 + r.4 in
+        Extends t.2 (cond {A = Outcome} go (cond over (2,v,t.2)
+          (cond reject (1,v,t.2) (cond query (f n v,v,t.2 ++ [ (n,v) ]) (3,v,t.2)))) t).2
+    action false _ _ _ i v h = h
+    action true true _ _ i v h = h
+    action true false true _ i v h = h
+    action true false false false i v h = h
+    action true false false true i v h = still t.2 (n,t.1 + r.4) i v h
+
+pub persisted : (xs : G.Input) (budget : ℕ) (f : Oracle) (n k : ℕ) → k ≤ n →
+    Extends (sequential xs budget f k).2 (sequential xs budget f n).2
+persisted xs budget f zero k le =
+    let e : k ≡ 0 = omega in rw e (λ i v h. h)
+persisted xs budget f (suc n) k le = elim (dec_lt n k) [
+    yes end ↦ let e : k ≡ suc n = omega in rw e (λ i v h. h)
+  | no lt ↦ λ i v h. kept budget n (G.row xs n) f (sequential xs budget f n) i v
+      (persisted xs budget f n k (omega only lt) i v h) ]
+
+pub queried : (xs : G.Input) (budget : ℕ) (f : Oracle) (n i v : ℕ) →
+    i < n → Requested xs budget f i v → Hit (sequential xs budget f n).2 i v
+queried xs budget f n i v hi r =
+    let t = sequential xs budget f i in
+    let e : t.1 + (G.row xs i).4 ≡ v =
+        ap (◌+ (G.row xs i).4) (charged xs budget f i r.4).0 ∙ sym r.2 in
+    let head : sequential xs budget f (suc i) ≡ (f i v,v,t.2 ++ [ (i,v) ]) =
+        closed xs budget f i r.4 r.0 ∙ rw (e,(ltb-eq-false_iff _ _).1 r.3,r.1) refl in
+    persisted xs budget f n (suc i) omega i v (rw head (last t.2 i v))
+
+pub exactly : (xs : G.Input) (budget : ℕ) (old : List G.Pair) (f : Oracle) →
+    G.shape xs budget old ≡ true → (i v : ℕ) →
+    Hit (plan xs budget old f).2 i v ↔
+    ((G.gate xs (length xs.0) ≡ 3) × (i < length xs.0) × Requested xs budget f i v)
+exactly xs budget old f shape i v =
+    let n = length xs.0 in
+    let e = equivalent xs budget old f shape in
+    elim (ℕ_discrete (G.gate xs n) 3) [
+      no fail ↦
+        let cut = e ∙ ap (λ b. cond b (sequential xs budget f n) (G.gate xs n,0,[]))
+                 ((eqb-eq-false_iff _ _).1 fail) in
+        ((λ h. let bad = subst (λ t. Hit t.2 i v) cut h in absurd (omega only bad.1)),
+         λ q. absurd (fail q.0))
+    | yes pass ↦
+        let live = e ∙ ap (λ b. cond b (sequential xs budget f n) (G.gate xs n,0,[]))
+                 ((eqb-eq-true_iff _ _).1 pass) in
+        ((λ h. let q = reached xs budget f n i v (subst (λ t. Hit t.2 i v) live h) in
+            (pass,q.0,q.1)),
+         λ q. subst (λ t. Hit t.2 i v) (sym live) (queried xs budget f n i v q.1 q.2)) ]
+
+-- The application derives the budget by subtraction. Restoring an
+-- absolute charge from the starting work never buys another term.
+pub absolute : (start v : ℕ) → start ≤ 2000000 →
+    ((v ≤ 2000000 - start) ↔ (start + v ≤ 2000000)) ×
+    ((2000000 - start < v) ↔ (2000000 < start + v))
+absolute start v ok = ((λ h. omega,λ h. omega),(λ h. omega,λ h. omega))
+
+-- Same concrete arrays as the native smoke test. Row 0 is open, the
+-- two exact checks have the same cumulative charge, row 3 is a box.
+abbrev example : G.Input
+example = ([ 3,0,1,0 ],[ 0,0,1,1 ],[ 0,0,0,2 ],[ 2,2,2,2 ],[ 99,4,0,3 ])
+
+abbrev old : List G.Pair
+old = [ (99,99),(99,99),(99,99),(99,99) ]
+
+pub boundary :
+    (plan example 4 old (λ _ _. 3) ≡ (2,7,[ (1,4),(2,4) ])) ×
+    (plan example 7 old (λ _ _. 3) ≡ (1,7,[ (1,4),(2,4) ])) ×
+    (plan example 4 old (λ _ _. 1) ≡ (1,4,[ (1,4) ])) ×
+    (plan example 4 old (λ i _. cond (eqb i 2) 4 3) ≡ (4,4,[ (1,4),(2,4) ])) ×
+    (plan example 3 old (λ _ _. 1) ≡ (2,4,[])) ×
+    (plan (example.0,[ 0,0,0,0 ],example.2,example.3,example.4) 0 old (λ _ _. 4) ≡ (1,0,[]))
+boundary =
+    (equivalent example 4 old (λ _ _. 3) refl,
+     equivalent example 7 old (λ _ _. 3) refl,
+     equivalent example 4 old (λ _ _. 1) refl,
+     equivalent example 4 old (λ i _. cond (eqb i 2) 4 3) refl,
+     equivalent example 3 old (λ _ _. 1) refl,
+     equivalent (example.0,[ 0,0,0,0 ],example.2,example.3,example.4) 0 old (λ _ _. 4) refl)

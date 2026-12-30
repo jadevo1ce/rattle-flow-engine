@@ -1,0 +1,372 @@
+-- One mixed objective. dispatch charges a search node. inspect and repair
+-- only request evidence for that node. Number 0 always means fallback.
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌+◌, ◌*◌, ◌%◌, ◌/◌
+from native.Decide use ℕ_discrete
+from native.Bool use leb, ltb, eqb
+from native.List use length
+from native.Rat use ℚ, 𝟘, nat, ◌≤◌ as ◌≤ᵣ◌, ◌<◌ as ◌<ᵣ◌, ≤_trans
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ⊎_elim, ◌≢◌
+from std.Path use ◌≡◌, refl
+from Flow.Certificates use dot
+from Flow.Simplex use Equalities, Reduced
+from Flow.ViolationCut use Side, Empty, Child, extended, equations, matrix, rhs, goal,
+    retry-rows, checked-minimum, retry-minimum
+from Flow.MixedSearch use Best, partition, Low, High, disjoint
+from Flow.ExactRetry use Verdict, unresolved, winner, empty, join, siblingPending
+from Flow.ProposalBound use Lower, finish
+
+-- The active cursor represents one node plus its pending upper siblings.
+-- On the canvas a certified root bound can close the remaining frontier.
+abbrev pub fits : ℕ → ℕ → ℕ → Bool → Bool
+fits rows cols depth aux =
+    let m = rows + depth in
+    leb depth 80 && leb m 192 && leb (m * (m + cols + depth + 1 + cond aux 1 0)) 100000
+
+abbrev pub dispatch : ℕ → Bool → ℕ → ℕ → Bool → Bool → Bool → ℕ
+dispatch siblings active spent budget incumbent canvas room =
+    cond active
+      (cond (room && leb (spent + cond canvas 1 (suc siblings)) budget) 1 0)
+      (cond (incumbent && leb spent budget) 2 0)
+
+pub dispatch-start : (n : ℕ) (on : Bool) (s b : ℕ) (inc canvas room : Bool) →
+    (dispatch n on s b inc canvas room ≡ 1) ↔
+    ((on ≡ true) × (room ≡ true) × (s + 1 ≤ b) × (canvas ≡ false → s + 1 + n ≤ b))
+dispatch-start n on s b inc canvas room = grind_qf
+
+pub dispatch-publish : (n : ℕ) (on : Bool) (s b : ℕ) (inc canvas room : Bool) →
+    (dispatch n on s b inc canvas room ≡ 2) ↔ ((on ≡ false) × (inc ≡ true) × (s ≤ b))
+dispatch-publish n on s b inc canvas room = grind_qf
+
+pub dispatch-capacity : (rows cols depth siblings spent budget : ℕ) (inc canvas : Bool) →
+    dispatch siblings true spent budget inc canvas (fits rows cols depth false) ≡ 1 →
+    let m = rows + depth in
+    (depth ≤ 80) × (m ≤ 192) × (m * (m + cols + depth + 1) ≤ 100000) ×
+    (spent < budget) × (canvas ≡ false → spent + 1 + siblings ≤ budget)
+dispatch-capacity rows cols depth siblings spent budget inc canvas go = grind_qf
+
+-- 2 requests the auxiliary LP, it does not certify an empty branch.
+abbrev pub inspect : ℕ → Bool → ℕ → Bool → Bool → ℕ
+inspect depth room status rejected primal =
+    cond (eqb status 2 || (eqb status 1 && rejected && primal))
+      (cond (ltb 0 depth && room) 2 0) (cond (eqb status 1) 1 0)
+
+pub inspect-aux : (d : ℕ) (room : Bool) (s : ℕ) (bad primal : Bool) →
+    (inspect d room s bad primal ≡ 2) ↔
+    ((0 < d) × (room ≡ true) × ((s ≡ 2) ⊎ ((s ≡ 1) × (bad ≡ true) × (primal ≡ true))))
+inspect-aux d room s bad primal = grind_qf
+
+pub inspect-point : (d : ℕ) (room : Bool) (s : ℕ) (bad primal : Bool) →
+    (inspect d room s bad primal ≡ 1) ↔ ((s ≡ 1) × (bad && primal ≡ false))
+inspect-point d room s bad primal = grind_qf
+
+pub inspect-capacity : (rows cols depth status : ℕ) (bad primal : Bool) →
+    inspect depth (fits rows cols depth true) status bad primal ≡ 2 →
+    let m = rows + depth in
+    (0 < depth) × (depth ≤ 80) × (m ≤ 192) × (m * (m + cols + depth + 2) ≤ 100000)
+inspect-capacity rows cols depth status bad primal req = grind_qf
+
+-- 1 closes the newest cut. 2 asks for one fresh solve after rotating rows.
+abbrev pub repair : ℕ → Bool → Bool → Bool → Bool → Bool → ℕ
+repair depth certified positive native negative retried =
+    cond (eqb depth 0) 0
+      (cond certified (cond positive 1 0) (cond (native && negative && not retried) 2 0))
+
+pub repair-close : (d : ℕ) (ok pos own neg used : Bool) →
+    (repair d ok pos own neg used ≡ 1) ↔ ((0 < d) × (ok ≡ true) × (pos ≡ true))
+repair-close d ok pos own neg used = grind_qf
+
+pub repair-retry : (d : ℕ) (ok pos own neg used : Bool) →
+    (repair d ok pos own neg used ≡ 2) ↔
+    ((0 < d) × (ok ≡ false) × (own ≡ true) × (neg ≡ true) × (used ≡ false))
+repair-retry d ok pos own neg used = grind_qf
+
+pub no-second-retry : (d : ℕ) (ok pos own neg : Bool) →
+    (repair d ok pos own neg true ≡ 0) ⊎ (repair d ok pos own neg true ≡ 1)
+no-second-retry d ok pos own neg = grind_qf
+
+-- No fallback code can be mistaken for the retry or the close code. The
+-- second LP reads only its own fresh result, even if the first claimed
+-- a positive objective without a complete certificate.
+abbrev pub attempt : ℕ → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+attempt d ok pos own neg fresh above =
+    let first = repair d ok pos own neg false in
+    cond (eqb first 2) (repair d fresh above own neg true) first
+
+pub attempt-exact : (d : ℕ) (ok pos own neg fresh above : Bool) →
+    (attempt d ok pos own neg fresh above ≡ 1) ↔
+    ((0 < d) × (((ok ≡ true) × (pos ≡ true)) ⊎
+      ((ok ≡ false) × (own ≡ true) × (neg ≡ true) × (fresh ≡ true) × (above ≡ true))))
+attempt-exact d ok pos own neg fresh above = grind_qf
+
+pub two-failures : (d : ℕ) (pos own neg above : Bool) →
+    attempt d false pos own neg false above ≡ 0
+two-failures d pos own neg above = grind_qf
+
+-- Actual primal, dual and objective equality for the auxiliary system.
+-- The second row order is the last cut followed by every parent equation.
+-- The original feasible set includes prior locks, bounds and slacks.
+mod _ {R C : Type 0} (rows : List R) (cols : List C)
+    (A : R → C → ℚ) (b : R → ℚ) (g : C → ℚ) (side : Side) (t : ℚ) where
+  abbrev pub Evidence : List (R ⊎ Unit {0}) → Bool → Bool → Type 0
+  Evidence rs valid positive =
+      let M = matrix rows cols A b g side t in
+      let h = rhs rows cols A b g side t in
+      (valid ≡ true) → (z : C ⊎ Bool → ℚ) × (y : R ⊎ Unit {0} → ℚ) ×
+        Equalities rs (extended cols) M h z × Reduced rs (extended cols) M h goal y ×
+        (dot (extended cols) z goal ≡ dot rs y h) ×
+        (positive ≡ true → 𝟘 <ᵣ dot (extended cols) z goal)
+
+  pub prune-sound : (d : ℕ) (ok pos own neg fresh above : Bool) →
+      Evidence (equations rows cols A b g side t) ok pos →
+      Evidence (retry-rows rows cols A b g side t) fresh above →
+      attempt d ok pos own neg fresh above ≡ 1 → Empty rows cols A b g side t
+  prune-sound d ok pos own neg fresh above first second closed =
+      ⊎_elim
+        (λ pass. let w = first pass.0 in
+          (checked-minimum rows cols A b g side t w.0 w.1 w.2 w.3 w.4).0 (w.5 pass.1))
+        (λ pass. let w = second pass.3 in
+          (retry-minimum rows cols A b g side t w.0 w.1 w.2 w.3 w.4).0 (w.5 pass.4))
+        ((attempt-exact d ok pos own neg fresh above).0 closed).1
+
+-- classify operates only on checked LP optima. A competing canvas count
+-- vector or an inconsistent objective order yields 0 before any cut.
+abbrev pub Ratio : Type 0
+Ratio = ℕ × ℕ
+
+abbrev pub scan : List Ratio → ℕ → ℕ
+scan [] offset = 2
+scan (p ∷ ps) offset =
+    cond (eqb p.1 0) 0 (cond (eqb (p.0 % p.1) 0) (scan ps (offset + 1)) (offset + 3))
+
+abbrev pub eligible : Bool → Bool → Bool → ℕ → Bool
+eligible canvas inc competing order =
+    cond inc (ltb 0 order && not (canvas && competing)) (eqb order 0)
+
+abbrev pub classify : Bool → Bool → Bool → ℕ → List Ratio → ℕ
+classify canvas inc competing order ps =
+    cond (eligible canvas inc competing order)
+      (cond (leb order 1) (scan ps 0) (cond (leb order 3) 1 0)) 0
+
+abbrev pub Whole : Ratio → Type 0
+Whole p = (0 < p.1) × (p.0 % p.1 ≡ 0)
+
+abbrev pub AllWhole : List Ratio → Type 0
+AllWhole [] = Unit
+AllWhole (p ∷ ps) = Whole p × AllWhole ps
+
+scan-sound : (ps : List Ratio) (i : ℕ) →
+    (scan ps i ≢ 1) × ((scan ps i ≡ 2) ↔ AllWhole ps)
+scan-sound [] i = ((λ e. absurd omega), (λ _. tt, λ _. refl))
+scan-sound (p ∷ ps) i =
+    let ih = scan-sound ps (i + 1) in
+    (grind_qf ih.0, ((λ h. ((grind_qf, grind_qf), ih.1.0 grind_qf)),
+      λ v. grind_qf (v.0.0, v.0.1, ih.1.1 v.1)))
+
+pub classify-counts : (canvas inc tie : Bool) (order : ℕ) (ps : List Ratio) →
+    (classify canvas inc tie order ps ≡ 2) ↔
+    ((eligible canvas inc tie order ≡ true) × (order ≤ 1) × AllWhole ps)
+classify-counts canvas inc tie order ps =
+    let valid = (scan-sound ps 0).1 in
+    ((λ h. (grind_qf, grind_qf, valid.0 grind_qf)), λ u. grind_qf (u.0, u.1, valid.1 u.2))
+
+pub classify-bound : (canvas inc tie : Bool) (order : ℕ) (ps : List Ratio) →
+    (classify canvas inc tie order ps ≡ 1) ↔
+    ((inc ≡ true) × (canvas && tie ≡ false) × (2 ≤ order) × (order ≤ 3))
+classify-bound canvas inc tie order ps = grind_qf (scan-sound ps 0).0
+
+abbrev pub First : List Ratio → ℕ → ℕ → Ratio → Type 0
+First [] i k p = ⊥
+First (x ∷ xs) i k p = ((i ≡ k) × (x ≡ p)) ⊎ (Whole x × First xs (i + 1) k p)
+
+scan-split : (ps : List Ratio) (i k : ℕ) → scan ps i ≡ k + 3 →
+    (p : Ratio) × First ps i k p × (0 < p.1) × (0 < p.0 % p.1)
+scan-split [] i k h = absurd omega
+scan-split (x ∷ xs) i k h = ⊎_elim
+    (λ l. (x, inl (l.0, refl), l.1, l.2))
+    (λ r. let w = scan-split xs (i + 1) k r.1 in (w.0, inr (r.0, w.1), w.2, w.3)) pass
+  where
+    pass : ((i ≡ k) × (0 < x.1) × (0 < x.0 % x.1)) ⊎
+        (Whole x × (scan xs (i + 1) ≡ k + 3))
+    pass = grind_qf
+
+-- The selected ratio may be a wide-number transport surrogate. The proof
+-- covers all integral counts with either actual cut, independently of that
+-- representation and the LP point used to select the group.
+pub split-cover : (canvas inc tie : Bool) (order : ℕ) (ps : List Ratio) (k : ℕ) →
+    classify canvas inc tie order ps ≡ k + 3 →
+    (p : Ratio) × First ps 0 k p × (0 < p.1) × (0 < p.0 % p.1) ×
+    ((q : ℕ) (v : ℚ) → v ≡ nat q →
+      let n = p.0 / p.1 in (Low n v ⊎ High n v) × (Low n v → High n v → ⊥))
+split-cover canvas inc tie order ps k h =
+    let w = scan-split ps 0 k grind_qf in
+    let n = w.0.0 / w.0.1 in
+    (w.0, w.1, w.2, w.3, λ q v e. (partition n q v e, disjoint n v))
+
+-- Model the active path by its DFS list of unvisited boxes, with the
+-- current box at the head. A closed box need only be dominated for this
+-- scalar objective. No claim is made about uniqueness or later priorities.
+abbrev pub present : {A : Type 0} → Option A → Bool
+present none = false
+present (some x) = true
+
+mod _ {A B : Type 0} (P : A → Type 0) (score : A → ℚ) (box : B → A → Type 0)
+    (room : B → Bool) (canvas : Bool) (budget : ℕ) where
+  abbrev pub Open : List B → A → Type 0
+  Open [] y = ⊥
+  Open (r ∷ rs) y = box r y ⊎ Open rs y
+
+  abbrev pub Valid : Option A → Type 0
+  Valid none = Unit
+  Valid (some x) = P x
+
+  abbrev pub Beaten : Option A → A → Type 0
+  Beaten none y = ⊥
+  Beaten (some x) y = score x ≤ᵣ score y
+
+  abbrev pub Improves : A → Option A → Type 0
+  Improves x none = Unit
+  Improves x (some old) = score x ≤ᵣ score old
+
+  stronger : (x : A) (old : Option A) → Improves x old →
+      (y : A) → Beaten old y → score x ≤ᵣ score y
+  stronger x none better y h = absurd h
+  stronger x (some prev) better y h = ≤_trans _ _ _ better h
+
+  abbrev pub Go : B → List B → Option A → ℕ → Type 0
+  Go r rs best n = dispatch (length rs) true n budget (present best) canvas (room r) ≡ 1
+
+  charged : (r : B) (rs : List B) (best : Option A) (n : ℕ) →
+      Go r rs best n → suc n ≤ budget
+  charged r rs best n go = omega ((dispatch-start (length rs) true n budget (present best) canvas (room r)).0 go).2
+
+  -- Each constructor consumes exactly one primary visit after the root
+  -- initialization. Inspecting or rotating an LP is internal to the visit.
+  -- Failure/timeout has no successor and leaves this very box outstanding.
+  pub data Run : List B → Option A → ℕ → Type 0 where
+    begin : {r : B} → ((y : A) → P y → box r y) → Run [ r ] none zero
+    fork : {r l h : B} {rs : List B} {best : Option A} {n : ℕ} →
+        Run (r ∷ rs) best n → Go r rs best n →
+        ((y : A) → P y → box r y → box l y ⊎ box h y) →
+        Run (l ∷ h ∷ rs) best (suc n)
+    drop : {r : B} {rs : List B} {best : Option A} {n : ℕ} →
+        Run (r ∷ rs) best n → Go r rs best n →
+        ((y : A) → P y → box r y → Beaten best y) →
+        Run rs best (suc n)
+    save : {r : B} {rs : List B} {old : Option A} {n : ℕ} {x : A} →
+        Run (r ∷ rs) old n → Go r rs old n → P x → Improves x old →
+        ((y : A) → P y → box r y → score x ≤ᵣ score y) →
+        Run rs (some x) (suc n)
+    tight : {r : B} {rs : List B} {old : Option A} {n : ℕ} {x : A} {bound : ℚ} →
+        Run (r ∷ rs) old n → Go r rs old n → canvas ≡ true → P x →
+        Lower score P bound → score x ≡ bound →
+        Run [] (some x) (suc n)
+
+  abbrev pub Covered : List B → Option A → ℕ → Type 0
+  Covered rs best n = (n ≤ budget) × Valid best ×
+      ((y : A) → P y → Beaten best y ⊎ Open rs y)
+
+  -- All feasible plans remain covered or are no better than the checked
+  -- incumbent. In particular, an incumbent alone cannot close the frontier.
+  pub invariant : {rs : List B} {best : Option A} {n : ℕ} → Run rs best n → Covered rs best n
+  invariant (begin covers) = (omega, tt, λ y py. inr (inl (covers y py)))
+  invariant (fork {r} {l} {h} {rs} {best} {n} prev go split) =
+      let ih = invariant prev in
+      (charged r rs best n go, ih.1, λ y py. ⊎_elim inl
+        (λ pending. inr (⊎_elim
+          (λ here. ⊎_elim inl (λ right. inr (inl right)) (split y py here))
+          (λ later. inr (inr later)) pending)) (ih.2 y py))
+  invariant (drop {r} {rs} {best} {n} prev go ruled) =
+      let ih = invariant prev in
+      (charged r rs best n go, ih.1, λ y py. ⊎_elim inl
+        (⊎_elim (λ here. inl (ruled y py here)) inr) (ih.2 y py))
+  invariant (save {r} {rs} {old} {n} {x} prev go px better lower) =
+      let ih = invariant prev in
+      (charged r rs old n go, px, λ y py. ⊎_elim
+        (λ was. inl (stronger x old better y was))
+        (⊎_elim (λ here. inl (lower y py here)) inr) (ih.2 y py))
+  invariant (tight {r} {rs} {old} {n} {x} {bound} prev go enabled px lower hit) =
+      let opt = finish score P bound lower x px hit in
+      (charged r rs old n go, px, λ y py. inl (opt.1 y py))
+
+  abbrev pub command : List B → Option A → ℕ → ℕ
+  command [] best n = dispatch 0 false n budget (present best) canvas true
+  command (r ∷ rs) best n = dispatch (length rs) true n budget (present best) canvas (room r)
+
+  abbrev pub report : List B → Option A → ℕ → Verdict A
+  report rs none n = unresolved
+  report rs (some x) n = cond (eqb (command rs (some x) n) 2) (winner x) unresolved
+
+  pub pending : (r : B) (rs : List B) (best : Option A) (n : ℕ) →
+      report (r ∷ rs) best n ≡ unresolved
+  pending r rs none n = refl
+  pending r rs (some x) n = rw code
+    where
+      code : eqb (command (r ∷ rs) (some x) n) 2 ≡ false
+      code = grind_qf
+
+  pub publish-safe : {rs : List B} {best : Option A} {n : ℕ} → Run rs best n →
+      (n ≤ budget) × ((report rs best n ≡ unresolved) ⊎
+        ((x : A) × (report rs best n ≡ winner x) × (rs ≡ []) × Best score P x))
+  publish-safe {rs = r ∷ rs} {best} {n} run = ((invariant run).0, inl (pending r rs best n))
+  publish-safe {rs = []} {best = none} run = ((invariant run).0, inl refl)
+  publish-safe {rs = []} {best = some x} {n} run =
+      let h = invariant run in
+      (h.0, inr (x, present-winner h.0, refl, (h.1, λ y py. ⊎_elim (λ w. w) absurd (h.2 y py))))
+    where
+      present-winner : n ≤ budget → report [] (some x) n ≡ winner x
+      present-winner bound = rw ((dispatch-publish 0 false n budget true canvas true).1 (refl, refl, bound))
+
+  -- Even a fully visited frontier with no incumbent falls back. This
+  -- proposal interface never returns a public infeasibility conclusion.
+  pub no-conflict : (rs : List B) (best : Option A) (n : ℕ) → report rs best n ≢ empty
+  no-conflict rs none n h = cc
+  no-conflict rs (some x) n h = grind_qf
+
+  -- After a failed visit the other child cannot release its incumbent.
+  pub blocked : (r : B) (rs : List B) (best : Option A) (n : ℕ) (other : Verdict A) →
+      (join score (report (r ∷ rs) best n) other ≡ unresolved) ×
+      (join score other (report (r ∷ rs) best n) ≡ unresolved)
+  blocked r rs best n other = rw (pending r rs best n) (siblingPending score other)
+
+  -- Only a successful attempt pops the current box. Invalid or absent
+  -- evidence returns immediately, leaving the entire search unresolved.
+  abbrev pub after-probe : ℕ → List B → Option A → ℕ → Verdict A
+  after-probe code rest best n = cond (eqb code 1) (report rest best (suc n)) unresolved
+
+  pub failed-probe : (code : ℕ) (rest : List B) (best : Option A) (n : ℕ) →
+      code ≢ 1 → after-probe code rest best n ≡ unresolved
+  failed-probe code rest best n bad = rw no-close
+    where
+      no-close : eqb code 1 ≡ false
+      no-close = grind_qf
+
+  pub rejected-unresolved : (d : ℕ) (pos own neg above : Bool)
+      (rs : List B) (best : Option A) (n : ℕ) →
+      after-probe (attempt d false pos own neg false above) rs best n ≡ unresolved
+  rejected-unresolved d pos own neg above rs best n = rw (two-failures d pos own neg above)
+
+  -- The lift embeds each original plan of this box in the LP with its
+  -- inherited equalities. Retry is allowed to change the basis completely.
+  pub checked-visit : {R C : Type 0} (rows : List R) (cols : List C)
+      (M : R → C → ℚ) (b : R → ℚ) (g : C → ℚ) (side : Side) (t : ℚ)
+      (lift : A → C → ℚ) (r : B) (rs : List B) (best : Option A) (n : ℕ) →
+      Run (r ∷ rs) best n → Go r rs best n →
+      ((y : A) → P y → box r y → Child rows cols M b g side t (lift y)) →
+      (d : ℕ) (ok pos own neg fresh above : Bool) →
+      Evidence rows cols M b g side t (equations rows cols M b g side t) ok pos →
+      Evidence rows cols M b g side t (retry-rows rows cols M b g side t) fresh above →
+      let code = attempt d ok pos own neg fresh above in
+      (suc n ≤ budget) × ((after-probe code rs best n ≡ unresolved) ⊎
+        ((x : A) × (after-probe code rs best n ≡ winner x) × (rs ≡ []) × Best score P x))
+  checked-visit rows cols M b g side t lift r rs best n run go cover d ok pos own neg fresh above first second =
+      let code = attempt d ok pos own neg fresh above in
+      (charged r rs best n go, elim (ℕ_discrete code 1) [
+        no bad ↦ inl (failed-probe code rs best n bad)
+      | yes closed ↦
+          let impossible = prune-sound rows cols M b g side t d ok pos own neg fresh above first second closed in
+          let next = drop run go (λ y py here. absurd (impossible (lift y) (cover y py here))) in
+          rw closed (publish-safe next).1
+      ])

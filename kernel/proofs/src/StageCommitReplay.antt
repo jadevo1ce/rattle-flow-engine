@@ -1,0 +1,1096 @@
+-- Host boundary of linsolve.runObjective. Each foreign call can fail,
+-- throw or return arbitrary words independently, including an in-range
+-- reply from another stage. Only values consumed after decoding are
+-- represented. A failed input, shape, memory, padding or scratch check
+-- can always turn a reply into none. No premise about the producer.
+use Flow.StageDispatch as D
+use Flow.LexStages as L
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use ℕ_discrete
+from native.List use length, get_or
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, true≢false, Bool-discrete, and-eq-true_iff
+from std.HLevel use Discrete, ×_discrete
+from std.List use List, [], ◌∷◌, map, ◌++◌, List-discrete
+from std.Logic use ite, if_pos, if_neg, ◌≢◌
+from std.Option use Option, none, some, none-ne-some, some-injective
+from std.Path use ◌≡◌, refl, fun_ext, ap, ap₂, sym, ◌∙◌
+
+-- Numbers are Object.is observations of binary64: the two zeroes
+-- differ, all NaNs have the same observation. Equality on vectors
+-- checks length, order, multiplicity and every word.
+abbrev pub Vec : Type 0
+Vec = List ℕ
+abbrev pub Rows : Type 0
+Rows = List Vec
+abbrev pub Pins : Type 0
+Pins = Vec × Rows
+abbrev pub Tail : Type 0
+Tail = ℕ × (Vec × Vec)
+abbrev pub Packet : Type 0
+Packet = Pins × Tail
+
+abbrev pub words : Discrete Vec
+words = List-discrete ℕ_discrete
+abbrev pub queues : Discrete Pins
+queues = ×_discrete words (List-discrete words)
+abbrev pub endings : Discrete Tail
+endings = ×_discrete ℕ_discrete (×_discrete words words)
+abbrev pub packets : Discrete Packet
+packets = ×_discrete queues endings
+
+mod _ {A : Type 0} (test : Discrete A) where
+  abbrev pub check : A → Option A → Option A
+  check want none = none
+  check want (some got) = ite (test got want) (some got) none
+
+  pub accepted : (want : A) (raw : Option A) (x : A) →
+      check want raw ≡ some x → x ≡ want
+  accepted want none x ok = absurd (none-ne-some _ ok)
+  accepted want (some got) x ok = go (test got want) ok
+    where
+      go : (d : Dec (got ≡ want)) → ite d (some got) none ≡ some x → x ≡ want
+      go (yes h) e = sym (some-injective _ _ e) ∙ h
+      go (no _) e = absurd (none-ne-some _ e)
+
+  pub reject : (want got : A) → got ≢ want → check want (some got) ≡ none
+  reject want got ne = if_neg (test got want) ne _ _
+
+  pub honest : (want : A) → check want (some want) ≡ some want
+  honest want = if_pos (test want want) refl _ _
+
+  abbrev pub restore : A → Option A → A
+  restore want none = want
+  restore want (some got) = ite (test got want) got want
+
+  pub restored : (want : A) (raw : Option A) → restore want raw ≡ want
+  restored want none = refl
+  restored want (some got) = go (test got want)
+    where
+      go : (d : Dec (got ≡ want)) → ite d got want ≡ want
+      go (yes h) = h
+      go (no _) = refl
+
+-- Order is that of first occurrence among the certified *strictly*
+-- positive reduced costs. A display threshold list is never consulted.
+abbrev pub seen : ℕ → Vec → Bool
+seen j [] = false
+seen j (i ∷ js) = eqb j i || seen j js
+
+abbrev pub fifo : Vec → Vec → Vec
+fifo known [] = []
+fifo known (i ∷ xs) =
+    cond (seen i known) (fifo known xs) (i ∷ fifo (i ∷ known) xs)
+
+abbrev pub Fresh : Vec → Vec → Type 0
+Fresh prior [] = Unit
+Fresh prior (i ∷ xs) = (seen i prior ≡ false) × Fresh (i ∷ prior) xs
+
+pub unique : (known positive : Vec) → Fresh known (fifo known positive)
+unique known [] = tt
+unique known (i ∷ xs) = go (unique known xs) (unique (i ∷ known) xs) (seen i known) refl
+  where
+    go : Fresh known (fifo known xs) → Fresh (i ∷ known) (fifo (i ∷ known) xs) →
+        (b : Bool) → seen i known ≡ b →
+        Fresh known (cond b (fifo known xs) (i ∷ fifo (i ∷ known) xs))
+    go p q true eq = p
+    go p q false eq = (eq,q)
+
+pub coverage : (known positive : Vec) (j : ℕ) →
+    seen j (fifo known positive) ≡ (not (seen j known) && seen j positive)
+coverage known [] j = done (seen j known)
+  where
+    done : (b : Bool) → false ≡ (not b && false)
+    done true = refl
+    done false = refl
+coverage known (i ∷ xs) j = go (λ k. coverage k xs j) (seen i known) refl
+  where
+    go : ((k : Vec) → seen j (fifo k xs) ≡ (not (seen j k) && seen j xs)) →
+        (b : Bool) → seen i known ≡ b →
+        seen j (cond b (fifo known xs) (i ∷ fifo (i ∷ known) xs)) ≡
+          (not (seen j known) && seen j (i ∷ xs))
+    go ih true eq = elim (ℕ_discrete j i) [
+        yes same ↦ rw (ih known,same,eq) refl
+      | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne) (ih known) ]
+    go ih false eq = elim (ℕ_discrete j i) [
+        yes same ↦ rw (same,eq,(eqb-eq-true_iff i i).1 refl) refl
+      | no ne ↦ rw (ih (i ∷ known),(eqb-eq-false_iff _ _).1 ne) refl ]
+
+-- A foreign coordinate row may be supplied independently for every
+-- column when the old bulk visit declines. It still has to be +0 at
+-- each off-coordinate position, including those after the single +1.
+abbrev pub one : ℕ
+one = 4607182418800017408
+
+abbrev pub entries : ℕ → ℕ → ℕ → Vec
+entries j i zero = []
+entries j i (suc n) = cond (eqb i j) one 0 ∷ entries j (suc i) n
+
+abbrev pub unit : ℕ → ℕ → Vec
+unit n j = entries j 0 n
+
+abbrev pub issue : ℕ → Vec → Vec → Pins
+issue n prior positive =
+    let js = fifo prior positive in (js,map (unit n) js)
+
+pub authorized : (n : ℕ) (prior positive : Vec) (p : Pins) (raw : Option Pins) →
+    check queues (issue n prior positive) raw ≡ some p →
+    (p.0 ≡ fifo prior positive) × (p.1 ≡ map (unit n) p.0) × Fresh prior p.0 ×
+       ((j : ℕ) → seen j p.0 ≡ (not (seen j prior) && seen j positive))
+authorized n prior positive p raw ok = rw (accepted queues _ raw p ok)
+    (refl,refl,unique prior positive,coverage prior positive)
+
+abbrev pub singles : ℕ → (ℕ → Option Vec) → Vec → Rows
+singles n rows [] = []
+singles n rows (j ∷ js) =
+    restore words (unit n j) (rows j) ∷ singles n rows js
+
+pub individual : (n : ℕ) (rows : ℕ → Option Vec) (js : Vec) →
+    singles n rows js ≡ map (unit n) js
+individual n rows [] = refl
+individual n rows (j ∷ js) =
+    rw (restored words (unit n j) (rows j),individual n rows js) refl
+
+-- Legacy visit can decline *after* building some rows in scratch.
+-- Only a whole queue or a fresh host scan of the original seen set
+-- is used. No partial prefix is appended twice.
+abbrev pub visit : ℕ → Vec → Vec → Option Pins → (ℕ → Option Vec) → Pins
+visit n prior positive bulk rows =
+    let js = fifo prior positive in
+    elim (check queues (issue n prior positive) bulk) [
+      some p ↦ p | none ↦ (js,singles n rows js) ]
+
+pub ordered : (n : ℕ) (prior positive : Vec) (bulk : Option Pins)
+    (rows : ℕ → Option Vec) → visit n prior positive bulk rows ≡ issue n prior positive
+ordered n prior positive bulk rows = go (check queues (issue n prior positive) bulk) refl
+  where
+    go : (q : Option Pins) → check queues (issue n prior positive) bulk ≡ q →
+        let js = fifo prior positive in
+        (elim q [ some p ↦ p | none ↦ (js,singles n rows js) ]) ≡ issue n prior positive
+    go none h = rw (individual n rows (fifo prior positive)) refl
+    go (some p) h = accepted queues _ bulk p h
+
+-- Abstract binary64 primitives are shared between the original
+-- arithmetic and both checkers. In particular, division precedes
+-- multiplication by the target. Neither a reassociation of the dot
+-- product nor an approximate comparison is part of authorization.
+pub record FP : Type 0 where
+    pub magnitude : ℕ → ℕ
+    pub maximum : ℕ → ℕ → ℕ
+    pub divide : ℕ → ℕ → ℕ
+    pub product : ℕ → ℕ → ℕ
+    pub add : ℕ → ℕ → ℕ
+    pub finite : ℕ → Bool
+    pub positive : ℕ → Bool
+    pub missing : ℕ
+
+abbrev pub peak : FP → ℕ → Vec → ℕ
+peak f p [] = p
+peak f p (x ∷ xs) = peak f (f.maximum p (f.magnitude x)) xs
+
+abbrev pub normalized : FP → ℕ → ℕ → Vec → Vec
+normalized f scale target cost = map (λ x. f.product (f.divide x scale) target) cost
+
+abbrev pub dot : FP → ℕ → Vec → Vec → ℕ
+dot f a [] x = a
+dot f a (c ∷ cs) [] = dot f (f.add a (f.product c f.missing)) cs []
+dot f a (c ∷ cs) (y ∷ ys) = dot f (f.add a (f.product c y)) cs ys
+
+abbrev pub finite-row : FP → Vec → Bool
+finite-row f [] = true
+finite-row f (c ∷ cs) = f.finite c && finite-row f cs
+
+-- The sole binary64 side condition in the simulation: a nonfinite
+-- accumulator or multiplicand cannot produce a finite new sum.
+-- This condition concerns the host operations, never a Wasm reply.
+abbrev pub NoRecovery : FP → Type 0
+NoRecovery f = (a c y : ℕ) → f.finite (f.add a (f.product c y)) ≡ true →
+    (f.finite a ≡ true) × (f.finite c ≡ true)
+
+pub finite-dot : (f : FP) → NoRecovery f → (a : ℕ) (cs xs : Vec) →
+    f.finite (dot f a cs xs) ≡ true → (f.finite a ≡ true) × (finite-row f cs ≡ true)
+finite-dot f h a [] xs ok = (ok,refl)
+finite-dot f h a (c ∷ cs) [] ok =
+    let more = finite-dot f h (f.add a (f.product c f.missing)) cs [] ok in
+    let first = h a c f.missing more.0 in
+    (first.0,rw (first.1,more.1) refl)
+finite-dot f h a (c ∷ cs) (y ∷ ys) ok =
+    let more = finite-dot f h (f.add a (f.product c y)) cs ys ok in
+    let first = h a c y more.0 in
+    (first.0,rw (first.1,more.1) refl)
+
+abbrev pub usable : FP → Vec → Vec → Bool
+usable f cs xs = finite-row f cs && f.finite (dot f 0 cs xs)
+
+pub sums : (f : FP) → NoRecovery f → (cs xs : Vec) →
+    usable f cs xs ≡ f.finite (dot f 0 cs xs)
+sums f h cs xs = go (f.finite (dot f 0 cs xs)) refl
+  where
+    go : (b : Bool) → f.finite (dot f 0 cs xs) ≡ b → (finite-row f cs && b) ≡ b
+    go true eq = rw (finite-dot f h 0 cs xs eq).1 refl
+    go false eq = drop (finite-row f cs)
+      where
+        drop : (b : Bool) → (b && false) ≡ false
+        drop true = refl
+        drop false = refl
+
+-- Tail contains mode, consumed scratch row and zero or one RHS word.
+-- Even on original-scale fallback the scratch holds normalized values.
+abbrev pub plain : ℕ → Tail
+plain t = (t,([],[]))
+
+abbrev pub numeric : FP → (Vec → Vec → Bool) → ℕ → Vec → Vec → Tail
+numeric f finite target cost xs =
+    let p = peak f 0 cost in
+    let row = normalized f p target cost in
+    cond (f.positive p && f.finite p)
+      (cond (finite row xs) (5,(row,[ dot f 0 row xs ]))
+        (cond (finite cost xs) (6,(row,[ dot f 0 cost xs ])) (7,(row,[]))))
+      (plain 7)
+
+abbrev pub expected : FP → ℕ → Vec → Vec → Tail
+expected f = numeric f (λ c x. f.finite (dot f 0 c x))
+
+pub numeric-replay : (f : FP) → NoRecovery f → (target : ℕ) (cost xs : Vec) →
+    expected f target cost xs ≡ numeric f (usable f) target cost xs
+numeric-replay f h target cost xs =
+    let row = normalized f (peak f 0 cost) target cost in
+    rw (sums f h row xs,sums f h cost xs) refl
+
+-- The goal and Answer are frozen host values from *one* call to
+-- stageMin. Equation provenance (source) stays in the host. In
+-- particular, a candidate cannot supply mixed evidence via its tag.
+pub record Goal : Type 0 where
+    pub n : ℕ
+    pub cost : Vec
+    pub target : ℕ
+    pub utilization : Option ℕ
+    pub audit : Bool
+    pub certify : Bool
+    pub original : ℕ
+    pub check-conflict : Bool
+    pub supported : Bool
+
+pub record Saved : Type 0 where
+    pub coefficients : Vec
+    pub source : Vec
+    pub approximation : Option ℕ
+
+pub record Answer : Type 0 where
+    pub optimal : Bool
+    pub solution : Option Vec
+    pub positive : Vec
+    pub mixed : Option Saved
+    pub complete : Option Bool
+    pub partial : Bool
+    pub suspect : Option Vec
+    pub issues : Rows
+    pub needs-audit : Bool
+    pub charge : ℕ
+
+abbrev pub present : {A : Type 0} → Option A → Bool
+present none = false
+present (some x) = true
+
+abbrev pub complete : Option Bool → Bool
+complete none = false
+complete (some b) = b
+
+abbrev pub incomplete : Option Bool → Bool
+incomplete none = false
+incomplete (some b) = not b
+
+abbrev pub primal : Answer → Vec
+primal a = elim a.solution [ none ↦ [] | some x ↦ x ]
+
+abbrev pub success : Answer → Bool
+success a = a.optimal && present a.solution
+
+abbrev pub action : Bool → Bool → Bool → ℕ
+action ok full fair = cond ok (cond full 1 (cond fair 3 2)) 0
+
+abbrev pub act : Goal → Answer → ℕ
+act g a = action (success a) (complete a.complete) (present g.utilization)
+
+-- 0 skip, 1/2 known affected variables, 3/4 all variables.
+-- The even nonzero codes synthesize a generic report. A supplied
+-- empty variable list is distinct from a missing one.
+abbrev pub verification : Answer → ℕ
+verification a = cond (incomplete a.complete)
+    (cond (present a.suspect)
+      (cond (eqb (length a.issues) 0) 2 1)
+      (cond (eqb (length a.issues) 0) 4 3)) 0
+
+abbrev pub coordinate : Vec → ℕ → Vec → Tail
+coordinate xs j row = (4,(row,[ get_or xs j 0 ]))
+
+-- Verification and partial-domain notifications precede the new
+-- pins. An unusable LP result emits no part of this transaction.
+pub record Plan : Type 0 where
+    pub unsafe : Bool
+    pub notify : Bool
+    pub report : ℕ
+    pub packet : Packet
+
+abbrev pub quiet : Packet → Plan
+quiet p = record { unsafe = false; notify = false; report = 0; packet = p }
+
+abbrev pub failed : Packet
+failed = (([],[]),plain 1)
+
+abbrev pub finish : Bool → ℕ → Option ℕ → Vec → (ℕ → Vec) → Tail → Tail
+finish mixed code fair xs rows objective =
+    cond mixed (plain 3) (cond (eqb code 2) objective
+      (cond (eqb code 3)
+        (elim fair [ none ↦ plain 2 | some j ↦ coordinate xs j (rows j) ])
+        (plain 2)))
+
+abbrev pub legacy : Goal → Answer → Bool → ℕ → ℕ → Pins → (ℕ → Vec) → Tail → Plan
+legacy g a original code report pins row objective = cond (eqb code 0) (quiet failed)
+    (record {
+       unsafe = g.audit && a.needs-audit;
+       notify = a.partial && (g.certify && (original && g.supported));
+       report = report;
+       packet = (pins,finish (present a.mixed) code g.utilization (primal a) row objective)
+    })
+
+abbrev pub host : FP → Goal → Answer → Bool → Vec → Plan
+host f g a original prior =
+    legacy g a original (act g a) (verification a) (issue g.n prior a.positive) (unit g.n)
+      (numeric f (usable f) g.target g.cost (primal a))
+
+-- Independent older helpers, including the path taken on an absent
+-- combined export. Missing helpers, malformed frames and trapped calls
+-- can each fall back at different points. A numeric scratch row is
+-- compared even when its normalized dot overflowed.
+pub record Replies : Type 0 where
+    pub code : Option ℕ
+    pub report : Option ℕ
+    pub bulk : Option Pins
+    pub units : ℕ → Option Vec
+    pub lock : Option Tail
+    pub combined : Option Packet
+
+abbrev pub fallback : FP → Goal → Answer → Bool → Vec → Replies → Plan
+fallback f g a original prior raw =
+    legacy g a original
+      (restore ℕ_discrete (act g a) raw.code)
+      (restore ℕ_discrete (verification a) raw.report)
+      (visit g.n prior a.positive raw.bulk raw.units)
+      (λ j. restore words (unit g.n j) (raw.units j))
+      (restore endings (expected f g.target g.cost (primal a)) raw.lock)
+
+pub old-replay : (f : FP) → NoRecovery f → (g : Goal) (a : Answer)
+    (original : Bool) (prior : Vec) (raw : Replies) →
+    fallback f g a original prior raw ≡ host f g a original prior
+old-replay f safe g a original prior raw =
+    let eq : (λ (j : ℕ). restore words (unit g.n j) (raw.units j)) ≡ unit g.n =
+          fun_ext (λ j. restored words (unit g.n j) (raw.units j)) in
+    let code = restored ℕ_discrete (act g a) raw.code in
+    let report = restored ℕ_discrete (verification a) raw.report in
+    let pins = ordered g.n prior a.positive raw.bulk raw.units in
+    let lock = restored endings (expected f g.target g.cost (primal a)) raw.lock ∙
+               numeric-replay f safe g.target g.cost (primal a) in
+    join _ _ _ _ _ code report pins eq lock
+  where
+    join : (c r : ℕ) (p : Pins) (u : ℕ → Vec) (l : Tail) →
+        c ≡ act g a → r ≡ verification a → p ≡ issue g.n prior a.positive →
+        u ≡ unit g.n → l ≡ numeric f (usable f) g.target g.cost (primal a) →
+        legacy g a original c r p u l ≡ host f g a original prior
+    join c r p u l cc rr pp uu ll =
+        ap (λ v. legacy g a original v r p u l) cc ∙
+        ap (λ v. legacy g a original (act g a) v p u l) rr ∙
+        ap (λ v. legacy g a original (act g a) (verification a) v u l) pp ∙
+        ap₂ (legacy g a original (act g a) (verification a) (issue g.n prior a.positive)) uu ll
+
+-- Independent combination check, in stage_commit order. A full face
+-- suppresses the coordinate and numeric locks only in the absence
+-- of an exact mixed optimum. Missing completeness is not false.
+abbrev pub mode : Bool → Bool → Option ℕ → ℕ → Vec → Tail → Tail
+mode mixed full fair n xs obj =
+    cond mixed (plain 3) (cond full (plain 2)
+      (elim fair [ none ↦ obj | some j ↦ coordinate xs j (unit n j) ]))
+
+pub precedence : (mixed full : Bool) (fair : Option ℕ) (n : ℕ) (xs : Vec) (obj : Tail) →
+    mode mixed full fair n xs obj ≡
+      finish mixed (action true full (present fair)) fair xs (unit n) obj
+precedence true full fair n xs obj = refl
+precedence false true fair n xs obj = refl
+precedence false false none n xs obj = refl
+precedence false false (some j) n xs obj = refl
+
+abbrev pub want : FP → Goal → Answer → Vec → Packet
+want f g a prior =
+    cond (success a)
+      (issue g.n prior a.positive,
+       mode (present a.mixed) (complete a.complete) g.utilization g.n (primal a)
+         (expected f g.target g.cost (primal a)))
+      failed
+
+abbrev pub allowed : Goal → Answer → Bool
+allowed g a =
+    not g.audit && (not a.partial && (not (incomplete a.complete) && eqb (length g.cost) g.n))
+
+pub gates : (g : Goal) (a : Answer) → allowed g a ≡ true →
+    (g.audit ≡ false) × (a.partial ≡ false) ×
+    (incomplete a.complete ≡ false) × (length g.cost ≡ g.n)
+gates g a on =
+    let size = eqb (length g.cost) g.n in
+    let whole = not (incomplete a.complete) && size in
+    let one = (and-eq-true_iff (not g.audit) (not a.partial && whole)).0 on in
+    let two = (and-eq-true_iff (not a.partial) whole).0 one.1 in
+    let end = (and-eq-true_iff (not (incomplete a.complete)) size).0 two.1 in
+    (off _ one.0,off _ two.0,off _ end.0,(eqb-eq-true_iff _ _).0 end.1)
+  where
+    off : (b : Bool) → not b ≡ true → b ≡ false
+    off false h = refl
+    off true h = absurd (true≢false (sym h))
+
+pub runs : (ok full fair : Bool) → eqb (action ok full fair) 0 ≡ not ok
+runs false full fair = refl
+runs true true fair = refl
+runs true false false = refl
+runs true false true = refl
+
+pub new-replay : (f : FP) → NoRecovery f → (g : Goal) (a : Answer)
+    (original : Bool) (prior : Vec) → allowed g a ≡ true →
+    quiet (want f g a prior) ≡ host f g a original prior
+new-replay f safe g a original prior on =
+    let h = gates g a on in
+    rw (numeric-replay f safe g.target g.cost (primal a),
+        runs (success a) (complete a.complete) (present g.utilization),h.0,h.1,h.2)
+      (go (success a))
+  where
+    go : (ok : Bool) →
+        let full = complete a.complete in
+        let fair = g.utilization in
+        let mixed = present a.mixed in
+        let obj = numeric f (usable f) g.target g.cost (primal a) in
+        let pins = issue g.n prior a.positive in
+        quiet (cond ok (pins,mode mixed full fair g.n (primal a) obj) failed) ≡
+        cond (not ok) (quiet failed)
+          (quiet (pins,finish mixed (action ok full (present fair)) fair (primal a) (unit g.n) obj))
+    go false = refl
+    go true = ap (λ t. quiet (issue g.n prior a.positive,t))
+      (precedence (present a.mixed) (complete a.complete) g.utilization g.n (primal a)
+        (numeric f (usable f) g.target g.cost (primal a)))
+
+-- Receipt absence, a trap and a failed preflight are all none.
+-- A valid tail 1 is a *different* result: it ends this objective
+-- unsuccessfully without issuing rows or recording verification.
+abbrev pub offer : FP → Goal → Answer → Vec → Option Packet → Option Packet
+offer f g a prior raw =
+    cond (allowed g a) (check packets (want f g a prior) raw) none
+
+pub checked : (f : FP) (g : Goal) (a : Answer) (prior : Vec)
+    (raw : Option Packet) (p : Packet) → offer f g a prior raw ≡ some p →
+    (allowed g a ≡ true) × (p ≡ want f g a prior)
+checked f g a prior raw p ok = go (allowed g a) refl ok
+  where
+    go : (b : Bool) → allowed g a ≡ b →
+        cond b (check packets (want f g a prior) raw) none ≡ some p →
+        (allowed g a ≡ true) × (p ≡ want f g a prior)
+    go false eq hit = absurd (none-ne-some _ hit)
+    go true eq hit = (eq,accepted packets _ raw p hit)
+
+abbrev pub resolve : Plan → Option Packet → Plan
+resolve old none = old
+resolve old (some p) = quiet p
+
+abbrev pub replay : FP → Goal → Answer → Bool → Vec → Replies → Plan
+replay f g a original prior raw =
+    resolve (fallback f g a original prior raw) (offer f g a prior raw.combined)
+
+pub equivalent : (f : FP) → NoRecovery f → (g : Goal) (a : Answer)
+    (original : Bool) (prior : Vec) (raw : Replies) →
+    replay f g a original prior raw ≡ host f g a original prior
+equivalent f safe g a original prior raw = go (offer f g a prior raw.combined) refl
+  where
+    go : (q : Option Packet) → offer f g a prior raw.combined ≡ q →
+        resolve (fallback f g a original prior raw) q ≡ host f g a original prior
+    go none h = old-replay f safe g a original prior raw
+    go (some p) h =
+        let ok = checked f g a prior raw.combined p h in
+        ap quiet ok.1 ∙ new-replay f safe g a original prior ok.0
+
+pub bypassed : (f : FP) (g : Goal) (a : Answer) (original : Bool)
+    (prior : Vec) (raw : Replies) → allowed g a ≡ false →
+    replay f g a original prior raw ≡ fallback f g a original prior raw
+bypassed f g a original prior raw denied = rw denied refl
+
+pub forged : (f : FP) (g : Goal) (a : Answer) (prior : Vec) (p : Packet) →
+    p ≢ want f g a prior → offer f g a prior (some p) ≡ none
+forged f g a prior p bad =
+    rw (reject packets (want f g a prior) p bad) (skip (allowed g a))
+  where
+    skip : (b : Bool) → let nothing : Option Packet = none in cond b nothing nothing ≡ nothing
+    skip true = refl
+    skip false = refl
+
+-- Model each numerical equality together with the exact private
+-- evidence if it has any. Equality of the two numerical projections
+-- alone does not copy that evidence to a new row.
+abbrev pub Equation : Type 0
+Equation = Vec × ℕ × Option Vec
+
+abbrev pub mechanical : Vec → Equation
+mechanical r = (r,0,none)
+
+-- 0 ordinary continuation. 1 and 2 stop with the original errors
+-- (mixed objective changed, or certified cost not representable).
+-- Neither error authorizes substitution of a numeric lock.
+abbrev pub Close : Type 0
+Close = ℕ × List Equation
+
+abbrev pub exact : FP → Vec → Saved → Close
+exact f c h =
+    ite (words h.coefficients c)
+      (cond (finite-row f h.coefficients)
+        (elim h.approximation [
+          none ↦ (2,[])
+        | some rhs ↦ (0,[ (h.coefficients,rhs,some h.source) ]) ])
+        (1,[]))
+      (1,[])
+
+pub changed : (f : FP) (c : Vec) (h : Saved) → h.coefficients ≢ c →
+    exact f c h ≡ (1,[])
+changed f c h mismatch = if_neg (words h.coefficients c) mismatch _ _
+
+pub exact-source : (f : FP) (c : Vec) (h : Saved) (rhs : ℕ) →
+    h.coefficients ≡ c → finite-row f h.coefficients ≡ true → h.approximation ≡ some rhs →
+    exact f c h ≡ (0,[ (c,rhs,some h.source) ])
+exact-source f c h rhs same valid restored-rhs =
+    if_pos (words h.coefficients c) same _ _ ∙
+      (rw (valid,restored-rhs,same) refl)
+
+pub lost : (f : FP) (c : Vec) (h : Saved) →
+    h.coefficients ≡ c → finite-row f h.coefficients ≡ true → h.approximation ≡ none →
+    exact f c h ≡ (2,[])
+lost f c h same valid missing =
+    if_pos (words h.coefficients c) same _ _ ∙
+      (rw (valid,missing) refl)
+
+-- On mode 6 use the *original* cost, not the normalized scratch
+-- word vector that was also checked. All other non-mixed modes
+-- either carry the one verified equality or have no RHS.
+abbrev pub ordinary : Vec → Tail → List Equation
+ordinary cost t = elim t.1.1 [
+    [] ↦ []
+  | rhs ∷ rest ↦ [ (cond (eqb t.0 6) cost t.1.0,rhs,none) ] ]
+
+abbrev pub close : FP → Goal → Answer → Tail → Close
+close f g a t = elim a.mixed [
+    none ↦ (0,ordinary g.cost t)
+  | some h ↦ exact f g.cost h ]
+
+pub mixed-first : (f : FP) (g : Goal) (a : Answer) (t : Tail) (h : Saved) →
+    a.mixed ≡ some h → close f g a t ≡ exact f g.cost h
+mixed-first f g a t h hit = rw hit refl
+
+-- A record is the invocation of verificationDependencies with its
+-- original arguments, not an approximation to its graph closure.
+-- Downstream observers may apply their own propagation to these
+-- ordered records. The strict notification sees the previous rows.
+abbrev pub Report : Type 0
+Report = ℕ × Option Vec × Rows
+
+pub record State : Type 0 where
+    pub equations : List Equation
+    pub prior : Vec
+    pub unsafe : Bool
+    pub notices : List (List Equation)
+    pub reports : List Report
+    pub failed : Bool
+    pub stopped : ℕ
+
+abbrev pub unchanged : State → State
+unchanged s = record s { failed = true }
+
+abbrev pub before : State → Answer → Plan → State
+before s a t = record s {
+    unsafe = s.unsafe || t.unsafe;
+    notices = cond t.notify (s.notices ++ [ s.equations ]) s.notices;
+    reports = cond (eqb t.report 0) s.reports
+      (s.reports ++ [ (t.report,a.suspect,a.issues) ])
+  }
+
+abbrev pub append : State → Pins → State
+append s p = record s {
+    equations = s.equations ++ map mechanical p.1;
+    prior = s.prior ++ p.0
+  }
+
+abbrev pub seal : State → Close → State
+seal s h = record s { equations = s.equations ++ h.1; stopped = h.0 }
+
+abbrev pub commit : FP → Goal → Answer → State → Plan → State
+commit f g a s t =
+    cond (eqb t.packet.1.0 1) (unchanged s)
+      (seal (append (before s a t) t.packet.0) (close f g a t.packet.1))
+
+pub mixed-order : (f : FP) (g : Goal) (a : Answer) (s : State) (t : Plan)
+    (h : Saved) → t.packet.1.0 ≢ 1 → a.mixed ≡ some h →
+    commit f g a s t ≡
+      seal (append (before s a t) t.packet.0) (exact f g.cost h)
+mixed-order f g a s t h ok saved =
+    rw ((eqb-eq-false_iff _ _).1 ok,mixed-first f g a t.packet.1 h saved) refl
+
+-- A failed required objective remains sticky. Another required
+-- objective still runs. An actual exception is a separate stop.
+pub sticky : (f : FP) (g : Goal) (a : Answer) (s : State) (t : Plan) →
+    s.failed ≡ true → (commit f g a s t).failed ≡ true
+sticky f g a s t already = go (eqb t.packet.1.0 1)
+  where
+    go : (b : Bool) →
+        (cond b (unchanged s)
+          (seal (append (before s a t) t.packet.0) (close f g a t.packet.1))).failed ≡ true
+    go true = refl
+    go false = already
+
+abbrev pub original : Goal → State → Bool
+original g s = eqb (length s.equations) g.original
+
+pub failure : (f : FP) → NoRecovery f → (g : Goal) (a : Answer)
+    (s : State) (raw : Replies) → success a ≡ false →
+    commit f g a s (replay f g a (original g s) s.prior raw) ≡ unchanged s
+failure f safe g a s raw bad =
+    ap (commit f g a s) (equivalent f safe g a _ _ raw) ∙
+    (rw (runs (success a) (complete a.complete) (present g.utilization),bad) refl)
+
+pub numerical-tag : (f : FP) (valid : Vec → Vec → Bool) (k : ℕ) (c x : Vec) →
+    (numeric f valid k c x).0 ≢ 1
+numerical-tag f valid k c x =
+    let p = peak f 0 c in let row = normalized f p k c in
+    go row (f.positive p && f.finite p) (valid row x) (valid c x)
+  where
+    go : (row : Vec) (active use-normal use-raw : Bool) →
+        let q : Tail = cond active
+              (cond use-normal (5,(row,[ dot f 0 row x ]))
+                (cond use-raw (6,(row,[ dot f 0 c x ])) (7,(row,[])))) (plain 7) in
+        q.0 ≢ 1
+    go row false use-normal use-raw = λ bad. omega only bad
+    go row true true use-raw = λ bad. omega only bad
+    go row true false false = λ bad. omega only bad
+    go row true false true = λ bad. omega only bad
+
+pub mode-tag : (mixed full : Bool) (fair : Option ℕ) (n : ℕ) (xs : Vec) (obj : Tail) →
+    obj.0 ≢ 1 → (mode mixed full fair n xs obj).0 ≢ 1
+mode-tag true full fair n xs obj h = λ bad. omega only bad
+mode-tag false true fair n xs obj h = λ bad. omega only bad
+mode-tag false false none n xs obj h = h
+mode-tag false false (some j) n xs obj h = λ bad. omega only bad
+
+abbrev pub lock : FP → Goal → Answer → Tail
+lock f g a =
+    mode (present a.mixed) (complete a.complete) g.utilization g.n (primal a)
+      (numeric f (usable f) g.target g.cost (primal a))
+
+abbrev pub success-plan : FP → Goal → Answer → State → Plan
+success-plan f g a s = record {
+    unsafe = g.audit && a.needs-audit;
+    notify = a.partial && (g.certify && (original g s && g.supported));
+    report = verification a;
+    packet = (issue g.n s.prior a.positive,lock f g a)
+  }
+
+pub actual : (f : FP) → NoRecovery f → (g : Goal) (a : Answer) (s : State)
+    (raw : Replies) → success a ≡ true →
+    replay f g a (original g s) s.prior raw ≡ success-plan f g a s
+actual f safe g a s raw ok =
+    equivalent f safe g a (original g s) s.prior raw ∙
+    (rw (runs (success a) (complete a.complete) (present g.utilization),ok,
+         precedence (present a.mixed) (complete a.complete) g.utilization g.n (primal a)
+           (numeric f (usable f) g.target g.cost (primal a))) refl)
+
+pub publication : (f : FP) → NoRecovery f → (g : Goal) (a : Answer) (s : State)
+    (raw : Replies) → success a ≡ true →
+    commit f g a s (replay f g a (original g s) s.prior raw) ≡
+      seal (append (before s a (success-plan f g a s)) (issue g.n s.prior a.positive))
+        (close f g a (lock f g a))
+publication f safe g a s raw ok =
+    let good = mode-tag (present a.mixed) (complete a.complete) g.utilization g.n (primal a)
+      (numeric f (usable f) g.target g.cost (primal a)) (numerical-tag f (usable f) g.target g.cost (primal a)) in
+    ap (commit f g a s) (actual f safe g a s raw ok) ∙
+      (rw ((eqb-eq-false_iff _ _).1 good) refl)
+
+pub support : (f : FP) → NoRecovery f → (g : Goal) (a : Answer) (s : State)
+    (raw : Replies) → success a ≡ true →
+    let next = commit f g a s (replay f g a (original g s) s.prior raw) in
+    let ids = fifo s.prior a.positive in
+    (next.prior ≡ s.prior ++ ids) × Fresh s.prior ids ×
+    ((j : ℕ) → seen j ids ≡ (not (seen j s.prior) && seen j a.positive)) ×
+    (next.equations ≡
+        (s.equations ++ map mechanical (map (unit g.n) ids)) ++ (close f g a (lock f g a)).1)
+support f safe g a s raw ok = rw (publication f safe g a s raw ok)
+    (refl,unique s.prior a.positive,coverage s.prior a.positive,refl)
+
+-- Instantiating Entitled with a strict reduced-cost theorem for a
+-- certified independent block grants no authority to a failed block.
+-- The host verification level itself cannot create new indices.
+abbrev pub Entitled : Answer → (ℕ → Type 0) → Type 0
+Entitled a proof = (i : ℕ) → seen i a.positive ≡ true → proof i
+
+pub pins-only : (f : FP) → NoRecovery f → (g : Goal) (a : Answer) (s : State)
+    (raw : Replies) (proof : ℕ → Type 0) → Entitled a proof →
+    (i : ℕ) → seen i (replay f g a (original g s) s.prior raw).packet.0.0 ≡ true → proof i
+pins-only f safe g a s raw proof bound i active = go (success a) refl active
+  where
+    right : (b c : Bool) → (b && c) ≡ true → c ≡ true
+    right b c h = ((and-eq-true_iff b c).0 h).1
+    go : (b : Bool) → success a ≡ b →
+        seen i (replay f g a (original g s) s.prior raw).packet.0.0 ≡ true → proof i
+    go true ok h =
+        let hit = ap (λ p. seen i p.packet.0.0) (actual f safe g a s raw ok) in
+        bound i (right (not (seen i s.prior)) (seen i a.positive)
+          (sym (hit ∙ coverage s.prior a.positive i) ∙ h))
+    go false bad h =
+        let denied : replay f g a (original g s) s.prior raw ≡ quiet failed =
+              equivalent f safe g a _ _ raw ∙
+                (rw (runs (success a) (complete a.complete) (present g.utilization),bad) refl) in
+        absurd (true≢false (sym h ∙ ap (λ p. seen i p.packet.0.0) denied))
+
+-- One ticket is acquired before considering any stage receipt.
+-- It records the tableau as submitted, not the one after the pins.
+-- Conflict certification only concerns the supported original rows.
+pub record Request : Type 0 where
+    pub equations : List Equation
+    pub objective : Vec
+    pub certify : Bool
+    pub retain-partial : Bool
+    pub conflict : Bool
+
+abbrev pub request : Goal → State → Request
+request g s = record {
+    equations = s.equations;
+    objective = g.cost;
+    certify = g.certify;
+    retain-partial = g.certify;
+    conflict = g.check-conflict && original g s
+  }
+
+-- History is stored most recent first. Answers include the actual
+-- callback charge. A later solve can depend on every earlier one,
+-- the accumulated charges and the complete ordered equation list.
+pub record Session : Type 0 where
+    pub state : State
+    pub spent : ℕ
+    pub history : List (Request × Answer)
+
+abbrev pub Solver : Type 0
+Solver = Session → Request → Answer
+abbrev pub Source : Type 0
+Source = Session → Goal → Answer → Replies
+abbrev pub Policy : Type 0
+Policy = Session → Goal → Answer → Plan
+
+abbrev pub direct : FP → Policy
+direct f st g a = host f g a (original g st.state) st.state.prior
+
+abbrev pub guarded : FP → Source → Policy
+guarded f raw st g a =
+    replay f g a (original g st.state) st.state.prior (raw st g a)
+
+abbrev pub call : FP → Solver → Policy → Session → Goal → Session × Bool
+call f solve choose st g =
+    let req = request g st.state in
+    let a = solve st req in
+    let transaction = choose st g a in
+    (record {
+      state = commit f g a st.state transaction;
+      spent = st.spent + a.charge;
+      history = (req,a) ∷ st.history
+    },not (eqb transaction.packet.1.0 1))
+
+abbrev pub step : FP → Solver → Policy → Session → Goal → Session
+step f solve choose st g = (call f solve choose st g).0
+
+pub charge : (f : FP) (solve : Solver) (choose : Policy) (st : Session) (g : Goal) →
+    let req = request g st.state in let result = solve st req in
+    let next = step f solve choose st g in
+    (next.history ≡ (req,result) ∷ st.history) ×
+    (length next.history ≡ suc (length st.history)) ×
+    (next.spent ≡ st.spent + result.charge)
+charge f solve choose st g = (refl,refl,refl)
+
+pub once : (f : FP) → NoRecovery f → (solve : Solver) (raw : Source)
+    (st : Session) (g : Goal) →
+    step f solve (guarded f raw) st g ≡ step f solve (direct f) st g
+once f safe solve raw st g =
+    let req = request g st.state in let result = solve st req in
+    ap (λ p. record {
+      state = commit f g result st.state p;
+      spent = st.spent + result.charge;
+      history = (req,result) ∷ st.history
+    }) (equivalent f safe g result (original g st.state) st.state.prior (raw st g result))
+
+pub charged-failure : (f : FP) → NoRecovery f → (solve : Solver) (raw : Source)
+    (st : Session) (g : Goal) →
+    let result = solve st (request g st.state) in success result ≡ false →
+    let next = step f solve (guarded f raw) st g in
+    (next.state ≡ unchanged st.state) ×
+    (length next.history ≡ suc (length st.history)) ×
+    (next.spent ≡ st.spent + result.charge)
+charged-failure f safe solve raw st g denied =
+    let a = solve st (request g st.state) in
+    (failure f safe g a st.state (raw st g a) denied,refl,refl)
+
+-- The plan scheduler determines the required objective list. A false
+-- required result does not skip the next stage. A thrown mixed error,
+-- in contrast, stops before a subsequent LP call, including the main.
+abbrev pub sequence : FP → Solver → Policy → Session → List Goal → Session
+sequence f solve choose st [] = st
+sequence f solve choose st (g ∷ gs) =
+    cond (eqb st.state.stopped 0)
+      (sequence f solve choose (step f solve choose st g) gs) st
+
+pub stages : (f : FP) → NoRecovery f → (solve : Solver) (raw : Source)
+    (st : Session) (gs : List Goal) →
+    sequence f solve (guarded f raw) st gs ≡ sequence f solve (direct f) st gs
+stages f safe solve raw st [] = refl
+stages f safe solve raw st (g ∷ gs) =
+    let next = step f solve (direct f) st g in
+    let equal = ap (λ u. sequence f solve (guarded f raw) u gs) (once f safe solve raw st g) ∙
+                stages f safe solve raw next gs in
+    ap (λ u. cond (eqb st.state.stopped 0) u st) equal
+
+pub persistent : (f : FP) (solve : Solver) (choose : Policy) (st : Session) (gs : List Goal) →
+    st.state.failed ≡ true → (sequence f solve choose st gs).state.failed ≡ true
+persistent f solve choose st [] h = h
+persistent f solve choose st (g ∷ gs) h =
+    let a = solve st (request g st.state) in
+    let next = step f solve choose st g in
+    let more = persistent f solve choose next gs (sticky f g a st.state (choose st g a) h) in
+    go (eqb st.state.stopped 0) (sequence f solve choose next gs) more
+  where
+    go : (b : Bool) (u : Session) → u.state.failed ≡ true → (cond b u st).state.failed ≡ true
+    go true u h' = h'
+    go false u h' = h
+
+pub stopped : (f : FP) (solve : Solver) (choose : Policy) (st : Session) (gs : List Goal) →
+    st.state.stopped ≢ 0 → sequence f solve choose st gs ≡ st
+stopped f solve choose st [] ne = refl
+stopped f solve choose st (g ∷ gs) ne = rw ((eqb-eq-false_iff _ _).1 ne) refl
+
+-- The continuation can perform arbitrary verification propagation,
+-- serial probes, the main solve and reporting. Its entire input and
+-- the exact history it can inspect agree, even on exception paths.
+pub continuation {ℓ} : {Y : Type ℓ} (f : FP) → NoRecovery f →
+    (solve : Solver) (raw : Source) (st : Session) (gs : List Goal) (next : Session → Y) →
+    next (sequence f solve (guarded f raw) st gs) ≡ next (sequence f solve (direct f) st gs)
+continuation f safe solve raw st gs next = ap next (stages f safe solve raw st gs)
+
+pub policy : (f : FP) → NoRecovery f → (raw : Source) → guarded f raw ≡ direct f
+policy f safe raw = fun_ext (λ st. fun_ext (λ g. fun_ext (λ a.
+    equivalent f safe g a (original g st.state) st.state.prior (raw st g a))))
+
+pub passed : (f : FP) → NoRecovery f → (solve : Solver) (raw : Source)
+    (st : Session) (g : Goal) →
+    (call f solve (guarded f raw) st g).1 ≡ success (solve st (request g st.state))
+passed f safe solve raw st g =
+    let a = solve st (request g st.state) in go a (success a) refl
+  where
+    go : (a : Answer) (b : Bool) → success a ≡ b →
+        not (eqb (guarded f raw st g a).packet.1.0 1) ≡ b
+    go a false bad =
+        let denied : guarded f raw st g a ≡ quiet failed =
+              equivalent f safe g a _ _ (raw st g a) ∙
+                (rw (runs (success a) (complete a.complete) (present g.utilization),bad) refl) in
+        rw denied refl
+    go a true ok =
+        let tag : (lock f g a).0 ≢ 1 =
+            mode-tag (present a.mixed) (complete a.complete) g.utilization g.n (primal a)
+              (numeric f (usable f) g.target g.cost (primal a))
+              (numerical-tag f (usable f) g.target g.cost (primal a)) in
+        rw (actual f safe g a st.state (raw st g a) ok,(eqb-eq-false_iff _ _).1 tag) refl
+
+-- Full composition with the phaseplan loop. The order and the return
+-- value of each required call, both observations around the optional
+-- serial probe, the sticky failure bit and main result are compared
+-- together. The reader, serial and main can see the complete history.
+-- A mixed exception makes subsequent abstract commands inert. No
+-- actual solver, observation or serial callback executes after it.
+pub record Hooks : Type 0 where
+    pub goal : ℕ → Goal
+    pub read : Session → Bool × Bool × Session
+    pub serial : Session → Session
+    pub main : Session → Session
+
+abbrev pub running : Session → Bool
+running st = eqb st.state.stopped 0
+
+abbrev pub operations : FP → Solver → Policy → Hooks → D.Ops Session Session
+operations f solve choose h = record {
+    read = λ st. cond (running st) (h.read st) (false,false,st);
+    required = λ i st. cond (running st) (call f solve choose st (h.goal i)) (st,false);
+    serial = λ st. cond (running st) (h.serial st) st;
+    main = λ st. cond (running st) (h.main st) st
+  }
+
+pub inert : (f : FP) (solve : Solver) (choose : Policy) (h : Hooks)
+    (st : Session) (i : ℕ) → st.state.stopped ≢ 0 →
+    let op = operations f solve choose h in
+    (op.read st ≡ (false,false,st)) × (op.required i st ≡ (st,false)) ×
+    (op.serial st ≡ st) × (op.main st ≡ st)
+inert f solve choose h st i ne = rw ((eqb-eq-false_iff _ _).1 ne) (refl,refl,refl,refl)
+
+pub scheduled : (f : FP) → NoRecovery f → (solve : Solver) (raw : Source)
+    (h : Hooks) (m : ℕ) (wire : D.Wire Session) (st : Session) →
+    D.loop m (operations f solve (guarded f raw) h) wire 12 0 false true st ≡
+      some (D.reference (L.schedule m) (operations f solve (direct f) h) st false)
+scheduled f safe solve raw h m wire st =
+    ap (λ choose. D.loop m (operations f solve choose h) wire 12 0 false true st)
+        (policy f safe raw) ∙
+    D.run m (operations f solve (direct f) h) wire st
+
+pub same-run : (f : FP) → NoRecovery f → (solve : Solver) (h : Hooks) (m : ℕ)
+    (raw raw' : Source) (a b : D.Wire Session) (st : Session) →
+    D.loop m (operations f solve (guarded f raw) h) a 12 0 false true st ≡
+    D.loop m (operations f solve (guarded f raw') h) b 12 0 false true st
+same-run f safe solve h m raw raw' a b st =
+    scheduled f safe solve raw h m a st ∙ sym (scheduled f safe solve raw' h m b st)
+
+-- Exact number of solver calls for each required slot completed
+-- without a mixed exception, including rejected and failed results.
+pub count : (f : FP) (solve : Solver) (choose : Policy) (st : Session) (gs : List Goal) →
+    let after = sequence f solve choose st gs in after.state.stopped ≡ 0 →
+    length after.history ≡ length st.history + length gs
+count f solve choose st [] done = omega
+count f solve choose st (g ∷ gs) done = elim (ℕ_discrete st.state.stopped 0) [
+    yes ok ↦
+      let e = (eqb-eq-true_iff _ _).1 ok in
+      let after = sequence f solve choose st (g ∷ gs) in
+      let next = step f solve choose st g in
+      let eq : after ≡ sequence f solve choose next gs = rw e refl in
+      let tail = count f solve choose next gs (sym (ap (λ v. v.state.stopped) eq) ∙ done) in
+      let first = (charge f solve choose st g).1 in
+      ap (λ v. length v.history) eq ∙ tail ∙ (omega only first)
+  | no ne ↦ absurd (ne (sym (ap (λ v. v.state.stopped)
+        (stopped f solve choose st (g ∷ gs) ne)) ∙ done)) ]
+
+-- The separate pre- and post-stage helpers are also untrusted. All
+-- slots use the original condition from LexStages.flags. In contrast
+-- with lock words, a numeric nonzero test treats both signed zeros as
+-- zero. No activation bit can eliminate the unconditional main solve.
+abbrev pub cost : Vec → Bool
+cost [] = false
+cost (x ∷ xs) = not (eqb x 0 || eqb x 9223372036854775808) || cost xs
+
+abbrev pub positive-cost : Vec → Option Bool → Bool
+positive-cost xs raw = restore Bool-discrete (cost xs) raw
+
+pub cost-replay : (xs : Vec) (raw : Option Bool) → positive-cost xs raw ≡ cost xs
+cost-replay xs raw = restored Bool-discrete (cost xs) raw
+
+abbrev pub bits : List Bool → ℕ → (ℕ → Option Bool) → List Bool
+bits [] i raw = []
+bits (x ∷ xs) i raw = restore Bool-discrete x (raw i) ∷ bits xs (suc i) raw
+
+pub active : (xs : List Bool) (i : ℕ) (raw : ℕ → Option Bool) → bits xs i raw ≡ xs
+active [] i raw = refl
+active (x ∷ xs) i raw = rw (restored Bool-discrete x (raw i),active xs (suc i) raw) refl
+
+abbrev pub mask : L.Features → (ℕ → Option Bool) → ℕ
+mask g raw = L.pack (bits (L.flags g) 0 raw)
+
+pub enabled : (g : L.Features) (raw : ℕ → Option Bool) → mask g raw ≡ L.mask-of g
+enabled g raw = ap L.pack (active (L.flags g) 0 raw)
+
+abbrev pub serial : Bool → Answer → Bool
+serial certify a = a.optimal && (not certify || complete a.complete)
+
+-- A serial probe with targets spends its trial before the receipt.
+-- Without targets there is no trial. The probe is optional: absence
+-- of its preference never clears a preceding required failure.
+pub record Trial : Type 0 where
+    pub certify : Bool
+    pub answer : Answer
+    pub rows : Rows
+    pub paid : Session
+
+abbrev pub serial-finish : Trial → Bool → Session
+serial-finish t ok =
+    let s = t.paid.state in
+    cond ok (record t.paid { state = record s {
+      equations = s.equations ++ map mechanical t.rows } }) t.paid
+
+abbrev pub serial-call : (Session → Option Trial) → (Trial → Option Bool) → Session → Session
+serial-call probe raw st = elim (probe st) [
+    none ↦ st
+  | some t ↦ serial-finish t (restore Bool-discrete (serial t.certify t.answer) (raw t)) ]
+
+pub serial-replay : (probe : Session → Option Trial) (raw : Trial → Option Bool) →
+    serial-call probe raw ≡ serial-call probe (λ _. none)
+serial-replay probe raw = fun_ext (λ st. go st (probe st))
+  where
+    go : (st : Session) (x : Option Trial) →
+        (elim x [ none ↦ st
+          | some t ↦ serial-finish t (restore Bool-discrete (serial t.certify t.answer) (raw t)) ]) ≡
+        (elim x [ none ↦ st | some t ↦ serial-finish t (serial t.certify t.answer) ])
+    go st none = refl
+    go st (some t) = ap (serial-finish t)
+        (restored Bool-discrete (serial t.certify t.answer) (raw t))
+
+abbrev pub route : Answer → Bool → Bool → Bool → Bool → Bool → ℕ
+route a exact disabled bad unsupported fast =
+    cond (not exact && (not disabled && (bad || not (success a)))) 1
+      (cond (success a) 0 (cond unsupported 2 (cond fast 3 4)))
+
+pub exit-replay : (a : Answer) (exact disabled bad unsupported fast : Bool)
+    (code : Option ℕ) (hasCost : Bool) (main : Option Bool) →
+    let path = route a exact disabled bad unsupported fast in
+    let final = not exact && hasCost in
+    (restore ℕ_discrete path code ≡ path) ×
+    (restore Bool-discrete final main ≡ final)
+exit-replay a exact disabled bad unsupported fast code hasCost main =
+    (restored ℕ_discrete _ code,restored Bool-discrete _ main)
+
+-- Combined theorem. Missing, incorrect but well-formed, and failing
+-- receipts at any number of sites can be mixed throughout this run.
+-- The comparison includes observer and serial decisions, full
+-- provenance, calls, charges and all equation prefixes seen by main.
+pub full : (f : FP) → NoRecovery f → (solve : Solver) (raw : Source)
+    (h : Hooks) (features : L.Features) (flags : ℕ → Option Bool)
+    (probe : Session → Option Trial) (approval : Trial → Option Bool)
+    (wire : D.Wire Session) (st : Session) →
+    let available = record h { serial = serial-call probe approval } in
+    let ordinary = record h { serial = serial-call probe (λ _. none) } in
+    D.loop (mask features flags) (operations f solve (guarded f raw) available)
+        wire 12 0 false true st ≡
+      some (D.reference (L.schedule (L.mask-of features)) (operations f solve (direct f) ordinary) st false)
+full f safe solve raw h features flags probe approval wire st =
+    let available = record h { serial = serial-call probe approval } in
+    let run = λ (m : ℕ) (serial-op : Session → Session).
+        some (D.reference (L.schedule m)
+          (operations f solve (direct f) (record h { serial = serial-op })) st false) in
+    scheduled f safe solve raw available _ wire st ∙
+      ap₂ run (enabled features flags) (serial-replay probe approval)
+
+-- Regressions. A fresh exact micro-price pin must survive even when
+-- the narrowed display set would omit it. The coordinate cannot be
+-- dropped by an in-range pins-only tag, nor can -0 replace a +0.
+pub pin-order :
+    let ids = fifo [ 1 ] [ 2,1,2,0,0 ] in
+    (ids ≡ [ 2,0 ]) × (seen 1 ids ≡ false) × (seen 0 ids ≡ true) × (seen 2 ids ≡ true)
+pin-order = (refl,refl,refl,refl)
+
+pub counterfeit :
+    let p = issue 2 [] [ 1 ] in
+    let t = coordinate [ one,one ] 0 (unit 2 0) in
+    let w : Packet = (p,t) in
+    let convert = check packets w in
+    (convert (some (p,plain 2)) ≡ none) ×
+    (convert (some (p,plain 3)) ≡ none) ×
+    (convert (some (([],[]),t)) ≡ none) ×
+    (convert (some (([ 1 ],[ [ 9223372036854775808,one ] ]),t)) ≡ none) ×
+    (convert (some (p,(4,(unit 2 0,[ 0 ])))) ≡ none) ×
+    (convert (some w) ≡ some w)
+unfolding ×_discrete List-discrete ℕ_discrete
+counterfeit = (refl,refl,refl,refl,refl,refl)
+
+pub priority : (numeric-lock : Tail) →
+    (mode true true (some 0) 1 [ one ] numeric-lock ≡ plain 3) ×
+    (mode false true (some 0) 1 [ one ] numeric-lock ≡ plain 2) ×
+    (mode false false (some 0) 1 [ one ] numeric-lock ≡ (4,([ one ],[ one ]))) ×
+    (mode false false none 1 [ one ] numeric-lock ≡ numeric-lock) ×
+    (ordinary [ one ] (6,([ 0 ],[ one ])) ≡ [ ([ one ],one,none) ])
+priority numeric-lock = (refl,refl,refl,refl,refl)

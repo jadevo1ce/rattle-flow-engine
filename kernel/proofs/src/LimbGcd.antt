@@ -1,0 +1,839 @@
+-- Accelerated limb_gcd. Input and output limbs are little-endian u32.
+-- Reuse the indexed subtraction and normalization lemmas for slow steps.
+from Prim.Native.Nat use ℕ, zero, suc, max, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, ◌∣◌
+use native.Nat as N
+use native.Int as Z
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right, dvd-gcd
+from native.List use length, get_or, set,
+    take, drop, length-take_of_le, take-append-drop, length-append, take_left, length-drop
+from native.Decide use dec_lt, dec_le, ℕ_discrete
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.Bool use Bool, true, false, decide, decide_iff
+from std.Logic.Dec use and
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ap, ap₂, refl, sym, subst, subst₂, ◌≡◌, ◌∙◌
+from Flow.MultiDivision use B, Words, value, space, room, signed
+use Flow.LimbReduction as R
+use Flow.LimbPacked as P
+use Flow.LimbDigit as D
+use Flow.LimbEstimate as E
+use Flow.WideDivision as W
+
+pub stop : (a : ℕ) → gcd a 0 ≡ a
+stop a = N.dvd_antisymm (gcd-dvd_left a 0) (dvd-gcd a a 0 (N.dvd_refl a) (N.dvd-zero a))
+
+-- Any two consecutive nonterminal steps more than halve the second
+-- operand. The resulting iteration bound depends only on its bit width.
+pub half : (b r : ℕ) → 0 < r → r < b → 2 * (b % r) < b
+half b r pos small =
+    let p : 1 ≤ b / r = (N.le-div_iff_mul-le pos).1 (omega only (small, N.one-mul r)) in
+    omega only (N.div-add-mod b r, N.mod-lt b pos, N.mul-le-mul_left r p, N.mul-one r)
+
+pub both-zero : (a b : ℕ) → (gcd a b ≡ 0) ↔ ((a ≡ 0) × (b ≡ 0))
+both-zero a b =
+    ((λ z.
+        let first : 0 < a → ⊥ = λ p. omega only (N.pos_of_dvd_of_pos (gcd-dvd_left a b) p, z) in
+        let second : 0 < b → ⊥ = λ p. omega only (N.pos_of_dvd_of_pos (gcd-dvd_right a b) p, z) in
+        (omega only first, omega only second)),
+     λ h. ap₂ gcd h.0 h.1 ∙ stop 0)
+
+-- The caller checks common divisibility, which alone would accept any
+-- common factor. Prove maximality as well, for every accepted answer.
+abbrev pub Greatest : ℕ → ℕ → ℕ → Type 0
+Greatest a b g = (g ∣ a) × (g ∣ b) × ((c : ℕ) → c ∣ a → c ∣ b → c ∣ g)
+
+pub greatest : (a b g : ℕ) → (g ≡ gcd a b) ↔ Greatest a b g
+greatest a b g =
+    ((λ eq. subst (Greatest a b) (sym eq)
+        (gcd-dvd_left a b, gcd-dvd_right a b, λ c x y. dvd-gcd c a b x y)),
+     λ h. N.dvd_antisymm (dvd-gcd g a b h.0 h.1)
+           (h.2 (gcd a b) (gcd-dvd_left a b) (gcd-dvd_right a b)))
+
+abbrev pub M : ℕ
+M = 2147483648
+
+-- [u,-v;-w,z] acts on the top two u32 words. Natural-number
+-- equations avoid truncated subtractions while proving the invariant.
+abbrev pub Heads : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Heads x y X Y u v w z =
+    (u * x ≡ X + v * y) × (z * y ≡ Y + w * x) × (u * z ≡ 1 + v * w) ×
+    (v ≤ X) × (w ≤ Y) × (0 < X) × (0 < Y) × (X < 2 ^ 64) × (Y < 2 ^ 64) ×
+    (0 < u) × (0 < z) × (u < M) × (v < M) × (w < M) × (z < M)
+
+pub identity : (x y : ℕ) → 0 < x → x < 2 ^ 64 → 0 < y → y < 2 ^ 64 →
+    Heads x y x y 1 0 0 1
+identity x y px hx py hy =
+    (omega only (N.one-mul x, N.zero-mul y), omega only (N.one-mul y, N.zero-mul x),
+     refl, omega, omega, px, py, hx, hy, omega, omega, omega, omega, omega, omega)
+
+pub mirror : (x y X Y u v w z : ℕ) → Heads x y X Y u v w z → Heads y x Y X z w v u
+mirror x y X Y u v w z h =
+    (h.1, h.0, N.mul_comm z u ∙ h.2 ∙ ap (1 +◌) (N.mul_comm v w),
+     h.4, h.3, h.6, h.5, h.8, h.7, h.10, h.9, h.14, h.13, h.12, h.11)
+
+-- Reject a large quotient before forming either product in u64.
+pub coefficients : (u w k : ℕ) → u < M → w < M → k < M →
+    (k * w < 2 ^ 62) × (u + k * w < 2 ^ 62)
+coefficients u w k a b c =
+    let small : k ≤ 2147483647 = omega only c in
+    let other : w ≤ 2147483647 = omega only b in
+    let e = N.mul-le-mul small other in
+    (omega only e, omega only (a, e))
+
+abbrev pub Gate : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Gate X Y u v w z =
+    let k = X / Y in
+    (k < M) × ((u + k * w < M) × ((v + k * z < M) × (v + k * z ≤ X % Y)))
+
+abbrev pub accept : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+accept X Y u v w z =
+    let k = X / Y in
+    decide (and (dec_lt k M) (and (dec_lt (u + k * w) M)
+        (and (dec_lt (v + k * z) M) (dec_le (v + k * z) (X % Y)))))
+
+pub accepted : (X Y u v w z : ℕ) →
+    (accept X Y u v w z ≡ true) ↔ Gate X Y u v w z
+accepted X Y u v w z =
+    let k = X / Y in
+    decide_iff (and (dec_lt k M) (and (dec_lt (u + k * w) M)
+        (and (dec_lt (v + k * z) M) (dec_le (v + k * z) (X % Y)))))
+
+pub determinant : (u v w z k : ℕ) → u * z ≡ 1 + v * w →
+    (u + k * w) * z ≡ 1 + (v + k * z) * w
+determinant u v w z k h =
+    omega only (h, N.add-mul u (k * w) z, N.add-mul v (k * z) w, N.mul_right_comm k w z)
+
+pub advance : (x y X Y u v w z : ℕ) → Heads x y X Y u v w z → Y ≤ X →
+    Gate X Y u v w z →
+    let k = X / Y in
+    Heads x y (X % Y) Y (u + k * w) (v + k * z) w z ×
+    (X % Y < Y) × (0 < k) × (u + k * w < 2 ^ 64) × (v + k * z < 2 ^ 64)
+advance x y X Y u v w z h le ok =
+    let k = X / Y in
+    let pos : 0 < k = (N.le-div_iff_mul-le h.6).1 (omega only (le, N.one-mul Y)) in
+    let eq = ap (k *◌) h.1 ∙ N.mul-add k Y (w * x) in
+    let short = N.mod-lt X h.6 in
+    let e : (u + k * w) * x ≡ X % Y + (v + k * z) * y =
+        omega only (h.0, N.add-mul u (k * w) x, N.add-mul v (k * z) y,
+               N.mul_assoc k w x, N.mul_assoc k z y, N.div-add-mod X Y, N.mul_comm Y k, eq) in
+    ((e, h.1, determinant u v w z k h.2, ok.1.1.1, h.4,
+      omega only (ok.1.1.1, N.mul-pos pos h.10), h.6,
+      omega only (short, h.8), h.8, omega only h.9, h.10, ok.1.0,
+      ok.1.1.0, h.13, h.14), short, pos, omega only ok.1.0, omega only ok.1.1.0)
+
+pub advance-right : (x y X Y u v w z : ℕ) → Heads x y X Y u v w z → X < Y →
+    Gate Y X z w v u →
+    let k = Y / X in
+    Heads x y X (Y % X) u v (w + k * u) (z + k * v) ×
+    (Y % X < X) × (0 < k)
+advance-right x y X Y u v w z h lt ok =
+    let k = Y / X in
+    let e = advance y x Y X z w v u (mirror x y X Y u v w z h) omega ok in
+    (mirror y x (Y % X) X (z + k * v) (w + k * u) v u e.0, e.1, e.2)
+
+abbrev pub head : List ℕ → ℕ → ℕ
+head xs k = get_or xs (suc k) 0 * B + get_or xs k 0
+
+abbrev pub Window : ℕ → ℕ → ℕ → Type 0
+Window p a x = (p * x ≤ a) × (a < p * (x + 1))
+
+-- The two-word prefix is the floor quotient by B^(n-2), even if
+-- every omitted low word is 0xffffffff. Only active words are read.
+pub window : (xs : List ℕ) (k : ℕ) → Words xs → suc (suc k) ≤ length xs →
+    0 < get_or xs (suc k) 0 →
+    let x = head xs k in
+    let a = D.low xs (suc (suc k)) in
+    (0 < x) × (x < 2 ^ 64) × Window (B ^ k) a x × (x ≡ a / B ^ k)
+window xs k h fit high =
+    let p = B ^ k in
+    let x = head xs k in
+    let a = D.low xs (suc (suc k)) in
+    let s = D.low xs k in
+    let lo = get_or xs k 0 in
+    let hi = get_or xs (suc k) 0 in
+    let r = R.leading-low xs k h (omega only fit) in
+    let t = R.leading-low xs (suc k) h fit in
+    let below : s < p = omega only (D.bounded xs k h (omega only fit), P.power k) in
+    let v : p * x + s ≡ a =
+        omega only (ap (◌* lo) (P.power k), ap (λ q. q * B * hi) (P.power k),
+           N.mul-add p (hi * B) lo, N.mul_assoc p B hi, N.mul_comm B hi,
+           ap (p *◌) (N.mul_comm hi B)) in
+    let e = (P.replay a p x s (R.positive k)).0 (below, omega only (v, N.mul_comm x p)) in
+    (omega only high, omega only (r.1, t.1),
+     (omega only v, omega only (v, below, N.mul-suc p x)), e.0)
+
+-- X >= v leaves enough room to subtract the unknown low part of b.
+-- Strict positivity at X = v uses b < p*(y+1), not a weak upper bound.
+pub row-positive : (p a b x y X u v : ℕ) → Window p a x → Window p b y →
+    u * x ≡ X + v * y → v ≤ X → 0 < v → v * b < u * a
+row-positive p a b x y X u v ha hb eq guard pos =
+    let lower : v * (y + 1) ≤ u * x =
+        omega only (eq, guard, N.mul-add v y 1, N.mul-one v) in
+    let high = N.mul-le-mul_left v hb.1 in
+    let low = N.mul-le-mul_left u ha.0 in
+    omega only (high, low, N.mul-suc v b, pos, N.mul_left_comm v p (y + 1),
+                N.mul_left_comm u p x, N.mul-le-mul_left p lower)
+
+-- An integral inverse exists because the determinant is one. Both
+-- inverse coefficients are nonnegative, so this proof works in ℕ.
+pub inverse : (a b A C u v w z : ℕ) → u * z ≡ 1 + v * w →
+    u * a ≡ A + v * b → z * b ≡ C + w * a → a ≡ z * A + v * C
+inverse a b A C u v w z det l r =
+    let p = ap (◌* a) det ∙ N.add-mul 1 (v * w) a in
+    let s = ap (z *◌) l ∙ N.mul-add z A (v * b) in
+    let t = ap (v *◌) r ∙ N.mul-add v C (w * a) in
+    omega only (p, s, t, N.one-mul a, N.mul_left_comm z v b,
+        N.mul_assoc v w a, N.mul_assoc u z a, N.mul_left_comm z u a)
+
+pub common : (a b A C u v w z : ℕ) → u * z ≡ 1 + v * w →
+    u * a ≡ A + v * b → z * b ≡ C + w * a →
+    (d : ℕ) → ((d ∣ a) × (d ∣ b)) ↔ ((d ∣ A) × (d ∣ C))
+common a b A C u v w z det l r d =
+    let swap = N.mul_comm z u ∙ det ∙ ap (1 +◌) (N.mul_comm v w) in
+    let i = inverse a b A C u v w z det l r in
+    let j = inverse b a C A z w v u swap r l in
+    ((λ h. ((R.common (u * a) b v A l d h.1).1 (N.dvd-mul_left_of_dvd d h.0 u),
+            (R.common (z * b) a w C r d h.0).1 (N.dvd-mul_left_of_dvd d h.1 z))),
+     λ h. ((R.common a C v (z * A) i d h.1).0 (N.dvd-mul_left_of_dvd d h.0 z),
+            (R.common b A w (u * C) j d h.0).0 (N.dvd-mul_left_of_dvd d h.1 u)))
+
+pub batch : (p a b x y X Y u v w z : ℕ) → Window p a x → Window p b y →
+    Heads x y X Y u v w z → 0 < v → 0 < w →
+    let A = u * a - v * b in
+    let C = z * b - w * a in
+    (0 < A) × (0 < C) × (A < a) × (C < b) × (u * a ≡ A + v * b) ×
+    (z * b ≡ C + w * a) × (gcd A C ≡ gcd a b)
+batch p a b x y X Y u v w z ha hb h pv pw =
+    let A = u * a - v * b in
+    let C = z * b - w * a in
+    let s = row-positive p a b x y X u v ha hb h.0 h.3 pv in
+    let t = row-positive p b a y x Y z w hb ha h.1 h.4 pw in
+    let l : u * a ≡ A + v * b = omega only s in
+    let r : z * b ≡ C + w * a = omega only t in
+    let pa : 0 < A = omega only s in
+    let pc : 0 < C = omega only t in
+    let i = inverse a b A C u v w z h.2 l r in
+    let j = inverse b a C A z w v u (mirror x y X Y u v w z h).2 r l in
+    let div = common a b A C u v w z h.2 l r in
+    let old = (div (gcd a b)).0 (gcd-dvd_left a b, gcd-dvd_right a b) in
+    let new = (div (gcd A C)).1 (gcd-dvd_left A C, gcd-dvd_right A C) in
+    (pa, pc, omega only (i, N.le-mul_of_pos_right A h.10, N.mul_comm A z, N.mul-pos pv pc),
+     omega only (j, N.le-mul_of_pos_right C h.9, N.mul_comm C u, N.mul-pos pw pa),
+     l, r, N.dvd_antisymm (dvd-gcd _ a b new.0 new.1) (dvd-gcd _ A C old.0 old.1))
+
+-- Each row consumes the old x and y before either output is written.
+-- The carry is biased by 2^31 at entry and after every word.
+abbrev pub bias : ℕ
+bias = M * (B - 1)
+
+abbrev pub raw : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+raw x y u v c = u * x + c + bias - v * y
+
+abbrev pub combine : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+combine x y u v c = let n = raw x y u v c in (n % B, n / B)
+
+abbrev pub Safe : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Safe x y u v c =
+    (u * x < 2 ^ 64) × (v * y < 2 ^ 64) × (u * x + c < 2 ^ 64) ×
+    (u * x + c + bias < 2 ^ 64) × (v * y ≤ u * x + c + bias) × (raw x y u v c < 2 ^ 64)
+
+pub digit : (x y u v c : ℕ) → x < B → y < B → u < M → v < M → c < B →
+    let t = combine x y u v c in
+    Safe x y u v c × (t.0 < B) × (t.1 < B) ×
+    (u * x + c + bias ≡ v * y + t.0 + B * t.1)
+digit x y u v c hx hy hu hv hc =
+    let pc : u ≤ 2147483647 = omega only hu in
+    let qc : v ≤ 2147483647 = omega only hv in
+    let l : x ≤ 4294967295 = omega only hx in
+    let r : y ≤ 4294967295 = omega only hy in
+    let a = N.mul-le-mul pc l in
+    let b = N.mul-le-mul qc r in
+    let e = N.div-add-mod (raw x y u v c) B in
+    ((omega only a, omega only b, omega only (a, hc), omega only (a, hc),
+      omega only b, omega only (a, hc)), N.mod-lt _ omega,
+     omega only (a, hc, e), omega only (b, e))
+
+abbrev pub row : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ
+row [] ys u v c = ([], c)
+row (x ∷ xs) [] u v c = ([], c)
+row (x ∷ xs) (y ∷ ys) u v c =
+    let z = combine x y u v c in
+    let t = row xs ys u v z.1 in
+    (z.0 ∷ t.0, t.1)
+
+pub sweep : (xs ys : List ℕ) (u v c : ℕ) → Words xs → Words ys →
+    length xs ≡ length ys → u < M → v < M → c < B →
+    let t = row xs ys u v c in
+    Words t.0 × (length t.0 ≡ length xs) × (t.1 < B) ×
+    (u * value xs + c + M * space xs ≡ v * value ys + value t.0 + M + space xs * t.1)
+sweep [] [] u v c hx hy size hu hv hc =
+    (tt, refl, hc, omega only (N.mul-zero u, N.mul-zero v, N.one-mul c))
+sweep [] (y ∷ ys) u v c hx hy size hu hv hc = absurd (omega only size)
+sweep (x ∷ xs) [] u v c hx hy size hu hv hc = absurd (omega only size)
+sweep (x ∷ xs) (y ∷ ys) u v c hx hy size hu hv hc =
+    let z = combine x y u v c in
+    let s = digit x y u v c hx.0 hy.0 hu hv hc in
+    let t = row xs ys u v z.1 in
+    let h = sweep xs ys u v z.1 hx.1 hy.1 (omega only size) hu hv s.2 in
+    ((s.1, h.0), ap suc h.1, h.2,
+     omega only (s.3, h.3, N.mul-add u x (B * value xs), N.mul-add v y (B * value ys),
+       N.mul_left_comm u B (value xs), N.mul_left_comm v B (value ys),
+       N.mul_assoc B (space xs) t.1, N.mul_assoc M B (space xs)))
+
+-- Once the exact row fits the original width, the high carry must
+-- return to its bias. Thus removing the carry discards no result bits.
+pub unbiased : (p a r c : ℕ) → a < p → r < p →
+    p * c + a ≡ p * M + r → (c ≡ M) × (a ≡ r)
+unbiased p a r c ha hr eq =
+    let pos : 0 < p = omega only ha in
+    let x = (P.replay (p * M + r) p c a pos).0 (ha, omega only (eq, N.mul_comm c p)) in
+    let y = (P.replay (p * M + r) p M r pos).0 (hr, omega only (N.mul_comm M p)) in
+    (x.0 ∙ sym y.0, x.1 ∙ sym y.1)
+
+pub row-law : (xs ys : List ℕ) (u v r : ℕ) → Words xs → Words ys →
+    length xs ≡ length ys → u < M → v < M →
+    u * value xs ≡ r + v * value ys → r < value xs →
+    let z = row xs ys u v M in
+    Words z.0 × (length z.0 ≡ length xs) × (z.1 ≡ M) × (value z.0 ≡ r)
+row-law xs ys u v r hx hy size hu hv eq lt =
+    let z = row xs ys u v M in
+    let h = sweep xs ys u v M hx hy size hu hv omega in
+    let sz = D.same-space z.0 xs h.1 in
+    let e = unbiased (space xs) (value z.0) r z.1 (omega only (room z.0 h.0, sz))
+        (omega only (room xs hx, lt)) (omega only (eq, h.3, N.mul_comm M (space xs))) in
+    (h.0, h.1, e.0, e.1)
+
+pub apply : (xs ys : List ℕ) (p x y X Y u v w z : ℕ) →
+    Words xs → Words ys → length xs ≡ length ys →
+    Window p (value xs) x → Window p (value ys) y →
+    Heads x y X Y u v w z → 0 < v → 0 < w →
+    let l = row xs ys u v M in
+    let r = row ys xs z w M in
+    Words l.0 × Words r.0 × (length l.0 ≡ length xs) × (length r.0 ≡ length ys) ×
+    (l.1 ≡ M) × (r.1 ≡ M) ×
+    (0 < value l.0) × (0 < value r.0) × (value l.0 < value xs) × (value r.0 < value ys) ×
+    (gcd (value l.0) (value r.0) ≡ gcd (value xs) (value ys))
+apply xs ys p x y X Y u v w z hx hy size ha hb h pv pw =
+    let t = batch p (value xs) (value ys) x y X Y u v w z ha hb h pv pw in
+    let a = row-law xs ys u v _ hx hy size h.11 h.12 t.4 t.2 in
+    let b = row-law ys xs z w _ hy hx (sym size) h.14 h.13 t.5 t.3 in
+    (a.0, b.0, a.1, b.1, a.2, b.2, omega only (a.3, t.0), omega only (b.3, t.1),
+     omega only (a.3, t.2), omega only (b.3, t.3), ap₂ gcd a.3 b.3 ∙ t.6)
+
+-- Run the prefix loop in pairs. A successful first step makes the
+-- opposite side strictly larger, so the second direction is forced.
+abbrev test : (X Y u v w z : ℕ) → Dec (Gate X Y u v w z)
+test X Y u v w z =
+    let k = X / Y in
+    and (dec_lt k M) (and (dec_lt (u + k * w) M)
+        (and (dec_lt (v + k * z) M) (dec_le (v + k * z) (X % Y))))
+
+abbrev pub Stopped : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Stopped X Y u v w z =
+    ((Y ≤ X) × (¬ Gate X Y u v w z)) ⊎ ((X ≤ Y) × (¬ Gate Y X z w v u))
+
+pub equal-stop : (x y X Y u v w z : ℕ) → Heads x y X Y u v w z → X ≡ Y →
+    ¬ Gate X Y u v w z
+equal-stop x y X Y u v w z h eq ok =
+    let a = advance x y X Y u v w z h omega ok in
+    absurd (omega only (a.0.5, ap (◌% Y) eq, N.mod_self Y))
+
+pub stopped : (x y X Y u v w z : ℕ) → Heads x y X Y u v w z → Stopped X Y u v w z →
+    (Y ≤ X → ¬ Gate X Y u v w z) × (X < Y → ¬ Gate Y X z w v u)
+stopped x y X Y u v w z h (inl left) =
+    ((λ _. left.1), λ lt. absurd (omega only (left.0, lt)))
+stopped x y X Y u v w z h (inr right) =
+    ((λ ge. equal-stop x y X Y u v w z h (omega only (right.0, ge))), λ _. right.1)
+
+abbrev pub Plan : ℕ → ℕ → ℕ → Type 0
+Plan x y k =
+    (X : ℕ) × (Y : ℕ) × (u : ℕ) × (v : ℕ) × (w : ℕ) × (z : ℕ) × (steps : ℕ) ×
+    Heads x y X Y u v w z × Stopped X Y u v w z × (steps ≤ 2 * k)
+
+pub left-loop : (k x y X Y u v w z : ℕ) → Heads x y X Y u v w z →
+    Y ≤ X → X < 2 ^ k → Plan x y k
+left-loop zero x y X Y u v w z h order bound = absurd (omega only (h.5, bound))
+left-loop (suc k) x y X Y u v w z h order bound =
+    elim (test X Y u v w z) [
+      no reject ↦ (X, Y, u, v, w, z, 0, h, inl (order, reject), omega)
+    | yes ok ↦
+        let a = advance x y X Y u v w z h order ok in
+        let s = X / Y in
+        let r = X % Y in
+        let p = u + s * w in
+        let q = v + s * z in
+        elim (test Y r z w q p) [
+          no reject ↦ (r, Y, p, q, w, z, 1, a.0, inr (omega only a.1, reject), omega)
+        | yes ok2 ↦
+            let b = advance-right x y r Y p q w z a.0 a.1 ok2 in
+            let t = Y / r in
+            let lt : Y < X =
+                let ne = λ (e : X ≡ Y). equal-stop x y X Y u v w z h e ok in
+                omega only (order, ne) in
+            let small : r < 2 ^ k = omega only (half X Y h.6 lt, bound, N.two-pow-succ k) in
+            let next = left-loop k x y r (Y % r) p q (w + t * p) (z + t * q)
+                b.0 (omega only b.1) small in
+            (next.0, next.1, next.2, next.3, next.4, next.5, 2 + next.6, next.7, next.8,
+             omega only next.9) ] ]
+
+pub plan : (x y : ℕ) → 0 < x → x < 2 ^ 64 → 0 < y → y < 2 ^ 64 → Plan x y 64
+plan x y px hx py hy =
+    elim (dec_le y x) [
+      yes left ↦ left-loop 64 x y x y 1 0 0 1 (identity x y px hx py hy) left hx
+    | no right ↦
+        let z = left-loop 64 y x y x 1 0 0 1 (identity y x py hy px hx) omega hy in
+        (z.1, z.0, z.5, z.4, z.3, z.2, z.6, mirror y x z.0 z.1 z.2 z.3 z.4 z.5 z.7,
+         elim z.8 [ inl l ↦ inr l | inr r ↦ inl r ], z.9) ]
+
+-- Both lane inputs at index i are fetched before either old value is
+-- overwritten. The proof keeps arbitrary scratch above the active slice.
+abbrev pub indexed : ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ →
+    List ℕ × List ℕ × ℕ × ℕ
+indexed zero i a b u v w z c d = (a, b, c, d)
+indexed (suc n) i a b u v w z c d =
+    let x = get_or a i 0 in
+    let y = get_or b i 0 in
+    let l = combine x y u v c in
+    let r = combine y x z w d in
+    indexed n (suc i) (set a i l.0) (set b i r.0) u v w z l.1 r.1
+
+fetch : (xs ys : List ℕ) (x : ℕ) → get_or (xs ++ (x ∷ ys)) (length xs) 0 ≡ x
+fetch [] ys x = refl
+fetch (a ∷ xs) ys x = fetch xs ys x
+
+write : (xs ys : List ℕ) (x w : ℕ) →
+    set (xs ++ (x ∷ ys)) (length xs) w ≡ xs ++ (w ∷ ys)
+write [] ys x w = refl
+write (a ∷ xs) ys x w = ap (a ∷◌) (write xs ys x w)
+
+pub slice-loop : (l xs a r ys b : List ℕ) (u v w z c d : ℕ) →
+    length l ≡ length r → length xs ≡ length ys →
+    let L = row xs ys u v c in
+    let Rr = row ys xs z w d in
+    indexed (length xs) (length l) (l ++ (xs ++ a)) (r ++ (ys ++ b)) u v w z c d ≡
+        (l ++ (L.0 ++ a), r ++ (Rr.0 ++ b), L.1, Rr.1)
+slice-loop l [] a r [] b u v w z c d pos size = refl
+slice-loop l [] a r (y ∷ ys) b u v w z c d pos size = absurd (omega only size)
+slice-loop l (x ∷ xs) a r [] b u v w z c d pos size = absurd (omega only size)
+slice-loop l (x ∷ xs) a r (y ∷ ys) b u v w z c d pos size =
+    let i = length l in
+    let X = l ++ (x ∷ (xs ++ a)) in
+    let Y = r ++ (y ∷ (ys ++ b)) in
+    let s = combine x y u v c in
+    let t = combine y x z w d in
+    let L = row xs ys u v s.1 in
+    let Rr = row ys xs z w t.1 in
+    let p = fetch l (xs ++ a) x in
+    let q = ap (λ j. get_or Y j 0) pos ∙ fetch r (ys ++ b) y in
+    let step = ap₂ (λ A C.
+       let e = combine A C u v c in
+       let f = combine C A z w d in
+       indexed (length xs) (suc i) (set X i e.0) (set Y i f.0) u v w z e.1 f.1) p q in
+    let left = write l (xs ++ a) x s.0 ∙ sym (append_assoc l [ s.0 ] (xs ++ a)) in
+    let right = ap (λ j. set Y j t.0) pos ∙ write r (ys ++ b) y t.0
+        ∙ sym (append_assoc r [ t.0 ] (ys ++ b)) in
+    let next : suc i ≡ length (l ++ [ s.0 ]) = omega only (length-append l [ s.0 ]) in
+    let align : length (l ++ [ s.0 ]) ≡ length (r ++ [ t.0 ]) =
+        omega only (pos, length-append l [ s.0 ], length-append r [ t.0 ]) in
+    step ∙ ap₂ (λ A C. indexed (length xs) (suc i) A C u v w z s.1 t.1) left right
+      ∙ ap (λ j. indexed (length xs) j ((l ++ [ s.0 ]) ++ (xs ++ a))
+          ((r ++ [ t.0 ]) ++ (ys ++ b)) u v w z s.1 t.1) next
+      ∙ slice-loop (l ++ [ s.0 ]) xs a (r ++ [ t.0 ]) ys b u v w z s.1 t.1
+          align (omega only size)
+      ∙ ap₂ (λ A C. (A, C, L.1, Rr.1))
+          (append_assoc l [ s.0 ] (L.0 ++ a)) (append_assoc r [ t.0 ] (Rr.0 ++ b))
+
+pub indexed-rows : (a b : List ℕ) (n u v w z : ℕ) → n ≤ length a → n ≤ length b →
+    let L = row (take n a) (take n b) u v M in
+    let Rr = row (take n b) (take n a) z w M in
+    indexed n 0 a b u v w z M M ≡
+        (L.0 ++ drop n a, Rr.0 ++ drop n b, L.1, Rr.1)
+indexed-rows a b n u v w z na nb =
+    let l = length-take_of_le n a na in
+    let r = length-take_of_le n b nb in
+    ap₂ (λ x y. indexed n 0 x y u v w z M M)
+        (sym (take-append-drop n a)) (sym (take-append-drop n b))
+      ∙ ap (λ i. indexed i 0 (take n a ++ drop n a) (take n b ++ drop n b) u v w z M M)
+          (sym l)
+      ∙ slice-loop [] (take n a) (drop n a) [] (take n b) (drop n b) u v w z M M
+          refl (l ∙ sym r)
+
+-- A one-limb divisor handles its entire longer operand in one pass.
+-- At each index the previous remainder occupies the high u32 of current.
+abbrev pub residue : List ℕ → ℕ → ℕ → ℕ → ℕ
+residue xs zero d r = r
+residue xs (suc i) d r = residue xs i d ((r * B + get_or xs i 0) % d)
+
+pub residue-loop : (xs : List ℕ) (n d r : ℕ) → Words xs → n ≤ length xs →
+    0 < d → d < B → r < d →
+    let out = residue xs n d r in
+    (out < d) × ((q : ℕ) × (D.low xs n + D.power n * r ≡ d * q + out))
+residue-loop xs zero d r h size pos small hr =
+    (hr, (0, omega only (N.one-mul r, N.mul-zero d)))
+residue-loop xs (suc i) d r h size pos small hr =
+    let w = get_or xs i 0 in
+    let p = D.power i in
+    let k = (r * B + w) / d in
+    let step = W.word-step d r w pos small hr (R.leading-low xs i h size).1 in
+    let ih = residue-loop xs i d ((r * B + w) % d) h (omega only size) pos small step.2 in
+    let q = ih.1.0 in
+    (ih.0, (p * k + q, omega only (ih.1.1, ap (p *◌) step.3, N.mul-add d (p * k) q,
+        N.mul_left_comm p d k, N.mul_assoc p B r, N.mul-add p (r * B) w,
+        N.mul-add p (d * k) ((r * B + w) % d), ap (p *◌) (N.mul_comm r B))))
+
+pub residue-correct : (xs : List ℕ) (n d : ℕ) → Words xs → n ≤ length xs →
+    0 < d → d < B →
+    let a = D.low xs n in
+    let r = residue xs n d 0 in
+    (r < d) × (r ≡ a % d) × (gcd r d ≡ gcd a d) × (d ≤ a → r < a)
+residue-correct xs n d h size pos small =
+    let a = D.low xs n in
+    let r = residue xs n d 0 in
+    let z = residue-loop xs n d 0 h size pos small omega in
+    let q = z.1.0 in
+    let e : a ≡ r + q * d = omega only (z.1.1, N.mul-zero (D.power n), N.mul_comm d q) in
+    (z.0, ((P.replay a d q r pos).0 (z.0, omega only e)).1,
+     R.invariant a d q r e, λ lt. omega only (lt, z.0))
+
+pub replace-low : (xs : List ℕ) (w : ℕ) → Words xs → 0 < length xs → w < B →
+    Words (set xs 0 w) × (length (set xs 0 w) ≡ length xs) × (D.low (set xs 0 w) 1 ≡ w)
+replace-low [] w h size hw = absurd omega
+replace-low (x ∷ xs) w h size hw = ((hw, h.1), refl, omega only (N.one-mul w))
+
+pub cut : (xs : List ℕ) (n : ℕ) → Words xs → Words (take n xs) × Words (drop n xs)
+cut xs zero h = (tt, h)
+cut [] (suc i) h = (tt, tt)
+cut (x ∷ xs) (suc i) h =
+    let z = cut xs i h.1 in ((h.0, z.0), z.1)
+
+attach : (out xs : List ℕ) (n : ℕ) → Words out → Words xs → length out ≡ n → n ≤ length xs →
+    let a = out ++ drop n xs in
+    Words a × (length a ≡ length xs) × (D.low a n ≡ value out)
+attach out xs n h hx size fit =
+    let a = out ++ drop n xs in
+    let e : length a ≡ length xs =
+        omega only (length-append out (drop n xs), length-drop n xs, size, fit) in
+    (D.words-append out (drop n xs) h (cut xs n hx).1, e,
+     D.low-take a n (omega only (e, fit)) ∙
+        ap value (ap (λ i. take i a) (sym size) ∙ take_left out (drop n xs)))
+
+-- A single transition preserves both buffer lengths and reduces the
+-- sum strictly. n and m are active lengths, independent of allocation.
+abbrev pub Change : List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Change xs ys n m a b i j =
+    Words a × Words b × (length a ≡ length xs) × (length b ≡ length ys) ×
+    (i ≤ length a) × (j ≤ length b) ×
+    (D.low a i + D.low b j < D.low xs n + D.low ys m) ×
+    (gcd (D.low a i) (D.low b j) ≡ gcd (D.low xs n) (D.low ys m))
+
+abbrev pub Next : List ℕ → List ℕ → ℕ → ℕ → Type 0
+Next xs ys n m =
+    (a : List ℕ) × (b : List ℕ) × (i : ℕ) × (j : ℕ) × Change xs ys n m a b i j
+
+pub opposite : (xs ys : List ℕ) (n m : ℕ) → Next ys xs m n → Next xs ys n m
+opposite xs ys n m z =
+    let h = z.4 in
+    (z.1, z.0, z.3, z.2, (h.1, h.0, h.3, h.2, h.5, h.4, omega only h.6,
+      R.exchange _ _ ∙ h.7 ∙ R.exchange _ _))
+
+pub single : (xs ys : List ℕ) (i : ℕ) → Words xs → Words ys →
+    suc (suc i) ≤ length xs → 1 ≤ length ys →
+    0 < get_or xs (suc i) 0 → 0 < get_or ys 0 0 → Next xs ys (suc (suc i)) 1
+single xs ys i hx hy nx ny px py =
+    let n = suc (suc i) in
+    let d = D.low ys 1 in
+    let w = residue xs n d 0 in
+    let l = R.normalized xs (suc i) hx nx px in
+    let r = R.normalized ys 0 hy ny py in
+    let order = (R.trim-order (D.low xs n) d (suc i) 0 l.0 l.1 r.0 r.1).0 (inl omega) in
+    let e = residue-correct xs n d hx nx r.0 r.1 in
+    let t = replace-low xs w hx (omega only nx) (omega only (e.0, r.1)) in
+    (set xs 0 w, ys, 1, 1, (t.0, hy, t.1, refl, omega only (t.1, nx), ny,
+      omega only (t.2, e.3 order), ap (λ a. gcd a d) t.2 ∙ e.2))
+
+-- The exact array update following the successful matrix gate.
+pub commit : (xs ys : List ℕ) (n p x y X Y u v w z : ℕ) → Words xs → Words ys →
+    n ≤ length xs → n ≤ length ys →
+    Window p (D.low xs n) x → Window p (D.low ys n) y →
+    Heads x y X Y u v w z → 0 < v → 0 < w →
+    let t = indexed n 0 xs ys u v w z M M in
+    Change xs ys n n t.0 t.1 n n × (t.2 ≡ M) × (t.3 ≡ M)
+commit xs ys n p x y X Y u v w z hx hy nx ny ha hb h pv pw =
+    let a = take n xs in
+    let b = take n ys in
+    let ka = length-take_of_le n xs nx in
+    let kb = length-take_of_le n ys ny in
+    let ea = D.low-take xs n nx in
+    let eb = D.low-take ys n ny in
+    let l = row a b u v M in
+    let r = row b a z w M in
+    let g = apply a b p x y X Y u v w z (cut xs n hx).0 (cut ys n hy).0 (ka ∙ sym kb)
+        (subst (λ t. Window p t x) ea ha) (subst (λ t. Window p t y) eb hb) h pv pw in
+    let s = attach l.0 xs n g.0 hx (g.2 ∙ ka) nx in
+    let t = attach r.0 ys n g.1 hy (g.3 ∙ kb) ny in
+    subst (λ (e : List ℕ × List ℕ × ℕ × ℕ).
+            Change xs ys n n e.0 e.1 n n × (e.2 ≡ M) × (e.3 ≡ M))
+      (sym (indexed-rows xs ys n u v w z nx ny))
+      ((s.0, t.0, s.1, t.1, omega only (s.1, nx), omega only (t.1, ny),
+        omega only (s.2, t.2, g.8, g.9, ea, eb),
+        ap₂ gcd s.2 t.2 ∙ g.10 ∙ sym (ap₂ gcd ea eb)), g.4, g.5)
+
+-- Reuse the original digit estimate, indexed subtraction and final
+-- borrow settlement whenever no two-sided transformation was accepted.
+pub reduce : (xs ys : List ℕ) (i j : ℕ) → Words xs → Words ys →
+    suc i ≤ length xs → suc j ≤ length ys → 0 < get_or xs i 0 → 0 < get_or ys j 0 →
+    D.low ys (suc j) ≤ D.low xs (suc i) → Next xs ys (suc i) (suc j)
+reduce xs ys i j hx hy nx ny px py order =
+    let s = R.indexed-step xs ys i j hx hy nx ny px py order in
+    let e = E.amount (suc i) (suc j) (get_or xs i 0) (get_or ys j 0) in
+    let t = D.indexed (suc j) 0 e.0 xs ys e.1 0 in
+    let a = D.settle t.0 (suc i) (suc j + e.0) t.1 in
+    (a, ys, suc i, suc j, (s.0, hy, s.1, refl, omega only (s.1, nx), ny,
+                           omega only s.3, s.4))
+
+pub fallback : (xs ys : List ℕ) (i j : ℕ) → Words xs → Words ys →
+    suc i ≤ length xs → suc j ≤ length ys → 0 < get_or xs i 0 → 0 < get_or ys j 0 →
+    Next xs ys (suc i) (suc j)
+fallback xs ys i j hx hy nx ny px py =
+    elim (dec_le (D.low ys (suc j)) (D.low xs (suc i))) [
+      yes left ↦ reduce xs ys i j hx hy nx ny px py left
+    | no right ↦ opposite xs ys (suc i) (suc j) (reduce ys xs j i hy hx ny nx py px omega) ]
+
+pub pair : (xs ys : List ℕ) (k : ℕ) → Words xs → Words ys →
+    suc (suc k) ≤ length xs → suc (suc k) ≤ length ys →
+    0 < get_or xs (suc k) 0 → 0 < get_or ys (suc k) 0 →
+    Next xs ys (suc (suc k)) (suc (suc k))
+pair xs ys k hx hy nx ny px py =
+    let n = suc (suc k) in
+    let x = head xs k in
+    let y = head ys k in
+    let l = window xs k hx nx px in
+    let r = window ys k hy ny py in
+    let t = plan x y l.0 l.1 r.0 r.1 in
+    let slow = fallback xs ys (suc k) (suc k) hx hy nx ny px py in
+    elim (dec_lt 0 t.3) [
+      no stop-left ↦ slow
+    | yes pv ↦ elim (dec_lt 0 t.4) [
+        no stop-right ↦ slow
+      | yes pw ↦
+          let z = indexed n 0 xs ys t.2 t.3 t.4 t.5 M M in
+          let g = commit xs ys n (B ^ k) x y t.0 t.1 t.2 t.3 t.4 t.5 hx hy nx ny
+              l.2 r.2 t.7 pv pw in
+          (z.0, z.1, n, n, g.0) ] ]
+
+-- After trimming, lengths are suc i and suc j. The one-word cases
+-- take precedence. Equal lengths of at least three enter the batch.
+pub choose : (xs ys : List ℕ) (i j : ℕ) → Words xs → Words ys →
+    suc i ≤ length xs → suc j ≤ length ys → 0 < get_or xs i 0 → 0 < get_or ys j 0 →
+    Next xs ys (suc i) (suc j)
+choose xs ys zero zero hx hy nx ny px py = fallback xs ys 0 0 hx hy nx ny px py
+choose xs ys (suc i) zero hx hy nx ny px py = single xs ys i hx hy nx ny px py
+choose xs ys zero (suc j) hx hy nx ny px py =
+    opposite xs ys 1 (suc (suc j)) (single ys xs j hy hx ny nx py px)
+choose xs ys (suc i) (suc j) hx hy nx ny px py =
+    let slow = fallback xs ys (suc i) (suc j) hx hy nx ny px py in
+    elim (ℕ_discrete i j) [
+      no ne ↦ slow
+    | yes same ↦ elim (dec_lt 0 i) [
+        no small ↦ slow
+      | yes large ↦
+          let top = subst (λ k. 0 < get_or ys (suc k) 0) (sym same) py in
+          subst (λ k. Next xs ys (suc (suc i)) (suc (suc k))) same
+              (pair xs ys i hx hy nx (omega only (same, ny)) px top) ] ]
+
+abbrev pub Active : List ℕ → ℕ → Type 0
+Active xs a = (i : ℕ) × (suc i ≤ length xs) × (0 < get_or xs i 0) × (D.low xs (suc i) ≡ a)
+
+inspect : (xs : List ℕ) (n : ℕ) → n ≤ length xs →
+    (D.low xs n ≡ 0) ⊎ Active xs (D.low xs n)
+inspect xs n fit =
+    let t = R.trim-law xs n in
+    view (R.trim xs n) (omega only (t.0, fit)) t.1 t.2
+  where
+    view : (k : ℕ) → k ≤ length xs → D.low xs k ≡ D.low xs n →
+        (0 < k → 0 < get_or xs (k - 1) 0) → (D.low xs n ≡ 0) ⊎ Active xs (D.low xs n)
+    view zero le eq top = inl (sym eq)
+    view (suc i) le eq top =
+        let e : suc i - 1 ≡ i = omega in
+        inr (i, le, subst (λ t. 0 < get_or xs t 0) e (top omega), eq)
+
+abbrev pub Result : ℕ → ℕ → ℕ → Type 0
+Result width a b =
+    (side : ℕ) × (out : List ℕ) × (n : ℕ) × (steps : ℕ) ×
+    ((side ≡ 1) ⊎ (side ≡ 2)) × Words out × (length out ≡ width) × (n ≤ length out) ×
+    (0 < n → 0 < get_or out (n - 1) 0) × (D.low out n ≡ gcd a b) ×
+    (steps ≤ a + b) × (a ≡ 0 → (side ≡ 2) × (steps ≡ 0))
+
+pub run : (fuel width : ℕ) (xs ys : List ℕ) (n m : ℕ) → Words xs → Words ys →
+    length xs ≡ width → length ys ≡ width → n ≤ length xs → m ≤ length ys →
+    D.low xs n + D.low ys m < fuel → Result width (D.low xs n) (D.low ys m)
+run zero width xs ys n m hx hy lx ly nx ny bound = absurd omega
+run (suc fuel) width xs ys n m hx hy lx ly nx ny bound =
+    let a = D.low xs n in
+    let b = D.low ys m in
+    elim (inspect xs n nx) [
+      inl empty ↦
+          let h = R.trim-law ys m in
+          (2, ys, R.trim ys m, 0, inr refl, hy, ly, omega only (h.0, ny), h.2,
+           h.1 ∙ sym (stop b) ∙ R.exchange b 0 ∙ ap (λ t. gcd t b) (sym empty),
+           omega, λ _. (refl, refl))
+    | inr l ↦
+        let p = R.normalized xs l.0 hx l.1 l.2 in
+        let pa : 0 < a = omega only (p.0, l.3, R.positive l.0) in
+        elim (inspect ys m ny) [
+          inl empty ↦
+            let h = R.trim-law xs n in
+            (1, xs, R.trim xs n, 0, inl refl, hx, lx, omega only (h.0, nx), h.2,
+             h.1 ∙ sym (stop a) ∙ ap (gcd a) (sym empty),
+             omega, λ eq. absurd (omega only (pa, eq)))
+        | inr r ↦
+            let z = choose xs ys l.0 r.0 hx hy l.1 r.1 l.2 r.2 in
+            let e = z.4 in
+            let small : D.low z.0 z.2 + D.low z.1 z.3 < a + b =
+                omega only (e.6, l.3, r.3) in
+            let ih = run fuel width z.0 z.1 z.2 z.3 e.0 e.1 (e.2 ∙ lx) (e.3 ∙ ly)
+                  e.4 e.5 (omega only (small, bound)) in
+            (ih.0, ih.1, ih.2, suc ih.3, ih.4, ih.5, ih.6, ih.7, ih.8,
+             ih.9 ∙ e.7 ∙ ap₂ gcd l.3 r.3, omega only (ih.10, small),
+             λ eq. absurd (omega only (pa, eq))) ] ]
+
+abbrev pub Shape : List ℕ → List ℕ → Type 0
+Shape xs ys = (0 < length xs) × ((length xs ≤ 512) × (length xs ≡ length ys))
+
+abbrev pub sized : List ℕ → List ℕ → Bool
+sized xs ys = decide (and (dec_lt 0 (length xs))
+    (and (dec_le (length xs) 512) (ℕ_discrete (length xs) (length ys))))
+
+pub rattle-iff : (xs ys : List ℕ) → (sized xs ys ≡ true) ↔ Shape xs ys
+rattle-iff xs ys = decide_iff (and (dec_lt 0 (length xs))
+    (and (dec_le (length xs) 512) (ℕ_discrete (length xs) (length ys))))
+
+pub limb-gcd : (xs ys : List ℕ) → Words xs → Words ys → Shape xs ys →
+    Result (length xs) (value xs) (value ys)
+limb-gcd xs ys hx hy shape =
+    subst₂ (Result (length xs)) (P.low-value xs) (P.low-value ys)
+      (run (suc (value xs + value ys)) (length xs) xs ys (length xs) (length ys)
+         hx hy refl (sym shape.1.1) omega omega
+         (omega only (P.low-value xs, P.low-value ys)))
+
+-- Runtime sized calls pad the shorter magnitude to the longer one,
+-- including at the last word of a 2048-byte buffer.
+abbrev zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+zeros-law : (n : ℕ) → Words (zeros n) × (length (zeros n) ≡ n) × (value (zeros n) ≡ 0)
+zeros-law zero = (tt, refl, refl)
+zeros-law (suc n) =
+    let h = zeros-law n in ((omega, h.0), ap suc h.1, omega only h.2)
+
+abbrev pub pad : List ℕ → ℕ → List ℕ
+pad xs n = xs ++ zeros (n - length xs)
+
+pub padded : (xs : List ℕ) (n : ℕ) → Words xs → length xs ≤ n →
+    Words (pad xs n) × (length (pad xs n) ≡ n) × (value (pad xs n) ≡ value xs)
+padded xs n h fit =
+    let zs = zeros (n - length xs) in
+    let z = zeros-law (n - length xs) in
+    (D.words-append xs zs h z.0, omega only (length-append xs zs, z.1, fit),
+     D.value-append xs zs ∙ ap (λ t. value xs + space xs * t) z.2
+        ∙ ap (value xs +◌) (N.mul-zero _) ∙ N.add-zero _)
+
+pub padded-run : (a b : ℕ) (xs ys : List ℕ) → P.Canonical a xs → P.Canonical b ys →
+    let n = max (length xs) (length ys) in
+    Shape (pad xs n) (pad ys n) × Result n a b × (4 * n ≤ 2048) × (2048 + 4 * n ≤ 4096)
+padded-run a b xs ys hx hy =
+    let n = max (length xs) (length ys) in
+    let x = padded xs n hx.0 omega in
+    let y = padded ys n hy.0 omega in
+    let bound : n ≤ 512 = omega only (hx.3, hy.3) in
+    let shape : Shape (pad xs n) (pad ys n) =
+        (omega only (x.1, hx.2), (omega only (bound, x.1), x.1 ∙ sym y.1)) in
+    let z = limb-gcd (pad xs n) (pad ys n) x.0 y.0 shape in
+    (shape, subst₂ (Result n) (x.2 ∙ hx.1) (y.2 ∙ hy.1)
+       (subst (λ k. Result k (value (pad xs n)) (value (pad ys n))) x.1 z),
+     omega only bound, omega only bound)
+
+pub normalized : (xs : List ℕ) (n : ℕ) → Words xs → n ≤ length xs →
+    (0 < n → 0 < get_or xs (n - 1) 0) → (n ≡ 0) ↔ (D.low xs n ≡ 0)
+normalized xs zero h size top = ((λ _. refl), λ _. refl)
+normalized xs (suc i) h size top =
+    let e : suc i - 1 ≡ i = omega in
+    let p = subst (λ t. 0 < get_or xs t 0) e (top omega) in
+    let l = R.normalized xs i h size p in
+    ((λ eq. absurd (omega only eq)), λ eq. absurd (omega only (l.0, R.positive i, eq)))
+
+abbrev pub Guard : ℕ → ℕ → ℕ → Type 0
+Guard a b g =
+    (a ≡ 0 → g ≡ b) × (b ≡ 0 → g ≡ a) × (a ≡ b → g ≡ a) ×
+    ((g ≡ 0) ↔ ((a ≡ 0) × (b ≡ 0))) × (1 < g → (a % g ≡ 0) × (b % g ≡ 0))
+
+pub guard : (a b g : ℕ) → g ≡ gcd a b → Guard a b g
+guard a b g e =
+    let h = (greatest a b g).0 e in
+    ((λ z. e ∙ ap (λ t. gcd t b) z ∙ R.exchange 0 b ∙ stop b),
+     (λ z. e ∙ ap (gcd a) z ∙ stop a),
+     (λ same. e ∙ ap (gcd a) (sym same) ∙ N.dvd_antisymm (gcd-dvd_left a a)
+        (dvd-gcd a a a (N.dvd_refl a) (N.dvd_refl a))),
+     ((λ zero. (both-zero a b).0 (sym e ∙ zero)), λ pair. e ∙ (both-zero a b).1 pair),
+     λ _. (N.mod-eq-zero_of_dvd g h.0, N.mod-eq-zero_of_dvd g h.1))
+
+-- Only the returned active prefix is decoded. In particular modulo
+-- may leave nonzero garbage in every higher position.
+pub publish : (width a b : ℕ) (z : Result width a b) → width ≤ 512 →
+    let t = take z.2 z.1 in
+    let g = (P.read t (cut z.1 z.2 z.5).0).0 in
+    (g ≡ gcd a b) × Greatest a b g × Guard a b g × (g < 2 ^ 16384) ×
+    (z.2 ≤ width) × ((z.2 ≡ 0) ↔ ((a ≡ 0) × (b ≡ 0)))
+publish width a b z size =
+    let t = take z.2 z.1 in
+    let h = (cut z.1 z.2 z.5).0 in
+    let g = P.read t h in
+    let eq = g.1 ∙ sym (D.low-take z.1 z.2 z.7) ∙ z.9 in
+    let len : length t ≤ 512 =
+        omega only (z.7, z.6, length-take_of_le z.2 z.1 z.7, size) in
+    let zeroes = normalized z.1 z.2 z.5 z.7 z.8 in
+    (eq, (greatest a b g.0).0 eq, guard a b g.0 eq,
+     omega only (g.1, P.bound t h len), omega only (z.7, z.6),
+     ((λ zero. (both-zero a b).0 (sym z.9 ∙ zeroes.0 zero)),
+      λ pair. zeroes.1 (z.9 ∙ (both-zero a b).1 pair)))
+
+pub host : (sa sb : Bool) (a b : ℕ) →
+    let top = Z.of_nat (2 ^ 16384) in
+    (Z.neg top Z.< signed sa a) → (signed sa a Z.< top) →
+    (Z.neg top Z.< signed sb b) → (signed sb b Z.< top) →
+    (xs : List ℕ) × (ys : List ℕ) × P.Canonical a xs × P.Canonical b ys ×
+    P.Stores a xs × P.Stores b ys ×
+    ((n : ℕ) × (n ≡ max (length xs) (length ys)) × Shape (pad xs n) (pad ys n) ×
+     (z : Result n a b) × (g : ℕ) × (g ≡ gcd a b) × Greatest a b g × Guard a b g ×
+     (g < 2 ^ 16384) × (z.2 ≤ n) × ((z.2 ≡ 0) ↔ ((a ≡ 0) × (b ≡ 0))))
+host sa sb a b ax xa by yb =
+    let x = (P.budget a).0 ((P.sign-limit sa a).0 (ax, xa)) in
+    let y = (P.budget b).0 ((P.sign-limit sb b).0 (by, yb)) in
+    let n = max (length x.0) (length y.0) in
+    let z = padded-run a b x.0 y.0 x.1 y.1 in
+    let g = P.read (take z.1.2 z.1.1) (cut z.1.1 z.1.2 z.1.5).0 in
+    let p = publish n a b z.1 (omega only z.2) in
+    (x.0, y.0, x.1, y.1, P.stores 512 a x.0 x.1 x.1.3, P.stores 512 b y.0 y.1 y.1.3,
+     (n, refl, z.0, z.1, g.0, p.0, p.1, p.2, p.3, p.4, p.5))
+
+-- At the exact head threshold advance succeeds. An equal prefix,
+-- a quotient at the cap or a would-be coefficient at the cap fails.
+-- The concrete two-row example propagates a borrow over a zero limb.
+pub examples :
+    (accept 6 5 1 0 0 1 ≡ true) × (accept 5 5 1 0 0 1 ≡ false) ×
+    (accept M 1 1 0 0 1 ≡ false) × (accept 6 5 2147483647 0 1 1 ≡ false) ×
+    (indexed 3 0 [ 1, 0, 5, 9 ] [ 2, 0, 3, 8 ] 1 1 1 2 M M ≡
+          ([ 4294967295, 4294967295, 1, 9 ], [ 3, 0, 1, 8 ], M, M)) ×
+    (residue [ 4294967295, 4294967295, 4294967295 ] 3 4294967295 0 ≡ 0) ×
+    (sized [] [] ≡ false) × (sized [ 1 ] [ 2, 0 ] ≡ false) ×
+    (sized [ 0 ] [ 0 ] ≡ true) × (gcd 0 0 ≡ 0)
+unfolding decide and dec_lt dec_le ℕ_discrete gcd
+examples = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub plan-example :
+    let z = plan 21474836480 12884901888 omega omega omega omega in
+    (z.0 ≡ 8589934592) × (z.1 ≡ 4294967296) ×
+    (z.2 ≡ 1) × (z.3 ≡ 1) × (z.4 ≡ 1) × (z.5 ≡ 2) × (z.6 ≡ 2)
+unfolding and dec_lt dec_le plan left-loop
+plan-example = (refl, refl, refl, refl, refl, refl, refl)

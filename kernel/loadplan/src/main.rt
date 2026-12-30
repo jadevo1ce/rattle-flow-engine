@@ -1,0 +1,269 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Column = (u64, u64, [i64; 16]); // weight, weighted capacity, signed costs
+type Allocation = (u64, u64); // rank, weighted usage in original axis order
+
+fn cross(a: &Column, b: &Column, i: usize) -> i128
+    requires { i < 16 }
+    ensures { result ≡ specs.cross a.now b.now i }
+{
+    a.2[i] as i128 * b.0 as i128
+}
+
+// Weights are positive on every accepted batch. Compare cost per unit
+// of weighted capacity, breaking a tie only after the final priority.
+fn before(a: Column, b: Column, j: usize, axis: usize, levels: usize) -> bool
+    requires { levels ≤ 16 }
+    ensures { result ≡ specs.before a b j axis 0 levels }
+{
+    let mut i = 0usize;
+    while i < levels {
+        let left = cross(&a,&b,i);
+        let right = cross(&b,&a,i);
+        if left < right { return true; }
+        if left > right { return false; }
+        i += 1;
+    }
+    j < axis
+}
+
+// Instead of summing all preceding capacities (which can exceed a word),
+// subtract each one from the remaining requirement, saturating at zero.
+fn place(columns: &[Column], levels: usize, total: u64, axis: usize) -> Allocation
+    requires { axis < length columns.now × length columns.now ≤ 64 × levels ≤ 16 }
+    ensures exact { result ≡ specs.place columns.now levels total axis }
+    ensures bound { result.1 ≤ (specs.at columns.now axis).1 }
+{
+    let target = columns[axis];
+    let mut rank = 0u64;
+    let mut left = total;
+    let mut j = 0usize;
+    while j < columns.len() {
+        let a = columns[j];
+        if before(a,target,j,axis,levels) {
+            rank += 1;
+            left = if left > a.1 { left - a.1 } else { 0 };
+        }
+        j += 1;
+    }
+    (rank,if left < target.1 { left } else { target.1 })
+}
+
+fn compute(columns: &[Column], levels: usize, total: u64, i: usize) -> Option<Allocation>
+    requires { i < length columns.now × length columns.now ≤ 64 × levels ≤ 16 }
+    ensures { (v : specs.Allocation) → result ≡ Some v → specs.Valid columns.now levels total i v }
+{
+    let a = columns[i];
+    if a.0 == 0 || a.0 > 9223372036854775807 || a.1 > 9223372036854775807 { return None; }
+    let value = place(columns,levels,total,i);
+    if value.0 >= columns.len() as u64 { return None; }
+    Some(value)
+}
+
+// False declines the entire batch. The final equality check also rejects
+// a requirement larger than the combined capacity of the eligible axes.
+pub fn allocate(columns: &[Column], levels: usize, total: u64, out: &mut [Allocation]) -> bool
+    ensures size {
+        result ≡ true → length columns.now ≡ length out.new × length columns.now ≤ 64
+        × levels ≤ 16 × total ≤ 9223372036854775807
+    }
+    ensures exact { result ≡ true → specs.Prefix columns.now levels total out.new (length columns.now) }
+    ensures filled { result ≡ true → specs.usage out.new (length out.new) ≡ total }
+{
+    if columns.len() > 64 || levels > 16 || total > 9223372036854775807 || out.len() != columns.len() {
+        return false;
+    }
+    let mut left = total;
+    let mut i = 0usize;
+    while i < columns.len() {
+        let Some(value) = compute(columns,levels,total,i) else { return false; };
+        if value.1 > left { return false; }
+        out[i] = value;
+        left -= value.1;
+        i += 1;
+    }
+    left == 0
+}
+
+// Each little-endian word holds both positive intensities, total demand,
+// and both heat caps in the same units. A free feed has cap = demand.
+type Digit = (u32, u32, u32, u32, u32);
+type Orders = (u32, u32, u32, u32, u64);
+
+fn order(lower: u32, a: u32, b: u32) -> u32
+    ensures { result ≡ specs.order lower a b }
+{
+    if a < b { return 0; }
+    if a > b { return 2; }
+    lower
+}
+
+fn extend(prior: Orders, row: Digit) -> Orders
+    requires { prior.4 ≤ 1 }
+    ensures next { result ≡ specs.extend prior row }
+    ensures bit { result.4 ≤ 1 }
+{
+    let total = row.3 as u64 + row.4 as u64 + prior.4;
+    (order(prior.0, row.0, row.1), order(prior.1, row.3, row.2),
+     order(prior.2, row.4, row.2), order(prior.3, (total % 4294967296) as u32, row.2), total >> 32)
+}
+
+// 1 infeasible, 2/3 saturate the first/second cap, 4/5 draw exclusively
+// from that feed. A fixed feed must saturate even if its rate is higher.
+fn endpoint(p: Orders, fixed: u32) -> u32
+    requires { fixed ≤ 3 }
+    ensures { result ≡ specs.endpoint p fixed }
+{
+    let sum = if p.4 > 0 { 2 } else { p.3 };
+    if sum == 0 { return 1; }
+    if fixed == 3 { return if sum == 1 { 2 } else { 1 }; }
+    if fixed == 1 { return if p.1 > 1 { 1 } else { 2 }; }
+    if fixed == 2 { return if p.2 > 1 { 1 } else { 3 }; }
+    if p.0 <= 1 { return if p.1 < 1 { 2 } else { 4 }; }
+    if p.2 < 1 { 3 } else { 5 }
+}
+
+pub fn withdrawal(digits: &[Digit], fixed: u32) -> u32
+    ensures { result ≡ specs.withdrawal digits.now fixed }
+{
+    if digits.len() == 0 || digits.len() > 384 || fixed > 3 { return 0; }
+    let mut p = (1u32, 1u32, 1u32, 1u32, 0u64);
+    let mut i = 0;
+    while i < digits.len() {
+        p = extend(p, digits[i]);
+        i += 1;
+    }
+    endpoint(p, fixed)
+}
+
+// The checker gets a fresh packet of nonnegative quantities. Its base-2^32
+// residual compares A+B with C, independently of the producer's ordered
+// high limbs and cap-sum carry. Slot 17 is a literal zero, never host data.
+type ReviewRow = [u32; 17];
+type Residue = (u64, bool);
+
+fn word(row: &ReviewRow, k: usize) -> u64
+    ensures { result ≡ specs.word row.now k × result < 4294967296 }
+{
+    if k < 17 { row[k] as u64 } else { 0 }
+}
+
+// Carry 0,1,2 denotes -1,0,+1. A low nonzero limb rules out equality
+// even when all more significant words cancel.
+fn residual(p: Residue, a: u64, b: u64, c: u64) -> Residue
+    requires { p.0 ≤ 2 × a < 4294967296 × b < 4294967296 × c < 4294967296 }
+    ensures { result ≡ specs.residual p a b c × result.0 ≤ 2 }
+{
+    let delta = a + b + p.0 + 4294967295 - c;
+    (delta / 4294967296, p.1 || delta % 4294967296 != 0)
+}
+
+fn compare(rows: &[ReviewRow], a: usize, b: usize, c: usize) -> u32
+    ensures { result ≡ specs.compare rows.now a b c }
+{
+    let mut p = (1u64,false);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let row = &rows[i];
+        p = residual(p, word(row,a), word(row,b), word(row,c));
+        i += 1;
+    }
+    if p.0 == 0 { return 0; }
+    if p.0 == 1 && !p.1 { return 1; }
+    2
+}
+
+// A shortage, a forced excess or a mismatch of two forced feeds is
+// sufficient for infeasibility. No candidate amount is used in this case.
+fn empty_domain(rows: &[ReviewRow], fixed: u32) -> bool
+    ensures { result ≡ specs.empty_domain rows.now fixed }
+{
+    let caps = compare(rows,3,4,2);
+    caps == 0 || (fixed == 1 && compare(rows,2,17,3) == 0)
+        || (fixed == 2 && compare(rows,2,17,4) == 0) || (fixed == 3 && caps == 2)
+}
+
+// A fixed inlet determines the solution. Otherwise a feasible pair is
+// optimal exactly when no more heat can move to the preferred feed.
+fn admissible(rows: &[ReviewRow], fixed: u32, code: u32) -> bool
+    ensures { result ≡ specs.admissible rows.now fixed code }
+{
+    let left = compare(rows,5,17,3);
+    let right = compare(rows,6,17,4);
+    if left == 2 || right == 2 { return false; }
+    if (fixed == 1 || fixed == 3 || code == 2) && left != 1 { return false; }
+    if (fixed == 2 || fixed == 3 || code == 3) && right != 1 { return false; }
+    let idle_left = compare(rows,5,17,17) == 1;
+    let idle_right = compare(rows,6,17,17) == 1;
+    if (code == 4 && !idle_right) || (code == 5 && !idle_left) { return false; }
+    if fixed != 0 { return true; }
+    if compare(rows,0,17,1) == 2 { right == 1 || idle_left }
+    else { left == 1 || idle_right }
+}
+
+// Columns a,b,q,ca,cb,x,y. Echo only a checked endpoint or an empty
+// domain. Code 6 rejects the subtraction alone, leaving the endpoint
+// module usable for a different request that needs no subtraction.
+pub fn review_withdrawal(rows: &[ReviewRow], fixed: u32, code: u32) -> u32
+    ensures { result ≡ specs.review_withdrawal rows.now fixed code }
+{
+    if rows.len() == 0 || rows.len() > 384 || fixed > 3 || code == 0 || code > 5 { return 0; }
+    if compare(rows,0,17,17) != 2 || compare(rows,1,17,17) != 2
+       || compare(rows,2,17,17) != 2 { return 0; }
+    if code == 1 { return if empty_domain(rows,fixed) { 1 } else { 0 }; }
+    if compare(rows,5,6,2) != 1 { return 6; }
+    if admissible(rows,fixed,code) { code } else { 0 }
+}
+
+// For each coordinate n/d, the seven lanes are n,d,hi*d,n*a,x*d,
+// n*supplyDen and supplyNum*d. A free supply reuses the box upper bound.
+fn coordinate(rows: &[ReviewRow], k: usize, fixed: bool) -> bool
+    requires { k ≤ 7 }
+    ensures { result ≡ specs.coordinate rows.now k fixed }
+{
+    let supply = compare(rows,k+5,17,k+6);
+    compare(rows,k+1,17,17) == 2 && compare(rows,k,17,k+2) != 2
+        && compare(rows,k+3,17,k+4) == 1 && supply != 2 && (!fixed || supply == 1)
+}
+
+// The last three columns are the two physical heat terms and the duty,
+// all cross-multiplied by both returned coordinate denominators.
+pub fn review_coordinates(rows: &[ReviewRow], fixed: u32) -> bool
+    ensures { result ≡ specs.review_coordinates rows.now fixed }
+{
+    rows.len() != 0 && rows.len() <= 896 && fixed <= 3
+        && coordinate(rows,0,fixed == 1 || fixed == 3)
+        && coordinate(rows,7,fixed == 2 || fixed == 3)
+        && compare(rows,14,15,16) == 1
+}
+
+fn main() -> u8 {
+    let point = [[2u32,3,10,6,7,6,4,0,0,0,0,0,0,0,0,0,0]];
+    if review_withdrawal(&point,0,2) != 2 || review_withdrawal(&point,3,1) != 1 { return 11; }
+    if review_withdrawal(&point,0,1) != 0 || review_withdrawal(&point,0,3) != 0 { return 12; }
+    let receipts = [[3u32,1,5,6,6,3,3,4,3,12,12,12,12,21,18,12,30]];
+    if !review_coordinates(&receipts,1) || review_coordinates(&receipts,2) { return 13; }
+    let d = [(2u32,3u32,10u32,6u32,7u32)];
+    if withdrawal(&d,0) != 2 || withdrawal(&d,2) != 3 { return 6; }
+    if withdrawal(&d,3) != 1 || withdrawal(&d,4) != 0 { return 7; }
+    let carry = [(2u32,2u32,4294967295u32,4294967294u32,3u32)];
+    if withdrawal(&carry,0) != 2 { return 8; }
+    if withdrawal(&[(3,2,10,4,10)],0) != 5 { return 9; }
+    if withdrawal(&[(1,2,4,4,3)],0) != 4 { return 10; }
+    let mut a = [0i64; 16];
+    let mut b = [0i64; 16];
+    let mut c = [0i64; 16];
+    a[0] = 2;
+    b[0] = 4;
+    c[0] = 4;
+    c[1] = -1;
+    let rows = [(2u64,2u64,a),(3,6,b),(4,9,c)];
+    let mut out = [(0u64,0u64); 3];
+    if !allocate(&rows,2,10,&mut out) { return 1; }
+    if out[0].0 != 1 || out[0].1 != 1 { return 2; }
+    if out[1].0 != 2 || out[1].1 != 0 { return 3; }
+    if out[2].0 != 0 || out[2].1 != 9 { return 4; }
+    if allocate(&rows,2,18,&mut out) { return 5; }
+    0
+}

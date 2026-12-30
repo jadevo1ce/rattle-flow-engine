@@ -1,0 +1,435 @@
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_or };
+
+// Divide at most two quotient words using limbdiv's top-word estimate.
+// One subtraction of a digit product. Biasing by B*(B-1) keeps
+// every intermediate between 0 and B²-1, including the final borrow.
+fn digit(x: u32, y: u32, q: u32, borrow: u32) -> (u32, u32)
+    ensures { x + specs.radix * result.1 ≡ y * q + borrow + result.0 }
+{
+    let p = (y as u64) * (q as u64);
+    let z = (x as u64) + 18446744069414584320 - p - (borrow as u64);
+    ((z % 4294967296) as u32, (4294967295 - z / 4294967296) as u32)
+}
+
+// Proof-only bound on a prefix of u32 digits.
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { specs.low a.now n < specs.power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ specs.low b.now n ≤ specs.low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+
+// Append one base-2^32 digit and return the extra high word.
+fn push(rem: &mut [u32], word: u32) -> u32
+    ensures { specs.joined result rem.new ≡ specs.radix * specs.value rem.old + word }
+{
+    let mut c = word;
+    let mut i = 0usize;
+    while i < rem.len() {
+        let prev = rem[i];
+        rem[i] = c;
+        c = prev;
+        i += 1;
+    }
+    c
+}
+
+fn sub_mul(rem: &mut [u32], ds: &[u32], q: u32) -> u32
+    requires { length rem.old ≡ length ds.now }
+    ensures { specs.joined result rem.old ≡ specs.value rem.new + q * specs.value ds.now }
+{
+    let mut c = 0u32;
+    let mut i = 0usize;
+    while i < ds.len() {
+        let (word, borrow) = digit(rem[i], ds[i], q, c);
+        rem[i] = word;
+        c = borrow;
+        i += 1;
+    }
+    c
+}
+
+// Taking the top divisor digit plus one gives a safe underestimate.
+// If it vanishes the caller has already established room for one copy.
+fn guess(rem: &[u32], ds: &[u32], c: u32) -> u32
+    requires shape { length rem.now ≡ length ds.now × 0 < length ds.now }
+    requires range {
+        specs.value ds.now ≤ specs.joined c rem.now ×
+        specs.joined c rem.now < specs.radix * specs.value ds.now
+    }
+    ensures positive { 0 < result }
+    ensures safe { result * specs.value ds.now ≤ specs.joined c rem.now }
+{
+    let i = ds.len() - 1;
+    let x = rem[i];
+    let y = ds[i];
+    bounded(ds, i);
+    let raw = (c as u64) * 4294967296 + (x as u64);
+    let k = raw / ((y as u64) + 1);
+    prove! { k * specs.value ds.now ≤ specs.joined c rem.now };
+    if k == 0 { return 1; }
+    k as u32
+}
+
+fn subtract(rem: &mut [u32], ds: &[u32], c: u32, q: u32) -> u32
+    requires shape { length rem.old ≡ length ds.now }
+    requires fits { q * specs.value ds.now ≤ specs.joined c rem.old }
+    ensures { specs.joined c rem.old ≡ specs.joined result rem.new + q * specs.value ds.now }
+{
+    let borrow = sub_mul(rem, ds, q);
+    bounded(rem, rem.len());
+    c - borrow
+}
+
+fn quotient(rem: &mut [u32], ds: &[u32], c: u32) -> u32
+    requires shape { length rem.old ≡ length ds.now × 0 < length ds.now }
+    requires small { specs.joined c rem.old < specs.radix * specs.value ds.now }
+    ensures reduced { specs.value rem.new < specs.value ds.now }
+    ensures identity {
+        specs.joined c rem.old ≡ specs.value ds.now * result + specs.value rem.new
+    }
+{
+    // The complete numerator and divisor fit native words.
+    if ds.len() == 1 {
+        let y = ds[0] as u64;
+        let x = (c as u64)*4294967296 + (rem[0] as u64);
+        rem[0] = (x % y) as u32;
+        return (x / y) as u32;
+    }
+    bounded(ds, ds.len());
+    let mut high = c;
+    let mut q = 0u32;
+    while high > 0 || ge(rem, ds, ds.len()) {
+        let k = guess(rem, ds, high);
+        high = subtract(rem, ds, high, k);
+        q += k;
+    }
+    q
+}
+
+fn factor(shift: usize) -> u32
+    requires { shift ≤ 31 }
+    ensures value { result ≡ specs.two shift }
+    ensures bound { result ≤ 2147483648 }
+{
+    1u32 << shift
+}
+
+fn multiply(x: u32, m: u32, c: u32) -> (u32,u32)
+    ensures { x * m + c ≡ result.0 + specs.radix * result.1 }
+{
+    let t = (x as u64)*(m as u64) + (c as u64);
+    ((t % 4294967296) as u32,(t / 4294967296) as u32)
+}
+
+fn scale(rem: &mut [u32], m: u32) -> u32
+    ensures { specs.joined result rem.new ≡ specs.value rem.old * m }
+{
+    let mut i = 0usize;
+    let mut c = 0u32;
+    while i < rem.len() {
+        let (x,hi) = multiply(rem[i],m,c);
+        rem[i] = x;
+        c = hi;
+        i += 1;
+    }
+    c
+}
+
+fn divide(rem: &mut [u32], ds: &[u32], shift: usize) -> u64
+    requires shape { length rem.old ≡ length ds.now × 0 < length ds.now × shift ≤ 54 }
+    requires sized { specs.power (length ds.now) ≤ 2 * specs.value ds.now }
+    ensures exact { specs.Divide (specs.value rem.old) (specs.value ds.now) shift result (specs.value rem.new) }
+{
+    bounded(rem,rem.len());
+    let top = if shift < 32 { shift } else { shift-32 };
+    let f = factor(top);
+    let high = scale(rem,f);
+    let q = quotient(rem,ds,high);
+    if shift < 32 { return q as u64; }
+    let extra = push(rem,0);
+    let r = quotient(rem,ds,extra);
+    (q as u64)*4294967296 + (r as u64)
+}
+
+// The low padding accounts for whole-word shifts. Multiplication by
+// 2^shift then moves the highest one bit to the top bit of the buffer.
+fn align(xs: &[u32], out: &mut [u32], pad: usize, m: u32) -> u32
+    requires { pad + length xs.now ≡ length out.old }
+    ensures { specs.joined result out.new ≡ specs.value xs.now * m * specs.power pad }
+{
+    let mut j = 0usize;
+    while j < pad {
+        out[j] = 0;
+        j += 1;
+    }
+    let mut i = 0usize;
+    let mut carry = 0u32;
+    while i < xs.len() {
+        let (x,c) = multiply(xs[i],m,carry);
+        out[pad+i] = x;
+        carry = c;
+        i += 1;
+    }
+    carry
+}
+
+fn normalize(xs: &[u32], out: &mut [u32]) -> usize
+    requires { 0 < length xs.now × length xs.now ≤ length out.old × length out.old ≤ 512 }
+    ensures range { result ≤ 16384 }
+    ensures scaled { result ≢ 0 → specs.normalized xs.now (length out.old) result (specs.value out.new) }
+{
+    let x = xs[xs.len()-1];
+    if x == 0 { return 0; }
+    let i = x.leading_zeros() as usize;
+    if i > 31 { return 0; }
+    let m = factor(i);
+    let pad = out.len()-xs.len();
+    if align(xs,out,pad,m) != 0 { return 0; }
+    if out[out.len()-1] < 2147483648 { return 0; }
+    bounded(out,out.len());
+    32*xs.len()-i
+}
+
+fn sticky(rem: &[u32]) -> bool
+    ensures { result ≡ true ↔ 0 < specs.value rem.now }
+{
+    let mut i = rem.len();
+    while i > 0 {
+        i -= 1;
+        if rem[i] != 0 { return true; }
+    }
+    false
+}
+
+fn round(q: u64, rem: &[u32]) -> u64
+    ensures { result ≡ specs.round q (specs.value rem.now) }
+{
+    if q%2 == 1 && (q%4 == 3 || sticky(rem)) { return q/2 + 1; }
+    q/2
+}
+
+// The exponent offset is 1075, reserving one guard bit beyond the
+// least representable fraction. Zero bias includes subnormals.
+fn encode(rem: &mut [u32], div: &[u32], nb: usize, db: usize) -> u64
+    requires shape { length rem.old ≡ length div.now × 0 < length div.now × nb ≤ 16384 × db ≤ 16384 }
+    requires size { specs.power (length div.now) ≤ 2 * specs.value div.now }
+    ensures { result ≢ specs.reject → specs.Result nb db (specs.value rem.old) (specs.value div.now) result }
+{
+    if nb+1075 < db { return 0; }
+    let gap = nb+1075-db;
+    let places = if ge(rem,div,div.len()) { 53usize } else { 54usize };
+    let bias = if gap < places { 0usize } else { gap-places };
+    if bias >= 2046 { return 9218868437227405312; }
+    let q = divide(rem,div,gap-bias);
+    let sig = round(q,rem);
+    if sig > 9007199254740992 { return 9221120237041090560; }
+    (bias as u64)*4503599627370496 + sig
+}
+
+// Magnitudes use canonical little-endian u32 words. The quiet NaN
+// sentinel requests a retry. The caller restores the source sign.
+pub fn qround_wide(xs: &[u32], ds: &[u32], rem: &mut [u32], div: &mut [u32]) -> u64
+    ensures { result ≢ specs.reject → specs.WideAccepted xs.now ds.now rem.old div.old result }
+{
+    if xs.len() == 0 || xs.len() > 512 || ds.len() == 0 || ds.len() > 512 {
+        return 9221120237041090560;
+    }
+    let width = if xs.len() < ds.len() { ds.len() } else { xs.len() };
+    if rem.len() != width || div.len() != width || ds[ds.len()-1] == 0 {
+        return 9221120237041090560;
+    }
+    if xs[xs.len()-1] == 0 {
+        if xs.len() == 1 { return 0; }
+        return 9221120237041090560;
+    }
+    let nb = normalize(xs,rem);
+    if nb == 0 { return 9221120237041090560; }
+    let db = normalize(ds,div);
+    if db == 0 { return 9221120237041090560; }
+    encode(rem,div,nb,db)
+}
+
+// Keep the original 4096-bit boundary even if wider scratch is supplied.
+pub fn qround(xs: &[u32], ds: &[u32], rem: &mut [u32], div: &mut [u32]) -> u64
+    ensures { result ≢ specs.reject → specs.Accepted xs.now ds.now rem.old div.old result }
+{
+    if xs.len() > 128 || ds.len() > 128 { return 9221120237041090560; }
+    qround_wide(xs, ds, rem, div)
+}
+
+// Independent midpoint verification consumes the original source words.
+// It does not use the proposed quotient, remainder or normalized scratch.
+fn padded(xs: &[u32], pad: usize, i: usize) -> u32
+    ensures { specs.prefix xs.now pad (i + 1) ≡ specs.prefix xs.now pad i + specs.power i * result }
+{
+    if i < pad { return 0; }
+    let j = i - pad;
+    if j >= xs.len() { return 0; }
+    xs[j]
+}
+
+fn product_word(x: u32, q: u64, carry: u64) -> (u32, u64)
+    requires bounds { carry < q × q < 36028797018963968 }
+    ensures bound { result.1 < q }
+    ensures exact { x * q + carry ≡ result.0 + specs.radix * result.1 }
+{
+    let (lo, high) = multiply(x, (q % 4294967296) as u32, (carry % 4294967296) as u32);
+    let next = (x as u64) * (q / 4294967296) + carry / 4294967296 + (high as u64);
+    (lo, next)
+}
+
+fn merge(old: u32, a: u32, b: u32) -> u32
+    ensures { specs.Merge old a b result }
+{
+    if a < b { 0 } else if a > b { 2 } else { old }
+}
+
+fn finish_order(old: u32, a: u32, b: u32, q: u64, carry: u64) -> u32
+    requires { carry < q }
+    ensures { specs.Merge old a (b * q + carry) result }
+{
+    if b != 0 && q >= 4294967296 { return 0; }
+    let y = (b as u64) * q + carry;
+    if (a as u64) < y { 0 } else if (a as u64) > y { 2 } else { old }
+}
+
+// Compare xs * 2^ls to both ds * 2^rs * q and ds * 2^rs * h.
+// The two endpoints share a pair of shift carries. Each has its own
+// product carry and the ordering of the low words already processed.
+fn midpoint(xs: &[u32], ds: &[u32], ls: usize, rs: usize, q: u64, h: u64) -> (u32,u32)
+    requires size { length xs.now ≤ 512 × length ds.now ≤ 512 × ls ≤ 1077 × rs ≤ 1077 }
+    requires coefficient { 0 < q × q < 36028797018963968 × 0 < h × h < 36028797018963968 }
+    ensures exact {
+        specs.Order (specs.value xs.now * specs.two ls) (specs.value ds.now * specs.two rs * q) result.0 ×
+        specs.Order (specs.value xs.now * specs.two ls) (specs.value ds.now * specs.two rs * h) result.1 }
+{
+    let lp = ls / 32;
+    let rp = rs / 32;
+    let lm = factor(ls % 32);
+    let rm = factor(rs % 32);
+    let lenx = xs.len() + lp;
+    let lend = ds.len() + rp;
+    let end = if lenx > lend { lenx } else { lend };
+    let mut i = 0usize;
+    let mut cx = 0u32;
+    let mut cy = 0u32;
+    let mut cp = 0u64;
+    let mut ch = 0u64;
+    let mut order = 1u32;
+    let mut highorder = 1u32;
+    while i < end {
+        let x = padded(xs, lp, i);
+        let y = padded(ds, rp, i);
+        let (u, hi) = multiply(x, lm, cx);
+        let (v, top) = multiply(y, rm, cy);
+        let (w, next) = product_word(v, q, cp);
+        let (z, upper) = product_word(v, h, ch);
+        order = merge(order, u, w);
+        highorder = merge(highorder, u, z);
+        cx = hi;
+        cy = top;
+        cp = next;
+        ch = upper;
+        i += 1;
+    }
+    let lower = finish_order(order, cx, cy, q, cp);
+    let higher = finish_order(highorder, cx, cy, h, ch);
+    (lower, higher)
+}
+
+fn edges(xs: &[u32], ds: &[u32], exponent: usize, cut: usize,
+         low: u64, high: u64, word: u64) -> bool
+    requires {
+        length xs.now ≤ 512 × length ds.now ≤ 512 × exponent ≤ 2047 × cut ≤ 1077 × 1076 ≤ cut
+        × 0 < low × low < 36028797018963968 × 0 < high × high < 36028797018963968 }
+    ensures {
+        result ≡ true ↔
+          (0 < word → specs.Edge (specs.value xs.now) (specs.value ds.now) exponent cut low 2 (word % 2)) ×
+          (word < specs.infinity → specs.Edge (specs.value xs.now) (specs.value ds.now) exponent cut high 0 (word % 2)) }
+{
+    let l = if exponent < cut { cut - exponent } else { 0usize };
+    let r = if exponent > cut { exponent - cut } else { 0usize };
+    let (a, b) = midpoint(xs, ds, l, r, low, high);
+    let even = word % 2 == 0;
+    (word == 0 || a == 2 || (a == 1 && even)) &&
+        (word >= 9218868437227405312 || b == 0 || (b == 1 && even))
+}
+
+// Check both neighbouring midpoints against the original unscaled values.
+// The virtual successor 2^1024 and zero have only one finite midpoint.
+pub fn qround_verify(xs: &[u32], ds: &[u32], word: u64) -> u32
+    ensures valid { result ≡ 1 ↔ specs.Verified xs.now ds.now word }
+    ensures status { result ≤ 1 }
+{
+    if xs.len() == 0 || xs.len() > 512 || ds.len() == 0 || ds.len() > 512 { return 0; }
+    if ds[ds.len()-1] == 0 || (xs[xs.len()-1] == 0 && xs.len() != 1) { return 0; }
+    if word > 9218868437227405312 { return 0; }
+    // A stored zero over a one-word divisor is already exact. A nonzero
+    // numerator rounded to zero still needs the underflow midpoint.
+    if word == 0 && xs.len() == 1 && xs[0] == 0 && ds.len() == 1 { return 1; }
+    let e = word / 4503599627370496;
+    let f = word % 4503599627370496;
+    let p = if e == 0 { 1usize } else { e as usize };
+    let m = if e == 0 { f } else { f + 4503599627370496 };
+    // At powers of two above the smallest normal the lower spacing
+    // halves. Use quarter-ULPs for both cuts, otherwise half-ULPs.
+    if e > 1 && f == 0 {
+        if edges(xs, ds, p, 1077, 4*m-1, 4*m+2, word) { 1 } else { 0 }
+    } else {
+        let low = if word == 0 { 1u64 } else { 2*m-1 };
+        if edges(xs, ds, p, 1076, low, 2*m+1, word) { 1 } else { 0 }
+    }
+}
+
+fn main() -> u8 {
+    if qround_verify(&[1],&[3],4599676419421066581) != 1 { return 12; }
+    if qround_verify(&[1],&[3],4599676419421066582) != 0 { return 13; }
+    if qround_verify(&[0],&[1],0) != 1 { return 14; }
+    let mut x = [42u32;1];
+    let mut y = [42u32;1];
+    if qround(&[1],&[1],&mut x,&mut y) != 4607182418800017408 { return 1; }
+    if qround(&[1],&[3],&mut x,&mut y) != 4599676419421066581 { return 2; }
+    if qround(&[0],&[3],&mut x,&mut y) != 0 { return 3; }
+    if qround(&[1],&[0],&mut x,&mut y) != 9221120237041090560 { return 4; }
+    let mut a = [9u32;2];
+    let mut b = [7u32;2];
+    if qround(&[1,2097152],&[1],&mut a,&mut b) != 4845873199050653696 { return 5; }
+    if qround(&[3,2097152],&[1],&mut a,&mut b) != 4845873199050653698 { return 6; }
+
+    // 2^15308 / 2^16383 is halfway from zero to the first subnormal.
+    // A single extra unit, 15308 bits below the lead, changes the answer.
+    let mut den = [0u32;512];
+    den[511] = 2147483648;
+    let mut num = [0u32;479];
+    num[478] = 4096;
+    let mut rem = [u32::MAX;512];
+    let mut div = [u32::MAX;512];
+    if qround_wide(&num,&den,&mut rem,&mut div) != 0 { return 7; }
+    num[0] = 1;
+    if qround_wide(&num,&den,&mut rem,&mut div) != 1 { return 8; }
+    if qround(&num,&den,&mut rem,&mut div) != 9221120237041090560 { return 9; }
+    if qround_wide(&den,&[1],&mut rem,&mut div) != 9218868437227405312 { return 10; }
+    if qround_wide(&den,&den,&mut rem,&mut div) != 4607182418800017408 { return 11; }
+    0
+}

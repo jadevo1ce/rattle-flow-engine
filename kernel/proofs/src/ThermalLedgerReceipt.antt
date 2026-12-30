@@ -1,0 +1,665 @@
+-- Signed thermal formula, completed ledgers and bounded feedback.
+-- Graph lookup, eligibility, held components and iteration order are
+-- host inputs. Arithmetic below uses binary64, rounding each operation.
+use ThermalSpec.Ledger as S
+use Flow.CountConditioning as C
+use native.Nat as N
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌, ◌/◌, ◌%◌, compare, Ordering
+from native.Bool use eqb, ltb, eqb-eq-true_iff
+from native.Bits use two-pow-pos, lt-two-pow_self, two-pow-le-two-pow
+from native.List use length
+from RattleIeee.Round use nearest, round, size, span, units, odd, climb
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, fin, inf, nan, binary64, neg, with_sign, up, down
+from RattleIeee.Compare use lt, le, eq
+from RattleIeee.Arithmetic use add, sub, mul, div, sum as merge
+from RattleIntegers.Integer use pos, negsuc, ℤ
+from std.List use List, [], ◌∷◌, ◌++◌, foldl
+from std.Option use Option, some, none, some_inj, none-ne-some
+from std.Bool use Bool, cond, beq, false, true, not, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌, ◌↔◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌≡◌, ◌∙◌
+
+abbrev pub Field : Type 0
+Field = ℕ → Option Float
+
+abbrev pub Formula : Type 0
+Formula = List (ℕ × Float)
+
+abbrev pub Inputs : Type 0
+Inputs = List (Float × Float)
+
+abbrev pub resolved : Option Float → Option Float → Option Float
+resolved (some x) _ = some x
+resolved none y = y
+
+abbrev prepend : Float → Option Float → Option Inputs → Option Inputs
+prepend c (some x) (some xs) = some ((c,x) ∷ xs)
+prepend _ _ _ = none
+
+-- Temperature unknowns take precedence over readings attached to
+-- materials. An absent key invalidates the formula, even at zero slope.
+abbrev pub pack : Field → Field → Formula → Option Inputs
+pack t m [] = some []
+pack t m (row ∷ rows) =
+    prepend row.1 (resolved (t row.0) (m row.0)) (pack t m rows)
+
+abbrev pub Ready : Field → Field → Formula → Type 0
+Ready t m [] = Unit {0}
+Ready t m (row ∷ rows) =
+    ((x : Float) × (resolved (t row.0) (m row.0) ≡ some x)) × Ready t m rows
+
+pub ready : (t m : Field) (rows : Formula) →
+    Ready t m rows ↔ ((xs : Inputs) × (pack t m rows ≡ some xs))
+ready t m [] = ((λ h. ([],refl)), λ h. tt)
+ready t m (r ∷ rs) =
+    let prev = ready t m rs in
+    let first = resolved (t r.0) (m r.0) in
+    let rest = pack t m rs in
+    (λ h. let tail = prev.0 h.1 in
+       ((r.1,h.0.0) ∷ tail.0, ap₂ (prepend r.1) h.0.1 tail.1),
+     λ h. step first rest refl refl h.0 h.1 prev.1)
+  where
+    step : (x : Option Float) (y : Option Inputs) →
+        resolved (t r.0) (m r.0) ≡ x → pack t m rs ≡ y →
+        (xs : Inputs) → prepend r.1 x y ≡ some xs →
+        (((tail : Inputs) × (pack t m rs ≡ some tail)) → Ready t m rs) → Ready t m (r ∷ rs)
+    step none _ _ _ xs e _ = absurd (none-ne-some xs e)
+    step (some v) none _ _ xs e _ = absurd (none-ne-some xs e)
+    step (some v) (some tail) p q xs e go = ((v,p),go (tail,q))
+
+abbrev pub update : Float → Float × Float → Float
+update base pair = add binary64 base (mul binary64 pair.0 pair.1)
+
+abbrev pub evaluate : Field → Field → Formula → Float → Option Float
+evaluate t m [] base = some base
+evaluate t m (r ∷ rs) base =
+    elim (resolved (t r.0) (m r.0)) [
+      none ↦ none
+    | some x ↦ evaluate t m rs (add binary64 base (mul binary64 r.1 x)) ]
+
+pub formula : (t m : Field) (rows : Formula) (base : Float) →
+    evaluate t m rows base ≡
+       elim (pack t m rows) [ none ↦ none | some xs ↦ some (S.terms xs base) ]
+formula t m [] base = refl
+formula t m (r ∷ rs) base =
+  step (resolved (t r.0) (m r.0)) refl (formula t m rs)
+  where
+    finish : (y : Option Inputs) (x : Float) →
+        evaluate t m rs (update base (r.1,x)) ≡
+          elim y [ none ↦ none | some xs ↦ some (S.terms xs (update base (r.1,x))) ] →
+        evaluate t m rs (update base (r.1,x)) ≡
+          elim (prepend r.1 (some x) y) [ none ↦ none | some xs ↦ some (S.terms xs base) ]
+    finish none x h = h
+    finish (some ys) x h = h
+    step : (x : Option Float) → resolved (t r.0) (m r.0) ≡ x →
+        ((v : Float) → evaluate t m rs v ≡
+          elim (pack t m rs) [ none ↦ none | some xs ↦ some (S.terms xs v) ]) →
+        evaluate t m (r ∷ rs) base ≡
+          elim (pack t m (r ∷ rs)) [ none ↦ none | some xs ↦ some (S.terms xs base) ]
+    step none p rec = rw p refl
+    step (some x) p rec = rw p (finish (pack t m rs) x (rec (update base (r.1,x))))
+
+-- This also covers partitions of one row into contiguous slices. The
+-- running value, including its signed zero, is the seed of the next slice.
+pub ordered : (xs : Inputs) (base : Float) → S.terms xs base ≡ foldl update base xs
+ordered [] base = refl
+ordered (p ∷ ps) base = ordered ps (update base p)
+
+pub slices : (xs ys : Inputs) (base : Float) →
+    S.terms (xs ++ ys) base ≡ S.terms ys (S.terms xs base)
+slices [] ys base = refl
+slices (p ∷ ps) ys base = slices ps ys (update base p)
+
+-- A relative driver can add intensity but can never contribute an
+-- absolute heat flow. The accumulator at index 2 is for just one map.
+abbrev pub Event : Type 0
+Event = ℕ × Float × Float
+
+abbrev pub Effect : Float → Float → Bool → Float → Float → Event → Type 0
+Effect v prior relative scale eps r =
+    (r.1 ≡ v) ×
+    ((r.0 ≡ 0) ↔ (S.finite v ≡ false)) ×
+    ((r.0 ≡ 1) ↔ ((S.finite v ≡ true) × (relative ≡ false))) ×
+    ((r.0 ≡ 2) ↔ ((S.finite v ≡ true) × (relative ≡ true) × (lt eps scale ≡ true))) ×
+    ((r.0 ≡ 3) ↔ ((S.finite v ≡ true) × (relative ≡ true) × (lt eps scale ≡ false))) ×
+    (r.0 ≡ 1 → r.2 ≡ add binary64 prior v) ×
+    (r.0 ≡ 2 → r.2 ≡ add binary64 prior (div binary64 v scale)) ×
+    (r.0 ≢ 1 → r.0 ≢ 2 → r.2 ≡ prior)
+
+pub effect : (v prior : Float) (relative : Bool) (scale eps : Float) →
+    Effect v prior relative scale eps (S.post v prior relative scale eps)
+effect v prior relative scale eps = step (S.finite v) relative (lt eps scale)
+  where
+    step : (ok rel valid : Bool) →
+        let r : Event = cond ok (cond rel
+                  (cond valid (2,v,add binary64 prior (div binary64 v scale)) (3,v,prior))
+                  (1,v,add binary64 prior v)) (0,v,prior) in
+        (r.1 ≡ v) × ((r.0 ≡ 0) ↔ (ok ≡ false)) ×
+        ((r.0 ≡ 1) ↔ ((ok ≡ true) × (rel ≡ false))) ×
+        ((r.0 ≡ 2) ↔ ((ok ≡ true) × (rel ≡ true) × (valid ≡ true))) ×
+        ((r.0 ≡ 3) ↔ ((ok ≡ true) × (rel ≡ true) × (valid ≡ false))) ×
+        (r.0 ≡ 1 → r.2 ≡ add binary64 prior v) ×
+        (r.0 ≡ 2 → r.2 ≡ add binary64 prior (div binary64 v scale)) ×
+        (r.0 ≢ 1 → r.0 ≢ 2 → r.2 ≡ prior)
+    step false rel valid = grind_qf
+    step true false valid = grind_qf
+    step true true true = grind_qf
+    step true true false = grind_qf
+
+pub calculated : (t m : Field) (rows : Formula) (xs : Inputs) (base prior : Float)
+    (rel : Bool) (scale eps : Float) (r : Event) →
+    pack t m rows ≡ some xs → r ≡ S.term xs base prior rel scale eps →
+    (evaluate t m rows base ≡ some r.1) × Effect r.1 prior rel scale eps r
+calculated t m rows xs base prior rel scale eps r packed checked =
+    let v = S.terms xs base in
+    let eq : evaluate t m rows base ≡ some v =
+        formula t m rows base ∙ ap (λ ys. elim ys [ none ↦ none | some ps ↦ some (S.terms ps base) ]) packed in
+    let event = effect v prior rel scale eps in
+    rw checked (eq ∙ ap some (sym event.0),
+       subst (λ x. Effect x prior rel scale eps (S.post v prior rel scale eps)) (sym event.0) event)
+
+abbrev pub Ledger : Type 0
+Ledger = List Float
+
+pub signed : (xs : Ledger) (base : Float) →
+    S.sum xs base ≡ foldl (add binary64) base xs
+signed [] base = refl
+signed (x ∷ xs) base = signed xs (add binary64 base x)
+
+-- Measurement in integer units of 2^(-1074). Any finite rounded sum
+-- has 53 significant bits or fewer, even after catastrophic cancellation.
+abbrev pub Binary : Float → Type 0
+Binary x = (s : Bool) × (v : ℕ) × C.Finite s v x
+
+span-bound : (k n : ℕ) → n < 2 ^ (span k n)
+span-bound zero n = lt-two-pow_self n
+span-bound (suc k) n =
+    let b = cond (ltb n (2 ^ (2 ^ k))) 0 (2 ^ k) in
+    let m = span k (n / 2 ^ b) in
+    let h = (N.div-lt_iff_lt-mul (two-pow-pos b)).0 (span-bound k (n / 2 ^ b)) in
+    subst (n <◌) (sym (N.pow-add 2 m b) ∙ ap (2 ^◌) (N.add_comm m b)) h
+
+nearest-bound : (q : ℕ) (o : Ordering) → q < 2 ^ 53 → nearest q o ≤ 2 ^ 53
+nearest-bound q Ordering.lt h = omega
+nearest-bound q Ordering.eq h = omega
+nearest-bound q Ordering.gt h = omega
+
+fit : (q k : ℕ) → q ≤ 2 ^ 53 → C.Fits (q * 2 ^ k)
+fit q k h =
+    let cases : (q < 2 ^ 53) ⊎ (q ≡ 2 ^ 53) = omega in
+    elim cases [
+      inl small ↦ (q,k,small,refl)
+    | inr carry ↦ (1,53 + k,omega,ap (◌* 2 ^ k) carry ∙ sym (N.pow-add 2 53 k)
+                                     ∙ sym (N.one-mul (2 ^ (53 + k)))) ]
+
+stored : (s : Bool) (q k : ℕ) → q ≤ 2 ^ 53 →
+    S.finite (units binary64 s q k) ≡ true → Binary (units binary64 s q k)
+stored s q k bound = step (ltb (q * 2 ^ k) C.limit) refl
+  where
+    step : (b : Bool) → ltb (q * 2 ^ k) C.limit ≡ b →
+        let u = cond b (odd 54 s q k 1074) (inf s) in S.finite u ≡ true → Binary u
+    step false _ bad = absurd (grind_qf only bad)
+    step true e ok = (s,q * 2 ^ k,(C.normalize s 54 q k,fit q k bound,grind_qf only e))
+
+format : (s : Bool) (n d : ℕ) → S.finite (round binary64 s n d) ≡ true →
+    Binary (round binary64 s n d)
+format s n d =
+    let x = n * C.ticks in
+    let y = x / d in
+    let k = size y - 53 in
+    let u = d * 2 ^ k in
+    let top = two-pow-le-two-pow (size y) (53 + k) omega in
+    let bound : y < 2 ^ 53 * 2 ^ k =
+      subst (y <◌) (N.pow-add 2 53 k) (N.le_trans (span-bound (climb y (ltb y 2) 0 y) y) top) in
+    let step : x / u < 2 ^ 53 = rw (← N.div-div-eq-div-mul x d (2 ^ k))
+          ((N.div-lt_iff_lt-mul (two-pow-pos k)).1 bound) in
+    stored s (nearest (x / u) (compare (x % u * 2) u)) k (nearest-bound _ _ step)
+
+abbrev Formatted : Float → Type 0
+Formatted x = S.finite x ≡ true → Binary x
+
+merged : (s : Bool) (a : ℕ) (t : Bool) (b d : ℕ) → Formatted (merge binary64 s a t b d)
+merged s a t b d = split (beq s t) (ltb a b)
+  where
+    split : (same smaller : Bool) →
+        Formatted (cond same (round binary64 s (a + b) d)
+          (cond smaller (round binary64 t (b - a) d) (round binary64 (s && ltb b a) (a - b) d)))
+    split true _ = format s (a + b) d
+    split false true = format t (b - a) d
+    split false false = format (s && ltb b a) (a - b) d
+
+added : (x y : Float) → Formatted (add binary64 x y)
+added (nan _ _ _) y bad = absurd (grind_qf only bad)
+added (inf _) (nan _ _ _) bad = absurd (grind_qf only bad)
+added (inf s) (inf t) bad = absurd (grind_qf only bad)
+added (inf s) (fin _ _ _) bad = absurd (grind_qf only bad)
+added (fin _ _ _) (nan _ _ _) bad = absurd (grind_qf only bad)
+added (fin _ _ _) (inf _) bad = absurd (grind_qf only bad)
+added (fin s m e) (fin t n f) ok =
+    merged s (m * up e * down f) t (n * up f * down e) (down e * down f) ok
+
+abbrev origin : C.Realizes false 0 S.zero64
+origin = (0,pos 0,refl,refl)
+
+pub accumulated : (xs : Ledger) → Formatted (S.sum xs S.zero64)
+accumulated xs = go xs S.zero64 (λ h. (false,0,(origin,(0,0,omega,refl),omega)))
+  where
+    go : (ys : Ledger) (x : Float) → Formatted x → Formatted (S.sum ys x)
+    go [] x h = h
+    go (y ∷ ys) x h = go ys (add binary64 x y) (added x y)
+
+abbrev pub clip : Float → Float
+clip x = cond (lt S.zero64 x) x S.zero64
+
+abbrev pub positive : Bool → ℕ → ℕ
+positive s v = cond s 0 v
+
+clipped : (x : Float) (s : Bool) (v : ℕ) → C.Realizes s v x →
+    C.Realizes false (positive s v) (clip x) ×
+    (positive s v ≡ 0 → clip x ≡ S.zero64)
+clipped x true v h = rw h.2 (origin,λ z. refl)
+clipped x false zero h = rw (C.compare-values S.zero64 x 0 0 origin h).0 (origin,λ z. refl)
+clipped x false (suc v) h =
+    let posV : ltb 0 (suc v) ≡ true = grind_qf in
+    rw ((C.compare-values S.zero64 x 0 (suc v) origin h).0,posV) (h,λ z. absurd omega)
+
+down-positive : (e : ℤ) → 0 < down e
+down-positive (pos _) = omega
+down-positive (negsuc j) = two-pow-pos (suc j)
+
+-- The kernel uses 0 - total for demand. This is exact at the scale
+-- of the signed, already rounded sum. Both zero signs clip to +0.
+opposite : (x : Float) (s : Bool) (v : ℕ) → C.Finite s v x →
+    C.Realizes false (positive (not s) v) (clip (sub binary64 S.zero64 x)) ×
+    (positive (not s) v ≡ 0 → clip (sub binary64 S.zero64 x) ≡ S.zero64)
+opposite x true v h =
+    let m = h.0.0 in let e = h.0.1 in
+    let a = m * up e in let d = down e in
+    let flip : sub binary64 S.zero64 x ≡ round binary64 false a d =
+        rw (h.0.2,N.zero-mul d,N.mul-one a,N.zero-add a,N.one-mul d) refl in
+    let val = (C.exact false a d v (down-positive e) h.0.3 h.1).0 h.2 in
+    rw flip (clipped _ false v val)
+opposite x false v h =
+    let m = h.0.0 in let e = h.0.1 in
+    let a = m * up e in let d = down e in
+    let zero : clip (sub binary64 S.zero64 x) ≡ S.zero64 =
+        rw (h.0.2,N.zero-mul d,N.mul-one a,N.one-mul d) (step a d (down-positive e) h.0.3) in
+    rw zero (origin,λ z. refl)
+  where
+    step : (a d : ℕ) → 0 < d → a * C.ticks ≡ v * d →
+        clip (merge binary64 false 0 true a d) ≡ S.zero64
+    step zero d pd e =
+        let r = (C.exact false 0 d 0 pd (omega only (N.zero-mul d)) (0,0,omega,refl)).0 omega in
+        (clipped _ false 0 r).1 refl
+    step (suc a) d pd e =
+        let r = (C.exact true (suc a) d v pd e h.1).0 h.2 in
+        let ltZ : ltb 0 (suc a) ≡ true = grind_qf in
+        rw (ltZ,N.sub-zero (suc a)) ((clipped _ true v r).1 refl)
+
+abbrev pub Cut : Type 0
+Cut = ℕ × Float
+
+abbrev pub Level : Cut → ℕ → Float → Type 0
+Level r v eps = C.Realizes false v r.1 ×
+    (v ≡ 0 → r.1 ≡ S.zero64) ×
+    ((r.0 ≡ 1) ↔ (lt eps r.1 ≡ false)) ×
+    ((r.0 ≡ 2) ↔ (lt eps r.1 ≡ true))
+
+level : (x eps : Float) (side : Bool) (v : ℕ) → S.finite x ≡ true →
+    C.Realizes false v (S.magnitude x side) →
+    (v ≡ 0 → S.magnitude x side ≡ S.zero64) →
+    Level (S.amount x side eps) v eps
+level x eps side v ok read z =
+    rw ok (read,z,grind_qf,grind_qf)
+
+-- Opposite terms are summed before clipping. The two roles in this
+-- identity refer to the SAME complete ledger. Supply on a smaller
+-- edge set and demand on the full set need not be complementary.
+pub net : (xs : Ledger) (eps : Float) → S.finite (S.sum xs S.zero64) ≡ true →
+    (s : Bool) × (v : ℕ) × C.Finite s v (S.sum xs S.zero64) ×
+    Level (S.net xs true eps) (positive s v) eps ×
+    Level (S.net xs false eps) (positive (not s) v) eps ×
+    (positive s v + positive (not s) v ≡ v) ×
+    (((S.net xs true eps).1 ≡ S.zero64) ⊎ ((S.net xs false eps).1 ≡ S.zero64))
+net xs eps ok =
+    let x = S.sum xs S.zero64 in
+    let a = accumulated xs ok in
+    let p = clipped x a.0 a.1 a.2.0 in
+    let q = opposite x a.0 a.1 a.2 in
+    let up = level x eps true _ ok p.0 p.1 in
+    let down = level x eps false _ ok q.0 q.1 in
+    (a.0,a.1,a.2,up,down,grind_qf,branch a.0 a.1 up.1 down.1)
+  where
+    branch : (s : Bool) (v : ℕ) →
+        (positive s v ≡ 0 → (S.net xs true eps).1 ≡ S.zero64) →
+        (positive (not s) v ≡ 0 → (S.net xs false eps).1 ≡ S.zero64) →
+        ((S.net xs true eps).1 ≡ S.zero64) ⊎ ((S.net xs false eps).1 ≡ S.zero64)
+    branch true _ z _ = inl (z refl)
+    branch false _ _ z = inr (z refl)
+
+pub invalid : (xs : Ledger) (side : Bool) (eps : Float) →
+    ((S.net xs side eps).0 ≡ 0) ↔ (S.finite (S.sum xs S.zero64) ≡ false)
+invalid xs side eps = grind_qf
+
+-- Active uses a strict threshold. In particular a finite subthreshold
+-- amount stays in the ledger so it can be compared on a later pass.
+pub active : (xs : Ledger) (side : Bool) (eps : Float) →
+    let r = S.net xs side eps in
+    ((r.0 ≡ 2) ↔ ((S.finite (S.sum xs S.zero64) ≡ true) × (lt eps r.1 ≡ true)))
+active xs side eps = classify (S.sum xs S.zero64) (S.finite (S.sum xs S.zero64))
+  where
+    classify : (t : Float) (ok : Bool) →
+        let v = S.magnitude t side in
+        let r : Cut = cond ok (cond (lt eps v) 2 1,v) (0,t) in
+        ((r.0 ≡ 2) ↔ ((ok ≡ true) × (lt eps r.1 ≡ true)))
+    classify x false = grind_qf
+    classify t true = grind_qf
+
+-- The original full ledger decides demand. Supply may refer only to
+-- pending edges. A demand already inserted for this id has precedence
+-- even when the other ledger would activate on its own.
+abbrev pub admitSupply : Bool → Cut → Bool
+admitSupply present demand = not (present && eqb demand.0 2)
+
+pub precedence : (full pending : Ledger) (eps : Float) (present : Bool) →
+    let d = S.net full false eps in let s = S.net pending true eps in
+    S.finite (S.sum full S.zero64) ≡ true →
+    (admitSupply present d ≡ not (present && lt eps d.1)) ×
+    (present ≡ true → lt eps d.1 ≡ true → s.0 ≡ 2 → admitSupply present d ≡ false)
+precedence full pending eps present ok =
+    let d = S.net full false eps in
+    let a = active full false eps in
+    let e : eqb d.0 2 ≡ lt eps d.1 = grind_qf only (a.0,a.1,ok) in
+    (ap (λ b. not (present && b)) e,λ yes hit both. rw (yes,e,hit) refl)
+
+-- A row is a visit to the union of keys in one of the two comparisons,
+-- with the previous and next readings and an optional checked reply.
+-- A missing comparison or an already skipped key has to be held at
+-- the end of the pass. The held set can grow during the second scan.
+abbrev pub Ids : Type 0
+Ids = List ℕ
+
+abbrev pub Visit : Type 0
+Visit = ℕ × Option Float × Option Float × Option Bool
+
+abbrev pub Visits : Type 0
+Visits = List Visit
+
+abbrev pub value : Option Float → Float
+value none = S.zero64
+value (some x) = x
+
+abbrev pub passes : Visit → Bool
+passes r =
+    let a = value r.1 in let b = value r.2 in
+    le (with_sign false (sub binary64 a b)) (S.tolerance a b S.rate)
+
+abbrev pub Allowed : (ℕ → Bool) → Visit → Type 0
+Allowed held r =
+    ((r.3 ≡ none) × (held r.0 ≡ true)) ⊎
+      (r.3 ≡ some (S.changed (value r.1) (value r.2) S.rate))
+
+abbrev pub Checked : (ℕ → Bool) → Visits → Type 0
+Checked held [] = Unit {0}
+Checked held (r ∷ rs) = Allowed held r × Checked held rs
+
+abbrev pub marked : Option Bool → Bool
+marked none = false
+marked (some b) = b
+
+abbrev pub seen : ℕ → Ids → Bool
+seen k [] = false
+seen k (j ∷ js) = eqb k j || seen k js
+
+abbrev pub insert : ℕ → Ids → Ids
+insert k js = cond (seen k js) js (js ++ [ k ])
+
+abbrev pub collect : Visits → Ids → Ids
+collect [] js = js
+collect (r ∷ rs) js = collect rs (cond (marked r.3) (insert r.0 js) js)
+
+abbrev pub remove : (ℕ → Bool) → Ids → Ids
+remove held [] = []
+remove held (k ∷ js) =
+    let ys = remove held js in cond (held k) ys (k ∷ ys)
+
+abbrev pub changed : (ℕ → Bool) → Visits → Visits → Ids
+changed held demands supplies = remove held (collect supplies (collect demands []))
+
+-- The accumulator preserves first occurrence order and can be shared
+-- by both scans. Only membership, not the order of ids, drives a retry.
+append-one : (k j : ℕ) (xs : Ids) →
+    seen k (xs ++ [ j ]) ≡ (eqb k j || seen k xs)
+append-one k j [] = refl
+append-one k j (x ∷ xs) = rw (append-one k j xs) grind_qf
+
+pub union : (k j : ℕ) (xs : Ids) →
+    seen k (insert j xs) ≡ (eqb k j || seen k xs)
+union k j xs = decide (seen j xs) refl
+  where
+    decide : (b : Bool) → seen j xs ≡ b →
+        seen k (cond b xs (xs ++ [ j ])) ≡ (eqb k j || seen k xs)
+    decide false _ = append-one k j xs
+    decide true present = grind_qf only (present,(eqb-eq-true_iff k j).0)
+
+pub filtered : (held : ℕ → Bool) (k : ℕ) (xs : Ids) →
+    seen k (remove held xs) ≡ (not (held k) && seen k xs)
+filtered held k [] = grind_qf
+filtered held k (x ∷ xs) =
+    let ih = filtered held k xs in
+    step (held x) refl ih
+  where
+    step : (b : Bool) → held x ≡ b →
+        seen k (remove held xs) ≡ (not (held k) && seen k xs) →
+        seen k (cond b (remove held xs) (x ∷ remove held xs)) ≡
+          (not (held k) && seen k (x ∷ xs))
+    step true same ih = grind_qf only (ih,same,(eqb-eq-true_iff k x).0)
+    step false same ih = grind_qf only (ih,same,(eqb-eq-true_iff k x).0)
+
+abbrev pub outside : ℕ → Visits → Bool
+outside k [] = false
+outside k (r ∷ rs) = (eqb k r.0 && not (passes r)) || outside k rs
+
+observed : (h : ℕ → Bool) (k : ℕ) (r : Visit) → h k ≡ false → Allowed h r →
+    (eqb k r.0 && marked r.3) ≡ (eqb k r.0 && not (passes r))
+observed h k r live (inl skipped) = grind_qf only (live,skipped.1,(eqb-eq-true_iff k r.0).0)
+observed h k r live (inr hit) = rw hit refl
+
+scanned : (h : ℕ → Bool) (k : ℕ) (rs : Visits) (js : Ids) →
+    h k ≡ false → Checked h rs →
+    seen k (collect rs js) ≡ (seen k js || outside k rs)
+scanned h k [] js live log = grind_qf
+scanned h k (r ∷ rs) js live log =
+    let next = cond (marked r.3) (insert r.0 js) js in
+    let entry : seen k next ≡ (seen k js || (eqb k r.0 && marked r.3)) =
+        add-one (marked r.3) (union k r.0 js) in
+    scanned h k rs next live log.1 ∙
+      ap (λ b. b || outside k rs) (entry ∙ ap (seen k js ||◌) (observed h k r live log.0))
+      ∙ grind_qf
+  where
+    add-one : (b : Bool) → seen k (insert r.0 js) ≡ (eqb k r.0 || seen k js) →
+        seen k (cond b (insert r.0 js) js) ≡ (seen k js || (eqb k r.0 && b))
+    add-one false a = grind_qf
+    add-one true a = grind_qf
+
+pub comparison : (h : ℕ → Bool) (ds ss : Visits) → Checked h ds → Checked h ss →
+    (k : ℕ) → seen k (changed h ds ss) ≡ (not (h k) && (outside k ds || outside k ss))
+comparison h ds ss a b k =
+    filtered h k (collect ss (collect ds [])) ∙ split (h k) refl
+  where
+    split : (t : Bool) → h k ≡ t →
+        (not t && seen k (collect ss (collect ds []))) ≡
+          (not t && (outside k ds || outside k ss))
+    split true p = refl
+    split false p = rw (scanned h k ss (collect ds []) p b,scanned h k ds [] p a) refl
+
+pub removed : (h : ℕ → Bool) (ds ss : Visits) (k : ℕ) → h k ≡ true →
+    seen k (changed h ds ss) ≡ false
+removed h ds ss k held = filtered h k (collect ss (collect ds []))
+    ∙ ap (λ b. not b && seen k (collect ss (collect ds []))) held
+
+abbrev pub Nonempty : Ids → Bool
+Nonempty [] = false
+Nonempty (x ∷ xs) = true
+
+abbrev pub Delta : (ℕ → Bool) → Visits → Visits → Type 0
+Delta h ds ss =
+    (k : ℕ) × (h k ≡ false) × ((outside k ds ≡ true) ⊎ (outside k ss ≡ true))
+
+first : (xs : Ids) → Nonempty xs ≡ true ↔ ((k : ℕ) × (seen k xs ≡ true))
+first [] = ((λ p. absurd (grind_qf only p)),λ h. absurd (grind_qf only h.1))
+first (x ∷ xs) = ((λ p. (x,grind_qf)),λ h. refl)
+
+pub dirty : (h : ℕ → Bool) (ds ss : Visits) → Checked h ds → Checked h ss →
+    Nonempty (changed h ds ss) ≡ true ↔ Delta h ds ss
+dirty h ds ss da sa =
+    let pick = first (changed h ds ss) in
+    let exact = comparison h ds ss da sa in
+    (λ yes. let r = pick.0 yes in
+        let fact = sym (exact r.0) ∙ r.1 in
+        (r.0,grind_qf only fact,grind_qf only fact),
+     λ hit. pick.1 (hit.0,exact hit.0 ∙ combine (h hit.0) (outside hit.0 ds)
+                             (outside hit.0 ss) hit.1 hit.2))
+  where
+    combine : (held d s : Bool) → held ≡ false → ((d ≡ true) ⊎ (s ≡ true)) →
+        (not held && (d || s)) ≡ true
+    combine held d s live (inl p) = rw (live,p) refl
+    combine held d s live (inr p) = grind_qf
+
+-- Schedule codes correspond to continuing with the current pass,
+-- recomputing from fresh readings, or withholding all changed ids.
+-- "Continue" says only that the two rounded comparisons passed.
+abbrev pub Schedule : Type 0
+Schedule = ℕ × ℕ
+
+abbrev pub Action : Type 0 → ℕ → ℕ → Schedule → Type 0
+Action delta i limit p =
+    ((p.0 ≡ 0) ↔ (¬ delta)) ×
+    ((p.0 ≡ 1) ↔ (delta × (i < limit))) ×
+    ((p.0 ≡ 2) ↔ (delta × (limit ≤ i))) ×
+    (p.0 ≡ 1 → (p.1 ≡ suc i) × (p.1 ≤ limit)) ×
+    (p.0 ≢ 1 → p.1 ≡ i)
+
+schedule : (d : Type 0) (b : Bool) (i limit : ℕ) → (b ≡ true ↔ d) →
+    Action d i limit (S.schedule b i limit)
+schedule d false i limit exact =
+    let none : ¬ d = λ x. absurd (grind_qf only (exact.1 x)) in
+    ((λ k. none,λ x. refl),
+     ((λ k. absurd omega), λ z. absurd (none z.0)),
+     ((λ k. absurd omega), λ z. absurd (none z.0)),
+     (λ k. absurd omega),λ k. refl)
+schedule d true i limit exact = go (ltb i limit) refl (exact.0 refl)
+  where
+    go : (x : Bool) → ltb i limit ≡ x → d →
+        Action d i limit (cond x (1,i + 1) (2,i))
+    go true e hit =
+      (((λ k. absurd omega),λ no. absurd (no hit)),
+       ((λ k. (hit,grind_qf only e)),λ z. refl),
+       ((λ k. absurd omega),λ z. absurd (grind_qf only (z.1,e))),
+       (λ k. (omega,grind_qf only e)),λ k. absurd (k refl))
+    go false e hit =
+      (((λ k. absurd omega),λ no. absurd (no hit)),
+       ((λ k. absurd omega),λ z. absurd (grind_qf only (z.1,e))),
+       ((λ k. (hit,grind_qf only e)),λ z. refl),
+       (λ k. absurd omega),λ k. refl)
+
+pub dispatch : (h : ℕ → Bool) (ds ss : Visits) (i limit : ℕ) (reply : Schedule) →
+    Checked h ds → Checked h ss →
+    reply ≡ S.schedule (Nonempty (changed h ds ss)) i limit →
+    Action (Delta h ds ss) i limit reply
+dispatch h ds ss i limit reply da sa ok =
+    rw ok (schedule (Delta h ds ss) (Nonempty (changed h ds ss)) i limit (dirty h ds ss da sa))
+
+-- Missing scheduling evidence withholds changed components just as a
+-- limit does. Neither case can enter the recursive solver.
+abbrev pub restart : Option Schedule → Option ℕ
+restart none = none
+restart (some p) = cond (eqb p.0 1) (some p.1) none
+
+abbrev pub blocked : Option Schedule → Ids → Ids
+blocked none js = js
+blocked (some p) js = cond (eqb p.0 2) js []
+
+pub unavailable : (h : ℕ → Bool) (ds ss : Visits) → Checked h ds → Checked h ss →
+    (restart none ≡ none) × ((k : ℕ) →
+      seen k (blocked none (changed h ds ss)) ≡ (not (h k) && (outside k ds || outside k ss)))
+unavailable h ds ss a b = (refl,comparison h ds ss a b)
+
+pub stop : (h : ℕ → Bool) (ds ss : Visits) (i limit : ℕ) → Checked h ds → Checked h ss →
+    limit ≤ i →
+    let reply = some (S.schedule (Nonempty (changed h ds ss)) i limit) in
+    (restart reply ≡ none) ×
+    ((k : ℕ) → seen k (blocked reply (changed h ds ss)) ≡
+                  (not (h k) && (outside k ds || outside k ss)))
+stop h ds ss i limit a b end =
+    let xs = changed h ds ss in
+    let result = cases xs (grind_qf only end) in
+    (result.0,λ k. ap (seen k) result.1 ∙ comparison h ds ss a b k)
+  where
+    cases : (xs : Ids) → ltb i limit ≡ false →
+        let p = some (S.schedule (Nonempty xs) i limit) in
+        (restart p ≡ none) × (blocked p xs ≡ xs)
+    cases [] _ = (refl,refl)
+    cases (x ∷ xs) l = rw l (refl,refl)
+
+-- Count the consecutive recursion edges of this feedback run. The
+-- opening call from the initial maps uses iteration 0. A different
+-- inverse-temperature pass is not charged to this bound.
+abbrev pub Steps : ℕ → ℕ → List Bool → Type 0
+Steps i limit [] = Unit {0}
+Steps i limit (b ∷ bs) =
+    (j : ℕ) × (restart (some (S.schedule b i limit)) ≡ some j) × Steps j limit bs
+
+pub bounded : (i limit : ℕ) (steps : List Bool) → Steps i limit steps →
+    length steps ≤ limit - i
+bounded i limit [] run = omega
+bounded i limit (b ∷ bs) run =
+    let first = advance b (ltb i limit) run.0 refl run.1 in
+    omega only (first.0,first.1,bounded run.0 limit bs run.2)
+  where
+    advance : (dirty more : Bool) (j : ℕ) → ltb i limit ≡ more →
+        restart (some (cond dirty (cond more (1,i + 1) (2,i)) (0,i))) ≡ some j →
+        (j ≡ suc i) × (i < limit)
+    advance false more j _ bad = absurd (none-ne-some j bad)
+    advance true false j _ bad = absurd (none-ne-some j bad)
+    advance true true j eq hit = (omega only (some_inj.0 hit),grind_qf only eq)
+
+-- Concrete ABI boundaries. A tolerance-sized change need not be zero.
+-- The following number is the very next binary64 word above 1e-6.
+abbrev pub nextUp : Float
+nextUp = of_bits binary64 4517329193108106638
+
+pub boundary :
+    (lt S.zero64 S.rate ≡ true) ×
+    (S.changed S.zero64 S.rate S.rate ≡ false) ×
+    (S.changed S.zero64 nextUp S.rate ≡ true) ×
+    ((S.net [ S.rate ] true S.rate).0 ≡ 1) ×
+    ((S.net [ nextUp ] true S.rate).0 ≡ 2) ×
+    (S.changed S.zero64 (nan false true 0) S.rate ≡ true)
+boundary = (refl,refl,refl,refl,refl,refl)
+
+pub relative-threshold :
+    (S.changed (fin false 1 (pos 20)) (fin false 1048577 (pos 0)) S.rate ≡ false) ×
+    (S.changed (fin false 1 (pos 20)) (fin false 524289 (pos 1)) S.rate ≡ true) ×
+    (S.term [] S.one S.zero64 true S.rate S.rate ≡ (3,S.one,S.zero64))
+relative-threshold = (refl,refl,refl)
+
+-- 2^53 + 1 rounds to 2^53 before cancellation. Reordering the same
+-- terms, or clipping the negative term individually, is observably wrong.
+pub cancellation :
+    let big = fin false 1 (pos 53) in let minus = neg big in
+    (S.net [ big, S.one, minus ] true S.rate ≡ (1,S.zero64)) ×
+    (S.net [ big, minus, S.one ] true S.rate ≡ (2,S.one)) ×
+    (S.terms [ (S.one,S.one), (S.one,minus) ] big ≡ S.zero64) ×
+    (S.net [ S.one, neg (fin false 1 (pos 1)) ] false S.rate ≡ (2,S.one)) ×
+    (S.net [ S.one, neg (fin false 1 (pos 1)) ] true S.rate ≡ (1,S.zero64))
+cancellation = (refl,refl,refl,refl,refl)
+
+pub limit :
+    (S.schedule true 0 2 ≡ (1,1)) ×
+    (S.schedule true 1 2 ≡ (1,2)) ×
+    (S.schedule true 2 2 ≡ (2,2)) ×
+    (S.schedule false 2 2 ≡ (0,2)) ×
+    ((xs : List Bool) → Steps 0 2 xs → length xs ≤ 2)
+limit = (refl,refl,refl,refl,bounded 0 2)

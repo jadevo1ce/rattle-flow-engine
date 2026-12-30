@@ -1,0 +1,819 @@
+-- Replay starts from the original ordered active coordinates. The
+-- compressed kernel supplies neither the signs nor the update inputs.
+use FacePlanSpec as P
+use Flow.WideFaceReplay as W
+use Flow.FaceRowReceipt as C
+use Flow.FaceBasisStep as F
+use Flow.FaceClosure as A
+use Flow.FaceBudgetReceipt as D
+use Flow.FaceRun as R
+use Flow.LimbPacked as L
+use Flow.MultiDivision as M
+use native.Bits as B
+from native.Decide use dec_lt, ℕ_discrete
+use native.Int as Z
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, log2, min, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Int use ℤ, nat_abs, of_nat, linear
+from native.Bool use ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from native.List use length, get_or, take, drop, take_left, drop_left, length-append, ext_get_or
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, false, true, cond, ◌||◌, false≢true
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+abbrev pub Same : ℕ → W.Row → W.Row → Type 0
+Same n r z = (k : ℕ) → k < n → r k ≡ z k
+
+-- writeMagnitude transmits one zero word for zero. The replay
+-- thresholds instead use the bit length of zero, which is zero.
+abbrev pub bits : ℕ → ℕ
+bits zero = zero
+bits (suc n) = suc (log2 (suc n))
+
+pub limit : (n k : ℕ) → (bits n ≤ k) ↔ (n < 2 ^ k)
+limit zero k = ((λ _. B.two-pow-pos k),λ _. omega)
+limit (suc n) k =
+    let h = log2 (suc n) in
+    ((λ le. omega only (B.lt-log2_self (suc n),B.two-pow-le-two-pow (suc h) k le)),
+     λ small.
+        let big : k ≤ h → ⊥ = λ le.
+            omega only (small,B.log2_self-le (suc n) omega,B.two-pow-le-two-pow k h le) in
+        omega only big)
+
+abbrev pub size : ℤ → ℕ
+size x = bits (nat_abs x)
+
+pub zero-test : (x : ℤ) → (size x ≡ 0) ↔ (x ≡ Z.𝟘)
+zero-test x =
+    let law = limit (nat_abs x) 0 in
+    ((λ z. Z.eq-zero_of_nat_abs-eq-zero (omega only (law.0 (omega only z)))),
+     λ z. rw (z,Z.nat_abs-of_nat 0) refl)
+
+pub unit-test : (x : ℤ) → Z.𝟘 Z.< x → (size x ≡ 1) ↔ (x ≡ Z.𝟙)
+unit-test x pos =
+    let h = Z.abs_of_nonneg (Z.≤_of_< pos) in
+    let nonzero : 0 < nat_abs x = Z.nat_abs-pos (λ z. omega only (linear,z,pos)) in
+    let law = limit (nat_abs x) 1 in
+    ((λ one.
+        let a : nat_abs x ≡ 1 = omega only (nonzero,law.0 (omega only one)) in
+        sym h ∙ ap of_nat a),
+     λ e. rw (e,Z.nat_abs-of_nat 1) refl)
+
+pub trim-limit : (x : ℤ) → (1700 < size x) ↔ (2 ^ 1700 ≤ nat_abs x)
+trim-limit x =
+    let h = limit (nat_abs x) 1700 in
+    ((λ wide.
+        let bad : nat_abs x < 2 ^ 1700 → ⊥ = λ v. omega only (wide,h.1 v) in
+        omega only bad),
+     λ large.
+        let bad : size x ≤ 1700 → ⊥ = λ v. omega only (large,h.0 v) in
+        omega only bad)
+
+pub replay-limit : (x : ℤ) → (2047 < size x) ↔ (2 ^ 2047 ≤ nat_abs x)
+replay-limit x =
+    let h = limit (nat_abs x) 2047 in
+    ((λ wide.
+        let bad : nat_abs x < 2 ^ 2047 → ⊥ = λ v. omega only (wide,h.1 v) in
+        omega only bad),
+     λ large.
+        let bad : size x ≤ 2047 → ⊥ = λ v. omega only (large,h.0 v) in
+        omega only bad)
+
+-- The host serializer emits a sign, word count, then exactly that
+-- many little-endian u32 words. Canonical includes the 512-word cap.
+abbrev pub sign : ℤ → ℕ
+sign x = cond (Z.eqb x Z.𝟘) 0 (cond (Z.ltb x Z.𝟘) 2 1)
+
+pub signed : (x y : ℤ) → sign x ≡ sign y → nat_abs x ≡ nat_abs y → x ≡ y
+signed x y s e =
+    let same = ap of_nat e in
+    elim (Z.dec_lt x Z.𝟘) [
+      yes neg ↦
+        let yn : y Z.< Z.𝟘 = grind only (s,linear,neg) in
+        omega only (linear,Z.abs_of_nonpos (Z.≤_of_< neg),Z.abs_of_nonpos (Z.≤_of_< yn),same)
+    | no ok ↦
+        let yn : Z.𝟘 Z.≤ y = grind only (s,linear,ok) in
+        sym (Z.abs_of_nonneg (omega only (linear,ok))) ∙ same ∙ Z.abs_of_nonneg yn ]
+
+abbrev pub Encoding : ℕ → W.Row → ℕ → List ℕ → Type 0
+Encoding zero r i xs = xs ≡ []
+Encoding (suc n) r i xs =
+    (words rest : List ℕ) × L.Canonical (nat_abs (r i)) words ×
+    (xs ≡ sign (r i) ∷ length words ∷ (words ++ rest)) × Encoding n r (suc i) rest
+
+pub encodable : (n : ℕ) (r : W.Row) (i : ℕ) →
+    ((k : ℕ) → i ≤ k → k < i + n → nat_abs (r k) < 2 ^ 16384) →
+    (xs : List ℕ) × Encoding n r i xs
+encodable zero r i ok = ([],refl)
+encodable (suc n) r i ok =
+    let h = (L.budget (nat_abs (r i))).0 (ok i omega omega) in
+    let tail = encodable n r (suc i) (λ k lo hi. ok k (omega only lo) (omega only hi)) in
+    (sign (r i) ∷ length h.0 ∷ (h.0 ++ tail.0),(h.0,tail.0,h.1,refl,tail.1))
+
+pub packets : (n : ℕ) (r : W.Row) (i : ℕ) (xs : List ℕ) → Encoding n r i xs →
+    (3 * n ≤ length xs) × (length xs ≤ 514 * n)
+packets zero r i xs empty = rw empty (omega,omega)
+packets (suc n) r i xs h =
+    let tail = packets n r (suc i) h.1 h.4 in
+    rw (h.3,length-append h.0 h.1) (omega only (tail.0,h.2.2),omega only (tail.1,h.2.3))
+
+-- Sign and explicit prefix lengths prevent both sign substitution
+-- and resegmentation of an identical string of magnitude words.
+pub split : (us vs xs ys : List ℕ) → length us ≡ length vs → us ++ xs ≡ vs ++ ys →
+    (us ≡ vs) × (xs ≡ ys)
+split us vs xs ys len e =
+    (sym (take_left us xs) ∙ ap (take (length us)) e ∙ ap (λ k. take k (vs ++ ys)) len ∙ take_left vs ys,
+     sym (drop_left us xs) ∙ ap (drop (length us)) e ∙ ap (λ k. drop k (vs ++ ys)) len ∙ drop_left vs ys)
+
+pub injective : (n : ℕ) (r t : W.Row) (i : ℕ) (xs ys : List ℕ) →
+    Encoding n r i xs → Encoding n t i ys → P.SameRow xs ys →
+    (k : ℕ) → i ≤ k → k < i + n → r k ≡ t k
+injective zero r t i xs ys a b e k lo hi = absurd (omega only (lo,hi))
+injective (suc n) r t i xs ys a b e k lo hi =
+    let eq = sym a.3 ∙ e ∙ b.3 in
+    let left = ap (λ vs. get_or vs 0 0) eq in
+    let width = ap (λ vs. get_or vs 1 0) eq in
+    let body = ap (drop 2) eq in
+    let parts = split a.0 b.0 a.1 b.1 width body in
+    elim (ℕ_discrete k i) [
+      yes at ↦ rw at (signed (r i) (t i) left (sym a.2.1 ∙ ap M.value parts.0 ∙ b.2.1))
+    | no rest ↦ injective n r t (suc i) a.1 b.1 a.4 b.4 parts.1 k
+            (omega only (lo,rest)) (omega only hi) ]
+
+words-equal : (xs ys : List ℕ) → M.Words xs → M.Words ys →
+    length xs ≡ length ys → M.value xs ≡ M.value ys → xs ≡ ys
+words-equal [] [] _ _ _ _ = refl
+words-equal [] (y ∷ ys) _ _ len _ = absurd (omega only len)
+words-equal (x ∷ xs) [] _ _ len _ = absurd (omega only len)
+words-equal (x ∷ xs) (y ∷ ys) a b len same =
+    let top : M.value xs ≡ M.value ys = omega only (a.0,b.0,same) in
+    let low : x ≡ y = omega only (top,same) in
+    ap₂ ◌∷◌ low (words-equal xs ys a.1 b.1 (omega only len) top)
+
+pub canonical : (x : ℕ) (xs ys : List ℕ) → L.Canonical x xs → L.Canonical x ys → xs ≡ ys
+canonical x xs ys a b =
+    let too-short : length xs < length ys → ⊥ = λ strict.
+        let bound = (L.threshold x (length xs) ys b a.2).1 strict in
+        omega only ((L.threshold x (length xs) xs a a.2).0 bound) in
+    let too-long : length ys < length xs → ⊥ = λ strict.
+        let bound = (L.threshold x (length ys) xs a b.2).1 strict in
+        omega only ((L.threshold x (length ys) ys b b.2).0 bound) in
+    words-equal xs ys a.0 b.0 (omega only (too-short,too-long)) (a.1 ∙ sym b.1)
+
+pub encode : (n : ℕ) (r t : W.Row) (i : ℕ) (xs ys : List ℕ) →
+    Encoding n r i xs → Encoding n t i ys →
+    ((k : ℕ) → i ≤ k → k < i + n → r k ≡ t k) → P.SameRow xs ys
+encode zero r t i xs ys a b same = a ∙ sym b
+encode (suc n) r t i xs ys a b same =
+    let cell = same i omega omega in
+    let mag = canonical (nat_abs (r i)) a.0 b.0 a.2 (rw cell b.2) in
+    let rest = encode n r t (suc i) a.1 b.1 a.4 b.4
+        (λ k lo hi. same k (omega only lo) (omega only hi)) in
+    a.3 ∙ ap (λ x. sign x ∷ length a.0 ∷ (a.0 ++ a.1)) cell
+       ∙ ap₂ (λ w z. sign (t i) ∷ length w ∷ (w ++ z)) mag rest ∙ sym b.3
+
+pub matching : (n : ℕ) (r t : W.Row) (xs ys : List ℕ) →
+    Encoding n r 0 xs → Encoding n t 0 ys → P.SameRow xs ys ↔ Same n r t
+matching n r t xs ys a b =
+    ((λ eq k hi. injective n r t 0 xs ys a b eq k omega (omega only hi)),
+      λ same. encode n r t 0 xs ys a b (λ k lo hi. same k (omega only hi)))
+
+-- Both loop invariants suffice, provided the word counts agree.
+pub directions : (xs ys : List ℕ) → length xs ≡ length ys →
+    (P.EqualPrefix xs ys (length xs) ↔ P.SameRow xs ys) ×
+    (P.EqualSuffix xs ys 0 (length xs) ↔ P.SameRow xs ys)
+directions xs ys len =
+    ((ext_get_or 0 xs ys len,λ same i hi. ap (λ zs. get_or zs i 0) same),
+      ((λ suffix. ext_get_or 0 xs ys len (λ i hi. suffix i omega hi)),
+        λ same i lo hi. ap (λ zs. get_or zs i 0) same))
+
+-- The suffix counter belongs to the host's independent pass. Stages
+-- one and two are separate because zeroes need no basis lookup.
+abbrev pub mark : Bool → ℕ
+mark b = cond b 1 0
+
+abbrev pub nonzero : ℤ → ℕ
+nonzero x = cond (Z.eqb x Z.𝟘) 0 1
+
+pub start : (steps n m k : ℕ) → P.replay 0 steps n m ≡ (1,k) ↔
+    ((steps ≤ n) × (m ≡ n) × (steps ≡ k))
+start steps n m k = grind_qf
+
+pub probe : (x : ℤ) (k : ℕ) →
+    ((P.replay 1 k (nonzero x) 0 ≡ (1,k)) ↔ (x ≡ Z.𝟘)) ×
+    ((P.replay 1 k (nonzero x) 0 ≡ (2,k)) ↔ (x ≢ Z.𝟘))
+probe x k = grind_qf only (Z.eqb-eq-true_iff x Z.𝟘,Z.eqb-eq-false_iff x Z.𝟘)
+
+pub missing : (k : ℕ) → P.replay 2 k 0 0 ≡ (1,k)
+missing k = refl
+
+pub charge : (k h : ℕ) → P.replay 2 k 1 0 ≡ (3,h) ↔ k ≡ suc h
+charge k h = grind_qf
+
+pub exhausted : P.replay 2 0 1 0 ≡ (0,0)
+exhausted = refl
+
+abbrev pub code : Bool → Bool → ℕ
+code unit wide = cond wide (cond unit 6 7) (cond unit 4 5)
+
+abbrev pub pivot : ℤ → Bool → ℕ × ℕ
+pivot x wide = P.replay 3 (size x) (mark (Z.ltb x Z.𝟘)) (mark wide)
+
+action : (m : ℕ) (neg unit wide : Bool) →
+    P.replay 3 m (mark neg) (mark wide) ≡ (code unit wide,0) ↔
+    ((0 < m) × (neg ≡ false) × ((unit ≡ true) ↔ (m ≡ 1)))
+action m neg unit wide = grind_qf
+
+pub plan : (x : ℤ) (unit wide : Bool) → pivot x wide ≡ (code unit wide,0) ↔
+    ((Z.𝟘 Z.< x) × ((unit ≡ true) ↔ (x ≡ Z.𝟙)))
+plan x unit wide =
+    let a = action (size x) (Z.ltb x Z.𝟘) unit wide in
+    let neg = Z.ltb-eq-false_iff x Z.𝟘 in
+    let z = zero-test x in
+    ((λ h.
+       let v = a.0 h in
+       let nz : x ≢ Z.𝟘 = λ e. omega only (v.0,z.1 e) in
+       let pos : Z.𝟘 Z.< x = omega only (linear,nz,neg.0 v.1) in
+       let one = unit-test x pos in
+       (pos,((λ s. one.0 (v.2.0 s)),λ s. v.2.1 (one.1 s)))),
+     λ h.
+       let one = unit-test x h.0 in
+       let nz : size x ≢ 0 = λ e. omega only (linear,h.0,z.0 e) in
+       a.1 (omega only nz,neg.1 (Z.≤_of_< h.0),
+           ((λ s. one.1 (h.1.0 s)),λ s. h.1.1 (one.0 s))))
+
+pub refused : (x : ℤ) (wide : Bool) → pivot x wide ≡ (0,0) ↔ x Z.≤ Z.𝟘
+refused x wide =
+    let z = zero-test x in
+    let bad : (pivot x wide ≡ (0,0)) ↔ ((size x ≡ 0) ⊎ (Z.ltb x Z.𝟘 ≡ true)) = grind_qf in
+    ((λ h. elim (bad.0 h) [
+        inl empty ↦ omega only (linear,z.0 empty)
+      | inr neg ↦ Z.≤_of_< ((Z.ltb-eq-true_iff x Z.𝟘).0 neg) ]),
+     λ h. bad.1 (elim (Z.dec_lt x Z.𝟘) [
+        yes neg ↦ inr ((Z.ltb-eq-true_iff x Z.𝟘).1 neg)
+      | no pos ↦ inl (z.1 (omega only (linear,h,pos))) ]))
+
+pub advance : (i n j : ℕ) → P.replay 4 i n 0 ≡ (8,j) ↔
+    ((i < n) × (j ≡ min n (i + 96)))
+advance i n j = grind_qf
+
+pub chunk : (i n j : ℕ) → P.replay 4 i n 0 ≡ (8,j) →
+    (i < j) × (j ≤ n) × (j - i ≤ 96) × (j < n → j - i ≡ 96)
+chunk i n j ok =
+    let h = (advance i n j).0 ok in
+    (omega only (h.0,h.1),omega only h.1,omega only h.1,λ lt. omega only (lt,h.1))
+
+pub done : (i n : ℕ) → P.replay 4 i n 0 ≡ (1,i) ↔ i ≡ n
+done i n = grind_qf
+
+pub cancelled : (x : ℤ) (k : ℕ) → P.replay 5 k (nonzero x) 0 ≡ (1,k) ↔ x ≡ Z.𝟘
+cancelled x k = grind_qf only (Z.eqb-eq-true_iff x Z.𝟘,Z.eqb-eq-false_iff x Z.𝟘)
+
+pub final : (k : ℕ) → P.replay 6 k 0 0 ≡ (9,0) ↔ k ≡ 0
+final k = grind_qf
+
+-- Each independently calculated difference has a compact destination
+-- and a signed value. The width kernel sees only the bit lengths.
+abbrev pub Block : Type 0
+Block = List (ℕ × ℤ)
+
+abbrev pub sizes : Block → List ℕ
+sizes [] = []
+sizes (x ∷ xs) = size x.1 ∷ sizes xs
+
+abbrev pub Room : Block → Type 0
+Room [] = Unit
+Room (x ∷ xs) = (nat_abs x.1 < 2 ^ 2047) × Room xs
+
+abbrev pub Reject : Block → ℕ → ℕ → Type 0
+Reject [] i j = ⊥
+Reject (x ∷ xs) i j =
+    ((2 ^ 2047 ≤ nat_abs x.1) × (j ≡ i)) ⊎
+    ((nat_abs x.1 < 2 ^ 2047) × Reject xs (i + 1) j)
+
+abbrev pub Large : Block → Type 0
+Large [] = ⊥
+Large (x ∷ xs) = (2 ^ 1700 ≤ nat_abs x.1) ⊎ Large xs
+
+abbrev pub sticky : Block → Bool → Bool
+sticky [] b = b
+sticky (x ∷ xs) b = sticky xs (b || ltb 1700 (size x.1))
+
+abbrev pub verdict : Bool → ℕ
+verdict b = cond b 2 1
+
+pub flag : (xs : Block) (b : Bool) → sticky xs b ≡ true ↔ ((b ≡ true) ⊎ Large xs)
+flag [] b = ((λ on. inl on),λ h. elim h [ inl on ↦ on | inr bad ↦ absurd bad ])
+flag (x ∷ xs) b =
+    let next = b || ltb 1700 (size x.1) in
+    let hit : (next ≡ true) ↔ ((b ≡ true) ⊎ (2 ^ 1700 ≤ nat_abs x.1)) =
+        let split : (next ≡ true) ↔ ((b ≡ true) ⊎ (1700 < size x.1)) = grind_qf in
+        ((λ h. elim (split.0 h) [ inl old ↦ inl old | inr new ↦ inr ((trim-limit x.1).0 new) ]),
+         λ h. split.1 (elim h [ inl old ↦ inl old | inr new ↦ inr ((trim-limit x.1).1 new) ])) in
+    let tail = flag xs next in
+    ((λ h. elim (tail.0 h) [
+        inl start ↦ elim (hit.0 start) [ inl old ↦ inl old | inr new ↦ inr (inl new) ]
+      | inr rest ↦ inr (inr rest) ]),
+     λ h. tail.1 (elim h [
+        inl old ↦ inl (hit.1 (inl old))
+      | inr wide ↦ elim wide [ inl new ↦ inl (hit.1 (inr new)) | inr rest ↦ inr rest ] ]))
+
+pub scan : (xs : Block) (b : Bool) (i : ℕ) →
+    let p = P.width (sizes xs) b i in
+    ((p.1 ≡ 0) × Reject xs i p.0) ⊎
+    (Room xs × (p ≡ (i + length xs,verdict (sticky xs b))))
+scan [] b i = inr (tt,ap (λ j. (j,verdict b)) (sym (N.add-zero i)))
+scan (x ∷ xs) b i = elim (dec_lt 2047 (size x.1)) [
+    yes reject ↦ rw ((ltb-eq-true_iff _ _).1 reject)
+        (inl (refl,inl ((replay-limit x.1).0 reject,refl)))
+  | no good ↦
+    let small = (limit (nat_abs x.1) 2047).0 (omega only good) in
+    let next = b || ltb 1700 (size x.1) in
+    let off : (i + 1) + length xs ≡ i + suc (length xs) = omega in
+    rw ((ltb-eq-false_iff 2047 (size x.1)).1 (omega only good))
+      (elim (scan xs next (i + 1)) [
+        inl stop ↦ inl (stop.0,inr (small,stop.1))
+      | inr pass ↦ inr ((small,pass.0),pass.1 ∙ ap (λ j. (j,verdict (sticky xs next))) off) ]) ]
+
+pub width : (xs : Block) (b e : Bool) (i : ℕ) →
+    P.width (sizes xs) b i ≡ (i + length xs,verdict e) →
+    Room xs × (e ≡ sticky xs b)
+width xs b e i ok = elim (scan xs b i) [
+    inl stop ↦
+        let z : verdict e ≡ 0 = sym (ap (λ p. p.1) ok) ∙ stop.0 in
+        absurd (grind_qf only z)
+  | inr pass ↦
+        let same : verdict e ≡ verdict (sticky xs b) = ap (λ p. p.1) (sym ok ∙ pass.1) in
+        (pass.0,grind_qf only same) ]
+
+reject : (xs : Block) (i j : ℕ) → Room xs → Reject xs i j → ⊥
+reject [] i j h impossible = absurd impossible
+reject (x ∷ xs) i j h bad = elim bad [
+    inl stop ↦ omega only (stop.0,h.0)
+  | inr later ↦ reject xs (i + 1) j h.1 later.1 ]
+
+pub exact-width : (xs : Block) (b e : Bool) (i : ℕ) →
+    (P.width (sizes xs) b i ≡ (i + length xs,verdict e)) ↔
+    (Room xs × (e ≡ sticky xs b))
+exact-width xs b e i =
+    (width xs b e i,λ pass. elim (scan xs b i) [
+       inl bad ↦ absurd (reject xs i _ pass.0 bad.1)
+     | inr ok ↦ rw pass.1 ok.1 ])
+
+pub cutoffs :
+    (P.width (1700 ∷ []) false 0 ≡ (1,1)) ×
+    (P.width (1701 ∷ 1 ∷ []) false 0 ≡ (2,2)) ×
+    (P.width (2047 ∷ []) false 0 ≡ (1,2)) ×
+    (P.width (1 ∷ 2048 ∷ 2049 ∷ []) true 0 ≡ (1,0))
+cutoffs = (refl,refl,refl,refl)
+
+abbrev pub Cell : Block → ℕ → ℤ → Type 0
+Cell [] k z = ⊥
+Cell (x ∷ xs) k z = ((x.0 ≡ k) × (x.1 ≡ z)) ⊎ Cell xs k z
+
+pub cell : (xs : Block) (k : ℕ) (z : ℤ) → Room xs → Cell xs k z →
+    (nat_abs z < 2 ^ 2047) × (2 ^ 1700 ≤ nat_abs z → Large xs)
+cell [] k z room missing = absurd missing
+cell (x ∷ xs) k z room have = elim have [
+    inl h ↦ rw (← h.1) (room.0,λ large. inl large)
+  | inr rest ↦ let v = cell xs k z room.1 rest in (v.0,λ large. inr (v.1 large)) ]
+
+pub witness : (xs : Block) → Large xs →
+    (k : ℕ) × (z : ℤ) × Cell xs k z × (2 ^ 1700 ≤ nat_abs z)
+witness [] impossible = absurd impossible
+witness (x ∷ xs) h = elim h [
+    inl big ↦ (x.0,x.1,inl (refl,refl),big)
+  | inr later ↦ let v = witness xs later in (v.0,v.1,inr v.2,v.3) ]
+
+-- The replay checks every successive block, including the final short
+-- block. Its trim flag persists throughout one effective elimination.
+abbrev pub Batches : List Block → ℕ → ℕ → Bool → Bool → Type 0
+Batches [] i n b e = (P.replay 4 i n 0 ≡ (1,i)) × (e ≡ b)
+Batches (xs ∷ rest) i n b e =
+    (c : Bool) × (P.replay 4 i n 0 ≡ (8,i + length xs)) ×
+    (P.width (sizes xs) b 0 ≡ (length xs,verdict c)) ×
+    Batches rest (i + length xs) n c e
+
+abbrev pub count : List Block → ℕ
+count [] = 0
+count (xs ∷ rest) = length xs + count rest
+
+abbrev pub Seen : List Block → ℕ → ℤ → Type 0
+Seen [] k z = ⊥
+Seen (xs ∷ rest) k z = Cell xs k z ⊎ Seen rest k z
+
+abbrev pub Chunks : List Block → Type 0
+Chunks [] = Unit
+Chunks (xs ∷ rest) =
+    (0 < length xs) × (length xs ≤ 96) × (0 < count rest → length xs ≡ 96) × Chunks rest
+
+pub progress : (bs : List Block) (i n : ℕ) (b e : Bool) → Batches bs i n b e →
+    (i + count bs ≡ n) × Chunks bs
+progress [] i n b e h = (N.add-zero i ∙ (done i n).0 h.0,tt)
+progress (xs ∷ rest) i n b e h =
+    let a = chunk i n (i + length xs) h.1 in
+    let t = progress rest (i + length xs) n h.0 e h.3 in
+    (omega only t.0,(omega only a.0,omega only a.2,
+      (λ more. omega only (a.3 (omega only (more,t.0)))),t.1))
+
+pass : (xs : Block) (b e : Bool) → P.width (sizes xs) b 0 ≡ (length xs,verdict e) →
+    Room xs × ((e ≡ true) ↔ ((b ≡ true) ⊎ Large xs))
+pass xs b e h =
+    let s = width xs b e 0 (h ∙ ap (λ j. (j,verdict e)) (sym (N.zero-add (length xs)))) in
+    (s.0,subst (λ f. (f ≡ true) ↔ ((b ≡ true) ⊎ Large xs)) (sym s.1) (flag xs b))
+
+pub retained : (bs : List Block) (i n : ℕ) (b e : Bool) → Batches bs i n b e →
+    b ≡ true → e ≡ true
+retained [] i n b e h on = h.1 ∙ on
+retained (xs ∷ rest) i n b e h on =
+    retained rest (i + length xs) n h.0 e h.3 ((pass xs b h.0 h.2).1.1 (inl on))
+
+pub checked : (bs : List Block) (i n : ℕ) (b e : Bool) → Batches bs i n b e →
+    (k : ℕ) (z : ℤ) → Seen bs k z →
+    (nat_abs z < 2 ^ 2047) × (2 ^ 1700 ≤ nat_abs z → e ≡ true)
+checked [] i n b e h k z bad = absurd bad
+checked (xs ∷ rest) i n b e h k z found = elim found [
+    inl here ↦
+        let info = pass xs b h.0 h.2 in
+        let v = cell xs k z info.0 here in
+        (v.0,λ large. retained rest (i + length xs) n h.0 e h.3
+            (info.1.1 (inr (v.1 large))))
+  | inr there ↦ checked rest (i + length xs) n h.0 e h.3 k z there ]
+
+pub flagged : (bs : List Block) (i n : ℕ) (b e : Bool) → Batches bs i n b e →
+    e ≡ true → (b ≡ true) ⊎ ((k : ℕ) × (z : ℤ) × Seen bs k z × (2 ^ 1700 ≤ nat_abs z))
+flagged [] i n b e h on = inl (sym h.1 ∙ on)
+flagged (xs ∷ rest) i n b e h on = elim (flagged rest (i + length xs) n h.0 e h.3 on) [
+    inl first ↦ elim ((pass xs b h.0 h.2).1.0 first) [
+        inl old ↦ inl old
+      | inr hot ↦ let a = witness xs hot in inr (a.0,a.1,inl a.2,a.3) ]
+  | inr later ↦ inr (later.0,later.1,inr later.2,later.3) ]
+
+-- Only the word-product budget is inferred here. Other kernel budgets
+-- and the validity of each actual difference are checked separately.
+pub products : (i n j : ℕ) (x y : ℤ) (xs ys : List ℕ) →
+    P.replay 4 i n 0 ≡ (8,j) → nat_abs x < 2 ^ 2047 → nat_abs y < 2 ^ 1280 →
+    L.Canonical (nat_abs x) xs → L.Canonical (nat_abs y) ys →
+    (length xs ≤ 64) × (length ys ≤ 40) ×
+    ((j - i) * length xs * length ys ≤ 262144)
+products i n j x y xs ys ok a b u v =
+    let too-long : 64 < length xs → ⊥ = λ big.
+        omega only (a,(L.threshold (nat_abs x) 64 xs u omega).1 big,L.bits 64) in
+    let too-wide : 40 < length ys → ⊥ = λ big.
+        omega only (b,(L.threshold (nat_abs y) 40 ys v omega).1 big,L.bits 40) in
+    let ax : length xs ≤ 64 = omega only too-long in
+    let by : length ys ≤ 40 = omega only too-wide in
+    let bill = N.mul-le-mul (N.mul-le-mul (chunk i n j ok).2 ax) by in
+    (ax,by,omega only bill)
+
+-- Rows are total functions, but the replay reads and writes only the
+-- active prefix. In particular no function extensionality is required.
+pub transfer : (n : ℕ) (x y : W.Row) (g : ℕ) →
+    Same n x y → C.Trace x n g → C.Trace y n g
+transfer zero x y g same h = h
+transfer (suc n) x y g same h =
+    let a = h.0 in
+    let next : ℤ → Type 0 = λ z.
+        ((((z ≡ Z.𝟘) ⊎ (a ≡ 1)) × (g ≡ a)) ⊎ C.Gcd (of_nat a) z g) in
+    (a,transfer n x y a (λ k hk. same k (omega only hk)) h.1,
+      subst next (same n omega) h.2)
+
+pub primitive : (n : ℕ) (x y r t : W.Row) →
+    Same n x r → Same n y t → C.Primitive n x y → C.Primitive n r t
+primitive n x y r t pre post h =
+    (h.0,transfer n x r h.0 pre h.1,λ k hk.
+        rw (← pre k hk,← post k hk) (h.2 k hk))
+
+abbrev pub Normalize : ℕ → Bool → W.Row → W.Row → Type 0
+Normalize n false r u = Same n r u
+Normalize n true r u = C.Primitive n r u
+
+-- An actual trim consumes a certified primitive of the preceding row.
+-- The very first used pivot has no preceding product and cannot trim.
+pub trim : (n : ℕ) (ready wide : Bool) (r z u : W.Row) →
+    (wide ≡ true → ready ≡ true) → Same n r z → W.Fits n r 2047 →
+    Normalize n wide r u →
+    (v : W.Row) × W.Trim n ready z v × Same n u v × W.Fits n u 2047
+trim n ready false r z u prior same room keep =
+    (z,inl refl,(λ k hk. sym (keep k hk) ∙ same k hk),
+        λ k hk. rw (← keep k hk) (room k hk))
+trim n ready true r z u prior same room h =
+    let cert = primitive n r u z u same (λ k hk. refl) h in
+    (F.normalized z n,inr (prior refl,refl),C.canonical n z u cert,
+        W.smaller n 2047 u r _ (C.positive n r u h) room)
+
+-- The packing obligations come from the original active map. Every
+-- visited cell is accompanied by its equal-length sturm_wide or fused
+-- subtraction receipt. An omitted cell needs a unit pivot and zero
+-- pivot support at that cell. No requirement on unvisited storage.
+abbrev pub Writes : ℕ → ℕ → W.Row → W.Row → W.Row → Bool → List Block → Type 0
+Writes n j p u y unit bs =
+    ((k : ℕ) (z : ℤ) → Seen bs k z →
+        (k < n) × (y k ≡ z) × C.Difference (u k) (p k) (p j) (u j) z) ×
+    ((k : ℕ) → k < n →
+        ((unit ≡ true) × (p k ≡ Z.𝟘) × (y k ≡ u k)) ⊎ Seen bs k (y k))
+
+pub updated : (n j total : ℕ) (p u v y : W.Row) (unit wide next : Bool) (bs : List Block) →
+    j < n → pivot (p j) wide ≡ (code unit wide,0) → W.Fits n u 2047 →
+    Same n u v → Batches bs 0 total false next → Writes n j p u y unit bs →
+    Same n y (W.cross j p v) × W.Fits n y 2047
+updated n j total p u v y unit wide next bs hj action room same audit writes =
+    let one = (plan (p j) unit wide).0 action in
+    let each : (k : ℕ) → k < n → (y k ≡ W.cross j p u k) × (nat_abs (y k) < 2 ^ 2047) =
+        λ k hk. elim (writes.1 k hk) [
+            inl skip ↦
+                (C.packed p u y j k (inl (one.1.0 skip.0,skip.1,skip.2)),
+                 rw skip.2 (room k hk))
+          | inr wrote ↦
+                (C.packed p u y j k (inr (writes.0 k (y k) wrote).2),
+                 (checked bs 0 total false next audit k (y k) wrote).0) ] in
+    ((λ k hk. (each k hk).0 ∙ ap₂ (λ a b. a Z.* p j Z.- p k Z.* b) (same k hk) (same j hj)),
+     λ k hk. (each k hk).1)
+
+pub cleared : (n j remaining : ℕ) (p v y : W.Row) → j < n → Same n y (W.cross j p v) →
+    (y j ≡ Z.𝟘) × (P.replay 5 remaining (nonzero (y j)) 0 ≡ (1,remaining))
+cleared n j remaining p v y hj same =
+    let zeroed = same j hj ∙ W.cleared j p v in
+    (zeroed,(cancelled (y j) remaining).1 zeroed)
+
+pub crossing : (n j total : ℕ) (p u y : W.Row) (unit next : Bool) (bs : List Block) →
+    Batches bs 0 total false next → Writes n j p u y unit bs →
+    next ≡ true ↔ ((k : ℕ) × (k < n) × Seen bs k (y k) × (2 ^ 1700 ≤ nat_abs (y k)))
+crossing n j total p u y unit next bs audit writes =
+    ((λ hot. elim (flagged bs 0 total false next audit hot) [
+        inl bad ↦ absurd (false≢true bad)
+      | inr v ↦ let h = writes.0 v.0 v.1 v.2 in
+        (v.0,h.0,rw h.1 v.2,rw h.1 v.3) ]),
+     λ w. (checked bs 0 total false next audit w.0 (y w.0) w.2).1 w.3)
+
+-- A transcript records host observations and successful arithmetic
+-- receipts. It has no premise equating the replay to the eager row.
+pub record Fired (n j : ℕ) (p r y : W.Row) (wide next : Bool) (k h : ℕ) : Type 0 where
+    pub lookup : P.replay 1 k (nonzero (r j)) 0 ≡ (2,k)
+    pub debit : P.replay 2 k 1 0 ≡ (3,h)
+    pub pivot-room : W.Fits n p 1280
+    pub unit : Bool
+    pub route : pivot (p j) wide ≡ (code unit wide,0)
+    pub before : W.Row
+    pub prepare : Normalize n wide r before
+    pub blocks : List Block
+    pub total : ℕ
+    pub chunks : Batches blocks 0 total false next
+    pub scatter : Writes n j p before y unit blocks
+    pub cleared-cell : P.replay 5 h (nonzero (y j)) 0 ≡ (1,h)
+
+pub fired : (n j : ℕ) (p r z y : W.Row) (ready wide next : Bool) (k h : ℕ) →
+    j < n → (wide ≡ true → ready ≡ true) → Same n r z → W.Fits n r 2047 →
+    Fired n j p r y wide next k h →
+    (z j ≢ Z.𝟘) × (Z.𝟘 Z.< p j) × (k ≡ suc h) ×
+    ((v : W.Row) × W.Trim n ready z v × Same n y (W.cross j p v) ×
+        W.Fits n y 2047 × W.Fits n (W.cross j p v) 2047)
+fired n j p r z y ready wide next k h hj prior same bound run =
+    let head = (probe (r j) k).1.0 run.lookup in
+    let pos = (plan (p j) run.unit wide).0 run.route in
+    let prepared = trim n ready wide r z run.before prior same bound run.prepare in
+    let live = updated n j run.total p run.before prepared.0 y run.unit wide next run.blocks
+        hj run.route prepared.3 prepared.2 run.chunks run.scatter in
+    ((λ zeroed. head (same j hj ∙ zeroed)),pos.0,(charge k h).0 run.debit,
+      (prepared.0,prepared.1,live.0,live.1,λ i hi. rw (← live.0 i hi) (live.1 i hi)))
+
+-- Keep empty basis slots in the execution trace. Dropping them gives
+-- exactly the input format of WideFaceReplay. A skipped pivot neither
+-- spends a step nor resets the trim flag.
+pub data Slot : Type 0 where
+    free : ℕ → Slot
+    basis : ℕ → W.Row → Slot
+
+abbrev pub present : List Slot → W.Pivots
+present [] = []
+present (free j ∷ rest) = present rest
+present (basis j p ∷ rest) = (j,p) ∷ present rest
+
+abbrev pub Run : ℕ → List Slot → Bool → W.Row → W.Row → ℕ → Type 0
+Run n [] wide r w k =
+    Same n r w × (P.replay 6 k 0 0 ≡ (9,0))
+Run n (free j ∷ rest) wide r w k =
+    (j < n) ×
+    ((P.replay 1 k (nonzero (r j)) 0 ≡ (1,k)) ⊎
+     ((P.replay 1 k (nonzero (r j)) 0 ≡ (2,k)) × (P.replay 2 k 0 0 ≡ (1,k)))) ×
+    Run n rest wide r w k
+Run n (basis j p ∷ rest) wide r w k =
+    (j < n) ×
+    (((P.replay 1 k (nonzero (r j)) 0 ≡ (1,k)) × Run n rest wide r w k) ⊎
+      ((y : W.Row) × (next : Bool) × (h : ℕ) × Fired n j p r y wide next k h ×
+       Run n rest next y w h))
+
+pub aligned : (n : ℕ) (slots : List Slot) (ready wide : Bool) (r z w : W.Row) (k : ℕ) →
+    (wide ≡ true → ready ≡ true) → Same n r z → W.Fits n r 2047 →
+    Run n slots wide r w k →
+    (t : W.Row) × W.Replay n (present slots) ready z t k × Same n w t
+aligned n [] ready wide r z w k prior same bound h =
+    (z,(refl,(final k).0 h.1),λ i hi. sym (h.0 i hi) ∙ same i hi)
+aligned n (free j ∷ rest) ready wide r z w k prior same bound h =
+    aligned n rest ready wide r z w k prior same bound h.2
+aligned n (basis j p ∷ rest) ready wide r z w k prior same bound h = elim h.1 [
+    inl skip ↦
+        let zeroed = sym (same j h.0) ∙ (probe (r j) k).0.0 skip.0 in
+        let tail = aligned n rest ready wide r z w k prior same bound skip.1 in
+        (tail.0,(h.0,inl (zeroed,tail.1)),tail.2)
+  | inr hit ↦
+        let step = fired n j p r z hit.0 ready wide hit.1 k hit.2 h.0 prior same bound hit.3 in
+        let v = step.3.0 in
+        let tail = aligned n rest true hit.1 hit.0 (W.cross j p v) w hit.2
+            (λ _. refl) step.3.2 step.3.3 hit.4 in
+        (tail.0,(h.0,inr (step.0,step.1,hit.3.pivot-room,
+            (v,hit.2,step.3.1,step.2,step.3.4,tail.1))),tail.2) ]
+
+pub record Receipt (n : ℕ) (slots : List Slot) (r out : W.Row) (steps : ℕ) : Type 0 where
+    pub out-length : ℕ
+    pub remaining : ℕ
+    pub begin : P.replay 0 steps n out-length ≡ (1,remaining)
+    pub last : W.Row
+    pub trace : Run n slots false r last remaining
+    pub normalized : W.Row
+    pub divide : C.Primitive n last normalized
+    pub left : List ℕ
+    pub right : List ℕ
+    pub replay-encoding : Encoding n normalized 0 left
+    pub answer-encoding : Encoding out-length out 0 right
+    pub matches : P.SameRow left right
+
+pub verified : (n : ℕ) (slots : List Slot) (r out : W.Row) (steps : ℕ) →
+    W.Fits n r 1280 → Receipt n slots r out steps →
+    (w : W.Row) × W.Replay n (present slots) false r w steps × C.Primitive n w out
+verified n slots r out steps initial receipt =
+    let check = (start steps n receipt.out-length receipt.remaining).0 receipt.begin in
+    let room : W.Fits n r 2047 = λ j hj. omega only
+        (initial j hj,B.two-pow-le-two-pow 1280 2047 omega) in
+    let run = aligned n slots false false r r receipt.last receipt.remaining
+        (λ bad. absurd (false≢true bad)) (λ j hj. refl) room receipt.trace in
+    let answer = subst (λ m. Encoding m out 0 receipt.right) check.1 receipt.answer-encoding in
+    let exact = (matching n receipt.normalized out receipt.left receipt.right
+        receipt.replay-encoding answer).0 receipt.matches in
+    (run.0,rw check.2 run.1,
+        primitive n receipt.last receipt.normalized run.0 out run.2 exact receipt.divide)
+
+-- The eager ordered algorithm, including the primitive normalization,
+-- follows from the replay. Agreement includes every signed coordinate
+-- and the charge at the original physical width.
+pub original : (n : ℕ) (slots : List Slot) (r out : W.Row) (steps : ℕ) →
+    W.Fits n r 1280 → Receipt n slots r out steps → W.Original n (present slots) r out steps
+original n slots r out steps initial receipt =
+    let proof = verified n slots r out steps initial receipt in
+    C.replay n (present slots) r proof.0 out steps initial proof.1 proof.2
+
+pub agreement : (n : ℕ) (slots : List Slot) (r out old : W.Row) (steps h width work : ℕ) →
+    W.Fits n r 1280 → Receipt n slots r out steps → W.Original n (present slots) r old h →
+    (steps ≡ h) × (W.Cost work width steps ≡ work + h * width) × Same n out old
+agreement n slots r out old steps h width work initial receipt eager =
+    let same = W.deterministic n (present slots) r out old steps h
+        (original n slots r out steps initial receipt) eager in
+    (same.0,W.cost work width steps ∙ ap (λ j. work + j * width) same.0,same.1)
+
+-- A successful active-set scan supplies the embedding and the omitted
+-- zero cells. Thus the theorem applies to the original physical row,
+-- even when there are many more physical columns than active columns.
+pub physical : (n m : ℕ) (idx compact : R.Index) (live : A.Ids) (r : W.Row) (b : A.Basis)
+    (slots : List Slot) (out : W.Row) (k : ℕ) →
+    A.Setup n m idx compact live r b (present slots) → W.Fits m (A.restrict idx r) 1280 →
+    Receipt m slots (A.restrict idx r) out k →
+    W.Original n (A.queue b live) r (A.scatter m idx out) k
+physical n m idx compact live r b slots out k setup initial receipt =
+    let info = A.active n m idx compact live r b (present slots) setup in
+    R.lift m n idx (present slots) (A.queue b live)
+        (A.restrict idx r) r out (A.scatter m idx out) k
+        info.0 info.4 info.3 (A.scattered m n idx compact out info.2)
+        (original m slots (A.restrict idx r) out k initial receipt)
+
+-- The reported step count is measured at packed width m. The actual
+-- debit is at width n. A required overrun charges exactly through the
+-- first denied pivot. An optional overrun leaves the meter unchanged.
+pub bill : (n before m units : ℕ) (needed : Bool) (p : D.Plan) →
+    D.Ready n before m → P.meter n before m units needed ≡ p → p.0 ≢ 0 →
+    (units ≡ p.1 * m) × (p ≡ D.charge n before p.1 needed) ×
+    (p.0 ≢ 3 → D.result p ≡ D.Sequential n before p.1) ×
+    (p.0 ≡ 3 → p.3 ≡ before)
+bill n before m units needed p ready call valid =
+    let divides : units % m ≡ 0 = elim (ℕ_discrete (units % m) 0) [
+        yes ok ↦ ok
+      | no bad ↦ absurd (valid (ap (λ t. t.0)
+            (sym call ∙ D.invalid n before m units needed (inr bad)))) ] in
+    let k = units / m in
+    let whole : units ≡ k * m = omega only (N.div-add-mod' units m,divides) in
+    let price = sym call ∙ D.meter n before m units k needed ready whole in
+    let steps : p.1 ≡ k = ap (λ t. t.1) price ∙ (grind_qf only) in
+    let paid : p ≡ D.charge n before p.1 needed = price ∙
+        ap (λ j. D.charge n before j needed) (sym steps) in
+    (whole ∙ ap (◌* m) (sym steps),paid,
+     (λ pass. settle needed k whole pass call ∙ ap (D.Sequential n before) (sym steps)),
+      λ retry. grind_qf only (price,retry))
+  where
+    settle : (required : Bool) (k : ℕ) → units ≡ k * m → p.0 ≢ 3 →
+        P.meter n before m units required ≡ p → D.result p ≡ D.Sequential n before k
+    settle true k eq pass ok = ap D.result (sym ok) ∙ D.required n before m units k ready eq
+    settle false k eq pass ok = elim (D.optional n before m units k ready eq) [
+        inl hit ↦ ap D.result (sym ok) ∙ hit.1
+      | inr retry ↦ absurd (pass (ap (λ t. t.0) (sym ok) ∙ retry.1)) ]
+
+pub billed : (n before m units : ℕ) (needed : Bool) (p : D.Plan) (idx compact : R.Index)
+    (live : A.Ids) (r : W.Row) (b : A.Basis) (slots : List Slot) (out : W.Row) →
+    D.Ready n before m → P.meter n before m units needed ≡ p → p.0 ≢ 0 → p.0 ≢ 3 →
+    A.Setup n m idx compact live r b (present slots) → W.Fits m (A.restrict idx r) 1280 →
+    Receipt m slots (A.restrict idx r) out p.1 →
+    (units ≡ p.1 * m) × (D.result p ≡ D.Sequential n before p.1) ×
+    W.Original n (A.queue b live) r (A.scatter m idx out) p.1
+billed n before m units needed p idx compact live r b slots out ready call valid pass setup initial receipt =
+    let price = bill n before m units needed p ready call valid in
+    (price.0,price.2 pass,physical n m idx compact live r b slots out p.1 setup initial receipt)
+
+pub overrun : (n before m units : ℕ) (p : D.Plan) →
+    D.Ready n before m → P.meter n before m units true ≡ p → p.0 ≡ 2 →
+    (p.2 < p.1) × (p.3 ≡ W.Cost before n (p.2 + 1)) ×
+    (5000000 < p.3) × ((j : ℕ) → 0 < j → j < p.2 + 1 → W.Cost before n j ≤ 5000000)
+overrun n before m units p ready call refused =
+    let price = bill n before m units true p ready call (λ z. omega only (z,refused)) in
+    let over : D.credit n before < p.1 = grind_qf only (price.1,refused) in
+    let stop = D.refused n before m units p.1 ready price.0 over in
+    let t : p.2 ≡ D.credit n before = ap (λ a. a.2) (sym call) ∙ stop.2 in
+    let exact : p.3 ≡ W.Cost before n (p.2 + 1) =
+        ap (λ a. a.3) (sym call) ∙ stop.3 ∙
+            ap (λ q. W.Cost before n (q + 1)) (ap (λ a. a.2) call) in
+    (omega only (t,over),exact,
+     subst (5000000 <◌) (ap (λ a. a.3) call) stop.4,
+     λ j pos lt. stop.5 j pos (omega only (lt,ap (λ a. a.2) call)))
+
+pub unique : (n : ℕ) (slots : List Slot) (r out other : W.Row) (k h : ℕ) →
+    W.Fits n r 1280 → Receipt n slots r out k → Receipt n slots r other h →
+    (k ≡ h) × Same n out other
+unique n slots r out other k h initial a b =
+    W.deterministic n (present slots) r out other k h
+        (original n slots r out k initial a) (original n slots r other h initial b)
+
+-- A concrete nonempty transcript. The sole effective pivot eliminates
+-- 1 against 1. The normalized answer is zero and exactly one step is
+-- admissible, including when the physical width is larger than one.
+abbrev ones : W.Row
+ones _ = Z.𝟙
+abbrev zeros : W.Row
+zeros _ = Z.𝟘
+abbrev one-slot : List Slot
+one-slot = basis 0 ones ∷ []
+abbrev one-block : List Block
+one-block = ((0,Z.𝟘) ∷ []) ∷ []
+
+one-right : (test : Dec (0 < 0)) →
+    (elim test [ yes _ ↦ Z.𝟘 | no _ ↦ Z.𝟙 Z.* Z.𝟙 ]) ≡ Z.𝟙 Z.* Z.𝟙
+one-right (yes bad) = absurd (omega only bad)
+one-right (no _) = refl
+
+one-diff : C.Difference Z.𝟙 Z.𝟙 Z.𝟙 Z.𝟙 Z.𝟘
+one-diff = inl (Z.𝟙 ∷ [],Z.𝟙 ∷ [],Z.𝟘 ∷ [],0,omega,refl,
+    (refl,λ i hi.
+      let z : i ≡ 0 = omega only hi in
+      rw z (sym (Z.add-neg (Z.𝟙 Z.* Z.𝟙)) ∙
+        ap (λ w. (Z.𝟙 Z.* Z.𝟙) Z.- w) (sym (one-right (dec_lt 0 0))))),refl,refl,refl)
+
+one-writes : Writes 1 0 ones ones zeros true one-block
+one-writes =
+    ((λ k z seen. elim seen [
+       inl found ↦ elim found [
+           inl hit ↦ (omega only hit.0,hit.1,rw (← hit.1) one-diff)
+         | inr missing ↦ absurd missing ]
+     | inr rest ↦ absurd rest ]),
+     λ k hi. inr (inl (inl (omega only hi,refl))))
+
+one-step : Fired 1 0 ones ones zeros false false 1 0
+one-step = record {
+    lookup = (probe Z.𝟙 1).1.1 (λ bad. omega only (linear,bad));
+    debit = refl;
+    pivot-room = λ i hi. omega only (Z.nat_abs-of_nat 1);
+    unit = true;
+    route = (plan Z.𝟙 true false).1 (omega linear,((λ _. refl),λ _. refl));
+    before = ones;
+    prepare = λ i hi. refl;
+    blocks = one-block;
+    total = 1;
+    chunks = (false,refl,rw (Z.nat_abs-of_nat 0) refl,(refl,refl));
+    scatter = one-writes;
+    cleared-cell = (cancelled Z.𝟘 0).1 refl
+}
+
+pub unit-receipt : Receipt 1 one-slot ones zeros 1
+unit-receipt =
+    let packet = encodable 1 zeros 0 (λ k lo hi. omega only (Z.nat_abs-of_nat 0)) in
+    record {
+        out-length = 1; remaining = 1; begin = refl; last = zeros;
+        trace = (omega,inr (zeros,false,0,one-step,((λ i hi. refl),refl)));
+        normalized = zeros;
+        divide = (0,(0,refl,inl (inl refl,refl)),λ i hi. inl (refl,refl));
+        left = packet.0; right = packet.0; replay-encoding = packet.1;
+        answer-encoding = packet.1; matches = refl
+    }
+
+pub exact-step : (out : W.Row) (k : ℕ) → Receipt 1 one-slot ones out k →
+    (k ≡ 1) × (out 0 ≡ Z.𝟘)
+exact-step out k h =
+    let check = unique 1 one-slot ones out zeros k 1
+        (λ i hi. omega only (Z.nat_abs-of_nat 1)) h unit-receipt in
+    (check.0,check.1 0 omega)

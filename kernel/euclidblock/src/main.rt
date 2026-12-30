@@ -1,0 +1,304 @@
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_or };
+
+// The two divisions use conservative error intervals. A common floor
+// is the exact Euclidean quotient for every completion of both heads.
+// Zero quotient means stop before this step.
+fn advance(x: u64, y: u64, u: u32, v: u32, w: u32, z: u32) -> (u64, u64, u32, u32)
+    requires small { x < 1152921504606846976 × y < 1152921504606846976 }
+    requires rows { u + v ≤ 1073741824 × w + z ≤ 1073741824 }
+    ensures safe {
+        result.0 ≢ 0 → specs.Valid x y u v w z result.0
+    }
+    ensures progress {
+        result.0 ≢ 0 → result.1 ≡ x - result.0 * y ×
+        result.2 ≡ u + result.0 * w × result.3 ≡ v + result.0 * z
+    }
+    ensures small {
+        result.1 < 1152921504606846976 × result.2 + result.3 ≤ 1073741824
+    }
+{
+    let a = (u + v) as u64;
+    let b = (w + z) as u64;
+    if x < a || y <= b { return (0, 0, 0, 0); }
+    let q = (x - a) / (y + b);
+    if q == 0 || q > 1073741824 || q != (x + a) / (y - b) { return (0, 0, 0, 0); }
+    let r = (u as u64) + q * (w as u64);
+    let s = (v as u64) + q * (z as u64);
+    if r + s > 1073741824 { return (0, 0, 0, 0); }
+    let Some(product) = q.checked_mul(y) else { return (0, 0, 0, 0); };
+    if product > x { return (0, 0, 0, 0); }
+    (q, x - product, r as u32, s as u32)
+}
+
+// Matrix entries are magnitudes. Even counts mean [u,-v;-w,z],
+// odd counts [-u,v;w,-z]. The identity spends no work.
+fn euclid_plan(left: u64, right: u64) -> (u32, u32, u32, u32, u32)
+    ensures history {
+        specs.Accepted left right result.0 result.1 result.2 result.3 result.4
+    }
+    ensures bounds {
+        result.0 + result.1 ≤ 1073741824 × result.2 + result.3 ≤ 1073741824 ×
+        result.4 ≤ 40
+    }
+{
+    if left >= 1152921504606846976 || right == 0 || right > left { return (1, 0, 0, 1, 0); }
+    let mut x = left;
+    let mut y = right;
+    let mut u = 1u32;
+    let mut v = 0u32;
+    let mut w = 0u32;
+    let mut z = 1u32;
+    let mut k = 0u32;
+    while k < 40 {
+        let (q, next, r, s) = advance(x, y, u, v, w, z);
+        if q == 0 { break; }
+        x = y;
+        y = next;
+        u = w;
+        v = z;
+        w = r;
+        z = s;
+        k += 1;
+    }
+    (u, v, w, z, k)
+}
+
+// With B=2^32, the signed carry is stored plus H=2^31.
+// H*(B-1) removes the incoming bias and reinstates it in the high word.
+fn apply_digit(x: u32, y: u32, u: u32, v: u32, carry: u32, odd: bool) -> (u32,u32)
+    requires { u + v ≤ 1073741824 }
+    ensures even {
+        odd ≡ false → u * x + carry + 9223372034707292160
+            ≡ v * y + result.0 + specs.radix * result.1
+    }
+    ensures odd_row {
+        odd ≡ true → v * y + carry + 9223372034707292160
+            ≡ u * x + result.0 + specs.radix * result.1
+    }
+{
+    let p = (x as u64) * (u as u64);
+    let q = (y as u64) * (v as u64);
+    let h = 9223372034707292160u64 + (carry as u64);
+    let word = if odd { h + q - p } else { h + p - q };
+    ((word % 4294967296) as u32, (word / 4294967296) as u32)
+}
+
+// Both rows read the original digits before either output is stored.
+// A non-neutral final carry means underflow or overflow. The caller
+// discards both mutable buffers on failure.
+fn apply(a: &mut [u32], b: &mut [u32], n: usize, u: u32, v: u32, w: u32, z: u32, odd: bool) -> bool
+    requires { n ≤ length a.old × n ≤ length b.old × u + v ≤ 1073741824 × w + z ≤ 1073741824 }
+    ensures {
+        result ≡ true → specs.Applied (specs.low a.old n) (specs.low b.old n)
+            u v w z odd (specs.low a.new n) (specs.low b.new n)
+    }
+{
+    let mut i = 0usize;
+    let mut c = 2147483648u32;
+    let mut d = 2147483648u32;
+    while i < n {
+        let x = a[i];
+        let y = b[i];
+        let (l,nc) = apply_digit(x,y,u,v,c,odd);
+        let (r,nd) = apply_digit(y,x,z,w,d,odd);
+        a[i] = l;
+        b[i] = r;
+        c = nc;
+        d = nd;
+        i += 1;
+    }
+    c == 2147483648 && d == 2147483648
+}
+
+// Trim the two operands together. Both heads must use the same
+// scale, including when one operand starts with a zero word.
+fn trim(a: &[u32], b: &[u32], n: usize) -> usize
+    requires { 0 < n × n ≤ length a.now × n ≤ length b.now }
+    ensures {
+        0 < result × result ≤ n ×
+        specs.low a.now result ≡ specs.low a.now n ×
+        specs.low b.now result ≡ specs.low b.now n
+    }
+{
+    let mut i = n;
+    while i > 2 {
+        if a[i-1] != 0 || b[i-1] != 0 { break; }
+        i -= 1;
+    }
+    i
+}
+
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { specs.low a.now n < specs.power n }
+{}
+
+fn leading(a: &[u32], n: usize) -> u64
+    requires { 2 ≤ n × n ≤ length a.now }
+    ensures range {
+        specs.power (n - 2) * result ≤ specs.low a.now n ×
+        specs.low a.now n < specs.power (n - 2) * (result + 1)
+    }
+{
+    bounded(a, n - 2);
+    (a[n - 1] as u64) * 4294967296 + (a[n - 2] as u64)
+}
+
+// When the top word has at most twelve bits, retain sixteen more
+// significant bits from the next word of both operands.
+fn extended(a: &[u32], n: usize) -> u64
+    requires { 3 ≤ n × n ≤ length a.now × get_or a.now (n - 1) 0 < 4096 }
+    ensures range {
+        specs.power (n - 3) * 65536 * result ≤ specs.low a.now n ×
+        specs.low a.now n < specs.power (n - 3) * 65536 * (result + 1)
+    }
+{
+    bounded(a,n-3);
+    (a[n-1] as u64) * 281474976710656 + (a[n-2] as u64) * 65536 + (a[n-3] as u64) / 65536
+}
+
+fn heads(a: &[u32], b: &[u32], n: usize) -> (u64,u64)
+    requires { 3 ≤ n × n ≤ length a.now × n ≤ length b.now }
+    ensures { specs.Heads (specs.low a.now n) (specs.low b.now n) result.0 result.1 }
+{
+    if a[n-1] < 4096 && b[n-1] < 4096 {
+        return (extended(a,n),extended(b,n));
+    }
+    (leading(a,n) / 16,leading(b,n) / 16)
+}
+
+fn chunk(a: &mut [u32], b: &mut [u32], n: usize) -> Option<u32>
+    requires { 2 < n × n ≤ length a.old × n ≤ length b.old }
+    ensures {
+        (k : ℕ) → result ≡ Some k → k ≤ 40 ×
+        specs.Run (specs.low a.old n) (specs.low b.old n)
+                  (specs.low a.new n) (specs.low b.new n) k
+    }
+{
+    let (left,right) = heads(a,b,n);
+    let (u,v,w,z,k) = euclid_plan(left,right);
+    if k == 0 { return Some(0); }
+    if !apply(a,b,n,u,v,w,z,k % 2 == 1) { return None; }
+    Some(k)
+}
+
+fn tail_read(a: &[u32], n: usize) -> u64
+    requires { 0 < n × n ≤ 2 × n ≤ length a.now }
+    ensures value { result ≡ specs.low a.now n }
+    ensures width { n ≡ 1 → result < 4294967296 }
+{
+    let x = a[0] as u64;
+    if n == 1 { return x; }
+    x + (a[1] as u64) * 4294967296
+}
+
+fn tail_write(a: &mut [u32], n: usize, x: u64)
+    requires { 0 < n × n ≤ 2 × n ≤ length a.old × (n ≡ 1 → x < 4294967296) }
+    ensures { specs.low a.new n ≡ x }
+{
+    if n == 1 {
+        a[0] = x as u32;
+        return;
+    }
+    a[0] = (x % 4294967296) as u32;
+    a[1] = (x / 4294967296) as u32;
+}
+
+// Work on the exact low 64 bits. Each transition charges one true
+// Euclidean division, even the first division when x is smaller than y.
+fn small(a: &mut [u32], b: &mut [u32], n: usize) -> u32
+    requires { 0 < n × n ≤ 2 × n ≤ length a.old × n ≤ length b.old }
+    ensures {
+        result ≤ 96 × specs.Run (specs.low a.old n) (specs.low b.old n)
+            (specs.low a.new n) (specs.low b.new n) result
+    }
+{
+    let mut x = tail_read(a,n);
+    let mut y = tail_read(b,n);
+    let mut k = 0u32;
+    while k < 96 {
+        if y == 0 { break; }
+        let r = x % y;
+        x = y;
+        y = r;
+        k += 1;
+    }
+    tail_write(a,n,x);
+    tail_write(b,n,y);
+    k
+}
+
+fn finish(a: &mut [u32], b: &mut [u32], n: usize) -> u32
+    requires { 0 < n × n ≤ length a.old × n ≤ length b.old }
+    ensures {
+        result ≤ 96 × specs.Run (specs.low a.old n) (specs.low b.old n)
+                                 (specs.low a.new n) (specs.low b.new n) result
+    }
+{
+    if n <= 2 { return small(a,b,n); }
+    0
+}
+
+// Return a consistency word for the active prefixes. This catches
+// isolated transfer errors when the host decodes the two buffers.
+fn checksum(a: &[u32], b: &[u32], n: usize) -> u32
+    requires { n ≤ 512 × n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ specs.sum a.now b.now n % specs.radix }
+{
+    let mut i = 0usize;
+    let mut s = 0u64;
+    while i < n {
+        s += a[i] as u64 + 3 * (b[i] as u64);
+        i += 1;
+    }
+    (s % 4294967296) as u32
+}
+
+// A stop at an ambiguous quotient publishes the exact prefix already
+// completed. Discard both buffers if the returned step count is zero.
+pub fn euclid_block(a: &mut [u32], b: &mut [u32]) -> (u32,u32,u32,u32)
+    ensures done {
+        result.0 ≢ 0 → specs.Done a.old b.old a.new b.new result.0 result.1 result.2 result.3
+    }
+    ensures empty { result.0 ≡ 0 → result ≡ (0,0,0,0) }
+{
+    if a.len() == 0 || a.len() > 512 || a.len() != b.len() { return (0,0,0,0); }
+    let mut n = a.len();
+    let mut spent = 0u32;
+    let mut i = 0u32;
+    let mut live = true;
+    while i < 512 {
+        if !live || n <= 2 { break; }
+        n = trim(a,b,n);
+        if n <= 2 { break; }
+        let Some(k) = chunk(a,b,n) else { return (0,0,0,0); };
+        live = k != 0;
+        spent += k;
+        i += 1;
+    }
+    let tail = finish(a,b,n);
+    let steps = spent + tail;
+    if steps == 0 { return (0,0,0,0); }
+    let width = n as u32;
+    (steps,width,steps*1024+width,checksum(a,b,n))
+}
+
+fn main() -> u8 {
+    let mut a = [0u32,0,101];
+    let mut b = [0u32,0,40];
+    let r = euclid_block(&mut a,&mut b);
+    // Four quotients leave 2*2^64 and 2^64. An exact 2:1
+    // ratio cannot be certified from leading intervals alone.
+    if r.0 != 4 || r.1 != 3 || r.2 != 4099 || r.3 != 5 { return 1; }
+    if a[2] != 2 || b[2] != 1 { return 2; }
+    if euclid_block(&mut [1],&mut [2,1]).0 != 0 { return 3; }
+    let mut x = [9u32,0,0];
+    let mut y = [15u32,0,0];
+    let s = euclid_block(&mut x,&mut y);
+    if s.0 != 4 || s.1 != 2 || s.3 != 3 || x[0] != 3 || y[0] != 0 { return 4; }
+    if euclid_block(&mut x,&mut y).0 != 0 { return 5; }
+    0
+}

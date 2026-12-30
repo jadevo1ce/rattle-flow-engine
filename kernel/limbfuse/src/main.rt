@@ -1,0 +1,526 @@
+#![total]
+ghost { from native.List use get_or };
+
+// Initialize only the low part. Each row writes the next word with
+// the outgoing carry, even for a zero multiplier.
+fn clear(out: &mut [u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { specs.low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Multiply by the suffix starting at j=start. An all-zero row still
+// initializes its last word, which may be dirty from a previous call.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], start: usize)
+    requires { i + length ys.now < length out.old × start ≤ length ys.now }
+    ensures {
+        specs.low out.new (i + length ys.now + 1) + specs.power i * a * specs.low ys.now start ≡
+        specs.low out.old (i + length ys.now) + specs.power i * a * specs.value ys.now
+    }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { ys.len() } else { start };
+    while j < ys.len() {
+        // Inline mac in this hot loop so the compiled Wasm does not
+        // rely on the engine inlining a multi-result call per product.
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[i + j] = carry;
+}
+
+// With each zero row skipped, the work for a product is proportional
+// to the number of active rows times the other operand's length.
+fn active(xs: &[u32]) -> usize
+    ensures { result ≤ length xs.now }
+{
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < xs.len() {
+        if xs[i] != 0 { n += 1; }
+        i += 1;
+    }
+    n
+}
+
+// All terms below this index contribute zero in every row.
+fn prefix(xs: &[u32]) -> usize
+    ensures { (result ≤ length xs.now) × (specs.low xs.now result ≡ 0) }
+{
+    let mut i = 0usize;
+    while i < xs.len() {
+        if xs[i] != 0 { return i; }
+        i += 1;
+    }
+    i
+}
+
+fn multiply(xs: &[u32], ys: &[u32], out: &mut [u32])
+    requires { specs.full_fits xs.now ys.now out.old }
+    ensures { specs.value out.new ≡ specs.value xs.now * specs.value ys.now }
+{
+    clear(out, ys.len());
+    let start = prefix(ys);
+    let mut i = 0usize;
+    while i < xs.len() {
+        add_row(out, i, xs[i], ys, start);
+        i += 1;
+    }
+}
+
+fn product(xs: &[u32], ys: &[u32], out: &mut [u32])
+    requires { specs.full_fits xs.now ys.now out.old }
+    ensures { specs.value out.new ≡ specs.value xs.now * specs.value ys.now }
+{
+    if xs.len() + ys.len() > 64 && active(xs) * ys.len() > active(ys) * xs.len() {
+        multiply(ys, xs, out);
+    } else {
+        multiply(xs, ys, out);
+    }
+}
+
+// The most significant unequal digit wins. Distinguish both zero (0)
+// from a nonzero tie (1), a smaller left operand (2), or a larger one (3).
+fn rank(x: u32, y: u32, prev: u32) -> u32
+    ensures { result ≡ specs.rank x y prev }
+{
+    if x < y { return 2; }
+    if x > y { return 3; }
+    if prev == 0 && x != 0 { return 1; }
+    prev
+}
+
+fn magnitude(a: &[u32], b: &[u32]) -> u32
+    requires { length a.now ≡ length b.now }
+    ensures { result ≡ specs.magnitude (specs.value a.now) (specs.value b.now) }
+{
+    let mut code = 0u32;
+    let mut i = 0usize;
+    while i < a.len() {
+        code = rank(a[i], b[i], code);
+        i += 1;
+    }
+    code
+}
+
+fn digit(x: u32, y: u32, c: u32, sub: bool) -> (u32, u32)
+    requires { c ≤ 1 }
+    ensures bound { result.1 ≤ 1 }
+    ensures plus { sub ≡ false → x + y + c ≡ result.0 + specs.radix * result.1 }
+    ensures minus { sub ≡ true → x + specs.radix * result.1 ≡ y + c + result.0 }
+{
+    if sub {
+        let z = (x as u64) + 4294967296 - (y as u64) - (c as u64);
+        if z < 4294967296 { return (z as u32, 1); }
+        return ((z - 4294967296) as u32, 0);
+    }
+    let z = (x as u64) + (y as u64) + (c as u64);
+    if z < 4294967296 { return (z as u32, 0); }
+    ((z - 4294967296) as u32, 1)
+}
+
+// Subtraction receives the larger magnitude first. The extra limb captures
+// the final carry in a sum, and the final borrow in a difference is zero.
+fn combine(a: &[u32], b: &[u32], sub: bool, out: &mut [u32])
+    requires { length a.now ≡ length b.now }
+    requires { length out.old ≡ length a.now + 1 }
+    requires { sub ≡ true → specs.value b.now ≤ specs.value a.now }
+    ensures plus { sub ≡ false → specs.value out.new ≡ specs.value a.now + specs.value b.now }
+    ensures minus { sub ≡ true → specs.value a.now ≡ specs.value b.now + specs.value out.new }
+{
+    let mut c = 0u32;
+    let mut i = 0usize;
+    while i < a.len() {
+        let (x, next) = digit(a[i], b[i], c, sub);
+        out[i] = x;
+        c = next;
+        i += 1;
+    }
+    out[i] = c;
+}
+
+fn merge(a: &[u32], b: &[u32], sa: u32, sb: u32, out: &mut [u32]) -> u32
+    requires { length a.now ≡ length b.now }
+    requires { length out.old ≡ length a.now + 1 }
+    requires { (sa ≤ 1) × (sb ≤ 1) }
+    ensures valid { result ≢ 0 }
+    ensures exact { specs.Signed (specs.value a.now) (specs.value b.now) (specs.value out.new) sa sb result }
+{
+    let code = magnitude(a, b);
+    if sa == sb {
+        combine(a, b, false, out);
+        if sa == 1 && code != 0 { return 2; }
+        return 1;
+    }
+    if code == 2 {
+        combine(b, a, true, out);
+        return if sb == 1 { 2 } else { 1 };
+    }
+    combine(a, b, true, out);
+    if sa == 1 && code == 3 { 2 } else { 1 }
+}
+
+// Each pair has the same total width. The scratch products may use all
+// 65536 bits, and the final word of out holds a possible extra carry.
+pub fn limb_fuse(a: &[u32], b: &[u32], c: &[u32], d: &[u32], left: &mut [u32],
+                 right: &mut [u32], out: &mut [u32], sa: u32, sb: u32) -> u32
+    ensures valid { result ≢ 0 ↔ specs.Shape a.now b.now c.now d.now left.old right.old out.old sa sb }
+    ensures accepted {
+        result ≢ 0 → specs.Accepted a.now b.now c.now d.now left.new right.new out.new sa sb result
+    }
+    ensures declined {
+        result ≡ 0 → (left.new ≡ left.old) × (right.new ≡ right.old) × (out.new ≡ out.old)
+    }
+{
+    if sa > 1 || sb > 1 { return 0; }
+    if a.len() == 0 || b.len() == 0 || c.len() == 0 || d.len() == 0 { return 0; }
+    if a.len() > 1024 || b.len() > 1024 || c.len() > 1024 || d.len() > 1024 { return 0; }
+    if left.len() != a.len() + b.len() || right.len() != c.len() + d.len() { return 0; }
+    if left.len() != right.len() || out.len() != left.len() + 1 { return 0; }
+    product(a, b, left);
+    product(c, d, right);
+    merge(left, right, sa, sb, out)
+}
+
+pub fn full_fuse(a: &[u32], b: &[u32], c: &[u32], d: &[u32], left: &mut [u32],
+                 right: &mut [u32], out: &mut [u32], sa: u32, sb: u32) -> u32
+    ensures valid { result ≢ 0 ↔ specs.FullShape a.now b.now c.now d.now left.old right.old out.old sa sb }
+    ensures accepted {
+        result ≢ 0 → specs.FullAccepted a.now b.now c.now d.now left.new right.new out.new sa sb result
+    }
+    ensures declined {
+        result ≡ 0 → (left.new ≡ left.old) × (right.new ≡ right.old) × (out.new ≡ out.old)
+    }
+{
+    if sa > 1 || sb > 1 { return 0; }
+    if a.len() == 0 || b.len() == 0 || c.len() == 0 || d.len() == 0 { return 0; }
+    if a.len() > 4096 || b.len() > 4096 || c.len() > 4096 || d.len() > 4096 { return 0; }
+    if left.len() != a.len() + b.len() || right.len() != c.len() + d.len() { return 0; }
+    if left.len() != right.len() || out.len() != left.len() + 1 { return 0; }
+    product(a, b, left);
+    product(c, d, right);
+    merge(left, right, sa, sb, out)
+}
+
+// Validate all signs before touching any of the caller's scratch arrays.
+fn signs_ok(signs: &[u32]) -> bool
+    ensures { result ≡ true ↔ ((i : ℕ) → i < length signs.now → get_or signs.now i 0 ≤ 1) }
+{
+    let mut i = 0usize;
+    while i < signs.len() {
+        if signs[i] > 1 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Write the full product, then zero-extend it into the carry word.
+fn slot_product(xs: &[u32], ys: &[u32], work: &mut [u32], wx: usize, wy: usize, i: usize)
+    requires shape { (0 < wx) × (wx ≤ 512) × (0 < wy) × (wy ≤ 512) × (length work.old ≡ wx + wy + 1) }
+    requires range { (i * wx + wx ≤ length xs.now) × (i * wy + wy ≤ length ys.now) }
+    ensures term { specs.value work.new ≡ specs.slot xs.now wx i * specs.slot ys.now wy i }
+    ensures bounded { specs.value work.new < specs.power (wx + wy) }
+{
+    let x = i * wx;
+    let y = i * wy;
+    let end = wx + wy;
+    product(&xs[x..x+wx], &ys[y..y+wy], &mut work[..end]);
+    work[end] = 0;
+}
+
+// Reuse only the immediately preceding product. The sign and the merge
+// still belong to this term, including when its sign has changed.
+fn same_digits(xs: &[u32], ys: &[u32]) -> bool
+    requires { length xs.now ≡ length ys.now }
+    ensures { result ≡ true → specs.value xs.now ≡ specs.value ys.now }
+{
+    let mut j = 0usize;
+    while j < xs.len() {
+        if xs[j] != ys[j] { return false; }
+        j += 1;
+    }
+    true
+}
+
+fn repeated(xs: &[u32], w: usize, i: usize) -> bool
+    requires { (0 < i) × (i * w + w ≤ length xs.now) }
+    ensures { result ≡ true → specs.slot xs.now w (i - 1) ≡ specs.slot xs.now w i }
+{
+    let lo = (i - 1) * w;
+    let mid = lo + w;
+    let hi = mid + w;
+    same_digits(&xs[lo..mid], &xs[mid..hi])
+}
+
+fn cached_product(xs: &[u32], ys: &[u32], work: &mut [u32], wx: usize, wy: usize, i: usize)
+    requires shape { (0 < wx) × (wx ≤ 512) × (0 < wy) × (wy ≤ 512) × (length work.old ≡ wx + wy + 1) }
+    requires range { (i * wx + wx ≤ length xs.now) × (i * wy + wy ≤ length ys.now) }
+    requires cached {
+        0 < i → (specs.value work.old ≡ specs.slot xs.now wx (i - 1) * specs.slot ys.now wy (i - 1))
+          × (specs.value work.old < specs.power (wx + wy))
+    }
+    ensures term { specs.value work.new ≡ specs.slot xs.now wx i * specs.slot ys.now wy i }
+    ensures bounded { specs.value work.new < specs.power (wx + wy) }
+{
+    if i > 0 && repeated(xs, wx, i) && repeated(ys, wy, i) { return; }
+    slot_product(xs, ys, work, wx, wy, i);
+}
+
+// A sum of at most 193 products has room for the carry in word wx + wy.
+// Guard the extra output word before copying the full accumulator.
+fn accumulate(work: &[u32], acc: &mut [u32], next: &mut [u32], span: usize,
+              code: u32, sign: u32, i: usize) -> u32
+    requires shape {
+        (length work.now ≡ span + 1) × (length acc.old ≡ span + 1)
+        × (length next.old ≡ span + 2) × (1 ≤ code) × (code ≤ 2) × (sign ≤ 1)
+    }
+    requires range {
+        (i < 193) × (specs.value work.now < specs.power span)
+        × (specs.value acc.old ≤ i * specs.power span)
+    }
+    ensures valid { (1 ≤ result) × (result ≤ 2) }
+    ensures exact { specs.Signed (specs.value acc.old) (specs.value work.now) (specs.value acc.new) (code - 1) sign result }
+    ensures bounded { specs.value acc.new ≤ (i + 1) * specs.power span }
+{
+    let result = merge(acc, work, code - 1, sign, next);
+    if next[acc.len()] != 0 { return 0; }
+    let mut j = 0usize;
+    while j < acc.len() {
+        acc[j] = next[j];
+        j += 1;
+    }
+    result
+}
+
+// Each side uses a fixed input width. Products, in their original order,
+// share a scratch frame of wx + wy digits and a zero carry word.
+pub fn limb_panel(xs: &[u32], ys: &[u32], signs: &[u32], work: &mut [u32],
+                  acc: &mut [u32], next: &mut [u32], wx: usize, wy: usize) -> u32
+    ensures valid { result ≢ 0 ↔ specs.PanelShape xs.now ys.now signs.now work.old acc.old next.old wx wy }
+    ensures accepted {
+        result ≢ 0 → specs.PanelAccepted xs.now ys.now signs.now work.new acc.new next.new wx wy result
+    }
+    ensures declined {
+        result ≡ 0 → (work.new ≡ work.old) × (acc.new ≡ acc.old) × (next.new ≡ next.old)
+    }
+{
+    if wx == 0 || wx > 512 || wy == 0 || wy > 512 { return 0; }
+    let span = wx + wy;
+    if span % 2 != 0 || signs.len() == 0 || signs.len() > 193 { return 0; }
+    if xs.len() != signs.len()*wx || ys.len() != signs.len()*wy { return 0; }
+    if work.len() != span + 1 || acc.len() != work.len() || next.len() != work.len() + 1 { return 0; }
+    if !signs_ok(signs) { return 0; }
+    clear(acc, acc.len());
+    let mut code = 1u32;
+    let mut i = 0usize;
+    while i < signs.len() {
+        cached_product(xs, ys, work, wx, wy, i);
+        code = accumulate(work, acc, next, span, code, signs[i], i);
+        i += 1;
+    }
+    code
+}
+
+// Keep equal-width callers on the same arithmetic and prefix checks.
+pub fn limb_dot(xs: &[u32], ys: &[u32], signs: &[u32], work: &mut [u32],
+                acc: &mut [u32], next: &mut [u32], width: usize) -> u32
+    ensures valid { result ≢ 0 ↔ specs.DotShape xs.now ys.now signs.now work.old acc.old next.old width }
+    ensures accepted {
+        result ≢ 0 → specs.DotAccepted xs.now ys.now signs.now work.new acc.new next.new width result
+    }
+    ensures declined {
+        result ≡ 0 → (work.new ≡ work.old) × (acc.new ≡ acc.old) × (next.new ≡ next.old)
+    }
+{
+    limb_panel(xs, ys, signs, work, acc, next, width, width)
+}
+
+// Two independently indexed operands of the same packed tableau.
+fn cell_product(a: &[u32], work: &mut [u32], w: usize, i: usize, j: usize)
+    requires shape { (0 < w) × (w ≤ 255) × (length work.old ≡ 2 * w) }
+    requires range { (i * w + w ≤ length a.now) × (j * w + w ≤ length a.now) }
+    ensures { specs.value work.new ≡ specs.slot a.now w i * specs.slot a.now w j }
+{
+    let x = i*w;
+    let y = j*w;
+    product(&a[x..x+w], &a[y..y+w], work);
+}
+
+// One pivot minor. Negate the second product by reversing its sign
+// comparison, including when either input has zero magnitude.
+fn triple(a: &[u32], signs: &[u32], left: &mut [u32], right: &mut [u32],
+          out: &mut [u32], w: usize, k: usize) -> u32
+    requires shape {
+        (0 < w) × (w ≤ 255) × (length left.old ≡ 2 * w) × (length right.old ≡ 2 * w)
+        × (length out.old ≡ 2 * w + 1)
+    }
+    requires range { (length a.now ≡ length signs.now * w) × (1 + 3 * k + 2 < length signs.now) }
+    ensures { specs.Triple a.now signs.now w k (specs.value out.new) result }
+{
+    let t = 1 + 3*k;
+    cell_product(a, left, w, t, 0);
+    cell_product(a, right, w, t+1, t+2);
+    let sa = if signs[t] == signs[0] { 0u32 } else { 1u32 };
+    let sb = if signs[t+1] == signs[t+2] { 1u32 } else { 0u32 };
+    merge(left, right, sa, sb, out)
+}
+
+// One shared pivot and one triple (x,f,y) per distinct minor x*p-f*y.
+pub fn batch_triples(a: &[u32], signs: &[u32], left: &mut [u32], right: &mut [u32],
+                     out: &mut [u32], codes: &mut [u32], count: usize, w: usize) -> bool
+    ensures valid { result ≡ true ↔ specs.TripleShape a.now signs.now left.old right.old out.old codes.old count w }
+    ensures exact { result ≡ true → specs.TripleAccepted a.now signs.now left.new right.new out.new codes.new count w }
+    ensures declined {
+        result ≡ false → (left.new ≡ left.old) × (right.new ≡ right.old) × (out.new ≡ out.old) × (codes.new ≡ codes.old)
+    }
+{
+    if count == 0 || count > 8192 || w == 0 || w > 255 { return false; }
+    if count*w*w > 1048576 { return false; }
+    let cells = 1 + 3*count;
+    if a.len() != cells*w || signs.len() != cells { return false; }
+    if left.len() != 2*w || right.len() != 2*w { return false; }
+    let stride = 2*w + 1;
+    if out.len() != count*stride || codes.len() != count { return false; }
+    if !signs_ok(signs) { return false; }
+    let mut k = 0usize;
+    while k < count {
+        let lo = k*stride;
+        let hi = lo + stride;
+        let code = triple(a, signs, left, right, &mut out[lo..hi], w, k);
+        codes[k] = code;
+        k += 1;
+    }
+    true
+}
+
+// Save the magnitudes used as witnesses for an independent, ordered
+// replay. Each slot is verified against the original signed operands.
+fn save_prefix(acc: &[u32], dst: &mut [u32])
+    requires { length acc.now ≡ length dst.old }
+    ensures { specs.value dst.new ≡ specs.value acc.now }
+{
+    let mut j = 0usize;
+    while j < dst.len() {
+        dst[j] = acc[j];
+        j += 1;
+    }
+}
+
+pub fn limb_prefix(xs: &[u32], ys: &[u32], signs: &[u32], work: &mut [u32], acc: &mut [u32],
+                   next: &mut [u32], out: &mut [u32], codes: &mut [u32], wx: usize, wy: usize) -> bool
+    ensures valid { result ≡ true ↔ specs.PrefixShape xs.now ys.now signs.now work.old acc.old next.old out.old codes.old wx wy }
+    ensures exact {
+        result ≡ true → specs.Prefixes xs.now ys.now signs.now out.new codes.new wx wy (length signs.now)
+    }
+    ensures declined {
+        result ≡ false → (work.new ≡ work.old) × (acc.new ≡ acc.old) × (next.new ≡ next.old)
+          × (out.new ≡ out.old) × (codes.new ≡ codes.old)
+    }
+{
+    if wx == 0 || wx > 512 || wy == 0 || wy > 512 { return false; }
+    let span = wx + wy;
+    if span % 2 != 0 || signs.len() == 0 || signs.len() > 193 { return false; }
+    if xs.len() != signs.len()*wx || ys.len() != signs.len()*wy { return false; }
+    let stride = span + 1;
+    if work.len() != stride || acc.len() != work.len() || next.len() != work.len() + 1 { return false; }
+    if out.len() != signs.len()*stride || codes.len() != signs.len() { return false; }
+    if !signs_ok(signs) { return false; }
+    clear(acc, acc.len());
+    let mut code = 1u32;
+    let mut i = 0usize;
+    while i < signs.len() {
+        cached_product(xs, ys, work, wx, wy, i);
+        code = accumulate(work, acc, next, span, code, signs[i], i);
+        let lo = i*stride;
+        let hi = lo + stride;
+        save_prefix(acc, &mut out[lo..hi]);
+        codes[i] = code;
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut panel_work = [73u32; 5];
+    let mut panel_acc = [72u32; 5];
+    let mut panel_next = [71u32; 6];
+    let short = [7u32, 7, 4];
+    let long = [1u32, 2, 3, 1, 2, 3, 0, 0, 1];
+    if limb_panel(&long, &short, &[0, 1, 2], &mut panel_work, &mut panel_acc,
+                  &mut panel_next, 3, 1) != 0 { return 31; }
+    if panel_acc[0] != 72 || panel_work[0] != 73 || panel_next[0] != 71 { return 32; }
+    if limb_panel(&long, &short, &[0, 1, 1], &mut panel_work, &mut panel_acc,
+                  &mut panel_next, 3, 1) != 2 { return 33; }
+    if panel_acc[0] != 0 || panel_acc[1] != 0 || panel_acc[2] != 4 || panel_acc[3] != 0 || panel_acc[4] != 0 { return 34; }
+    if limb_panel(&short, &long, &[1, 0, 0], &mut panel_work, &mut panel_acc,
+                  &mut panel_next, 1, 3) != 1 { return 35; }
+    if panel_acc[2] != 4 || panel_acc[4] != 0 { return 36; }
+
+    let mut batch_left = [17u32; 2];
+    let mut batch_right = [18u32; 2];
+    let mut batch_out = [19u32; 6];
+    let mut codes = [7u32; 2];
+    let panel = [u32::MAX; 7];
+    if batch_triples(&panel, &[0,0,0,0,0,0,2], &mut batch_left, &mut batch_right,
+                     &mut batch_out, &mut codes, 2, 1) { return 21; }
+    if batch_out[5] != 19 || codes[0] != 7 || batch_left[0] != 17 || batch_right[1] != 18 { return 22; }
+    if !batch_triples(&panel, &[0,1,0,0,0,0,0], &mut batch_left, &mut batch_right,
+                      &mut batch_out, &mut codes, 2, 1) { return 23; }
+    if codes[0] != 2 || batch_out[0] != 2 || batch_out[1] != u32::MAX-3 || batch_out[2] != 1 { return 24; }
+    if codes[1] != 1 || batch_out[3] != 0 || batch_out[4] != 0 || batch_out[5] != 0 { return 25; }
+    if !batch_triples(&[5, 2, 4, 3, 1, 2, 3], &[0, 0, 0, 0, 0, 0, 1],
+                      &mut batch_left, &mut batch_right, &mut batch_out, &mut codes, 2, 1) { return 26; }
+    if codes[0] != 2 || batch_out[0] != 2 || codes[1] != 1 || batch_out[3] != 11 { return 27; }
+
+    let mut work = [17u32; 3];
+    let mut acc = [19u32; 3];
+    let mut next = [23u32; 4];
+    let wide = [u32::MAX, u32::MAX];
+    if limb_dot(&wide, &wide, &[0, 2], &mut work, &mut acc, &mut next, 1) != 0 { return 11; }
+    if work[1] != 17 || acc[2] != 19 || next[3] != 23 { return 12; }
+    if limb_dot(&wide, &wide, &[1, 1], &mut work, &mut acc, &mut next, 1) != 2 { return 13; }
+    if acc[0] != 2 || acc[1] != u32::MAX - 3 || acc[2] != 1 || next[3] != 0 { return 14; }
+    if limb_dot(&wide, &wide, &[0, 1], &mut work, &mut acc, &mut next, 1) != 1 { return 15; }
+    if acc[0] != 0 || acc[1] != 0 || acc[2] != 0 { return 16; }
+    if limb_dot(&[0], &[77], &[1], &mut work, &mut acc, &mut next, 1) != 1 { return 17; }
+    if acc[0] != 0 || acc[1] != 0 || acc[2] != 0 { return 18; }
+    if limb_dot(&[7, 3], &[13, 4], &[0, 1], &mut work, &mut acc, &mut next, 1) != 1 { return 19; }
+    if acc[0] != 79 || acc[1] != 0 || acc[2] != 0 { return 20; }
+
+
+    let mut prefixes = [31u32; 6];
+    let mut marks = [27u32; 2];
+    if limb_prefix(&wide, &wide, &[1, 2], &mut work, &mut acc, &mut next,
+                   &mut prefixes, &mut marks, 1, 1) { return 41; }
+    if marks[0] != 27 || prefixes[5] != 31 { return 42; }
+    if !limb_prefix(&wide, &wide, &[1, 0], &mut work, &mut acc, &mut next,
+                    &mut prefixes, &mut marks, 1, 1) { return 43; }
+    if marks[0] != 2 || marks[1] != 1 || prefixes[0] != 1 || prefixes[1] != u32::MAX-1
+        || prefixes[2] != 0 || prefixes[3] != 0 || prefixes[4] != 0 || prefixes[5] != 0 { return 44; }
+
+    let mut left = [77u32; 2];
+    let mut right = [99u32; 2];
+    let mut out = [55u32; 3];
+    if full_fuse(&[1], &[1], &[1], &[1], &mut left, &mut right, &mut out, 2, 0) != 0 { return 45; }
+    if limb_fuse(&[1], &[1], &[1], &[1], &mut left, &mut right, &mut out, 2, 0) != 0 { return 1; }
+    if left[0] != 77 || right[1] != 99 || out[2] != 55 { return 2; }
+    let a = [u32::MAX];
+    if limb_fuse(&a, &a, &a, &a, &mut left, &mut right, &mut out, 1, 1) != 2 { return 3; }
+    if out[0] != 2 || out[1] != u32::MAX - 3 || out[2] != 1 { return 4; }
+    if limb_fuse(&a, &a, &a, &a, &mut left, &mut right, &mut out, 1, 0) != 1 { return 5; }
+    if out[0] != 0 || out[1] != 0 || out[2] != 0 { return 6; }
+    if limb_fuse(&a, &[0], &[0], &a, &mut left, &mut right, &mut out, 1, 1) != 1 { return 7; }
+    if out[0] != 0 || out[1] != 0 || out[2] != 0 { return 8; }
+    if limb_fuse(&[8], &[9], &[11], &[7], &mut left, &mut right, &mut out, 0, 1) != 2 { return 9; }
+    if out[0] != 5 || out[1] != 0 || out[2] != 0 { return 10; }
+    0
+}

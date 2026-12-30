@@ -1,0 +1,181 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Row = [u32; 64];
+type Table = [Row; 64];
+
+// Products of two u32 words fit in u64. Reduce before subtraction
+// so no signed wraparound or machine division by a pivot is needed.
+fn minor(p: u32, v: u32, x: u32, u: u32) -> u32
+    ensures exact { result ≡ specs.minor p v x u }
+    ensures small { result < specs.prime }
+{
+    let a = (p as u64 * v as u64) % 2147483647;
+    let b = (x as u64 * u as u64) % 2147483647;
+    ((a + 2147483647 - b) % 2147483647) as u32
+}
+
+fn update(r: &mut [u32], b: &[u32], p: u32, x: u32, k: usize, n: usize)
+    requires { k < n × n ≤ length r.old × n ≤ length b.now }
+    ensures size { length r.new ≡ length r.old }
+    ensures { r.new ≡ specs.update r.old b.now p x k (n - k) }
+{
+    let mut i = 0usize;
+    while i < n - k {
+        let j = k + i;
+        r[j] = minor(p,r[j],x,b[j]);
+        i += 1;
+    }
+}
+
+// Greedy selection in input order. A missing pivot is a zero diagonal
+// entry. Each occupied row has its first nonzero residue on the diagonal.
+fn insert(input: &Row, basis: &mut Table, n: usize) -> u8
+    requires { n ≤ 64 }
+    ensures { (basis.new,result) ≡ specs.insert input.now basis.old 0 n }
+{
+    let mut r = *input;
+    let mut k = 0usize;
+    while k < n {
+        let x = r[k] % 2147483647;
+        if x != 0 {
+            let b = basis[k];
+            let p = b[k] % 2147483647;
+            if p == 0 {
+                basis[k] = r;
+                return 1;
+            }
+            update(&mut r,&b,p,x,k,n);
+        }
+        k += 1;
+    }
+    0
+}
+
+// Flags preserve the original row order. A zero flag is not a certificate
+// of dependence over the rationals: reduction can erase a nonzero minor.
+pub fn select_rows(rows: &[Row], n: usize, flags: &mut [u8; 640]) -> bool
+    ensures accepted { result ≡ true ↔ (n ≤ 64 × length rows.now ≤ 640) }
+    ensures plan { result ≡ true → flags.new ≡ specs.scan rows.now n specs.initial flags.old 0 }
+{
+    if n > 64 || rows.len() > 640 { return false; }
+    let mut basis = [[0u32;64];64];
+    let mut i = 0usize;
+    for &r in rows {
+        flags[i] = insert(&r,&mut basis,n);
+        i += 1;
+    }
+    true
+}
+
+// Mixed LP conflicts can exceed 64 columns. Keep the old wire stride
+// and give the larger matrices a separate workspace and entry point.
+type WideRow = [u32; 192];
+type WideTable = [WideRow; 192];
+
+fn insert_wide(input: &WideRow, basis: &mut WideTable, n: usize) -> u8
+    requires { n ≤ 192 }
+    ensures { (basis.new,result) ≡ specs.insert input.now basis.old 0 n }
+{
+    let mut r = *input;
+    let mut k = 0usize;
+    while k < n {
+        let x = r[k] % 2147483647;
+        if x != 0 {
+            let b = basis[k];
+            let p = b[k] % 2147483647;
+            if p == 0 {
+                basis[k] = r;
+                return 1;
+            }
+            update(&mut r,&b,p,x,k,n);
+        }
+        k += 1;
+    }
+    0
+}
+
+pub fn select_wide(rows: &[WideRow], n: usize, flags: &mut [u8; 640]) -> bool
+    ensures accepted { result ≡ true ↔ (n ≤ 192 × length rows.now ≤ 640) }
+    ensures plan { result ≡ true → flags.new ≡ specs.scan rows.now n specs.wide flags.old 0 }
+{
+    if n > 192 || rows.len() > 640 { return false; }
+    let mut basis = [[0u32;192];192];
+    let mut i = 0usize;
+    for &r in rows {
+        flags[i] = insert_wide(&r,&mut basis,n);
+        i += 1;
+    }
+    true
+}
+
+// Independent signed cells, each with its own little-endian magnitude.
+// A span is (first word, word count, negative). A zero count denotes zero.
+type Span = (u32,u32,u32);
+
+fn residue(words: &[u32], first: usize, count: usize, negative: u32, m: u32) -> u32
+    requires { first + count ≤ length words.now × 2 ≤ m }
+    ensures { result ≡ specs.reduce words.now (first,count,negative) m }
+    ensures { result < m }
+{
+    let mut r = 0u32;
+    let mut i = 0usize;
+    while i < count {
+        let x = r as u64 * 4294967296 + words[first+count-1-i] as u64;
+        r = (x % m as u64) as u32;
+        i += 1;
+    }
+    if negative == 1 && r != 0 { m - r } else { r }
+}
+
+pub fn positive_residues(words: &[u32], spans: &[Span], out: &mut [u32], m: u32) -> bool
+    ensures batch { result ≡ true → specs.Accepted words.now spans.now out.old out.new m }
+{
+    if m < 2 || m > 2147483647 || out.len() != spans.len() { return false; }
+    let mut i = 0usize;
+    while i < spans.len() {
+        let (first,count,negative) = spans[i];
+        if first as usize + count as usize > words.len() || negative > 1 { return false; }
+        out[i] = residue(words,first as usize,count as usize,negative,m);
+        i += 1;
+    }
+    true
+}
+
+// Replay an original snapshot one base-2^32 digit at a time. Fold the
+// magnitude from high to low and apply a negative sign only on the last digit.
+pub fn audit_residue(high: u32, low: u32, m: u32, negative: u32) -> u32
+    ensures { 2 ≤ m × high < m × negative ≤ 1 → result ≡ specs.signed m negative ((high * 4294967296 + low) % m) × result < m }
+{
+    if m < 2 || high >= m || negative > 1 { return 4294967295; }
+    let value = high as u64 * 4294967296 + low as u64;
+    let r = (value % m as u64) as u32;
+    if negative == 1 && r != 0 { m - r } else { r }
+}
+
+fn main() -> u8 {
+    if audit_residue(1, 0, 7, 1) != 3 || audit_residue(0, 7, 7, 1) != 0 { return 10; }
+
+    let mut residues = [99u32;3];
+    if !positive_residues(&[2,1,7],&[(0,2,1),(2,1,1),(3,0,0)],&mut residues,7) { return 7; }
+    if residues[0] != 1 || residues[1] != 0 || residues[2] != 0 { return 8; }
+    if positive_residues(&[],&[(0,1,0)],&mut residues[..1],7) { return 9; }
+    let mut a = [0u32;64];
+    let mut b = [0u32;64];
+    let mut c = [0u32;64];
+    a[0] = 2;
+    a[1] = 4;
+    b[0] = 3;
+    b[1] = 6;
+    c[1] = 1;
+    let mut flags = [0u8;640];
+    if !select_rows(&[a,b,c],2,&mut flags) { return 1; }
+    if flags[0] != 1 || flags[1] != 0 || flags[2] != 1 { return 2; }
+    if select_rows(&[],65,&mut flags) { return 3; }
+    let mut last = [0u32;192];
+    last[191] = 1;
+    if !select_wide(&[last,last],192,&mut flags) { return 4; }
+    if flags[0] != 1 || flags[1] != 0 { return 5; }
+    if select_wide(&[],193,&mut flags) { return 6; }
+    0
+}

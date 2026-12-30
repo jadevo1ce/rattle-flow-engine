@@ -1,0 +1,269 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Term = (u64,u64,i64,i64);
+
+// Strict order by exponent, then by radix offset within that exponent.
+// A pair of digits can have opposite signs for a negative radicand.
+fn valid(terms: &[Term], n: usize, width: usize) -> bool
+    ensures { result ≡ true → specs.valid terms.now n width (length terms.now) }
+{
+    let mut j = 0usize;
+    while j < terms.len() {
+        let t = terms[j];
+        if t.0 >= n as u64 || t.1 >= width as u64 { return false; }
+        if t.2 < -4194303 || t.2 > 4194303 || t.3 < -4194303 || t.3 > 4194303 { return false; }
+        if t.2 == 0 && t.3 == 0 { return false; }
+        if j > 0 {
+            let p = terms[j-1];
+            if p.0 > t.0 || (p.0 == t.0 && p.1 >= t.1) { return false; }
+        }
+        j += 1;
+    }
+    true
+}
+
+fn clear(v: &mut [i64])
+    ensures { v.new ≡ specs.clear v.old (length v.old) }
+{
+    let mut i = 0usize;
+    while i < v.len() {
+        v[i] = 0;
+        i += 1;
+    }
+}
+
+fn initialize(v: &mut [i64])
+    requires { 0 < length v.old }
+    ensures { v.new ≡ specs.initial v.old }
+{
+    clear(v);
+    v[0] = 1;
+}
+
+fn copy(w: &[i64], v: &mut [i64])
+    requires { length v.old ≡ length w.now }
+    ensures { v.new ≡ specs.copy w.now v.old (length w.now) }
+{
+    let mut i = 0usize;
+    while i < w.len() {
+        v[i] = w[i];
+        i += 1;
+    }
+}
+
+fn vanishes(v: &[i64]) -> bool
+    ensures { result ≡ true → specs.zeroes v.now (length v.now) }
+{
+    let mut j = 0usize;
+    while j < v.len() {
+        if v[j] != 0 { return false; }
+        j += 1;
+    }
+    true
+}
+
+fn split(x: i64, d: i64) -> Option<(i64, i64)>
+    requires { pos 0 <ℤ d }
+    ensures { (q r : ℤ) → result ≡ Some (q,r) → q ≡ specs.quot x d × r ≡ x -ℤ q *ℤ d }
+{
+    let Some(q) = x.checked_div(d) else { return None; };
+    let Some(value) = q.checked_mul(d) else { return None; };
+    let Some(r) = x.checked_sub(value) else { return None; };
+    Some((q,r))
+}
+
+// Add one shifted partial product without narrowing either operand.
+// The high tail omitted by the shift must contribute exactly zero.
+fn accumulate(v: &[i64], w: &mut [i64], src: usize, dst: usize,
+              width: usize, count: usize, factor: i64) -> bool
+    requires { src ≤ 36864 × dst ≤ 36864 × width ≤ 384 × count ≤ width }
+    ensures exact { result ≡ true → w.new ≡ specs.accum v.now w.old src dst factor count }
+    ensures high { result ≡ true → specs.uncut v.now src factor width count }
+{
+    if factor < -4194303 || factor > 4194303 { return false; }
+    if src + width > v.len() || dst + count > w.len() { return false; }
+    let mut i = count;
+    while i < width {
+        if v[src+i] != 0 && factor != 0 { return false; }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < count {
+        let x = v[src+j];
+        if x != 0 {
+            let y = w[dst+j];
+            if x < -536870912 || x > 536870912
+               || y < -4611686018427387904 || y > 4611686018427387903 { return false; }
+            w[dst+j] = y + x * factor;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn emit_term(term: Term, n: usize, r: usize, width: usize,
+             v: &[i64], w: &mut [i64]) -> bool
+    requires { r < n × n ≤ 96 × width ≤ 384 }
+    ensures {
+        result ≡ true → w.new ≡ specs.emit term n r width v.now w.old
+            × specs.exact term n r width v.now
+    }
+{
+    if term.0 >= n as u64 || term.1 >= width as u64 { return false; }
+    let i = term.0 as usize;
+    let offset = term.1 as usize;
+    let k = if r < i { r + n - i } else { r - i };
+    let factor = if r < i { term.3 } else { term.2 };
+    let src = k * width;
+    let dst = r * width + offset;
+    if src > 36864 || dst > 36864 { return false; }
+    accumulate(v,w,src,dst,width,width-offset,factor)
+}
+
+fn normalize(w: &mut [i64], dst: usize, width: usize) -> bool
+    requires { dst ≤ 36864 × width ≤ 384 }
+    ensures { result ≡ true → (w.new,pos 0) ≡ specs.normal w.old dst width }
+{
+    if dst + width > w.len() { return false; }
+    let mut carry = 0i64;
+    let mut j = 0usize;
+    while j < width {
+        let x = w[dst+j];
+        if x < -4611686018427387904 || x > 4611686018427387903
+            || carry < -2199023255551 || carry > 2199023255551 { return false; }
+        let t = x + carry;
+        let q = t / 4194304;
+        if q < -2199023255551 || q > 2199023255551 { return false; }
+        w[dst+j] = t - q * 4194304;
+        carry = q;
+        j += 1;
+    }
+    carry == 0
+}
+
+fn block(terms: &[Term], n: usize, r: usize, width: usize,
+         v: &[i64], w: &mut [i64]) -> bool
+    requires { r < n × n ≤ 96 × width ≤ 384 }
+    ensures {
+        result ≡ true → (w.new,pos 0) ≡ specs.block terms.now n r width v.now w.old width
+            × specs.full terms.now n r width v.now (length terms.now)
+    }
+{
+    let mut h = 0usize;
+    while h < terms.len() {
+        if !emit_term(terms[h],n,r,width,v,w) { return false; }
+        h += 1;
+    }
+    let dst = r * width;
+    if dst > 36864 { return false; }
+    normalize(w,dst,width)
+}
+
+fn trace_digit(rem: i64, value: i64, n: i64, k: i64) -> Option<(i64,i64,i64)>
+    requires { pos 0 <ℤ k }
+    ensures {
+        (q next sum : ℤ) → result ≡ Some (q,next,sum) →
+        (q,next,sum) ≡ specs.trace_digit rem value n k
+    }
+{
+    let Some(top) = rem.checked_mul(4194304) else { return None; };
+    let Some(p) = value.checked_mul(n) else { return None; };
+    let Some(x) = top.checked_sub(p) else { return None; };
+    let Some((q,next)) = split(x,k) else { return None; };
+    let Some(sum) = value.checked_add(q) else { return None; };
+    Some((q,next,sum))
+}
+
+// Divide -n*W[0] by k, propagating the signed remainder from high
+// to low. The resulting coefficient need not be canonical: the next
+// convolution normalizes all digits before the next division.
+fn wide_trace(n: usize, k: usize, width: usize, out: &mut [i64], w: &mut [i64]) -> bool
+    requires { 0 < k × k ≤ n × n ≤ 96 × width ≤ 384 }
+    ensures {
+        result ≡ true → (out.new,w.new,pos 0) ≡ specs.wtrace n k width out.old w.old width
+    }
+{
+    let mut rem = 0i64;
+    let mut i = 0usize;
+    while i < width {
+        let j = width - (i + 1);
+        let at = (n-k)*width + j;
+        if j >= w.len() || at >= out.len() { return false; }
+        let Some((q,next,sum)) = trace_digit(rem,w[j],n as i64,k as i64) else { return false; };
+        out[at] = q;
+        w[j] = sum;
+        rem = next;
+        i += 1;
+    }
+    rem == 0
+}
+
+fn wide_step(terms: &[Term], n: usize, width: usize, k: usize,
+             out: &mut [i64], v: &mut [i64], w: &mut [i64]) -> bool
+    requires { 0 < k × k ≤ n × n ≤ 96 × width ≤ 384 × length v.old ≡ length w.old }
+    ensures {
+        result ≡ true → (out.new,v.new,w.new) ≡ specs.wstep terms.now n width k out.old v.old w.old
+            × specs.whole terms.now n width k out.old v.old w.old
+    }
+{
+    clear(w);
+    let mut r = 0usize;
+    while r < n {
+        if !block(terms,n,r,width,v,w) { return false; }
+        r += 1;
+    }
+    if !wide_trace(n,k,width,out,w) { return false; }
+    copy(w,v);
+    true
+}
+
+// The monic coefficient is implicit. All three work areas are n*width
+// signed digits; the host consumes nothing before the final zero test.
+pub fn norm_wide(terms: &[Term], n: usize, width: usize,
+                   out: &mut [i64], v: &mut [i64], w: &mut [i64]) -> bool
+    ensures shape {
+        result ≡ true → 2 ≤ n × n ≤ 96 × 0 < width × width ≤ 384 ×
+            0 < length terms.now × length terms.now ≤ 512 ×
+            length out.new ≡ n * width × length v.new ≡ n * width × length w.new ≡ n * width ×
+            specs.valid terms.now n width (length terms.now)
+    }
+    ensures exact {
+        result ≡ true → specs.waccepted terms.now n width out.old v.old w.old out.new v.new w.new
+    }
+{
+    if n < 2 || n > 96 || terms.len() == 0 || terms.len() > 512 { return false; }
+    if width < 1 || width > 384 { return false; }
+    let size = n * width;
+    if size == 0 || out.len() != size || v.len() != size || w.len() != size { return false; }
+    if !valid(terms,n,width) { return false; }
+    initialize(v);
+    let mut t = 0usize;
+    while t < n {
+        if !wide_step(terms,n,width,t+1,out,v,w) { return false; }
+        t += 1;
+    }
+    vanishes(v)
+}
+
+fn main() -> u8 {
+    let mut out = [4i64; 4];
+    let mut v = [5i64; 4];
+    let mut w = [6i64; 4];
+    // T^2=2. The norm of 1+T is Y^2-2Y-1.
+    if !norm_wide(&[(0,0,1,2),(1,0,1,2)],2,2,&mut out,&mut v,&mut w) { return 1; }
+    if out[0] != -1 || out[1] != 0 || out[2] != -2 || out[3] != 0 { return 2; }
+    // T^2=2, p(T)=(2^22+1)*T. Its square requires a third digit.
+    if norm_wide(&[(1,0,1,2),(1,1,1,2)],2,2,&mut out,&mut v,&mut w) { return 3; }
+    let mut a = [0i64; 6];
+    let mut b = [1i64; 6];
+    let mut c = [2i64; 6];
+    if !norm_wide(&[(1,0,1,2),(1,1,1,2)],2,3,&mut a,&mut b,&mut c) { return 4; }
+    if a[0] != -2 || a[1] != -4 || a[2] != -2 || a[3] != 0 { return 5; }
+    if norm_wide(&[(1,0,1,2),(1,0,1,2)],2,3,&mut a,&mut b,&mut c) { return 6; }
+    if norm_wide(&[(1,0,0,0)],2,3,&mut a,&mut b,&mut c) { return 7; }
+    if norm_wide(&[(1,0,4194304,2)],2,3,&mut a,&mut b,&mut c) { return 8; }
+    let mut bad = [1i64,0];
+    if wide_trace(3,2,1,&mut a,&mut bad) { return 9; }
+    0
+}

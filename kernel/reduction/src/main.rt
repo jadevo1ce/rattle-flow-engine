@@ -1,0 +1,873 @@
+#![total]
+#![targets("x86_64-linux")]
+mod affine;
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+ghost { from native.List use get_or };
+
+// Matrices are packed row-major. All strides include the RHS, if present.
+// A u32 cell limit already exceeds what a WebAssembly memory can hold.
+fn offset(i: usize, rows: usize, width: usize) -> usize
+    requires { (i < rows) × (rows * width ≤ 4294967295) }
+    ensures { (result ≡ i * width) × (result + width ≤ rows * width) }
+{
+    i * width
+}
+
+fn product(left: &[Scalar], right: &[Scalar], base: usize) -> Scalar
+    requires { base + length left.now ≤ length right.now }
+    ensures { result ≡ specs.summed left.now right.now base (length left.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut i = 0;
+    while i < left.len() {
+        let term = left[i] * right[base + i];
+        sum = sum + term;
+        i += 1;
+    }
+    sum
+}
+
+pub fn dot(left: &[Scalar], right: &[Scalar]) -> Scalar
+    requires { length left.now ≡ length right.now }
+    ensures { result ≡ specs.summed left.now right.now 0 (length left.now) }
+{
+    product(left, right, 0)
+}
+
+fn orthogonal(value: Scalar) -> bool
+    ensures { result ≡ specs.orthogonal value }
+{
+    value.abs() < 1e-6
+}
+
+pub fn determined(coeffs: &[Scalar], basis: &[Scalar], count: usize) -> bool
+    requires { (count * length coeffs.now ≡ length basis.now) × (length basis.now ≤ 4294967295) }
+    ensures { result ≡ specs.determined coeffs.now basis.now count }
+{
+    let mut i = 0;
+    let mut fixed = true;
+    while i < count {
+        let base = offset(i, count, coeffs.len());
+        let value = product(coeffs, basis, base);
+        fixed = fixed & orthogonal(value);
+        i += 1;
+    }
+    fixed
+}
+
+// Pivoting uses < TOL. The consistency test instead uses > TOL.
+fn nonzero(table: &[Scalar], base: usize, column: usize) -> bool
+    requires { base + column < length table.now }
+    ensures { result ≡ specs.significant table.now base column }
+{
+    table[base + column].abs() > 1e-7
+}
+
+fn row_ok(table: &[Scalar], base: usize, variables: usize) -> bool
+    requires { base + variables < length table.now }
+    ensures { result ≡ specs.possible table.now base variables }
+{
+    if !nonzero(table, base, variables) { return true; }
+    let mut found = false;
+    let mut j = 0;
+    while j < variables {
+        let active = nonzero(table, base, j);
+        found = found | active;
+        j += 1;
+    }
+    found
+}
+
+pub fn consistent(table: &[Scalar], rows: usize, variables: usize) -> bool
+    requires {
+        (rows * (variables + 1) ≡ length table.now) ×
+        (length table.now ≤ 4294967295) × (variables < 4294967295) }
+    ensures { result ≡ specs.compatible table.now variables rows }
+{
+    let mut valid = true;
+    let mut i = 0;
+    while i < rows {
+        let start = offset(i, rows, variables + 1);
+        let ok = row_ok(table, start, variables);
+        valid = valid & ok;
+        i += 1;
+    }
+    valid
+}
+
+// Exchange two disjoint intervals, or leave a row in place.
+pub fn exchange(xs: &mut [Scalar], a: usize, b: usize, width: usize)
+    requires { ((a ≡ b) ⊎ (a + width ≤ b)) × (b + width ≤ length xs.old) }
+    ensures { specs.Exchanged xs.old xs.new a b width }
+{
+    if a == b { return; }
+    let mut j = 0usize;
+    while j < width {
+        let x = xs[a + j];
+        let y = xs[b + j];
+        xs[a + j] = y;
+        xs[b + j] = x;
+        j += 1;
+    }
+}
+
+pub fn normalize(table: &[Scalar], pivot_row: &mut [Scalar], cols: usize, enter: usize, base: usize)
+    requires { (cols ≤ length pivot_row.old) × (enter < cols) × (base + cols ≤ length table.now) }
+    ensures { (j : ℕ) → j < cols → specs.entry pivot_row.new j ≡ specs.normalized table.now enter base j }
+{
+    let divisor = table[base + enter];
+    let mut j = 0usize;
+    while j < cols {
+        pivot_row[j] = table[base + j] / divisor;
+        j += 1;
+    }
+}
+
+pub fn updated(value: Scalar, pivot_value: Scalar, factor: Scalar, selected: bool, apply: bool) -> Scalar
+    ensures { result ≡ specs.update value pivot_value factor selected apply }
+{
+    if selected { pivot_value } else if apply { value - factor * pivot_value } else { value }
+}
+
+fn active(factor: Scalar) -> bool
+    ensures { result ≡ specs.applies factor }
+{
+    !(factor.abs() < 1e-7)
+}
+
+fn write_row(table: &mut [Scalar], pivot: &[Scalar], cols: usize, column: usize,
+             leave: usize, i: usize, base: usize)
+    requires { (base + cols ≤ length table.old) × (cols ≤ length pivot.now) × (column < cols) }
+    ensures {
+        specs.Region table.old table.new base cols
+            (specs.transform table.old (specs.entry pivot.now) column leave i base)
+    }
+{
+    let factor = table[base + column];
+    let selected = i == leave;
+    let apply = active(factor);
+    if !selected {
+        if !apply { return; }
+    }
+    let mut j = 0usize;
+    while j < cols {
+        let x = table[base + j];
+        table[base + j] = updated(x, pivot[j], factor, selected, apply);
+        j += 1;
+    }
+}
+
+// The scratch row holds the cached normalized pivot across every row update.
+fn eliminate(table: &mut [Scalar], pivot: &mut [Scalar],
+             rows: usize, cols: usize, column: usize, leave: usize)
+    requires {
+        (rows * cols ≡ length table.old) × (length table.old ≤ 4294967295) ×
+        (cols ≤ length pivot.old) × (column < cols) × (leave < rows)
+    }
+    ensures { specs.Eliminated table.old table.new rows cols column leave }
+{
+    let picked = offset(leave, rows, cols);
+    normalize(table, pivot, cols, column, picked);
+    let mut i = 0usize;
+    while i < rows {
+        let start = offset(i, rows, cols);
+        write_row(table, pivot, cols, column, leave, i, start);
+        i += 1;
+    }
+}
+
+// Keep the earlier candidate on equal magnitudes and unordered comparisons.
+fn prefer(current: Scalar, proposed: Scalar, kept: usize, row: usize) -> usize
+    ensures exact { result ≡ specs.larger current proposed kept row }
+    ensures choice { (result ≡ kept) ⊎ (result ≡ row) }
+{
+    if proposed.abs() > current.abs() { row } else { kept }
+}
+
+fn select(table: &[Scalar], rows: usize, cols: usize, column: usize, start: usize) -> usize
+    requires { (start < rows) × (column < cols) × (rows * cols ≡ length table.now) }
+    ensures range { (start ≤ result) × (result < rows) }
+    ensures exact { result ≡ specs.winner table.now cols column start (rows - start) }
+{
+    let mut chosen = start;
+    let mut seen = 0usize;
+    while seen < rows - start {
+        let row = start + seen;
+        let current = table[chosen * cols + column];
+        let proposed = table[row * cols + column];
+        chosen = prefer(current, proposed, chosen, row);
+        seen += 1;
+    }
+    chosen
+}
+
+fn tiny(value: Scalar) -> bool
+    ensures { result ≡ specs.negligible value }
+{
+    value.abs() < 1e-7
+}
+
+fn advance(table: &mut [Scalar], pivots: &mut [u32], pivot: &mut [Scalar], rows: usize, variables: usize,
+           column: usize, rank: usize) -> usize
+    requires {
+        (rank ≤ rows) × (column < variables) × (variables < 4294967295) ×
+        (rows * (variables + 1) ≡ length table.old) × (length table.old ≤ 4294967295) ×
+        (rows ≡ length pivots.old) × (variables + 1 ≡ length pivot.old)
+    }
+    ensures bounds { (result ≤ rows) × (result ≤ rank + 1) }
+    ensures exact { specs.Transition table.old pivots.old rows variables column rank table.new pivots.new result }
+{
+    if rank == rows { return rank; }
+    let chosen = select(table, rows, variables + 1, column, rank);
+    if tiny(table[chosen * (variables + 1) + column]) { return rank; }
+    exchange(table, rank * (variables + 1), chosen * (variables + 1), variables + 1);
+    eliminate(table, pivot, rows, variables + 1, column, rank);
+    pivots[rank] = column as u32;
+    rank + 1
+}
+
+fn omitted(table: &[Scalar], rows: usize, cols: usize, column: usize, selected: usize) -> bool
+    requires { (column < cols) × (rows * cols ≡ length table.now) × (length table.now ≤ 4294967295) }
+    ensures { result ≡ specs.omitted table.now cols column selected rows }
+{
+    let mut i = 0usize;
+    let mut lost = false;
+    while i < rows {
+        let base = offset(i, rows, cols);
+        let v = table[base + column];
+        lost = lost | ((i != selected) & (tiny(v) & (v != 0.0)));
+        i += 1;
+    }
+    lost
+}
+
+fn discarded(table: &[Scalar], rows: usize, variables: usize, column: usize, rank: usize) -> bool
+    requires {
+        (rank ≤ rows) × (column < variables) × (variables < 4294967295) ×
+        (rows * (variables + 1) ≡ length table.now) × (length table.now ≤ 4294967295)
+    }
+    ensures { result ≡ specs.discarded table.now rows variables column rank }
+{
+    if rank == rows { return false; }
+    let chosen = select(table, rows, variables + 1, column, rank);
+    let divisor = table[chosen * (variables + 1) + column];
+    if tiny(divisor) { return divisor != 0.0; }
+    omitted(table, rows, variables + 1, column, chosen)
+}
+
+// Ignore columns after the last available row. The final active column is
+// always the augmented RHS, so it participates in row operations only.
+pub fn rref(table: &mut [Scalar], pivots: &mut [u32], pivot: &mut [Scalar], rows: usize, variables: usize) -> u32
+    requires {
+        (variables < 4294967295) × (rows * (variables + 1) ≡ length table.old) ×
+        (length table.old ≤ 4294967295) × (rows ≡ length pivots.old) ×
+        (variables + 1 ≡ length pivot.old)
+    }
+    ensures bounds { (result ≤ rows) × (result ≤ variables) }
+    ensures exact { specs.Sweep table.old pivots.old rows variables variables table.new pivots.new result }
+    ensures report { specs.Report table.old pivots.old rows variables table.new pivots.new result pivot.new }
+{
+    let mut column = 0usize;
+    let mut rank = 0usize;
+    let mut lost = false;
+    while column < variables {
+        lost = lost | discarded(table, rows, variables, column, rank);
+        rank = advance(table, pivots, pivot, rows, variables, column, rank);
+        column += 1;
+    }
+    pivot[0] = if lost { 1.0 } else { 0.0 };
+    rank as u32
+}
+
+fn ordered(pivots: &[u32], m: usize) -> bool
+    ensures { result ≡ true → specs.ordered pivots.now m (length pivots.now) }
+{
+    let mut k = 0usize;
+    while k < pivots.len() {
+        let row = pivots[k] as usize;
+        if row >= m { return false; }
+        if k > 0 {
+            if pivots[k - 1] as usize >= row { return false; }
+        }
+        k += 1;
+    }
+    true
+}
+
+fn retained(pivots: &[u32], i: usize) -> bool
+    ensures { result ≡ specs.kept pivots.now i (length pivots.now) }
+{
+    let mut k = 0usize;
+    let mut found = false;
+    while k < pivots.len() {
+        found = found | (pivots[k] as usize == i);
+        k += 1;
+    }
+    found
+}
+
+fn pivot_row(pivots: &[u32], k: usize, m: usize) -> usize
+    requires { (k < length pivots.now) × specs.ordered pivots.now m (length pivots.now) }
+    ensures { (result ≡ get_or pivots.now k 0) × (result < m) }
+{
+    pivots[k] as usize
+}
+
+// Keep the original order of multiply/add and a strict comparison, so a
+// NaN residual or a residual exactly at the tolerance rejects the basis.
+fn reconstruct(source: &[Scalar], table: &[Scalar], pivots: &[u32], m: usize, n: usize,
+               i: usize, j: usize) -> Scalar
+    requires {
+        (m < 4294967295) × (n < 4294967295) × (length pivots.now < n) ×
+        (m * (n + 1) ≡ length source.now) × (n * (m + 1) ≡ length table.now) ×
+        (length source.now ≤ 4294967295) × (length table.now ≤ 4294967295) ×
+        specs.ordered pivots.now m (length pivots.now) × (i < m) × (j ≤ n)
+    }
+    ensures { result ≡ specs.rebuild source.now table.now pivots.now m n i j (length pivots.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut k = 0usize;
+    while k < pivots.len() {
+        let row = pivot_row(pivots, k, m);
+        let weight = table[k * (m + 1) + i];
+        let value = source[row * (n + 1) + j];
+        sum = sum + weight * value;
+        k += 1;
+    }
+    sum
+}
+
+fn relation(source: &[Scalar], table: &[Scalar], pivots: &[u32], m: usize, n: usize,
+            i: usize) -> bool
+    requires {
+        (m < 4294967295) × (n < 4294967295) × (length pivots.now < n) ×
+        (m * (n + 1) ≡ length source.now) × (n * (m + 1) ≡ length table.now) ×
+        (length source.now ≤ 4294967295) × (length table.now ≤ 4294967295) ×
+        specs.ordered pivots.now m (length pivots.now) × (i < m)
+    }
+    ensures {
+        result ≡ cond (specs.kept pivots.now i (length pivots.now)) true
+        (specs.matches source.now table.now pivots.now m n i (n + 1)) }
+{
+    if retained(pivots, i) { return true; }
+    let mut valid = true;
+    let mut j = 0usize;
+    while j < n + 1 {
+        let sum = reconstruct(source, table, pivots, m, n, i, j);
+        valid = valid & tiny(sum - source[i * (n + 1) + j]);
+        j += 1;
+    }
+    valid
+}
+
+// Original [A | b] is m by n+1. The transposed RREF is n by m+1,
+// augmented with an unused zero column. Only active pivots are supplied.
+pub fn range_basis(source: &[Scalar], table: &[Scalar], pivots: &[u32], m: usize, n: usize) -> bool
+    ensures shape {
+        result ≡ true →
+        (0 < length pivots.now) × (length pivots.now < n) × (length pivots.now < m) ×
+        (m * (n + 1) ≡ length source.now) × (n * (m + 1) ≡ length table.now) }
+    ensures indices { result ≡ true → specs.ordered pivots.now m (length pivots.now) }
+    ensures audited { result ≡ true → specs.audited source.now table.now pivots.now m n m ≡ true }
+{
+    if m >= 4294967295 || n >= 4294967295 { return false; }
+    if source.len() > 4294967295 || table.len() > 4294967295 { return false; }
+    if source.len() != m * (n + 1) || table.len() != n * (m + 1) { return false; }
+    if pivots.len() == 0 || pivots.len() >= n || pivots.len() >= m { return false; }
+    if !ordered(pivots, m) { return false; }
+    let mut valid = true;
+    let mut i = 0usize;
+    while i < m {
+        valid = valid & relation(source, table, pivots, m, n, i);
+        if !valid { return false; }
+        i += 1;
+    }
+    valid
+}
+
+fn unit(out: &mut [Scalar], source: usize)
+    ensures { out.new ≡ specs.initial out.old source (length out.old) }
+{
+    let mut j = 0;
+    while j < out.len() {
+        out[j] = if source == j { 1.0 } else { 0.0 };
+        j += 1;
+    }
+}
+
+fn entry_for(value: Scalar, particular: bool) -> Scalar
+    ensures { result ≡ specs.entry_for value particular }
+{
+    if particular { value } else { -value }
+}
+
+// At source == n return the particular solution. A free column produces
+// its nullspace vector. Both use only the rank active rows of the RREF.
+pub fn solution(table: &[Scalar], pivots: &[u32], n: usize, source: usize, out: &mut [Scalar])
+    requires {
+        (n < 4294967295) × (source ≤ n) × (length out.old ≡ n) ×
+        (length table.now ≡ length pivots.now * (n + 1)) ×
+        (length table.now ≤ 4294967295) × specs.ValidPivots pivots.now n
+    }
+    ensures {
+        out.new ≡ specs.solve table.now pivots.now n source
+            (specs.initial out.old source n) (length pivots.now)
+    }
+{
+    unit(out, source);
+    let mut i = 0;
+    while i < pivots.len() {
+        let column = pivots[i] as usize;
+        let value = table[i * (n + 1) + source];
+        out[column] = entry_for(value, source == n);
+        i += 1;
+    }
+}
+
+// lpMaxMixed uses adjacent +/- columns, preserving the scale prefix.
+fn mixed(input: &[Scalar], base: usize, n: usize, scales: usize, j: usize) -> Scalar
+    requires { (base + n ≤ length input.now) × (scales ≤ n) × (j < n + (n - scales)) }
+    ensures { result ≡ specs.mixed input.now base scales j }
+{
+    if j < scales { return input[base + j]; }
+    let k = j - scales;
+    entry_for(input[base + scales + k / 2], k % 2 == 0)
+}
+
+// lpRangeFree groups positive and negative columns and appends -I.
+// The two objective rows have no diagonal, so their slack coefficients
+// before cost reversal are all positive zeros.
+fn ranged(input: &[Scalar], base: usize, n: usize, i: usize, j: usize) -> Scalar
+    requires { (base + n ≤ length input.now) × (n ≤ 4294967295) }
+    ensures { result ≡ specs.ranged input.now base n i j }
+{
+    if j < n { return input[base + j]; }
+    if j < n + n { return entry_for(input[base + (j - n)], false); }
+    if j - (n + n) == i { -1.0 } else { 0.0 }
+}
+
+fn expand_row(input: &[Scalar], out: &mut [Scalar], base: usize, start: usize, width: usize,
+              n: usize, scales: usize, i: usize, range: bool, positive: bool)
+    requires {
+        (base + n ≤ length input.now) × (start + width ≤ length out.old) ×
+        (n ≤ 4294967295) × (scales ≤ n) × (range ≡ false → width ≡ n + (n - scales))
+    }
+    ensures {
+        out.new ≡ specs.expanded input.now out.old base start n scales i range positive width
+    }
+{
+    let mut j = 0usize;
+    while j < width {
+        let value = if range {
+            ranged(input, base, n, i, j)
+        } else {
+            mixed(input, base, n, scales, j)
+        };
+        out[start + j] = entry_for(value, positive);
+        j += 1;
+    }
+}
+
+fn source_row(i: usize, rows: usize) -> usize
+    ensures { (result ≡ specs.source-row i rows) × (result ≤ rows) }
+{
+    if i < rows { i } else { rows }
+}
+
+// Source layout: rows of A followed by one objective. Destination: rows
+// of the standard form followed by one (mixed) or two (range) costs.
+pub fn expand(input: &[Scalar], out: &mut [Scalar], rows: usize, n: usize, scales: usize,
+              range: bool, width: usize, count: usize)
+    requires {
+        (rows ≤ 4294967295) × (n ≤ 4294967295) × (scales ≤ n) ×
+        (length input.now ≡ (rows + 1) * n) × (length input.now ≤ 4294967295) ×
+        (length out.old ≡ count * width) × (length out.old ≤ 4294967295) ×
+        (width ≡ cond range (n + n + rows) (n + (n - scales))) ×
+        (count ≡ cond range (rows + 2) (rows + 1))
+    }
+    ensures {
+        out.new ≡ specs.matrix input.now out.old rows n scales range width count count
+    }
+{
+    let mut i = 0usize;
+    while i < count {
+        let base = offset(source_row(i, rows), rows + 1, n);
+        let start = offset(i, count, width);
+        expand_row(input, out, base, start, width, n, scales, i, range, i + 1 < count);
+        i += 1;
+    }
+}
+
+// Convert the minimum of the negated objective back to a maximum.
+pub fn recover(value: Scalar, unbounded: bool, maximize: bool) -> Scalar
+    ensures { result ≡ specs.recovery value unbounded maximize }
+{
+    if unbounded {
+        if maximize { MaybeNan::new(f64::INFINITY) } else { MaybeNan::new(f64::NEG_INFINITY) }
+    } else {
+        entry_for(value, !maximize)
+    }
+}
+
+fn main() -> u8 {
+    smoke_publication();
+    smoke_copy();
+    let rows: [Scalar; 6] = [1.0, 2.0, 3.0, 2.0, 4.0, 6.0];
+    let transposed: [Scalar; 6] = [1.0, 2.0, 0.0, 0.0, 0.0, 0.0];
+    assert!(relation(&rows, &transposed, &[0], 2, 2, 1));
+    let wrong_rhs: [Scalar; 6] = [1.0, 2.0, 3.0, 2.0, 4.0, 7.0];
+    assert!(!review_range_basis(&wrong_rhs, &transposed, &[0], 2, 2));
+    assert!(!range_basis(&rows, &transposed, &[2], 2, 2));
+    // Swap, skip a zero column, and eliminate above the second pivot.
+    let mut m: [Scalar; 8] = [1.0, 0.0, 2.0, 5.0, 2.0, 0.0, 2.0, 6.0];
+    let mut c: [u32; 2] = [0, 0];
+    let mut scratch: [Scalar; 4] = [0.0; 4];
+    let rank = review_rref(&mut m, &mut c, &mut scratch, 2, 3);
+    assert!(rank <= 2);
+    assert!(prefer(-2.0, 2.0, 0, 1) == 0);
+    assert!(prefer(1.0, -2.0, 0, 1) == 1);
+    assert!(!tiny(1e-7));
+    assert!(tiny(-1e-8));
+    assert!(!orthogonal(-1e-6));
+    let mut one: [Scalar; 2] = [2.0, 6.0];
+    let mut p: [u32; 1] = [99];
+    let mut w: [Scalar; 2] = [0.0; 2];
+    assert!(rref(&mut one, &mut p, &mut w, 1, 1) == 1);
+    assert!(p[0] == 0);
+    assert!(one[1] == 3.0);
+    smoke_vectors();
+    affine::smoke()
+}
+
+fn smoke_vectors() {
+    let reduced: [Scalar; 4] = [1.0, 0.0, -2.0, 4.0];
+    let mut answer: [Scalar; 3] = [8.0; 3];
+    review_solution(&reduced, &[0], 3, 2, &mut answer);
+    assert!(answer[0] == 2.0 && answer[1] == 0.0 && answer[2] == 1.0);
+    solution(&reduced, &[0], 3, 3, &mut answer);
+    assert!(answer[0] == 4.0 && answer[2] == 0.0);
+    let a: [Scalar; 2] = [2.0, 3.0];
+    let b: [Scalar; 2] = [-3.0, 2.0];
+    assert!(review_dot(&a, &b) == 0.0);
+    assert!(review_determined(&a, &b, 1));
+    assert!(!determined(&a, &a, 1));
+    assert!(review_consistent(&a, 1, 1));
+    let bad: [Scalar; 2] = [0.0, 2.0];
+    assert!(!consistent(&bad, 1, 1));
+    let data: [Scalar; 4] = [2.0, -3.0, 4.0, 5.0];
+    let mut pairs: [Scalar; 6] = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0];
+    review_expand(&data, &mut pairs, 1, 2, 1, false, 3, 2);
+    assert!(pairs[0] == 2.0);
+    assert!(pairs[1] == -3.0);
+    assert!(pairs[2] == 3.0);
+    assert!(pairs[3] == -4.0);
+    assert!(pairs[4] == -5.0);
+    assert!(pairs[5] == 5.0);
+    let mut range: [Scalar; 15] = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0];
+    expand(&data, &mut range, 1, 2, 0, true, 5, 3);
+    assert!(range[2] == -2.0);
+    assert!(range[3] == 3.0);
+    assert!(range[4] == -1.0);
+    assert!(range[6] == 5.0);
+    assert!(range[9] == 0.0);
+    assert!(range[11] == -5.0);
+    assert!(review_recover(-4.0, false, true) == 4.0);
+    assert!(recover(8.0, false, false) == 8.0);
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_rref(table: &mut [Scalar], pivots: &mut [u32], pivot: &mut [Scalar], rows: usize, variables: usize) -> u32
+    requires {
+        (variables < 4294967295) × (rows * (variables + 1) ≡ length table.old) ×
+        (length table.old ≤ 4294967295) × (rows ≡ length pivots.old) ×
+        (variables + 1 ≡ length pivot.old)
+    }
+    ensures bounds { (result ≤ rows) × (result ≤ variables) }
+    ensures exact { specs.Sweep table.old pivots.old rows variables variables table.new pivots.new result }
+    ensures report { specs.Report table.old pivots.old rows variables table.new pivots.new result pivot.new }
+{
+    rref(table,pivots,pivot,rows,variables)
+}
+
+pub fn review_range_basis(source: &[Scalar], table: &[Scalar], pivots: &[u32], m: usize, n: usize) -> bool
+    ensures shape {
+        result ≡ true →
+        (0 < length pivots.now) × (length pivots.now < n) × (length pivots.now < m) ×
+        (m * (n + 1) ≡ length source.now) × (n * (m + 1) ≡ length table.now) }
+    ensures indices { result ≡ true → specs.ordered pivots.now m (length pivots.now) }
+    ensures audited { result ≡ true → specs.audited source.now table.now pivots.now m n m ≡ true }
+{
+    range_basis(source,table,pivots,m,n)
+}
+
+pub fn review_consistent(table: &[Scalar], rows: usize, variables: usize) -> bool
+    requires {
+        (rows * (variables + 1) ≡ length table.now) ×
+        (length table.now ≤ 4294967295) × (variables < 4294967295) }
+    ensures { result ≡ specs.compatible table.now variables rows }
+{
+    consistent(table,rows,variables)
+}
+
+pub fn review_dot(left: &[Scalar], right: &[Scalar]) -> Scalar
+    requires { length left.now ≡ length right.now }
+    ensures { result ≡ specs.summed left.now right.now 0 (length left.now) }
+{
+    dot(left,right)
+}
+
+pub fn review_determined(coeffs: &[Scalar], basis: &[Scalar], count: usize) -> bool
+    requires { (count * length coeffs.now ≡ length basis.now) × (length basis.now ≤ 4294967295) }
+    ensures { result ≡ specs.determined coeffs.now basis.now count }
+{
+    determined(coeffs,basis,count)
+}
+
+pub fn review_solution(table: &[Scalar], pivots: &[u32], n: usize, source: usize, out: &mut [Scalar])
+    requires {
+        (n < 4294967295) × (source ≤ n) × (length out.old ≡ n) ×
+        (length table.now ≡ length pivots.now * (n + 1)) ×
+        (length table.now ≤ 4294967295) × specs.ValidPivots pivots.now n
+    }
+    ensures {
+        out.new ≡ specs.solve table.now pivots.now n source
+            (specs.initial out.old source n) (length pivots.now)
+    }
+{
+    solution(table,pivots,n,source,out)
+}
+
+pub fn review_expand(input: &[Scalar], out: &mut [Scalar], rows: usize, n: usize, scales: usize,
+              range: bool, width: usize, count: usize)
+    requires {
+        (rows ≤ 4294967295) × (n ≤ 4294967295) × (scales ≤ n) ×
+        (length input.now ≡ (rows + 1) * n) × (length input.now ≤ 4294967295) ×
+        (length out.old ≡ count * width) × (length out.old ≤ 4294967295) ×
+        (width ≡ cond range (n + n + rows) (n + (n - scales))) ×
+        (count ≡ cond range (rows + 2) (rows + 1))
+    }
+    ensures {
+        out.new ≡ specs.matrix input.now out.old rows n scales range width count count
+    }
+{
+    expand(input,out,rows,n,scales,range,width,count)
+}
+
+pub fn review_recover(value: Scalar, unbounded: bool, maximize: bool) -> Scalar
+    ensures { result ≡ specs.recovery value unbounded maximize }
+{
+    recover(value,unbounded,maximize)
+}
+
+// A unit-copy row has at most one +1 and one -1 entry.
+fn locate_copy(x: Scalar, i: usize, n: usize, a: usize, b: usize, valid: bool) -> (usize,usize,bool)
+    ensures { result ≡ specs.locate x i n (a,b,valid) }
+{
+    if x == 0.0 { return (a,b,valid); }
+    if (x == 1.0) & (a == n) { return (i,b,valid); }
+    if (x == -1.0) & (b == n) { return (a,i,valid); }
+    (a,b,false)
+}
+
+fn copy_positions(row: &[Scalar]) -> (usize,usize,bool)
+    ensures { result ≡ specs.positions row.now (length row.now) }
+{
+    let mut i = 0usize;
+    let mut p = (row.len(),row.len(),true);
+    while i < row.len() {
+        p = locate_copy(row[i],i,row.len(),p.0,p.1,p.2);
+        i += 1;
+    }
+    p
+}
+
+fn copy_value(x: &[Scalar], i: usize) -> Scalar
+    ensures { result ≡ specs.readColumn x.now i }
+{
+    if i >= x.len() { return 0.0; }
+    x[i]
+}
+
+// 0 general, 1 constant, 2 signed pin, 3 equality. Last field is
+// 0 accepted, 1 violated source, 2 contradiction in a constant row.
+pub fn copy_row(row: &[Scalar], rhs: Scalar, x: &[Scalar], ok: bool) -> (u32,usize,usize,Scalar,u32)
+    requires { length row.now ≡ length x.now }
+    ensures { result ≡ specs.sourceCheck row.now rhs x.now ok }
+{
+    let p = copy_positions(row);
+    if !(p.2 & (rhs.abs() < MaybeNan::new(f64::INFINITY))) { return (0,0,0,0.0,0); }
+    let pos = p.0 != row.len();
+    let minus = p.1 != row.len();
+    let delta = copy_value(x,p.0) - copy_value(x,p.1);
+    let fail = if ok & ((delta - rhs).abs() > 1e-7) { 1u32 } else { 0u32 };
+    if pos & minus {
+        return if rhs == 0.0 { (3,p.0,p.1,0.0,fail) } else { (0,0,0,0.0,0) };
+    }
+    if pos | minus {
+        return (2,if pos { p.0 } else { p.1 },0,entry_for(rhs,pos),fail);
+    }
+    let flag = if rhs.abs() > 1e-7 { if ok { 1u32 } else { 2u32 } } else { 0u32 };
+    (1,0,0,0.0,flag)
+}
+
+fn track_pin(label: u32, axis: u32, x: Scalar, v: Scalar,
+             seen: bool, matched: bool, low: Scalar, high: Scalar) -> (bool,bool,Scalar,Scalar)
+    ensures { result ≡ specs.trackPin label axis x v (seen,matched,low,high) }
+{
+    if label != axis { return (seen,matched,low,high); }
+    let lo = if !seen | (v < low) { v } else { low };
+    let hi = if !seen | (high < v) { v } else { high };
+    (true,matched | (x == v),lo,hi)
+}
+
+// 0 mismatch, 1 unpinned representative, 2 accepted, 3 witnessed conflict.
+pub fn copy_axis(labels: &[u32], values: &[Scalar], axis: u32, i: u32, x: Scalar) -> u32
+    requires { length labels.now ≡ length values.now }
+    ensures { result ≡ specs.anchorCode (specs.anchors labels.now values.now axis x (length labels.now)) axis i x }
+{
+    let mut t = (false,false,MaybeNan::new(0.0f64),MaybeNan::new(0.0f64));
+    let mut j = 0usize;
+    while j < labels.len() {
+        t = track_pin(labels[j],axis,x,values[j],t.0,t.1,t.2,t.3);
+        j += 1;
+    }
+    if t.0 {
+        if !t.1 { return 0; }
+        if (t.3 - t.2).abs() > 1e-7 { 3 } else { 2 }
+    } else if x == 0.0 {
+        if axis == i { 1 } else { 2 }
+    } else { 0 }
+}
+
+fn direction_unit(label: u32, axis: u32) -> Scalar
+    ensures { result ≡ specs.directionUnit label axis }
+{
+    if label == axis { 1.0 } else { 0.0 }
+}
+
+pub fn copy_direction(labels: &[u32], vector: &[Scalar], axis: u32) -> bool
+    requires { length labels.now ≡ length vector.now }
+    ensures { result ≡ specs.directionMatch labels.now vector.now axis (length labels.now) }
+{
+    let mut j = 0usize;
+    let mut valid = true;
+    while j < labels.len() {
+        let unit = direction_unit(labels[j],axis);
+        valid = valid & (vector[j] == unit);
+        j += 1;
+    }
+    valid
+}
+
+pub fn copy_accept(ok: bool, invalid: bool, conflict: bool, free: usize, count: usize) -> bool
+    ensures { result ≡ (not invalid && (ok || conflict) && eqb free count) }
+{
+    !invalid & (ok | conflict) & (free == count)
+}
+
+fn smoke_copy() {
+    assert!(review_copy_row(&[1.0,-1.0],0.0,&[5.0,5.0],true).0 == 3);
+    assert!(review_copy_row(&[-1.0],-5.0,&[5.0],true).3 == 5.0);
+    assert!(review_copy_row(&[0.0],2.0,&[0.0],false).4 == 2);
+    assert!(review_copy_axis(&[2,2],&[3.0,4.0],2,0,3.0) == 3);
+    assert!(review_copy_axis(&[],&[],1,1,0.0) == 1);
+    assert!(review_copy_direction(&[1,1,2],&[1.0,1.0,0.0],1));
+    assert!(review_copy_accept(false,false,true,1,1));
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_copy_row(row: &[Scalar], rhs: Scalar, x: &[Scalar], ok: bool) -> (u32,usize,usize,Scalar,u32)
+    requires { length row.now ≡ length x.now }
+    ensures { result ≡ specs.sourceCheck row.now rhs x.now ok }
+{
+    copy_row(row,rhs,x,ok)
+}
+
+pub fn review_copy_axis(labels: &[u32], values: &[Scalar], axis: u32, i: u32, x: Scalar) -> u32
+    requires { length labels.now ≡ length values.now }
+    ensures { result ≡ specs.anchorCode (specs.anchors labels.now values.now axis x (length labels.now)) axis i x }
+{
+    copy_axis(labels,values,axis,i,x)
+}
+
+pub fn review_copy_direction(labels: &[u32], vector: &[Scalar], axis: u32) -> bool
+    requires { length labels.now ≡ length vector.now }
+    ensures { result ≡ specs.directionMatch labels.now vector.now axis (length labels.now) }
+{
+    copy_direction(labels,vector,axis)
+}
+
+pub fn review_copy_accept(ok: bool, invalid: bool, conflict: bool, free: usize, count: usize) -> bool
+    ensures { result ≡ (not invalid && (ok || conflict) && eqb free count) }
+{
+    copy_accept(ok,invalid,conflict,free,count)
+}
+
+ghost { use Rattle.reduction.specs.Publication as Report };
+
+// 0 keep the caller's result, 1 consult the original equations,
+// 2 publish the replay (including an incomplete or rejected replay).
+pub fn face_route(ordinary: bool, checked: bool, complete: bool, agree: bool) -> u32
+    ensures { result ≡ Report.route ordinary checked complete agree }
+{
+    if !ordinary { return 0; }
+    if !checked { return 1; }
+    if complete & agree { 0 } else { 2 }
+}
+
+pub fn review_face_route(ordinary: bool, checked: bool, complete: bool, agree: bool) -> u32
+    ensures { result ≡ Report.route ordinary checked complete agree }
+{
+    if ordinary & !checked { return 1; }
+    if ordinary & (!complete | !agree) { return 2; }
+    0
+}
+
+fn displayed(x: Scalar, y: Scalar) -> bool
+    ensures { result ≡ Report.display x y }
+{
+    let d = (x-y).abs();
+    let size: Scalar = if y == 0.0 { MaybeNan::new(5.684341886080802e-14) } else { y.abs() * 5.684341886080802e-14 };
+    (x.abs() < MaybeNan::new(f64::INFINITY)) & (y.abs() < MaybeNan::new(f64::INFINITY))
+      & (d <= size) & (d <= 9.094947017729282e-13)
+}
+
+// The ordinary view can hide a near tie only if it shows precisely
+// the strict optimizer. Never use display drift to merge two endpoints.
+pub fn face_authority(marked: bool, fixed: bool, near: bool, ranges: bool,
+                       x: Scalar, y: Scalar, l: Scalar, h: Scalar, a: Scalar, b: Scalar) -> bool
+    ensures { result ≡ Report.accept marked fixed near ranges x y l h a b }
+{
+    if marked { return (fixed | near) & displayed(x,y); }
+    !fixed & !near & ranges & (x.abs() < MaybeNan::new(f64::INFINITY))
+        & (l == a) & (h == b) & (l <= x) & (x <= h)
+}
+
+pub fn review_face_authority(marked: bool, fixed: bool, near: bool, ranges: bool,
+                              x: Scalar, y: Scalar, l: Scalar, h: Scalar, a: Scalar, b: Scalar) -> bool
+    ensures { result ≡ Report.accept marked fixed near ranges x y l h a b }
+{
+    if !(x.abs() < MaybeNan::new(f64::INFINITY)) { return false; }
+    if !marked {
+        return (l <= x) & (x <= h) & (l == a) & (h == b) & ranges & !(near | fixed);
+    }
+    let d = (x-y).abs();
+    if !(near | fixed) { return false; }
+    if y == 0.0 { return (d <= 5.684341886080802e-14) & (d <= 9.094947017729282e-13)
+        & (y.abs() < MaybeNan::new(f64::INFINITY)); }
+    (d <= 9.094947017729282e-13) & (d <= y.abs() * 5.684341886080802e-14)
+        & (y.abs() < MaybeNan::new(f64::INFINITY))
+}
+
+fn smoke_publication() {
+    assert!(face_route(true,false,false,false) == 1);
+    assert!(review_face_route(true,true,true,true) == 0);
+    assert!(review_face_route(true,true,true,false) == 2);
+    assert!(face_authority(false,false,false,true,0.5,0.0,0.0,1.0,0.0,1.0));
+    assert!(!review_face_authority(true,false,false,true,1.0,1.0,1.0,1.0,1.0,1.0));
+    assert!(face_authority(true,true,false,false,1.0,1.0,0.0,0.0,0.0,0.0));
+    assert!(review_face_authority(true,true,false,false,-1e-30,0.0,0.0,0.0,0.0,0.0));
+}

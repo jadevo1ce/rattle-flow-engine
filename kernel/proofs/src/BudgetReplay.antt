@@ -1,0 +1,439 @@
+-- A completed report can be reissued with its actual charge, not its
+-- original limit. The key must identify the whole projected task, including
+-- permissions, conditional inputs and verification mode. Identity of the
+-- serialized key with that model is a separate implementation obligation.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use dec_le, ℕ_discrete
+from native.Rat use ℚ
+from std.Bool use Bool, true, false, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌, inl, inr
+from std.Logic.Dec use and
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from Flow.Pruning use Pool, Report, finished, exhausted, Listed, allTies
+from Flow.MixedSearch use Claims, Fibers, mixedTies, status, verified
+
+-- (integer search nodes, fallback probes), charged independently.
+abbrev pub Budget : Type 0
+Budget = ℕ × ℕ
+
+abbrev pub Fits : Budget → Budget → Type 0
+Fits cost left = (cost.0 ≤ left.0) × (cost.1 ≤ left.1)
+
+unfoldable pub fits : (cost left : Budget) → Dec (Fits cost left)
+fits cost left = and (dec_le cost.0 left.0) (dec_le cost.1 left.1)
+
+abbrev pub debit : Budget → Budget → Budget
+debit left cost = (left.0 - cost.0, left.1 - cost.1)
+
+abbrev pub add : Budget → Budget → Budget
+add a b = (a.0 + b.0, a.1 + b.1)
+
+pair : {x y : Budget} → x.0 ≡ y.0 → x.1 ≡ y.1 → x ≡ y
+pair a b = λ i. (a i, b i)
+
+-- Every subtraction is guarded. Saturating subtraction without Fits
+-- could turn an unaffordable component into an apparently valid last one.
+pub balanced : (left cost : Budget) → Fits cost left → add cost (debit left cost) ≡ left
+balanced left cost h = pair (omega h.0) (omega h.1)
+
+pub sequence : (left a b : Budget) →
+    Fits (add a b) left ↔ (Fits a left × Fits b (debit left a))
+sequence left a b =
+    ((λ h. ((omega h.0, omega h.1), (omega h.0, omega h.1))),
+     λ h. (omega (h.0.0, h.1.0), omega (h.0.1, h.1.1)))
+
+unfoldable pub total : List Budget → Budget
+total [] = (0, 0)
+total (c ∷ cs) = add c (total cs)
+
+abbrev pub Affordable : Budget → List Budget → Type 0
+Affordable left [] = Unit
+Affordable left (c ∷ cs) = Fits c left × Affordable (debit left c) cs
+
+-- A single shared ledger, including any mix of cold solves and hits.
+pub budgetLedger : (left : Budget) (cs : List Budget) →
+    Affordable left cs ↔ Fits (total cs) left
+unfolding total
+budgetLedger left [] = ((λ _. (omega, omega)), λ _. tt)
+budgetLedger left (c ∷ cs) =
+    let tail = budgetLedger (debit left c) cs in
+    let step = sequence left c (total cs) in
+    ((λ h. step.1 (h.0, tail.0 h.1)),
+     λ h. ((step.0 h).0, tail.1 (step.0 h).1))
+
+-- Certification for the nonempty integer search of MixedSearch. Other
+-- components may cost zero and are covered by the general ledger above.
+pub record Saved {B : Type 0} (rank : B → ℕ) (active : B → Type 0) (n : ℕ) : Type 0 where
+  pub cost : Budget
+  pub positive : 0 < cost.0
+  pub bounded : cost.0 ≤ n
+  pub winners : Pool rank active
+
+mod _ {B : Type 0} {rank : B → ℕ} {active : B → Type 0} {n : ℕ} where
+  -- Reconstruct a full certificate under the current component limit.
+  pub replay : (s : Saved rank active n) (left : Budget) → Fits s.cost left →
+      Report rank active left.0 n
+  replay s left h = finished (debit left s.cost).0
+      (omega (h.0, s.positive)) (omega (h.0, s.bounded)) s.winners
+
+  pub sameTies : (s t : Saved rank active n) (b : B) →
+      Listed b s.winners.0 ↔ Listed b t.winners.0
+  sameTies s t b =
+      let l = allTies s.winners b in
+      let r = allTies t.winners b in
+      ((λ x. r.1 (l.0 x)), λ y. l.1 (r.0 y))
+
+  mod _ {A : Type 0} (P : A → Type 0) (key : A → B) (score : A → ℚ)
+      (value : B → ℚ) (h : Fibers P key score active value rank) where
+    pub replayClaims : (s : Saved rank active n) (left : Budget) (fit : Fits s.cost left) →
+        Claims P key score value left.0 n (status (replay s left fit))
+    replayClaims s left fit = verified P key score value h (replay s left fit)
+
+    -- Includes every continuous optimum within each tied count vector.
+    pub sameMixedTies : (s t : Saved rank active n) (x : A) →
+        (P x × Listed (key x) s.winners.0 × score x ≡ value (key x)) ↔
+        (P x × Listed (key x) t.winners.0 × score x ≡ value (key x))
+    sameMixedTies s t x =
+        let l = mixedTies h s.winners x in
+        let r = mixedTies h t.winners x in
+        ((λ a. r.0 (l.1 a)), λ b. l.0 (r.1 b))
+
+  -- The store vetoes explicit verification failure. A missing optional
+  -- flag is not itself a proof. Here the Report supplies the proof.
+  unfoldable pub remember : {fuel : ℕ} → Option (Saved rank active n) →
+      Option Bool → ℕ → Report rank active fuel n → Option (Saved rank active n)
+  remember old mode probes (exhausted short xs sound) = old
+  remember old (some false) probes (finished rest less spent p) = old
+  remember {fuel} old (some true) probes (finished rest less spent p) = some (record {
+    cost = (fuel - rest, probes); positive = omega; bounded = omega; winners = p;
+  })
+  remember {fuel} old none probes (finished rest less spent p) = some (record {
+    cost = (fuel - rest, probes); positive = omega; bounded = omega; winners = p;
+  })
+
+  pub unfinishedUnchanged : {fuel : ℕ} (old : Option (Saved rank active n))
+      (mode : Option Bool) (probes : ℕ) (short : fuel < n) (xs : List B)
+      (sound : (b : B) → Listed b xs → active b) →
+      remember old mode probes (exhausted short xs sound) ≡ old
+  unfolding remember
+  unfinishedUnchanged old mode probes short xs sound = refl
+
+  pub unverifiedUnchanged : {fuel : ℕ} (old : Option (Saved rank active n))
+      (probes : ℕ) (r : Report rank active fuel n) →
+      remember old (some false) probes r ≡ old
+  unfolding remember
+  unverifiedUnchanged old probes (finished rest less spent p) = refl
+  unverifiedUnchanged old probes (exhausted short xs sound) = refl
+
+  -- Even a second cache write after a hit records the same cost. No
+  -- historical node limit or extra charge accumulates across hits.
+  abbrev pub contents : Option (Saved rank active n) → Option (Budget × List B)
+  contents none = none
+  contents (some s) = some (s.cost, s.winners.0)
+
+  pub recharge : (s : Saved rank active n) (left : Budget) (fit : Fits s.cost left) →
+      contents (remember (some s) (some true) s.cost.1 (replay s left fit))
+        ≡ some (s.cost, s.winners.0)
+  unfolding remember replay
+  recharge s left fit =
+      ap (λ c. some (c, s.winners.0)) (pair {x = (left.0 - (left.0 - s.cost.0), s.cost.1)}
+        {y = s.cost} (omega fit.0) refl)
+
+-- The following store-level layer can also represent numerical outputs
+-- without proof certificates and zero-cost continuous components. A denotes
+-- the public payload after removing cache stats and the old limit. Any
+-- context-dependent diagnostics must be recomputed or keyed separately.
+pub record Entry (K A : Type 0) : Type 0 where
+  pub task : K
+  pub cost : Budget
+  pub payload : A
+
+pub data Answer (A : Type 0) : Type 0 where
+  pending : ℕ → Answer A
+  solved : Budget → A → Answer A
+
+abbrev pub Valid : {A : Type 0} → Budget → Answer A → Type 0
+Valid left (pending explored) = explored ≤ left.0
+Valid left (solved cost a) = Fits cost left
+
+pub record Job (K A : Type 0) : Type 0 where
+  pub task : K
+  pub cached : Option (Entry K A)
+  pub cold : Budget → Answer A
+  pub valid : (left : Budget) → Valid left (cold left)
+
+mod _ {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y)) where
+  -- A miss recomputes. Failure of the price check alone is not a
+  -- certificate that a different algorithm must also run out of fuel.
+  abbrev pub CanReplay : Job K A → Budget → Entry K A → Type 0
+  CanReplay j left e = (e.task ≡ j.task) × Fits e.cost left
+
+  unfoldable pub probe : Job K A → Budget → Option (Entry K A) → Answer A
+  probe j left none = j.cold left
+  probe j left (some e) = elim (and (equal e.task j.task) (fits e.cost left)) [
+    yes ok ↦ solved e.cost e.payload | no bad ↦ j.cold left ]
+
+  pub miss : (j : Job K A) (left : Budget) (e : Entry K A) →
+      ¬ (CanReplay j left e) → probe j left (some e) ≡ j.cold left
+  unfolding probe
+  miss j left e bad = go (and (equal e.task j.task) (fits e.cost left))
+    where
+      go : (d : Dec (CanReplay j left e)) →
+          (elim d [ yes ok ↦ solved e.cost e.payload | no b ↦ j.cold left ]) ≡ j.cold left
+      go (yes ok) = absurd (bad ok)
+      go (no b) = refl
+
+  pub hit : (j : Job K A) (left : Budget) (e : Entry K A) →
+      CanReplay j left e → probe j left (some e) ≡ solved e.cost e.payload
+  unfolding probe
+  hit j left e good = go (and (equal e.task j.task) (fits e.cost left))
+    where
+      go : (d : Dec (CanReplay j left e)) →
+          (elim d [ yes ok ↦ solved e.cost e.payload | no b ↦ j.cold left ]) ≡ solved e.cost e.payload
+      go (yes ok) = refl
+      go (no b) = absurd (b good)
+
+  pub probeValid : (j : Job K A) (left : Budget) (candidate : Option (Entry K A)) →
+      Valid left (probe j left candidate)
+  unfolding probe
+  probeValid j left none = j.valid left
+  probeValid j left (some e) = go (and (equal e.task j.task) (fits e.cost left))
+    where
+      go : (d : Dec (CanReplay j left e)) →
+          Valid left (elim d [ yes ok ↦ solved e.cost e.payload | no b ↦ j.cold left ])
+      go (yes ok) = ok.1
+      go (no b) = j.valid left
+
+-- A published component carries its public payload, exact charge, and
+-- the NEW integer limit before this step. Pending results expose only
+-- total work and the original limit. No solved prefix leaks into them.
+abbrev pub Receipt : Type 0 → Type 0
+Receipt A = A × Budget × ℕ
+
+pub data Publication (A : Type 0) : Type 0 where
+  retry : ℕ → ℕ → Publication A
+  release : List (Receipt A) → Budget → Publication A
+
+mod _ {A : Type 0} where
+  unfoldable pub prepend : Budget → Budget → A → Publication A → Publication A
+  prepend left cost a (retry used limit) = retry (cost.0 + used) left.0
+  prepend left cost a (release rows rest) = release ((a, cost, left.0) ∷ rows) rest
+
+  unfoldable pub proceed : Budget → Answer A → (Budget → Publication A) → Publication A
+  proceed left (pending used) next = retry used left.0
+  proceed left (solved cost a) next = prepend left cost a (next (debit left cost))
+
+  unfoldable pub charges : List (Receipt A) → List Budget
+  charges [] = []
+  charges (r ∷ rs) = r.1 ∷ charges rs
+
+  abbrev pub Limits : Budget → List (Receipt A) → Type 0
+  Limits left [] = Unit
+  Limits left (r ∷ rs) = (r.2 ≡ left.0) × Limits (debit left r.1) rs
+
+  abbrev pub Accounted : Budget → Publication A → Type 0
+  Accounted left (retry used limit) = (used ≤ left.0) × (limit ≡ left.0)
+  Accounted left (release rows rest) =
+      Limits left rows × Affordable left (charges rows) × (add (total (charges rows)) rest ≡ left)
+
+  prependSafe : (left cost : Budget) (a : A) (p : Publication A) →
+      Fits cost left → Accounted (debit left cost) p → Accounted left (prepend left cost a p)
+  unfolding prepend charges total
+  prependSafe left cost a (retry used limit) ok h = (omega (ok.0, h.0), refl)
+  prependSafe left cost a (release rows rest) ok h =
+      ((refl, h.0), (ok, h.1),
+       pair (omega (ok.0, ap (λ t. t.0) h.2)) (omega (ok.1, ap (λ t. t.1) h.2)))
+
+  proceedSafe : (left : Budget) (r : Answer A) (next : Budget → Publication A) →
+      Valid left r → ((b : Budget) → Accounted b (next b)) → Accounted left (proceed left r next)
+  unfolding proceed
+  proceedSafe left (pending n) next ok tail = (ok, refl)
+  proceedSafe left (solved cost a) next ok tail =
+      prependSafe left cost a (next (debit left cost)) ok (tail (debit left cost))
+
+mod _ {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y)) where
+  abbrev pub choose : Bool → Job K A → Budget → Answer A
+  choose true j left = probe equal j left j.cached
+  choose false j left = j.cold left
+
+  choiceValid : (warm : Bool) (j : Job K A) (left : Budget) → Valid left (choose warm j left)
+  choiceValid true j left = probeValid equal j left j.cached
+  choiceValid false j left = j.valid left
+
+  unfoldable pub publish : Bool → List (Job K A) → Budget → Publication A
+  publish warm [] left = release [] left
+  publish warm (j ∷ js) left = proceed left (choose warm j left) (publish warm js)
+
+  pub sharedBudget : (warm : Bool) (js : List (Job K A)) (left : Budget) →
+      Accounted left (publish warm js left)
+  unfolding publish charges total
+  sharedBudget warm [] left = (tt, tt, pair omega omega)
+  sharedBudget warm (j ∷ js) left =
+      proceedSafe left (choose warm j left) (publish warm js) (choiceValid warm j left)
+        (sharedBudget warm js)
+
+-- Stronger than mathematical optimality. A task that finishes at one
+-- limit must repeat the same charge and visible representative at every
+-- limit that can pay that charge. This allows different pending outputs.
+abbrev pub Repeatable : {A : Type 0} → (Budget → Answer A) → Type 0
+Repeatable {A} cold = (old now cost : Budget) (a : A) →
+    cold old ≡ solved cost a → Fits cost now → cold now ≡ solved cost a
+
+abbrev pub Origin : {K A : Type 0} → Job K A → Option (Entry K A) → Type 0
+Origin j none = Unit
+Origin j (some e) = e.task ≡ j.task → (old : Budget) × j.cold old ≡ solved e.cost e.payload
+
+abbrev pub Consistent : {K A : Type 0} → List (Job K A) → Type 0
+Consistent [] = Unit
+Consistent (j ∷ js) = Repeatable j.cold × Origin j j.cached × Consistent js
+
+mod _ {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y)) where
+  one : (j : Job K A) (left : Budget) (cached : Option (Entry K A)) →
+      Repeatable j.cold → Origin j cached → probe equal j left cached ≡ j.cold left
+  unfolding probe
+  one j left none stable origin = refl
+  one j left (some e) stable origin =
+      elim (and (equal e.task j.task) (fits e.cost left)) [
+        yes ok ↦ let source = origin ok.0 in
+          hit equal j left e ok ∙ sym (stable source.0 left e.cost e.payload source.1 ok.1)
+      | no bad ↦ miss equal j left e bad ]
+
+  -- Equality of all public data here includes completion status, chosen
+  -- representatives, charged work, each rebased limit, and shared balance.
+  -- Hit/miss events and CPU time intentionally do not appear in Publication.
+  pub samePublication : (js : List (Job K A)) → Consistent js → (left : Budget) →
+      publish equal true js left ≡ publish equal false js left
+  unfolding publish
+  samePublication [] h left = refl
+  samePublication (j ∷ js) h left =
+      ap₂ (proceed left) (one j left j.cached h.0 h.1) (fun_ext (samePublication js h.2))
+
+-- One nontrivial family satisfying Repeatable. A fixed workload can
+-- fail its budget. Whenever it finishes, its charge is budget-independent.
+mod _ {A : Type 0} (c : Budget) (a : A) where
+  unfoldable pub fixed : Budget → Answer A
+  fixed left = elim (fits c left) [ yes ok ↦ solved c a | no bad ↦ pending left.0 ]
+
+  pub fixedValid : (left : Budget) → Valid left (fixed left)
+  unfolding fixed
+  fixedValid left = go (fits c left)
+    where
+      go : (d : Dec (Fits c left)) →
+          Valid left (elim d [ yes ok ↦ solved c a | no bad ↦ pending left.0 ])
+      go (yes ok) = ok
+      go (no bad) = omega
+
+  observed : (old cost : Budget) (v : A) → fixed old ≡ solved cost v →
+      (cost ≡ c) × (solved c a ≡ solved cost v)
+  unfolding fixed
+  observed old cost v = go (fits c old)
+    where
+      test : Answer A → Type 0
+      test (pending n) = ⊥
+      test (solved k w) = cost ≡ k
+      go : (d : Dec (Fits c old)) →
+          (elim d [ yes ok ↦ solved c a | no bad ↦ pending old.0 ]) ≡ solved cost v →
+          (cost ≡ c) × (solved c a ≡ solved cost v)
+      go (yes ok) e = (subst test (sym e) refl, e)
+      go (no bad) e = absurd (subst test (sym e) refl)
+
+  pub repeatFixed : Repeatable fixed
+  unfolding fixed
+  repeatFixed old now cost v eq fit =
+      let h = observed old cost v eq in go (fits c now) (subst (λ k. Fits k now) h.0 fit) h.1
+    where
+      go : (d : Dec (Fits c now)) → Fits c now → solved c a ≡ solved cost v →
+          (elim d [ yes ok ↦ solved c a | no bad ↦ pending now.0 ]) ≡ solved cost v
+      go (yes ok) fit e = e
+      go (no bad) fit e = absurd (bad fit)
+
+-- Closed probes of the boundary. At a different budget, an adaptive
+-- solver could take two nodes where it previously took one, even while
+-- returning the identical value. The second component can then lose its
+-- last node. Mathematical certification alone does not entail Repeatable.
+mod _ where
+  unfolding fixed fits dec_le and ℕ_discrete publish probe proceed prepend
+
+  abbrev price : Budget → Budget
+  price b = elim (dec_le 3 b.0) [ yes ok ↦ (2, 0) | no small ↦ (1, 0) ]
+
+  abbrev adaptive : Job ℕ ℕ
+  adaptive = record {
+    task = 1;
+    cached = some (record { task = 1; cost = (1, 0); payload = 17; });
+    cold = λ b. fixed (price b) 17 b;
+    valid = λ b. fixedValid (price b) 17 b;
+  }
+
+  abbrev second : Job ℕ ℕ
+  second = record {
+    task = 2;
+    cached = none;
+    cold = fixed (2, 0) 23;
+    valid = fixedValid (2, 0) 23;
+  }
+
+  producedEarlier : Origin adaptive adaptive.cached
+  producedEarlier eq = ((1, 0), refl)
+
+  warmCompleted : publish ℕ_discrete true [ adaptive, second ] (3, 0)
+      ≡ release [ (17, (1, 0), 3), (23, (2, 0), 2) ] (0, 0)
+  warmCompleted = refl
+
+  coldPending : publish ℕ_discrete false [ adaptive, second ] (3, 0) ≡ retry 3 3
+  coldPending = refl
+
+  different : publish ℕ_discrete true [ adaptive, second ] (3, 0) ≢
+      publish ℕ_discrete false [ adaptive, second ] (3, 0)
+  different eq = absurd (subst complete eq tt)
+    where
+      complete : Publication ℕ → Type 0
+      complete (release rows rest) = Unit
+      complete (retry used limit) = ⊥
+
+  -- Probe-budget failure and a different key both force recomputation.
+  noProbeCredit : probe ℕ_discrete second (2, 0)
+      (some (record { task = 2; cost = (1, 1); payload = 99; })) ≡ solved (2, 0) 23
+  noProbeCredit = refl
+
+  differentTask : probe ℕ_discrete second (2, 0)
+      adaptive.cached ≡ solved (2, 0) 23
+  differentTask = refl
+
+-- Two certified outcomes at the same price can choose opposite heads.
+-- Both contain every winner. Equality of the first displayed solution
+-- therefore needs an extra rule selecting the representative.
+mod _ where
+  abbrev Tied : Type 0
+  Tied = Saved {B = Bool} (λ b. 0) (λ b. Unit) 3
+
+  two : (a b : Bool) → ((x : Bool) → Listed x [ a, b ]) → Tied
+  two a b includes = record {
+    cost = (3, 0);
+    positive = omega;
+    bounded = omega;
+    winners = ([ a, b ], record {
+      sound = λ x present. (tt, λ y ok. omega);
+      cover = λ x ok. inl (includes x);
+    });
+  }
+
+  abbrev firstTrue : Tied
+  firstTrue = two true false (elim [ true ↦ inl refl | false ↦ inr (inl refl) ])
+
+  abbrev firstFalse : Tied
+  firstFalse = two false true (elim [ true ↦ inr (inl refl) | false ↦ inl refl ])
+
+  sameSet : (x : Bool) →
+      Listed x firstTrue.winners.0 ↔ Listed x firstFalse.winners.0
+  sameSet = sameTies firstTrue firstFalse
+
+  otherHead : firstTrue.winners.0 ≢ firstFalse.winners.0
+  unfolding two
+  otherHead eq = true≢false (ap head eq)
+    where
+      head : List Bool → Bool
+      head [] = false
+      head (a ∷ rest) = a

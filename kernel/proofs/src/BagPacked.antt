@@ -1,0 +1,595 @@
+-- Direct link to the successful bagwide Rattle contract. Its flat
+-- buffers may contain holes and shared slices. Only live offsets are
+-- dereferenced, and every winning message is read at its parent stride.
+use BagWideSpec as S
+use Flow.BagWide as W
+use Flow.BagElimination as E
+use Flow.BagIndex as I
+use Flow.IntegerTree as T
+use Flow.IntegerTreeTables as U
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff, ltb
+from native.Decide use ℕ_discrete
+from native.List use length, take, drop, length-take_of_le, length-drop, get_or, set, ext_get_or, length-set, get_or-set_same, get_or-set-ne
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none, none-ne-some
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+pub load-length : (t buf : S.Words) (base n : ℕ) →
+    length (S.load t buf base n) ≡ length t
+load-length t buf base zero = refl
+load-length t buf base (suc i) = length-set _ _ _ ∙ load-length t buf base i
+
+load-read : (t buf : S.Words) (base n i : ℕ) → n ≤ length t → i < n →
+    get_or (S.load t buf base n) i 0 ≡ get_or buf (base + i) 0
+load-read t buf base zero i len h = absurd (omega h)
+load-read t buf base (suc n) i len h =
+    let p = S.load t buf base n in
+    elim (ℕ_discrete n i) [
+      yes e ↦ rw (sym e) (get_or-set_same p n _ _ (omega (len, load-length t buf base n)))
+    | no ne ↦ get_or-set-ne p n i _ _ ne ∙ load-read t buf base n i omega omega ]
+
+pub load : (t buf : S.Words) (base : ℕ) (ys : S.Words) →
+    length t ≡ length ys → W.Slice buf base ys → S.load t buf base (length t) ≡ ys
+load t buf base ys len hit =
+    let h = load-length t buf base (length t) in
+    ext_get_or 0 _ ys (h ∙ len) λ i p.
+      load-read t buf base (length t) i omega (omega (h,p)) ∙ hit i (omega (h,len,p))
+
+pub add : (t buf : S.Words) (base n : ℕ) → S.add t buf base n ≡ W.pass 0 t buf base n
+add t buf base zero = refl
+add t buf base (suc i) =
+    ap (λ p. let u = get_or p.0 i 0 + get_or buf (base + i) 0 + p.1 in
+        (set p.0 i (u % 4294967296), u / 4294967296)) (add t buf base i)
+
+pub less : (t buf : S.Words) (base n : ℕ) → S.less t buf base n ≡ W.less t buf base n
+less t buf base zero = refl
+less t buf base (suc i) =
+    let x = get_or t i 0 in
+    let y = get_or buf (base + i) 0 in
+    ap (λ b. cond (eqb x y) b (ltb x y)) (less t buf base i)
+
+pub store : (t buf : S.Words) (base n : ℕ) → S.store t buf base n ≡ W.store t buf base n
+store t buf base zero = refl
+store t buf base (suc i) = ap (λ a. set a (base + i) (get_or t i 0)) (store t buf base i)
+
+pub store-length : (t buf : S.Words) (base n : ℕ) → length (S.store t buf base n) ≡ length buf
+store-length t buf base zero = refl
+store-length t buf base (suc i) = length-set _ _ _ ∙ store-length t buf base i
+
+pub stored : (t buf : S.Words) (base : ℕ) → base + length t ≤ length buf →
+    W.Slice (S.store t buf base (length t)) base t
+stored t buf base h = subst (λ out. W.Slice out base t)
+    (sym (store t buf base (length t))) (W.written t buf base h)
+
+pub untouched : (t buf : S.Words) (base n i : ℕ) → (base ≤ i → base + n ≤ i) →
+    get_or (S.store t buf base n) i 0 ≡ get_or buf i 0
+untouched t buf base n i h =
+    ap (λ out. get_or out i 0) (store t buf base n) ∙ W.untouched t buf base n i h
+
+-- The physical choice stores no value at tag 8. Its slice may still
+-- contain arbitrary data. The scratch vector is overwritten on every
+-- attempt, whether or not the incumbent changes.
+abbrev pub Work : Type 0
+Work = ℕ × S.Words × S.Words
+
+abbrev pub Has : ℕ → ℕ → W.Cell → Work → Type 0
+Has n start none p = p.0 ≡ 8
+Has n start (some c) p =
+    (p.0 ≡ c.0) × (c.0 < 8) × (length c.1 ≡ n) × W.Slice p.2 start c.1
+
+abbrev pub Away : ℕ → ℕ → S.Words → S.Words → Type 0
+Away start n z y =
+    (i : ℕ) → (start ≤ i → start + n ≤ i) → get_or z i 0 ≡ get_or y i 0
+
+abbrev pub cost : Bool × S.Words → W.Cost
+cost r = cond r.0 (some r.1) none
+
+abbrev pub move : ℕ → Work → ℕ → Bool × S.Words → Work
+move start old a r =
+    cond (r.0 && (eqb old.0 8 || S.less r.1 old.2 start (length r.1)))
+        (a, r.1, S.store r.1 old.2 start (length r.1)) (old.0, r.1, old.2)
+
+abbrev pub Kept : ℕ → ℕ → Work → W.Cell → Work → Type 0
+Kept n start old winner p =
+    Has n start winner p × (length p.1 ≡ n) × (length p.2 ≡ length old.2) × Away start n p.2 old.2
+
+stay : (n start : ℕ) (old : Work) (prev : W.Cell) (t : S.Words) →
+    length t ≡ n → Has n start prev old → Kept n start old prev (old.0, t, old.2)
+stay n start old none t len inv = (inv, len, refl, λ i h. refl)
+stay n start old (some c) t len inv = (inv, len, refl, λ i h. refl)
+
+changed : (n start : ℕ) (old : Work) (a : ℕ) (t : S.Words) →
+    length t ≡ n → start + n ≤ length old.2 → a < 8 →
+    Kept n start old (some (a,t)) (a,t,S.store t old.2 start (length t))
+changed n start old a t len room bound =
+    ((refl, bound, len, stored t old.2 start (omega (len,room))),
+      len, store-length t old.2 start (length t),
+      λ i h. untouched t old.2 start (length t) i (λ p. omega (len,h p)))
+
+off : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+off true h = absurd (h refl)
+off false h = refl
+
+pub comparison : (x y out : S.Words) (start : ℕ) → length y ≡ length x →
+    W.Slice out start x → (S.less y out start (length y) ≡ true) ↔ (W.cmp x y ≡ 3)
+comparison x y out start len slice =
+    let p = W.less-cmp x y out start (length x) omega slice in
+    let e = less y out start (length y) ∙ ap (W.less y out start) len in
+    ((λ h. p.0 (sym e ∙ h)), λ h. e ∙ p.1 h)
+
+pub step : (n start : ℕ) (old : Work) (prev : W.Cell) (a : ℕ) (r : Bool × S.Words) →
+    length r.1 ≡ n → start + n ≤ length old.2 → a < 8 → Has n start prev old →
+    Kept n start old (W.choose prev (W.tag a (cost r))) (move start old a r)
+step n start old none a (false,t) len room bound inv = stay n start old none t len inv
+step n start old (some p) a (false,t) len room bound inv = stay n start old (some p) t len inv
+step n start old none a (true,t) len room bound inv =
+    rw ((eqb-eq-true_iff old.0 8).1 inv) (changed n start old a t len room bound)
+step n start old (some p) a (true,t) len room bound inv =
+    let b = S.less t old.2 start (length t) in
+    let cmp = comparison p.1 t old.2 start (len ∙ sym inv.2) inv.3 in
+    let ne = (eqb-eq-false_iff old.0 8).1 (λ e. omega only (inv.0,inv.1,e)) in
+    let write : Work = (a,t,S.store t old.2 start (length t)) in
+    let keep : Work = (old.0,t,old.2) in
+    rw ne (elim (ℕ_discrete (W.cmp p.1 t) 3) as (λ d.
+          Kept n start old (elim d [ yes _ ↦ some (a,t) | no _ ↦ some p ]) (cond b write keep)) [
+        yes hit ↦ rw (cmp.1 hit) (changed n start old a t len room bound)
+      | no bad ↦ rw (off b (λ h. bad (cmp.0 h))) (stay n start old (some p) t len inv)
+      ])
+
+-- A terminal digit emits a flattened address. Offset 0 denotes
+-- infeasibility, whereas the first real slice is at offset 1.
+abbrev pub gather : S.Words → S.Words → S.Words → S.Words → Bool → Bool × S.Words
+gather [] offsets values t ready = (ready,t)
+gather (j ∷ js) offsets values t ready =
+    let offset = get_or offsets j 0 in
+    let next = cond ready (S.add t values (offset - 1) (length t)).0
+                          (S.load t values (offset - 1) (length t)) in
+    cond (eqb offset 0) (false,t) (gather js offsets values next true)
+
+pub addresses : (k : ℕ) (ds : List S.Digit) (offsets values t : S.Words) (i : ℕ) (ready : Bool) →
+    S.scan k ds offsets values t i ready ≡ gather (I.run ds k i) offsets values t ready
+addresses k [] offsets values t i ready = refl
+addresses k ((s,w,p,zero) ∷ ds) offsets values t i ready =
+    addresses k ds offsets values t (i + (k / s % w) * p) ready
+addresses k ((s,w,p,suc base) ∷ ds) offsets values t i ready =
+    let addr = base + (i + (k / s % w) * p) in
+    let offset = get_or offsets addr 0 in
+    let next = cond ready (S.add t values (offset - 1) (length t)).0
+                          (S.load t values (offset - 1) (length t)) in
+    rw ((eqb-eq-false_iff (suc base) 0).1 (N.suc-ne-zero base)) (rw (pred base)
+      (ap (cond (eqb offset 0) (false,t)) (addresses k ds offsets values next 0 true)))
+  where
+    pred : (b : ℕ) → suc b - 1 ≡ b
+    pred b = omega
+
+-- The layout describes the input serialization only. Distinct
+-- addresses are allowed to reuse a vector, including its offset.
+abbrev pub Encoded : W.Columns → S.Words → S.Words → S.Words → ℕ → Option T.Score → Type 0
+Encoded m is offsets values j none = get_or offsets j 0 ≡ 0
+Encoded m is offsets values j (some s) =
+    let offset = get_or offsets j 0 in
+    (offset ≢ 0) × W.Slice values (offset - 1) (W.payload m 1 is s)
+
+abbrev pub Layout : W.Columns → S.Words → T.Labels → S.Words → S.Words → ℕ → E.Bag → Type 0
+Layout m is w offsets values base [] = Unit
+Layout m is w offsets values base (f ∷ fs) =
+    ((x : T.Labels) → I.Legal w f.0 x →
+      Encoded m is offsets values (base + I.index w f.0 x) (f.1 x)) ×
+    Layout m is w offsets values (base + I.cells w f.0) fs
+
+blocked : (m : W.Columns) (is : S.Words) (fs : E.Bag) (x : T.Labels) →
+    W.accumulate m is fs x none ≡ none
+blocked m is [] x = refl
+blocked m is (f ∷ fs) x = blocked m is fs x
+
+abbrev pub Result : ℕ → Bool × S.Words → W.Cost → Type 0
+Result n r c = (length r.1 ≡ n) × (cost r ≡ c)
+
+abbrev pub Legal : T.Labels → E.Bag → T.Labels → Type 0
+Legal w [] x = Unit
+Legal w (f ∷ fs) x = I.Legal w f.0 x × Legal w fs x
+
+mod _ (m : W.Columns) (is : S.Words) (w : T.Labels) (offsets values : S.Words) (x : T.Labels) where
+  abbrev run : ℕ → E.Bag → S.Words → Bool → Bool × S.Words
+  run base fs t ready =
+      gather (I.addresses w (I.fields fs) base x) offsets values t ready
+
+  -- After the first live factor, each following message is added
+  -- with carries in place. The guard forbids a final carry.
+  pub children : (base : ℕ) (fs : E.Bag) (k : ℕ) (s : T.Score) →
+      k + length fs ≤ 64 → W.Small m k is s → W.Valid m is fs x →
+      Layout m is w offsets values base fs → Legal w fs x →
+      Result (W.slots m is) (run base fs (W.payload m k is s) true)
+          (W.accumulate m is fs x (some (W.payload m k is s)))
+  children base [] k s cap small valid layout legal = (W.payload-length m k is s,refl)
+  children base (f ∷ fs) k s cap small valid layout legal =
+      let ih = children (base + I.cells w f.0) fs (suc k) in
+      apply (f.1 x) valid.0 (layout.0 x legal.0) ih
+    where
+      apply : (c : Option T.Score) → W.Fits m 1 is c →
+          Encoded m is offsets values (base + I.index w f.0 x) c →
+          ((u : T.Score) → suc k + length fs ≤ 64 → W.Small m (suc k) is u →
+             W.Valid m is fs x → Layout m is w offsets values (base + I.cells w f.0) fs →
+             Legal w fs x →
+             Result (W.slots m is) (run (base + I.cells w f.0) fs (W.payload m (suc k) is u) true)
+                (W.accumulate m is fs x (some (W.payload m (suc k) is u)))) →
+          Result (W.slots m is) (run base (f ∷ fs) (W.payload m k is s) true)
+            (W.accumulate m is fs x (W.plus (some (W.payload m k is s)) (W.raw m 1 is c)))
+      apply none fit e ih =
+          rw ((eqb-eq-true_iff _ _).1 e)
+            (W.payload-length m k is s, sym (blocked m is fs x))
+      apply (some u) fit e ih =
+          let t = W.payload m k is s in
+          let p = get_or offsets (base + I.index w f.0 x) 0 - 1 in
+          let a = add t values p (length t) ∙ W.indexed-add m k is s u values p omega small fit e.1 in
+          let b = W.add m k is s u omega small fit in
+          let next = ih (T.plus s u) omega (W.extend m k is s u small fit)
+                valid.1 layout.1 legal.1 in
+          rw ((eqb-eq-false_iff _ _).1 e.0) (rw a (rw b next))
+
+  -- The first (local) contribution is a load, not an addition. Thus
+  -- scratch data left by a rejected or a winning attempt are harmless.
+  pub initial : (j base : ℕ) (fs : E.Bag) (t : S.Words) (c : Option T.Score) →
+      length t ≡ W.slots m is → 1 + length fs ≤ 64 →
+      W.Fits m 1 is c → Encoded m is offsets values j c →
+      W.Valid m is fs x → Layout m is w offsets values base fs → Legal w fs x →
+      Result (W.slots m is)
+        (gather (j ∷ I.addresses w (I.fields fs) base x) offsets values t false)
+        (W.accumulate m is fs x (W.raw m 1 is c))
+  initial j base fs t none len cap fit pos valid layout legal =
+      rw ((eqb-eq-true_iff _ _).1 pos) (len, sym (blocked m is fs x))
+  initial j base fs t (some s) len cap fit pos valid layout legal =
+      let p = get_or offsets j 0 - 1 in
+      let e = load t values p (W.payload m 1 is s) (len ∙ sym (W.payload-length m 1 is s)) pos.1 in
+      rw ((eqb-eq-false_iff _ _).1 pos.0)
+        (rw e (children base fs 1 s cap fit valid layout legal))
+
+  gather-legal : (bag : S.Words) (fs : E.Bag) → I.Fits bag (I.fields fs) →
+      I.Legal w bag x → Legal w fs x
+  gather-legal bag [] fit legal = tt
+  gather-legal bag (f ∷ fs) fit legal =
+      ((λ i u. legal i (fit.0 i u)), gather-legal bag fs fit.1 legal)
+
+  pub packed : (bag : S.Words) (f : E.Factor) (fs : E.Bag) (t : S.Words) →
+      length t ≡ W.slots m is → 1 + length fs ≤ 64 → I.Legal w bag x →
+      I.Fits bag (I.fields (f ∷ fs)) → Layout m is w offsets values 0 (f ∷ fs) →
+      W.Fits m 1 is (f.1 x) → W.Valid m is fs x →
+      Result (W.slots m is)
+        (S.score (I.index w bag x) (I.pack w bag (I.fields (f ∷ fs)) 0) offsets values t)
+        (W.accumulate m is fs x (W.plus (some (W.clear m is)) (W.raw m 1 is (f.1 x))))
+  packed bag f fs t len cap legal fit layout good valid =
+      let p = I.pack w bag (I.fields (f ∷ fs)) 0 in
+      let q = gather-legal bag (f ∷ fs) fit legal in
+      let hit = initial (0 + I.index w f.0 x) (0 + I.cells w f.0) fs t (f.1 x)
+            len cap good (layout.0 x q.0) valid layout.1 q.1 in
+      rw (addresses (I.index w bag x) p offsets values t 0 false)
+        (rw (I.packed w bag (I.fields (f ∷ fs)) 0 x fit legal)
+          (rw (W.start m is (f.1 x) good) hit))
+
+-- A full-scope local table precedes the incoming child messages.
+-- Mixed-radix projection is exactly BagIndex.pack, including unit
+-- scopes and the direct copy fast path.
+abbrev pub inputs : ℕ → S.Words → E.Bag → E.Bag → E.Bag
+inputs v ps gs fs = ((v ∷ ps), E.eval (E.hit v fs)) ∷ E.hit v gs
+
+abbrev pub program : T.Labels → ℕ → S.Words → E.Bag → E.Bag → List S.Digit
+program w v ps gs fs = I.pack w (v ∷ ps) (I.fields (inputs v ps gs fs)) 0
+
+pub candidate : (m : W.Columns) (is : S.Words) (w : T.Labels) (v : ℕ) (ps : S.Words)
+    (gs fs : E.Bag) (offsets values : S.Words) (row a : ℕ) (t : S.Words) →
+    length t ≡ W.slots m is → 1 + length (E.hit v gs) ≤ 64 →
+    T.Distinct (v ∷ ps) → row < I.cells w ps → a < w v →
+    E.Contained (E.hit v gs) (v ∷ ps) → Layout m is w offsets values 0 (inputs v ps gs fs) →
+    W.Input m is (U.indices (w v)) v gs fs (I.decode w ps row) →
+    Result (W.slots m is)
+      (S.score (row * w v + a) (program w v ps gs fs) offsets values t)
+      (W.score m is (U.indices (w v)) v gs fs (I.decode w ps row) a)
+candidate m is w v ps gs fs offsets values row a t len cap distinct bound label cover layout good =
+    let x = I.decode w ps row in
+    let y = E.write x v a in
+    let b = I.block w v ps row a distinct bound label in
+    let h = good a ((U.index-law (w v) a).1 label) in
+    rw (sym b.1)
+      (packed m is w offsets values y (v ∷ ps) ((v ∷ ps), E.eval (E.hit v fs))
+        (E.hit v gs) t len cap b.0 ((λ i u. u), I.contained (v ∷ ps) (E.hit v gs) cover)
+          layout h.0 h.1)
+
+-- The prefix length is the next label. The first legal minimizer
+-- is retained on ties because only a strict decrease overwrites it.
+snoc : (xs : S.Words) (i : ℕ) (g : ℕ → W.Cost) (prev : W.Cell) →
+    W.scan (xs ++ [ i ]) g prev ≡ W.choose (W.scan xs g prev) (W.tag i (g i))
+snoc [] i g prev = refl
+snoc (j ∷ xs) i g prev = snoc xs i g (W.choose prev (W.tag j (g j)))
+
+abbrev pub Scores : ℕ → ℕ → ℕ → List S.Digit → S.Words → S.Words → (ℕ → W.Cost) → Type 0
+Scores n base d ds offsets values g =
+    (i : ℕ) → i < d → (t : S.Words) → length t ≡ n →
+      Result n (S.score (base + i) ds offsets values t) (g i)
+
+pub choose : (n base start : ℕ) (ds : List S.Digit) (offsets values t out : S.Words)
+    (g : ℕ → W.Cost) (d : ℕ) → d ≤ 8 → length t ≡ n → start + n ≤ length out →
+    Scores n base d ds offsets values g →
+    Kept n start (8,t,out) (W.scan (U.indices d) g none)
+      (S.choose base ds offsets values t out start d)
+choose n base start ds offsets values t out g zero width len fit scores =
+    (refl,len,refl,λ i h. refl)
+choose n base start ds offsets values t out g (suc d) width len fit scores =
+    let prev = W.scan (U.indices d) g none in
+    let old = S.choose base ds offsets values t out start d in
+    let r = S.score (base + d) ds offsets values old.1 in
+    let rec = choose n base start ds offsets values t out g d omega len fit
+          (λ i h. scores i (omega h)) in
+    let got = scores d omega old.1 rec.1 in
+    let p = step n start old prev d r got.0 (omega (fit,rec.2)) (omega width) rec.0 in
+    let eq = ap (λ c. W.choose prev (W.tag d c)) got.1
+          ∙ sym (snoc (U.indices d) d g none) in
+    (subst (λ c. Has n start c (move start old d r)) eq p.0, p.1, p.2 ∙ rec.2,
+     λ i u. p.3 i u ∙ rec.3 i u)
+
+pub room : (stride rows i : ℕ) → i < rows → i * stride + stride ≤ rows * stride
+room stride rows i h =
+    let b = N.mul-le-mul_right {m = suc i} {n = rows} stride (omega h) in
+    omega only (N.suc-mul i stride,b)
+
+pub before : (stride i j b : ℕ) → i < j → b < stride → i * stride + b < j * stride
+before stride i j b h p = omega only (room stride j i h,p)
+
+-- At row r we store a decision in choices[r] and the payload at
+-- out[r*n .. (r+1)*n). There is no live payload for a forbidden row.
+abbrev pub Tables : Type 0
+Tables = S.Words × S.Words × S.Words
+
+abbrev pub Row : ℕ → ℕ → W.Cell → Tables → Type 0
+Row n i c p = Has n (i * n) c (get_or p.0 i 8, p.1, p.2)
+
+abbrev record-row : ℕ → Tables → Work → Tables
+record-row i old winner = (set old.0 i winner.0, winner.1, winner.2)
+
+last : (n i : ℕ) (c : W.Cell) (old : Tables) (q : Work) → i < length old.0 →
+    Has n (i * n) c q → Row n i c (record-row i old q)
+last n i none old q cap h = get_or-set_same old.0 i q.0 8 cap ∙ h
+last n i (some p) old q cap h =
+    (get_or-set_same old.0 i q.0 8 cap ∙ h.0, h.1, h.2, h.3)
+
+prior : (n i j : ℕ) (c : W.Cell) (old : Tables) (q : Work) → i < j →
+    Row n i c old → Away (j * n) n q.2 old.2 → Row n i c (record-row j old q)
+prior n i j none old q lt h away = get_or-set-ne old.0 j i q.0 8 (λ e. omega) ∙ h
+prior n i j (some p) old q lt h away =
+    (get_or-set-ne old.0 j i q.0 8 (λ e. omega) ∙ h.0, h.1, h.2,
+     λ b u. away (i * n + b) (λ ge. absurd (omega only (ge,before n i j b lt (omega (u,h.2)))))
+        ∙ h.3 b u)
+
+abbrev pub Written : ℕ → ℕ → ℕ → (ℕ → W.Cell) → Tables → Type 0
+Written n rows count answers p =
+    (length p.0 ≡ rows) × (length p.1 ≡ n) × (length p.2 ≡ rows * n) ×
+    ((i : ℕ) → i < count → Row n i (answers i) p)
+
+pub table : (n width : ℕ) (ds : List S.Digit) (offsets values choices t out : S.Words)
+    (g : ℕ → ℕ → W.Cost) (count : ℕ) → width ≤ 8 → length t ≡ n →
+    length out ≡ length choices * n → count ≤ length choices →
+    ((i : ℕ) → i < count → Scores n (i * width) width ds offsets values (g i)) →
+    Written n (length choices) count (λ i. W.scan (U.indices width) (g i) none)
+        (S.table width ds offsets values choices t out count)
+table n width ds offsets values choices t out g zero bound len space cap scores =
+    (refl,len,space,λ i h. absurd (omega h))
+table n width ds offsets values choices t out g (suc j) bound len space cap scores =
+    let old = S.table width ds offsets values choices t out j in
+    let prev = table n width ds offsets values choices t out g j bound len space omega
+          (λ i lt. scores i (omega lt)) in
+    let answer = λ (i : ℕ). W.scan (U.indices width) (g i) none in
+    let q = S.choose (j * width) ds offsets values old.1 old.2 (j * n) width in
+    let r = choose n (j * width) (j * n) ds offsets values old.1 old.2 (g j) width bound prev.1
+            (omega (room n (length choices) j cap,prev.2)) (scores j omega) in
+    let fits : j < length old.0 = omega (cap,prev.0) in
+    let kept : Written n (length choices) (suc j) answer (record-row j old q) =
+        (length-set old.0 j q.0 ∙ prev.0, r.1, r.2 ∙ prev.2, λ i lt.
+          elim (ℕ_discrete i j) [
+              yes eq ↦ subst (λ b. Row n b (answer b) (record-row j old q))
+                  (sym eq) (last n j (answer j) old q fits r.0)
+            | no ne ↦ prior n i j (answer i) old q (omega (ne,lt)) (prev.3 i (omega (ne,lt))) r.3
+            ]) in
+    rw prev.1 kept
+
+-- The executable admission test counts terminal digits. Identify this
+-- count with the actual number of contributing messages, so the 64-row
+-- arithmetic bound is a consequence of admission.
+prefixed : (d : S.Digit) (ds : List S.Digit) (i : ℕ) →
+    S.factors (d ∷ ds) (suc i) ≡ S.factors ds i + S.factors [ d ] 1
+prefixed d ds zero = sym (N.zero-add _)
+prefixed d ds (suc i) =
+    let a = S.factors (d ∷ ds) (suc i) in
+    let b = S.factors ds i in
+    let c = S.factors [ d ] 1 in
+    either (eqb (get_or ds i (0,0,0,0)).3 0) a b c (prefixed d ds i)
+  where
+    either : (tag : Bool) (a b c : ℕ) → a ≡ b + c →
+        cond tag a (a + 1) ≡ cond tag b (b + 1) + c
+    either true a b c eq = eq
+    either false a b c eq = omega only eq
+
+pub terminals : (ds : List S.Digit) (k i : ℕ) →
+    S.factors ds (length ds) ≡ length (I.run ds k i)
+terminals [] k i = refl
+terminals ((s,w,p,zero) ∷ ds) k i =
+    prefixed (s,w,p,zero) ds (length ds)
+      ∙ N.add-zero _ ∙ terminals ds k (i + (k / s % w) * p)
+terminals ((s,w,p,suc b) ∷ ds) k i =
+    let e : S.factors [ (s,w,p,suc b) ] 1 ≡ 1 =
+          rw ((eqb-eq-false_iff (suc b) 0).1 (N.suc-ne-zero b)) refl in
+    prefixed (s,w,p,suc b) ds (length ds) ∙ (omega only (e,terminals ds k 0))
+
+addresses-length : (w : T.Labels) (fs : E.Bag) (base : ℕ) (x : T.Labels) →
+    length (I.addresses w (I.fields fs) base x) ≡ length fs
+addresses-length w [] base x = refl
+addresses-length w (f ∷ fs) base x =
+    ap suc (addresses-length w fs (base + I.cells w f.0) x)
+
+pub contributions : (w : T.Labels) (v : ℕ) (ps : S.Words) (gs fs : E.Bag) (x : T.Labels) →
+    E.Contained (E.hit v gs) (v ∷ ps) → I.Legal w (v ∷ ps) x →
+    S.factors (program w v ps gs fs) (length (program w v ps gs fs)) ≡ 1 + length (E.hit v gs)
+contributions w v ps gs fs x cover legal =
+    let bag = v ∷ ps in
+    let ins = inputs v ps gs fs in
+    let h = I.packed w bag (I.fields ins) 0 x
+          ((λ j m. m), I.contained bag (E.hit v gs) cover) legal in
+    terminals (program w v ps gs fs) (I.index w bag x) 0
+      ∙ ap length h ∙ addresses-length w ins 0 x ∙ omega
+
+abbrev pub slice : S.Words → ℕ → ℕ → S.Words
+slice buf base n = take n (drop base buf)
+
+pub copied : (buf : S.Words) (base n : ℕ) (xs : S.Words) →
+    base + n ≤ length buf → length xs ≡ n → W.Slice buf base xs →
+    slice buf base n ≡ xs
+copied buf base n xs room len hit =
+    let size = length-take_of_le n (drop base buf) (omega (room, length-drop base buf)) in
+    let s = W.slice buf base n size in
+    ext_get_or 0 _ _ (size ∙ sym len)
+       (λ i h. sym (s i h) ∙ hit i (omega (size,len,h)))
+
+mark : (n start : ℕ) (c : W.Cell) (p : Work) → Has n start c p → p.0 ≡ W.mark c
+mark n start none p h = h
+mark n start (some z) p h = h.0
+
+-- Use both clauses exported by bag_wide: limits and exact. The
+-- former provides label and layout bounds, the latter is the only
+-- assumption about the returned decision and word buffers.
+mod _ (m : W.Columns) (is : S.Words) (w : T.Labels) (v : ℕ) (ps : S.Words)
+    (gs fs : E.Bag) (offsets values choices t out : S.Words) (result : Tables)
+    (distinct : T.Distinct (v ∷ ps)) (cover : E.Contained (E.hit v gs) (v ∷ ps))
+    (layout : Layout m is w offsets values 0 (inputs v ps gs fs))
+    (width : length t ≡ W.slots m is) (rows : length choices ≡ I.cells w ps)
+    (valid : (i : ℕ) → i < I.cells w ps →
+       W.Input m is (U.indices (w v)) v gs fs (I.decode w ps i))
+    (limits : S.Admitted (w v) (program w v ps gs fs) (length offsets) (length values)
+        (length t) (length choices) (length out))
+    (exact : result ≡ S.table (w v) (program w v ps gs fs) offsets values choices t out
+        (length choices)) where
+  abbrev stride : ℕ
+  stride = W.slots m is
+
+  abbrev labels : S.Words
+  labels = U.indices (w v)
+
+  abbrev messages : ℕ
+  messages = 1 + length (E.hit v gs)
+
+  abbrev point : ℕ → T.Labels
+  point i = I.decode w ps i
+
+  abbrev mathematical : ℕ → E.Cell
+  mathematical i = E.best is labels v (E.stack gs fs) (point i)
+
+  abbrev encoded : ℕ → W.Cell
+  encoded i = W.table m is labels v gs fs (point i)
+
+  abbrev choice : ℕ → ℕ
+  choice i = get_or result.0 i 8
+
+  abbrev vector : ℕ → S.Words
+  vector i = slice result.2 (i * stride) stride
+
+  cap : (i : ℕ) → i < I.cells w ps → messages ≤ 64
+  cap i h =
+      let y = E.write (point i) v 0 in
+      let leg = (I.block w v ps i 0 distinct h (omega only limits.0)).0 in
+      let eq = contributions w v ps gs fs y cover leg in
+      subst (◌≤ 64) eq limits.7
+
+  pub release : Written stride (length choices) (length choices) encoded result
+  release =
+      let eq = limits.8 ∙ ap (length choices *◌) width in
+      let scores = λ (i : ℕ). W.score m is labels v gs fs (point i) in
+      let h = table stride (w v) (program w v ps gs fs) offsets values choices t out scores
+          (length choices) limits.1 width eq omega λ i lt a dom scratch size.
+            let inside : i < I.cells w ps = omega (rows,lt) in
+            candidate m is w v ps gs fs offsets values i a scratch size (cap i inside)
+              distinct inside dom cover layout (valid i inside) in
+      subst (Written stride (length choices) (length choices) encoded) (sym exact) h
+
+  pub output : (i : ℕ) → i < I.cells w ps →
+      ((choice i ≡ 8) ↔ (mathematical i ≡ none)) ×
+      ((a : ℕ) (s : T.Score) → mathematical i ≡ some (a,s) →
+        (choice i ≡ a) × (a < w v) × (vector i ≡ W.payload m messages is s) ×
+        ((j : ℕ) → T.Member j is → W.read m messages is (vector i) j ≡ s j))
+  output i inside =
+      let bound : i < length choices = omega (inside,rows) in
+      let h = release.3 i bound in
+      let r = W.published m is labels v gs fs (point i) (cap i inside) (valid i inside)
+          (λ a p. omega only ((U.index-law (w v) a).0 p, limits.1)) in
+      let eq = mark stride (i * stride) (encoded i) (choice i,result.1,result.2) h in
+      (((λ z. r.0.0 (sym eq ∙ z)),λ z. eq ∙ r.0.1 z), λ a s hit.
+          let packed = (W.receive m is labels v gs fs (point i) (cap i inside) (valid i inside)).1
+                ∙ ap (W.wire m messages is) hit in
+          let row = subst (λ c. Row stride i c result) packed h in
+          let y = W.payload m messages is s in
+          let fits = room stride (length choices) i bound in
+          let copy = copied result.2 (i * stride) stride y (omega (fits,release.2)) row.2 row.3 in
+          let f = E.cost v (E.stack gs fs) (point i) in
+          let optimal = subst (E.Correct is f labels) hit (E.optimum is f labels) in
+          let small = (r.1 a s hit).3 in
+          (row.0, (U.index-law (w v) a).0 optimal.0, copy, λ j u.
+            ap (λ z. W.read m messages is z j) copy
+              ∙ W.roundtrip m messages is s (cap i inside) small j u))
+
+  -- Read the answer in the same direction as the adapter: first
+  -- inspect the stored label, then inspect only its live priority words.
+  pub forbidden : (i : ℕ) → i < I.cells w ps → (choice i ≡ 8) ↔
+      ((a : ℕ) → a < w v → E.cost v (E.stack gs fs) (point i) a ≡ none)
+  forbidden i inside =
+      let f = E.cost v (E.stack gs fs) (point i) in
+      let ok = E.optimum is f labels in
+      let eq = (output i inside).0 in
+      ((λ tag a h. let bad = subst (E.Correct is f labels) (eq.0 tag) ok in
+          bad a ((U.index-law (w v) a).1 h)),
+       λ blocked. eq.1 (empty f (mathematical i) ok blocked))
+    where
+      empty : (f : ℕ → Option T.Score) (a : E.Cell) → E.Correct is f labels a →
+          ((j : ℕ) → j < w v → f j ≡ none) → a ≡ none
+      empty f none h bad = refl
+      empty f (some p) h bad = absurd
+          (none-ne-some _ (sym (bad p.0 ((U.index-law (w v) p.0).0 h.0)) ∙ h.1))
+
+  abbrev pub Winner : ℕ → Type 0
+  Winner i = (s : T.Score) × (choice i < w v) ×
+      (mathematical i ≡ some (choice i,s)) ×
+      (E.eval (E.hit v (E.stack gs fs)) (E.write (point i) v (choice i)) ≡ some s) ×
+      ((j : ℕ) → T.Member j is → W.read m messages is (vector i) j ≡ s j) ×
+      ((a : ℕ) → a < w v → (u : T.Score) →
+        E.eval (E.hit v (E.stack gs fs)) (E.write (point i) v a) ≡ some u → T.Lex is s u)
+  pub optimal : (i : ℕ) → i < I.cells w ps → choice i ≢ 8 → Winner i
+  optimal i inside live = finish (mathematical i) refl
+    where
+      finish : (a : E.Cell) → mathematical i ≡ a → Winner i
+      finish none e = absurd (live ((output i inside).0.1 e))
+      finish (some p) e =
+          let f = E.cost v (E.stack gs fs) (point i) in
+          let r = (output i inside).1 p.0 p.1 e in
+          let eq = e ∙ ap (λ a. some (a,p.1)) (sym r.0) in
+          let h = subst (E.Correct is f labels) eq (E.optimum is f labels) in
+          (p.1, (U.index-law (w v) _).0 h.0, eq, h.1, r.3,
+            λ a u t ok. h.2 a ((U.index-law (w v) a).1 u) t ok)
+
+  -- Lift a feasible reduced score through the actual stored label.
+  -- This includes contributions of all factors outside the bucket.
+  pub replay : (i : ℕ) → i < I.cells w ps → E.Sound (E.stack gs fs) → (s : T.Score) →
+      E.eval (E.step is labels v (E.stack gs fs)) (point i) ≡ some s →
+      (choice i < w v) × (E.eval (E.stack gs fs) (E.write (point i) v (choice i)) ≡ some s)
+  replay i inside sound s reduced =
+      let a = E.lift is labels v (E.stack gs fs) (point i) s sound reduced in
+      let r = (output i inside).1 a.0 a.1 a.2 in
+      (omega only (r.0,r.1), ap (λ b. E.eval (E.stack gs fs) (E.write (point i) v b)) r.0 ∙ a.4)
+
+-- Three parent rows, two labels per row. The first is a tie, the
+-- second is forbidden and leaves its output bytes alone, and the
+-- third improves at the second label. Equal rows share offset 1.
+abbrev demo : Tables
+demo = S.table 2 [ (1,6,1,1) ] [ 1,1,0,0,3,5 ] [ 8,0,2,1,5,0 ]
+        [ 99,99,99 ] [ 77,77 ] [ 66,66,44,44,33,33 ] 3
+
+pub examples : (demo.0 ≡ [ 0,8,1 ]) × (demo.2 ≡ [ 8,0,44,44,5,0 ])
+examples = (refl,refl)

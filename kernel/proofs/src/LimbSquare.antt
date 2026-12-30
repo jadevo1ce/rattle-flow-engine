@@ -1,0 +1,452 @@
+-- square in limbmul/src/main.rt. Strict upper triangle first, then
+-- double it in place and insert the diagonal. Inputs and output are
+-- little-endian u32 words. The upper scratch half may contain anything.
+from Flow.MultiDivision use B, Words, value, signed
+from Flow.LimbDigit use low, power, bounded, low-take
+use Flow.LimbPacked as P
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from std.Bool use Bool, true, false
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use length, get_or, set, length-set, get_or-set_same, get_or-set-ne,
+    take, drop, take-set_of_le, drop-eq-get_or-cons
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌
+from std.Path use refl, sym, ap, ap₂, subst, ◌≡◌, ◌∙◌
+
+abbrev pub U64 : ℕ
+U64 = B * B
+
+abbrev word : List ℕ → ℕ → ℕ
+word xs i = get_or xs i 0
+
+limb : (xs : List ℕ) (i : ℕ) → Words xs → word xs i < B
+limb [] i good = omega
+limb (x ∷ xs) zero good = good.0
+limb (x ∷ xs) (suc i) good = limb xs i good.1
+
+overwrite : (xs : List ℕ) (i x : ℕ) → Words xs → x < B → Words (set xs i x)
+overwrite [] i x h small = tt
+overwrite (y ∷ ys) zero x h small = (small, h.1)
+overwrite (y ∷ ys) (suc i) x h small = (h.0, overwrite ys i x h.1 small)
+
+-- All higher words remain unchanged until their turn. In the row
+-- pass this is needed to justify reading a previously accumulated word.
+abbrev pub Frame : List ℕ → List ℕ → ℕ → Type 0
+Frame old out k = Words out × (length out ≡ length old)
+    × ((j : ℕ) → k ≤ j → word out j ≡ word old j)
+
+pub store : (old out : List ℕ) (k x : ℕ) → Frame old out k → k < length old → x < B →
+    let ys = set out k x in
+    Frame old ys (suc k) × (low ys (suc k) ≡ low out k + power k * x)
+store old out k x h valid small =
+    let inside : k < length out = omega only (valid, h.1) in
+    let same = low-take (set out k x) k (omega only (inside, length-set out k x))
+       ∙ ap value (take-set_of_le k out k x omega)
+       ∙ sym (low-take out k (omega only inside)) in
+    ((overwrite out k x h.0 small, length-set out k x ∙ h.1,
+       λ j next. get_or-set-ne out k j x 0 (λ eq. omega only (next, eq)) ∙ h.2 j (omega only next)),
+     ap₂ ◌+◌ same (ap (power k *◌) (get_or-set_same out k x 0 inside)))
+
+show-positive : 0 < B
+show-positive = omega
+
+abbrev pub mac : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+mac a b old carry = let t = a * b + old + carry in (t % B, t / B)
+
+pub mac-safe : (a b old carry : ℕ) → a < B → b < B → old < B → carry < B →
+    let t = a * b + old + carry in
+    let w = mac a b old carry in
+    (a * b < U64) × (a * b + old < U64) × (t < U64) ×
+    (w.0 < B) × (w.1 < B) × (w.0 + B * w.1 ≡ t)
+mac-safe a b old carry aa bb oo cc =
+    let prod = N.mul-le-mul {n₁ = a} {m₁ = b} {n₂ = B - 1} {m₂ = B - 1} (omega only aa) (omega only bb) in
+    let t = a * b + old + carry in
+    omega only (prod, oo, cc, N.div-add-mod t B, N.mod-lt t show-positive)
+
+abbrev pub clear : List ℕ → ℕ → List ℕ
+clear out zero = out
+clear out (suc n) = set (clear out n) n 0
+
+pub cleared : (out : List ℕ) (n : ℕ) → Words out → n ≤ length out →
+    Frame out (clear out n) n × (low (clear out n) n ≡ 0)
+cleared out zero words fit = ((words, refl, λ _ _. refl), refl)
+cleared out (suc n) words fit =
+    let prior = cleared out n words (omega only fit) in
+    let h = store out _ n 0 prior.0 fit omega in
+    (h.0, omega only (h.1, prior.1))
+
+-- Offset i. The first multiplication is at j=start. Only the previous
+-- partial row and its u32 carry need be kept live. Count is the number
+-- of completed multiplications, not a width inferred from nonzero data.
+abbrev pub sweep : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ
+sweep xs out i a start zero = (out, 0)
+sweep xs out i a start (suc count) =
+    let old = sweep xs out i a start count in
+    let j = start + count in
+    let k = i + j in
+    let t = mac a (word xs j) (word old.0 k) old.1 in
+    (set old.0 k t.0, t.1)
+
+abbrev pub Progress : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ → Type 0
+Progress xs out i a start j state =
+    let k = i + j in
+    let scale = power i * a in
+    Frame out state.0 k × (state.1 < B) ×
+    (low state.0 k + power k * state.1 + scale * low xs start ≡ low out k + scale * low xs j)
+
+pub sweep-exact : (xs out : List ℕ) (i a start count : ℕ) →
+    Words xs → Words out → a < B → start + count ≤ length xs →
+    i + length xs < length out →
+    Progress xs out i a start (start + count) (sweep xs out i a start count)
+sweep-exact xs out i a start zero hx ho ha end fit =
+    ((ho, refl, λ _ _. refl), omega, rw (N.add-zero start) omega)
+sweep-exact xs out i a start (suc count) hx ho ha end fit =
+    let j = start + count in
+    let k = i + j in
+    let state = sweep xs out i a start count in
+    let prev = sweep-exact xs out i a start count hx ho ha (omega only end) fit in
+    let t = mac a (word xs j) (word state.0 k) state.1 in
+    let m = mac-safe _ _ _ _ ha (limb xs j hx) (limb state.0 k prev.0.0) prev.1 in
+    let write = store out state.0 k t.0 prev.0 (omega only (end, fit)) m.3 in
+    let inc : start + suc count ≡ suc j = omega in
+    let pos : i + suc j ≡ suc k = omega in
+    let shift = P.power k ∙ N.pow-add B i j ∙ ap₂ ◌*◌ (sym (P.power i)) (sym (P.power j)) in
+    let scale = λ (x : ℕ). power k * x in
+    let same = prev.0.2 k omega in
+    rw (inc, pos)
+      (write.0, m.4, omega only (write.1, prev.2, ap scale m.5, ap scale same,
+        ap (λ p. p * a * word xs j) shift))
+
+
+-- A zero multiplier starts at j=n. It must still replace out[i+n]
+-- with the zero carry, including on the very last row.
+abbrev begin : (n start a : ℕ) → Dec (a ≡ 0) → ℕ
+begin n start a (yes z) = n
+begin n start a (no nz) = start
+
+abbrev pub first : ℕ → ℕ → ℕ → ℕ
+first n start a = begin n start a (ℕ_discrete a 0)
+
+initial : (xs : List ℕ) (a start : ℕ) → start ≤ length xs →
+    let k = first (length xs) start a in
+    (k ≤ length xs) × (a * low xs k ≡ a * low xs start)
+initial xs a start le = cases (ℕ_discrete a 0)
+  where
+    cases : (d : Dec (a ≡ 0)) →
+        let k = begin (length xs) start a d in
+        (k ≤ length xs) × (a * low xs k ≡ a * low xs start)
+    cases (yes z) = (omega, rw z omega)
+    cases (no nz) = (le, refl)
+
+abbrev pub add-row : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
+add-row xs out i a start =
+    let n = length xs in
+    let j = first n start a in
+    let state = sweep xs out i a j (n - j) in
+    set state.0 (i + n) state.1
+
+pub row : (xs out : List ℕ) (i a start : ℕ) →
+    Words xs → Words out → a < B → start ≤ length xs → i + length xs < length out →
+    let k = i + length xs in
+    let ys = add-row xs out i a start in
+    Frame out ys (suc k) ×
+    (low ys (suc k) + power i * a * low xs start ≡ low out k + power i * a * value xs)
+row xs out i a start hx ho ha le fit =
+    let n = length xs in
+    let j = first n start a in
+    let init = initial xs a start le in
+    let end : j + (n - j) ≡ n = omega only init.0 in
+    let state = sweep xs out i a j (n - j) in
+    let proof : Progress xs out i a j n state =
+        subst (λ t. Progress xs out i a j t state) end
+          (sweep-exact xs out i a j (n - j) hx ho ha (omega only end) fit) in
+    let h = store out state.0 _ state.1 proof.0 fit proof.1 in
+    (h.0, omega only (proof.2, h.1, ap (power i *◌) init.1,
+      ap (λ t. power i * a * t) (P.low-value xs)))
+
+-- Diagonal contributions intentionally use the same weights as
+-- the pair pass below, independent of the order of the upper triangle.
+abbrev pub diagonal : List ℕ → ℕ → ℕ
+diagonal xs zero = 0
+diagonal xs (suc i) = diagonal xs i + power (i + i) * word xs i * word xs i
+
+abbrev pub cross : List ℕ → List ℕ → ℕ → List ℕ
+cross xs scratch zero = clear scratch (length xs)
+cross xs scratch (suc i) = add-row xs (cross xs scratch i) i (word xs i) (suc i)
+
+abbrev pub Triangle : List ℕ → List ℕ → ℕ → Type 0
+Triangle xs out i =
+    let n = length xs in
+    Words out × (length out ≡ n + n) ×
+    (2 * low out (i + n) + diagonal xs i + low xs i * low xs i ≡ 2 * low xs i * value xs)
+
+pub rows : (xs scratch : List ℕ) (i : ℕ) → Words xs → Words scratch →
+    length scratch ≡ length xs + length xs → i ≤ length xs → Triangle xs (cross xs scratch i) i
+rows xs scratch zero hx ho size stop =
+    let init = cleared scratch (length xs) ho (omega only size) in
+    (init.0.0, init.0.1 ∙ size, rw (N.zero-add (length xs)) (omega only init.1))
+rows xs scratch (suc i) hx ho size stop =
+    let n = length xs in
+    let a = word xs i in
+    let old = cross xs scratch i in
+    let prior = rows xs scratch i hx ho size (omega only stop) in
+    let full = row xs old i a (suc i) hx prior.0 (limb xs i hx) stop (omega only (prior.1, stop)) in
+    let shift = P.power (i + i) ∙ N.pow-add B i i ∙ ap₂ ◌*◌ (sym (P.power i)) (sym (P.power i)) in
+    let inc : suc i + n ≡ suc (i + n) = omega in
+    (full.0.0, full.0.1 ∙ prior.1, rw inc (omega only (prior.2, full.1, ap (λ p. p * a * a) shift)))
+
+pub triangle : (xs scratch : List ℕ) → Words xs → Words scratch →
+    length scratch ≡ length xs + length xs →
+    let n = length xs in
+    let out = cross xs scratch n in
+    Words out × (length out ≡ n + n) × (2 * value out + diagonal xs n ≡ value xs * value xs)
+triangle xs scratch hx ho size =
+    let n = length xs in
+    let out = cross xs scratch n in
+    let end = rows xs scratch n hx ho size omega in
+    let total = sym (ap (low out) end.1) ∙ P.low-value out in
+    (end.0, end.1, omega only (rw (total, P.low-value xs) at end.2))
+
+abbrev pub pair : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ
+pair x lo hi carry =
+    let d = mac x x 0 0 in
+    let u = 2 * lo + d.0 + carry in
+    let v = 2 * hi + d.1 + u / B in
+    (u % B, v % B, v / B)
+
+pub pair-safe : (x lo hi carry : ℕ) → x < B → lo < B → hi < B → carry ≤ 2 →
+    let d = mac x x 0 0 in
+    let u = 2 * lo + d.0 + carry in
+    let v = 2 * hi + d.1 + u / B in
+    let t = pair x lo hi carry in
+    (u < 3 * B) × (u / B ≤ 2) × (v < 3 * B) × (u < U64) × (v < U64) ×
+    (t.0 < B) × (t.1 < B) × (t.2 ≤ 2) ×
+    (t.0 + B * (t.1 + B * t.2) ≡ 2 * (lo + B * hi) + x * x + carry)
+pair-safe x lo hi carry xx ll hh cc =
+    let d = mac x x 0 0 in
+    let u = 2 * lo + d.0 + carry in
+    let v = 2 * hi + d.1 + u / B in
+    let h = mac-safe x x 0 0 xx xx omega omega in
+    let split = N.div-add-mod u B in
+    let short : u < 3 * B = omega only (h.3, ll, cc) in
+    let ok : u / B ≤ 2 = omega only (short, split) in
+    let high : v < 3 * B = omega only (h.4, hh, ok) in
+    omega only (short, ok, high, split, N.div-add-mod v B, h.5, N.mod-lt u show-positive, N.mod-lt v show-positive)
+
+abbrev pub finish : List ℕ → List ℕ → ℕ → List ℕ × ℕ
+finish xs out zero = (out, 0)
+finish xs out (suc i) =
+    let old = finish xs out i in
+    let k = i + i in
+    let t = pair (word xs i) (word old.0 k) (word old.0 (suc k)) old.1 in
+    (set (set old.0 k t.0) (suc k) t.1, t.2)
+
+pub pairs : (xs out : List ℕ) (i : ℕ) → Words xs → Words out →
+    length out ≡ length xs + length xs → i ≤ length xs →
+    let k = i + i in
+    let state = finish xs out i in
+    Frame out state.0 k × (state.1 ≤ 2) ×
+    (low state.0 k + power k * state.1 ≡ 2 * low out k + diagonal xs i)
+pairs xs out zero hx ho size stop = ((ho, refl, λ _ _. refl), omega, refl)
+pairs xs out (suc i) hx ho size stop =
+    let k = i + i in
+    let old = finish xs out i in
+    let prior = pairs xs out i hx ho size (omega only stop) in
+    let lo = word old.0 k in
+    let hi = word old.0 (suc k) in
+    let t = pair (word xs i) lo hi old.1 in
+    let ok = pair-safe _ lo hi _ (limb xs i hx) (limb old.0 k prior.0.0)
+        (limb old.0 (suc k) prior.0.0) prior.1 in
+    let a = store out old.0 k t.0 prior.0 (omega only (size, stop)) ok.5 in
+    let b = store out _ (suc k) t.1 a.0 (omega only (size, stop)) ok.6 in
+    let inc : suc i + suc i ≡ suc (suc k) = omega in
+    let p = λ (x : ℕ). power k * x in
+    rw inc (b.0, ok.7, omega only (prior.2, a.1, b.1, ap p ok.8,
+        ap p (prior.0.2 k omega), ap p (prior.0.2 (suc k) omega)))
+
+
+-- No high digit is discarded. If a final carry existed, the square
+-- would be at least B^(2n), contrary to the input's strict bound.
+pub high-zero : (x n v c : ℕ) → x < power n →
+    v + power (n + n) * c ≡ x * x → (c ≡ 0) × (v ≡ x * x)
+high-zero x n v c small balance =
+    let p = P.power (n + n) ∙ N.pow-add B n n ∙ ap₂ ◌*◌ (sym (P.power n)) (sym (P.power n)) in
+    let room : x * x < power (n + n) = omega only (p, N.mul-le-mul small small) in
+    let eq : c ≡ 0 = elim (dec_lt 0 c) [
+        yes big ↦ absurd (omega only (balance, room, N.mul-le-mul_left (power (n + n)) big))
+      | no ok ↦ omega only ok
+      ] in
+    (eq, omega only (rw eq at balance))
+
+abbrev pub square : List ℕ → List ℕ → List ℕ × ℕ
+square xs scratch = finish xs (cross xs scratch (length xs)) (length xs)
+
+pub exact : (xs scratch : List ℕ) → Words xs → Words scratch →
+    length scratch ≡ length xs + length xs →
+    let out = square xs scratch in
+    Words out.0 × (length out.0 ≡ length scratch)
+    × (out.1 ≡ 0) × (value out.0 ≡ value xs * value xs)
+exact xs scratch hx ho size =
+    let n = length xs in
+    let work = cross xs scratch n in
+    let out = square xs scratch in
+    let base = triangle xs scratch hx ho size in
+    let h = pairs xs work n hx base.0 base.1 omega in
+    let finish-size = h.0.1 ∙ base.1 in
+    let before = sym (ap (low work) base.1) ∙ P.low-value work in
+    let after = sym (ap (low out.0) finish-size) ∙ P.low-value out.0 in
+    let room : value xs < power n = rw (← P.low-value xs) (bounded xs n hx omega) in
+    let end = high-zero (value xs) n (value out.0) out.1 room
+          (omega only (h.2, before, after, base.2)) in
+    (h.0.0, finish-size ∙ sym size, end.0, end.1)
+
+-- At any cut the suffix is precisely the discarded quotient and the
+-- prefix the residue. It is safe to truncate iff the suffix is zero.
+pub truncation : (xs scratch : List ℕ) (k : ℕ) → Words xs → Words scratch →
+    length scratch ≡ length xs + length xs → k ≤ length scratch →
+    let ys = (square xs scratch).0 in
+    let p = 2 ^ (32 * k) in
+    let sq = value xs * value xs in
+    (value (take k ys) ≡ sq % p) × (value (drop k ys) ≡ sq / p)
+    × ((value (drop k ys) ≡ 0) ↔ (sq < p))
+truncation xs scratch k hx ho size cut =
+    let ys = (square xs scratch).0 in
+    let p = 2 ^ (32 * k) in
+    let sq = value xs * value xs in
+    let out = exact xs scratch hx ho size in
+    let valid : k ≤ length ys = omega only (out.1, cut) in
+    let a = P.chunks ys k out.0 valid in
+    let top = a.0 ∙ ap (◌/ p) out.3 in
+    let pos : 0 < p = omega only (bounded ys k out.0 valid, P.power k, P.bits k) in
+    let eq = N.div-lt_iff_lt-mul {k = p} {x = sq} {y = 1} pos in
+    (a.1 ∙ ap (◌% p) out.3, top,
+      ((λ clear. omega only (eq.0 (omega only (clear, top)), N.one-mul p)),
+        λ inside. omega only (top, eq.1 (omega only (inside, N.one-mul p)))))
+
+-- Every nonzero canonical n-word input produces at least 2n-1
+-- significant words. Thus the host can omit at most one top word.
+pub significant : (x : ℕ) (xs scratch : List ℕ) → P.Canonical x xs → 0 < x → Words scratch →
+    length scratch ≡ length xs + length xs →
+    let n = length xs in
+    let out = (square xs scratch).0 in
+    0 < value (drop (n + n - 2) out)
+significant x xs scratch h pos ho size =
+    let n = length xs in
+    let small = (P.full xs h.0 h.2).0 (h.5 pos) in
+    let k = n + n - 2 in
+    let shift : k ≡ (n - 1) + (n - 1) = omega only h.2 in
+    let limit = P.bits k ∙ ap (B ^◌) shift ∙ N.pow-add B (n - 1) (n - 1) in
+    let t = truncation xs scratch k h.0 ho size (omega only size) in
+    let bad : value (drop k (square xs scratch).0) ≡ 0 → ⊥ =
+        λ discarded. omega only (t.2.0 discarded, N.mul-le-mul small small, limit) in
+    omega only bad
+
+abbrev pub Shape : List ℕ → List ℕ → Type 0
+Shape xs out = (0 < length xs) × (length xs ≤ 512) × (length out ≡ length xs + length xs)
+
+pub addresses : (xs out : List ℕ) → Shape xs out →
+    let n = length xs in
+    (4 * n ≤ 2048) × (4096 + 4 * length out ≤ 8192)
+    × ((i : ℕ) → i < n → (i + n < length out) × (i + i + 1 < length out)
+        × ((j : ℕ) → i < j → j < n → (i + j < i + n) × (i + j < length out)))
+addresses xs out valid =
+    (omega only valid.1, omega only (valid.1, valid.2),
+      λ i k. (omega only (valid.2, k), omega only (valid.2, k),
+        λ j gt end. (omega only end, omega only (valid.2, k, end))))
+
+signed-square : (negative : Bool) (n : ℕ) →
+    signed negative n Z.* signed negative n ≡ Z.of_nat (n * n)
+signed-square false n = sym (Z.of_nat-mul n n)
+signed-square true n =
+    Z.neg-mul _ _ ∙ ap Z.neg (Z.mul-neg _ _) ∙ Z.neg-neg _ ∙ sym (Z.of_nat-mul n n)
+
+-- A single canonical input allocation. Both product signs coincide,
+-- including the zero case. The host reads the entire double-length
+-- magnitude with the existing trim and balanced read-back proof.
+pub limb-square : (negative : Bool) (n : ℕ) → n < 2 ^ 16384 →
+    (xs : List ℕ) × P.Canonical n xs × P.Stores n xs ×
+      ((scratch : List ℕ) → Words scratch → length scratch ≡ length xs + length xs →
+        let out = square xs scratch in
+        Shape xs scratch × Words out.0 × (length out.0 ≡ length scratch) × (out.1 ≡ 0)
+        × ((result : ℕ) × (result ≡ value out.0)
+          × (Z.of_nat result ≡ signed negative n Z.* signed negative n)))
+limb-square negative n fit =
+    let h = (P.budget n).0 fit in
+    let xs = h.0 in
+    (xs, h.1, P.stores 512 n xs h.1 h.1.3,
+      λ scratch ho size.
+        let out = square xs scratch in
+        let k = exact xs scratch h.1.0 ho size in
+        let result = P.read out.0 k.0 in
+        let eq = result.1 ∙ k.3 ∙ ap₂ ◌*◌ h.1.1 h.1.1 in
+        ((h.1.2, h.1.3, size), k.0, k.1, k.2,
+          (result.0, result.1, ap Z.of_nat eq ∙ sym (signed-square negative n))))
+
+
+-- Count actual multiply-accumulate operations, including one diagonal
+-- square per input. Zero rows can only lower the strict-triangle bound.
+abbrev pub calls : List ℕ → ℕ → ℕ
+calls xs zero = 0
+calls xs (suc i) =
+    let n = length xs in
+    calls xs i + (n - first n (suc i) (word xs i))
+
+call-prefix : (xs : List ℕ) (i : ℕ) → i ≤ length xs →
+    2 * calls xs i + i * i + i ≤ 2 * i * length xs
+call-prefix xs zero fit = omega
+call-prefix xs (suc i) fit =
+    let n = length xs in
+    let a = word xs i in
+    let prior = call-prefix xs i (omega only fit) in
+    let lower = start-ok n (suc i) a fit (ℕ_discrete a 0) in
+    omega only (lower, prior, fit)
+  where
+    start-ok : (n j a : ℕ) → j ≤ n → (d : Dec (a ≡ 0)) → j ≤ begin n j a d
+    start-ok n j a fit (yes z) = fit
+    start-ok n j a fit (no nz) = omega
+
+pub work : (xs : List ℕ) → length xs ≤ 512 →
+    let n = length xs in
+    let total = calls xs n + n in
+    (2 * total ≤ n * (n + 1)) × (total ≤ 131328)
+work xs width =
+    let n = length xs in
+    let cap = N.mul-le-mul width width in
+    omega only (call-prefix xs n omega, cap, width)
+
+-- Extremal MAC, maximal two-word square, and a skipped middle row
+-- with nonzero scratch data.
+pub examples :
+    (mac 4294967295 4294967295 4294967295 4294967295 ≡ (4294967295, 4294967295))
+    × (square [ 4294967295, 4294967295 ] [ 7, 7, 7, 7 ] ≡ ([ 1, 0, 4294967294, 4294967295 ], 0))
+    × (square [ 1, 0, 2 ] [ 9, 9, 9, 9, 9, 9 ] ≡ ([ 1, 0, 4, 0, 4, 0 ], 0))
+    × (square [ 0 ] [ 9, 9 ] ≡ ([ 0, 0 ], 0))
+    × (calls [ 1, 0, 2 ] 3 ≡ 2)
+unfolding ℕ_discrete
+examples = (refl, refl, refl, refl, refl)
+
+
+-- Check every output address against the corresponding 32-bit field.
+-- This includes final carry slots written even by skipped rows.
+pub output-word : (xs scratch : List ℕ) (i : ℕ) → Words xs → Words scratch →
+    length scratch ≡ length xs + length xs → i < length scratch →
+    word (square xs scratch).0 i ≡ (value xs * value xs / (2 ^ (32 * i))) % B
+output-word xs scratch i hx ho shape valid =
+    let ys = (square xs scratch).0 in
+    let out = exact xs scratch hx ho shape in
+    let size : i < length ys = omega only (valid, out.1) in
+    let suffix = (truncation xs scratch i hx ho shape (omega only valid)).1 in
+    let split = ap value (drop-eq-get_or-cons ys i 0 size) in
+    let q = value (drop (suc i) ys) in
+    let r = word ys i in
+    let n = value xs * value xs / (2 ^ (32 * i)) in
+    ((P.replay n B q r show-positive).0 (limb ys i out.0, omega only (split, suffix))).1
+
+pub scratch-independent : (xs a b : List ℕ) → Words xs → Words a → Words b →
+    length a ≡ length xs + length xs → length b ≡ length xs + length xs →
+    (i : ℕ) → i < length a → word (square xs a).0 i ≡ word (square xs b).0 i
+scratch-independent xs a b hx ha hb sa sb i inside =
+    output-word xs a i hx ha sa inside ∙
+        sym (output-word xs b i hx hb sb (omega only (sa, sb, inside)))

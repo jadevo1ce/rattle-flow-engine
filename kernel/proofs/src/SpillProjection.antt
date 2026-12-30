@@ -1,0 +1,375 @@
+-- Fixed-supply leaf probes consume signed exchanges. Compare the new
+-- raw table with the old table of finite max(+0, -exchange) entries.
+-- The probe dimensions, score pairs and original leaf order are shared.
+use SpillSpec as S
+use Flow.SpillOrder as O
+use Flow.LpCostReceipt as F
+use native.Nat as N
+use native.Bits as B
+use native.Int as Z
+use native.Rat as Q
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use get_or, length, get_or-map_same, length-map
+from RattleIeee.Float use Float, binary64, fin, inf, nan, neg, up, down
+from RattleIeee.Compare use lt, le
+from RattleIeee.Bits use of_bits, of_fields
+from RattleIeee.Round use odd, minus, count_trailing_zeros
+from RattleIntegers.Integer use ℤ, pos, negsuc
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, ◌∙◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ◌≢◌
+
+-- Compare before negating the exchange. Negating a sign bit, including
+-- on a subnormal, introduces no arithmetic rounding.
+abbrev pub former : Float → Float
+former x = O.clipped (neg x)
+
+abbrev pub finite : Float → Bool
+finite (fin _ _ _) = true
+finite _ = false
+
+pub signs : (m : ℕ) (e : ℤ) →
+    (S.output (fin false m e) ≡ S.zero64) ×
+    (S.output (fin true (suc m) e) ≡ fin false (suc m) e)
+signs m e =
+    let h : 0 < suc m * up e = N.mul-pos {m = suc m} omega (positive e) in
+    let passed : lt (fin true (suc m) e) S.zero64 ≡ true =
+        grind only (h,N.zero-mul (down e)) in
+    let miss : lt (fin false m e) S.zero64 ≡ false = grind only (N.zero-mul (down e)) in
+    (rw miss refl,rw passed refl)
+  where
+    positive : (k : ℤ) → 0 < up k
+    positive (pos n) = B.two-pow-pos n
+    positive (negsuc n) = omega
+
+pub zeros : (s : Bool) (e : ℤ) → S.output (fin s 0 e) ≡ S.zero64
+zeros false e = (signs 0 e).0
+zeros true e =
+    let failed : lt (fin true 0 e) S.zero64 ≡ false =
+        grind only (N.zero-mul (up e),N.zero-mul (down e)) in
+    rw failed refl
+
+pub same-finite : (s : Bool) (m : ℕ) (e : ℤ) →
+    S.output (fin s m e) ≡ former (fin s m e)
+same-finite false m e =
+    let h : le (fin true m e) S.zero64 ≡ true = grind only (N.zero-mul (down e)) in
+    rw h (signs m e).0
+same-finite true zero e =
+    let h : le (fin false 0 e) S.zero64 ≡ true =
+        grind only (N.zero-mul (up e),N.zero-mul (down e)) in
+    rw h (zeros true e)
+same-finite true (suc m) e =
+    let h : le (fin false (suc m) e) S.zero64 ≡ false =
+        elim e [ pos i ↦ grind only (N.mul-pos {m = suc m} omega (B.two-pow-pos i))
+               | negsuc i ↦ grind only (N.zero-mul (down (negsuc i))) ] in
+    rw h (signs m e).1
+
+negated : (s : Bool) (m : ℕ) (e : ℤ) →
+    F.value (neg (fin s m e)) ≡ Q.neg (F.value (fin s m e))
+negated false m e = sym (Q.neg-fraction (Z.of_nat (m * up e)) (down e))
+negated true m e =
+    let v = Z.of_nat (m * up e) in
+    sym (Q.neg-fraction (Z.neg v) (down e) ∙ ap (λ n. Q.fraction n (down e)) (Z.neg-neg v))
+
+pub exact : (x : Float) → F.Decodes x (F.value x) →
+    F.Decodes (S.output x) (Q.max Q.𝟘 (Q.neg (F.value x)))
+exact (nan _ _ _) h = absurd h
+exact (inf _) h = absurd h
+exact (fin s m e) h =
+    let x = fin s m e in
+    let valid : F.Decodes (neg x) (F.value (neg x)) = refl in
+    rw (same-finite s m e,← negated s m e) (O.maximum (neg x) valid)
+
+-- Every binary64 field pattern is allowed as input to this theorem.
+-- The magnitude bound applies only to finite floats. In particular it
+-- is not a precondition excluding infinities or NaNs from the check.
+abbrev pub InRange : Float → Type 0
+InRange (fin s m e) = m * up e ≤ 9007199254740991 * 2 ^ 971 * down e
+InRange _ = Unit
+
+magnitude : (k t : ℕ) → k ≤ 2045 → up (minus (k + t) 1074) ≤ 2 ^ t * 2 ^ 971
+magnitude k t bounded =
+    let upper = B.two-pow-le-two-pow (k + t - 1074) (t + 971) (omega only bounded) in
+    let cases : (leb 1074 (k + t) ≡ true) ⊎ (leb 1074 (k + t) ≡ false) = grind_qf in
+    elim cases [
+      inl passed ↦ rw (passed,← N.pow-add 2 t 971) upper
+    | inr failed ↦ rw (failed,← N.pow-add 2 t 971) (B.two-pow-pos (t + 971)) ]
+
+unit : (e : ℤ) → 0 < down e
+unit (pos _) = omega
+unit (negsuc n) = B.two-pow-pos (suc n)
+
+normalized : (s : Bool) (m k : ℕ) → m < 2 ^ 53 → k ≤ 2045 →
+    InRange (odd 53 s m k 1074)
+normalized s zero k small bound = omega
+normalized s (suc a) k small bound =
+    let m = suc a in
+    let t = count_trailing_zeros 53 m in
+    let q = m / 2 ^ t in
+    let p = N.mul-le-mul_left q (magnitude k t bound) in
+    let b : q * 2 ^ t ≤ 9007199254740991 = omega only (small,N.div-mul-le_self m (2 ^ t)) in
+    let d = N.le-mul_of_pos_right (9007199254740991 * 2 ^ 971) (unit (minus (k + t) 1074)) in
+    N.le_trans p (N.le_trans (rw (← N.mul_assoc q (2 ^ t) (2 ^ 971))
+        (N.mul-le-mul_right (2 ^ 971) b)) d)
+
+pub binary-fields : (s : Bool) (e t : ℕ) → e ≤ 2047 → t < 2 ^ 52 →
+    InRange (of_fields binary64 s e t)
+binary-fields s zero t cap small = normalized s t 0 (omega only small) omega
+binary-fields s (suc e) t cap small =
+    let split : (suc e ≡ 2047) ⊎ (e ≤ 2045) = omega only cap in
+    elim split [
+      inl final ↦
+        let end : eqb (suc e) 2047 ≡ true = grind_qf only final in
+        let payload : (eqb t 0 ≡ true) ⊎ (eqb t 0 ≡ false) = grind_qf in
+        elim payload [ inl passed ↦ rw (end,passed) tt | inr failed ↦ rw (end,failed) tt ]
+    | inr bounded ↦
+        let normal : eqb (suc e) 2047 ≡ false = grind_qf only bounded in
+        rw normal (normalized s (2 ^ 52 + t) e (omega only small) bounded) ]
+
+pub binary-input : (w : ℕ) → InRange (of_bits binary64 w)
+binary-input w = binary-fields (leb (2 ^ 63) w) (w % (2 ^ 63) / (2 ^ 52)) (w % (2 ^ 52)) omega omega
+
+abbrev pub guard : Float → Bool
+guard x = le (fin true 9007199254740991 (pos 971)) x
+
+pub admission : (x : Float) → InRange x → guard x ≡ finite (former x)
+admission (nan _ _ _) h = refl
+admission (inf false) h = refl
+admission (inf true) h = refl
+admission (fin false m e) h =
+    let passed : guard (fin false m e) ≡ true =
+        grind only (N.mul-pos {m = 9007199254740991 * 2 ^ 971} omega (unit e)) in
+    rw (passed,← same-finite false m e,(signs m e).0) refl
+admission (fin true m e) h =
+    let passed : guard (fin true m e) ≡ true = grind only (h,N.mul-one (m * up e)) in
+    let done : finite (S.output (fin true m e)) ≡ true = go m in
+    rw (passed,← same-finite true m e) (sym done)
+  where
+    go : (n : ℕ) → finite (S.output (fin true n e)) ≡ true
+    go zero = rw (zeros true e) refl
+    go (suc i) = rw (signs i e).1 refl
+
+pub accepted : (x : Float) → guard x ≡ true → S.output x ≡ former x
+accepted (nan _ _ _) bad = absurd (grind_qf only bad)
+accepted (inf false) ok = refl
+accepted (inf true) bad = absurd (grind_qf only bad)
+accepted (fin s m e) ok = same-finite s m e
+
+pub special : (a b : Bool) (p : ℕ) →
+    (S.acceptable (nan a b p ∷ []) ≡ false) ×
+    (S.acceptable (inf true ∷ []) ≡ false) ×
+    (S.acceptable (inf false ∷ []) ≡ true) ×
+    (S.output (inf false) ≡ S.zero64)
+special a b p = (refl,refl,refl,refl)
+
+abbrev pub Range : List Float → Type 0
+Range [] = Unit
+Range (x ∷ xs) = InRange x × Range xs
+
+abbrev pub all-finite : List Float → Bool
+all-finite [] = true
+all-finite (x ∷ xs) = finite x && all-finite xs
+
+pub words : (ws : List ℕ) → Range (map (of_bits binary64) ws)
+words [] = tt
+words (w ∷ ws) = (binary-input w,words ws)
+
+pub check : (xs : List Float) → Range xs →
+    S.acceptable xs ≡ all-finite (map former xs)
+check [] h = refl
+check (x ∷ xs) h = ap₂ (◌&&◌) (admission x h.0) (check xs h.1)
+
+pub cells : (xs : List Float) → S.acceptable xs ≡ true →
+    map S.output xs ≡ map former xs
+cells [] good = refl
+cells (x ∷ xs) good =
+    ap₂ (◌∷◌) (accepted x (grind_qf only good)) (cells xs (grind_qf only good))
+
+-- A first occurrence is retained even if it is +0 or a positive inlet.
+-- Later rows with the same key are irrelevant. An absent key gives +0.
+abbrev pub read : ℕ → List O.Reading → Float
+read j [] = S.zero64
+read j (r ∷ rs) = cond (eqb j r.0) r.1 (read j rs)
+
+abbrev pub Absent : ℕ → List O.Reading → Type 0
+Absent j [] = Unit
+Absent j (r ∷ rs) = (j ≢ r.0) × Absent j rs
+
+pub skipped : (j : ℕ) (xs ys : List O.Reading) → Absent j xs →
+    read j (xs ++ ys) ≡ read j ys
+skipped j [] ys h = refl
+skipped j (x ∷ xs) ys h =
+    let miss : eqb j x.0 ≡ false = grind_qf only h.0 in
+    rw miss (skipped j xs ys h.1)
+
+pub earliest : (j : ℕ) (v : Float) (xs ys : List O.Reading) → Absent j xs →
+    S.output (read j (xs ++ ((j,v) ∷ ys))) ≡ S.output v
+earliest j v xs ys h =
+    let hit : eqb j j ≡ true = grind_qf in
+    rw (skipped j xs ((j,v) ∷ ys) h,hit) refl
+
+pub missing : (j : ℕ) (rs : List O.Reading) → Absent j rs →
+    S.output (read j rs) ≡ S.zero64
+missing j [] h = refl
+missing j (x ∷ xs) h =
+    let miss : eqb j x.0 ≡ false = grind_qf only h.0 in
+    rw miss (missing j xs h.1)
+
+-- On an in-bounds pair of rows, the low-level indexed scan is exactly
+-- Pareto comparison of the two projected rows. The additive and relative
+-- tolerances remain S.margin, with strict improvement in at least one cell.
+abbrev pub pairs : ℕ → ℕ → ℕ → ℕ → List Float → List S.Leaf
+pairs zero i a b xs = []
+pairs (suc n) i a b xs =
+    (get_or xs (a + i) S.gap,get_or xs (b + i) S.gap) ∷ pairs n (i + 1) a b xs
+
+pub indexed : (n i a b : ℕ) (xs : List Float) (strict : Bool) →
+    a + i + n ≤ length xs → b + i + n ≤ length xs →
+    S.compare_rows n i a b xs strict ≡ S.dominates strict (pairs n i a b (map S.output xs))
+indexed zero i a b xs strict roomA roomB = refl
+indexed (suc n) i a b xs strict roomA roomB =
+    let r : S.Leaf = (S.output (get_or xs (a + i) S.gap),S.output (get_or xs (b + i) S.gap)) in
+    let headA = get_or-map_same xs S.gap (a + i) S.output (omega only roomA) in
+    let headB = get_or-map_same xs S.gap (b + i) S.output (omega only roomB) in
+    let tail = indexed n (i + 1) a b xs (strict || S.wins r)
+                  (omega only roomA) (omega only roomB) in
+    rw (headA,headB) (ap (λ z. not (S.loses r) && z) tail)
+
+abbrev pub prior : ℕ → ℕ → List Float → ℕ → Bool
+prior a b xs n = leb (a + n) (length xs) && leb (b + n) (length xs) &&
+    S.dominates false (pairs n 0 a b xs)
+
+pub pareto : (a b : ℕ) (xs : List Float) (n : ℕ) → S.acceptable xs ≡ true →
+    S.stronger a b xs n ≡ prior a b (map former xs) n
+pareto a b xs n valid =
+    let cases : ((a + n ≤ length xs) × (b + n ≤ length xs)) ⊎
+        ((length xs < a + n) ⊎ (length xs < b + n)) = omega in
+    elim cases [
+      inl inside ↦
+        let scan = indexed n 0 a b xs false (omega only inside.0) (omega only inside.1) in
+        rw (length-map xs former,← cells xs valid,scan) refl
+    | inr outside ↦
+        rw (length-map xs former) (grind_qf only outside) ]
+
+pub empty : (a b : ℕ) (xs : List Float) → S.stronger a b xs 0 ≡ false
+empty a b xs = grind_qf
+
+-- Qualification is unchanged, and each row still competes against
+-- the entire original supply frontier even if some have lost earlier.
+abbrev pub remains : S.Probe → List S.Probe → List S.Leaf → List Float → ℕ → Bool
+remains p [] scores table n = true
+remains p (q ∷ qs) scores table n =
+    not (not (eqb p.0 q.0) && S.qualified q.0 scores && prior q.1 p.1 table n) &&
+    remains p qs scores table n
+
+pub frontier : (p : S.Probe) (rows : List S.Probe) (scores : List S.Leaf)
+    (xs : List Float) (n : ℕ) → S.acceptable xs ≡ true →
+    S.survives p rows scores xs n ≡ remains p rows scores (map former xs) n
+frontier p [] scores xs n ok = refl
+frontier p (q ∷ qs) scores xs n ok =
+    rw (pareto q.1 p.1 xs n ok,frontier p qs scores xs n ok) refl
+
+abbrev pub elect : List S.Probe → List S.Probe → List S.Leaf → List Float → ℕ → S.Choice → ℕ
+elect [] rows scores table n best = best.1
+elect (p ∷ ps) rows scores table n best =
+    elect ps rows scores table n
+        (cond (S.qualified p.0 scores && remains p rows scores table n) (S.promote best p) best)
+
+pub choice : (ps rows : List S.Probe) (scores : List S.Leaf) (xs : List Float)
+    (n : ℕ) (best : S.Choice) → S.acceptable xs ≡ true →
+    S.choose ps rows scores xs n best ≡ elect ps rows scores (map former xs) n best
+choice [] rows scores xs n best ok = refl
+choice (p ∷ ps) rows scores xs n best ok =
+    let next = cond (S.qualified p.0 scores && remains p rows scores (map former xs) n)
+        (S.promote best p) best in
+    rw (frontier p rows scores xs n ok) (choice ps rows scores xs n next ok)
+
+-- The sentinel represents a failed transport, distinct from a tie (0).
+abbrev pub previous : List S.Probe → List S.Leaf → List Float → ℕ → ℕ
+previous rows scores xs n =
+    let table = map former xs in
+    cond (all-finite table) (elect rows rows scores table n (0,0)) 4294967295
+
+pub equivalent : (rows : List S.Probe) (scores : List S.Leaf) (xs : List Float) (n : ℕ) →
+    Range xs → S.checked_choose rows scores xs n ≡ previous rows scores xs n
+equivalent rows scores xs n h =
+    let same = check xs h in
+    let cases : (S.acceptable xs ≡ true) ⊎ (S.acceptable xs ≡ false) = grind_qf in
+    elim cases [
+      inl good ↦ rw (← same,good) (choice rows rows scores xs n (0,0) good)
+    | inr bad ↦ rw (← same,bad) refl ]
+
+pub raw-words : (rows : List S.Probe) (scores : List S.Leaf) (ws : List ℕ) (n : ℕ) →
+    let xs = map (of_bits binary64) ws in
+    S.checked_choose rows scores xs n ≡ previous rows scores xs n
+raw-words rows scores ws n = equivalent rows scores _ n (words ws)
+
+pub bounded : (ps rows : List S.Probe) (scores : List S.Leaf) (xs : List Float)
+    (n : ℕ) (best : S.Choice) → best.1 ≤ length scores →
+    S.choose ps rows scores xs n best ≤ length scores
+bounded [] rows scores xs n best h = h
+bounded (p ∷ ps) rows scores xs n best h =
+    let next = cond (S.qualified p.0 scores && S.survives p rows scores xs n)
+        (S.promote best p) best in
+    bounded ps rows scores xs n next (grind_qf only h)
+
+pub rejected : (rows : List S.Probe) (scores : List S.Leaf) (xs : List Float) (n : ℕ) →
+    length scores ≤ 12 →
+    (S.checked_choose rows scores xs n ≡ 4294967295 ↔ S.acceptable xs ≡ false)
+rejected rows scores xs n small =
+    grind_qf only (small,bounded rows rows scores xs n (0,0) omega)
+
+-- If the transport sees a non-finite raw entry, it must decide whether
+-- to stop before reading the next probe's metric. The empty frontier
+-- still checks its one supplied cell. Zero denotes successful validation
+-- here, never permission to skip the final whole-table comparison.
+abbrev pub probe : Float → ℕ
+probe x = S.checked_choose [] [] (x ∷ []) 1
+
+pub singleton : (x : Float) → probe x ≡ cond (guard x) 0 4294967295
+singleton x = grind_qf
+
+pub single-word : (w : ℕ) →
+    let x = of_bits binary64 w in
+    (probe x ≡ 0 ↔ finite (former x) ≡ true) ×
+    (probe x ≡ 4294967295 ↔ finite (former x) ≡ false)
+single-word w = grind_qf only (singleton (of_bits binary64 w),
+    admission (of_bits binary64 w) (binary-input w))
+
+abbrev pub fast : Float → Bool
+fast x = finite x || eqb (probe x) 0
+
+pub local-check : (x : Float) → InRange x → fast x ≡ guard x
+local-check (nan _ _ _) h = refl
+local-check (inf true) h = refl
+local-check (inf false) h = refl
+local-check (fin false m e) h =
+    let x = fin false m e in
+    rw (admission x h,← same-finite false m e,(signs m e).0) refl
+local-check (fin true zero e) h =
+    rw (admission (fin true 0 e) h,← same-finite true 0 e,zeros true e) refl
+local-check (fin true (suc m) e) h =
+    rw (admission (fin true (suc m) e) h,← same-finite true (suc m) e,(signs m e).1) refl
+
+abbrev pub stream : List Float → Bool
+stream [] = true
+stream (x ∷ xs) = fast x && stream xs
+
+pub streaming : (xs : List Float) → Range xs → stream xs ≡ S.acceptable xs
+streaming [] h = refl
+streaming (x ∷ xs) h = ap₂ (◌&&◌) (local-check x h.0) (streaming xs h.1)
+
+pub prefix : (xs ys : List Float) → Range xs →
+    S.acceptable (xs ++ ys) ≡ (stream xs && S.acceptable ys)
+prefix [] ys h = refl
+prefix (x ∷ xs) ys h =
+    rw (prefix xs ys h.1,local-check x h.0) grind_qf
+
+pub stop : (rows : List S.Probe) (scores : List S.Leaf) (xs ys : List Float)
+    (x : Float) (n : ℕ) → Range xs → probe x ≡ 4294967295 →
+    S.checked_choose rows scores (xs ++ (x ∷ ys)) n ≡ 4294967295
+stop rows scores xs ys x n h bad =
+    let refused : guard x ≡ false = grind_qf only (bad,singleton x) in
+    rw (prefix xs (x ∷ ys) h,refused) grind_qf

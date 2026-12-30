@@ -1,0 +1,685 @@
+-- Exact prices of the two independent priority stages. Costs here
+-- are values of binary64 words in the LP, not a rounded running sum.
+use SplitPriceSpec as S
+from native.List use length
+use Flow.Projection as P
+use Flow.QRoundNearest as G
+use Flow.DyadicUnits as D
+use Flow.DyadicWords as W
+use Flow.UnitRows as U
+use native.Nat as N
+use native.Rat as Q
+use native.Bits as B
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Int use of_nat
+from native.Rat use ℚ, nat, fraction, 𝟘, 𝟙, ◌+◌ as ◌+q◌, ◌*◌ as ◌*q◌,
+    ◌<◌ as ◌<q◌, ◌≤◌ as ◌≤q◌
+from native.Decide use dec_lt
+from native.Bool use eqb
+from std.Bool use true, false, Bool
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, sym, refl, ap, ap₂, subst, ◌∙◌
+
+abbrev pub ticks : ℕ
+ticks = 2 ^ 1074
+
+abbrev pub price : ℕ → ℕ → ℚ
+price n d = fraction (of_nat n) d
+
+positive : (n : ℕ) → 0 < n → 𝟘 <q nat n
+positive n p bad = omega only (p,Q.nat_reflects n 0 bad)
+
+nonzero : (a : ℚ) → 𝟘 <q a → a ≢ 𝟘
+nonzero a pos eq = pos (Q.≤_of_≡ a 𝟘 eq)
+
+pub clear : (n d : ℕ) → 0 < d → nat d *q price n d ≡ nat n
+clear n d p = Q.mul_comm _ _ ∙ ap (price n d *q◌) (sym (Q.of_int-of_nat d)) ∙
+    Q.fraction-mul_cancel (of_nat n) p ∙ Q.of_int-of_nat n
+
+pub restored : (d : ℕ) (v : ℚ) (n : ℕ) → 0 < d → 0 < n →
+    nat d *q v ≡ nat n → 𝟘 <q v
+restored d v n pd pn h =
+    (U.scale-lt (nat d) 𝟘 v (positive d pd)).1
+       (subst (λ a. a <q nat d *q v) (sym (Q.mul-zero _))
+            (subst (𝟘 <q◌) (sym h) (positive n pn)))
+
+-- A positive source coefficient on a single variable may be replaced
+-- by 1 even if that coefficient needs several words or has no split.
+-- Both strict preference and ties on the locked face are preserved.
+pub single : (n d : ℕ) (x y : ℚ) → 0 < n → 0 < d →
+    ((x <q y) ↔ (price n d *q x <q price n d *q y)) ×
+    ((x ≤q y) ↔ (price n d *q x ≤q price n d *q y)) ×
+    ((x ≡ y) ↔ (price n d *q x ≡ price n d *q y))
+single n d x y pn pd =
+    let pos = restored d (price n d) n pd pn (clear n d pd) in
+    (U.scale-lt _ _ _ pos,U.scale-le _ _ _ pos,U.scale-eq _ _ _ (nonzero _ pos))
+
+-- The exponent is counted in units of the smallest subnormal. A
+-- normal significand includes bit 52. In the subnormal range the
+-- significand is left-aligned only as far as the available bits allow.
+abbrev pub mant : ℕ → ℕ → ℕ → ℕ
+mant h w r = h * 2 ^ (min 52 r + 1 - w)
+
+pub normalize : (h w r : ℕ) →
+    0 < w → w ≤ 53 → w ≤ r + 1 → r ≤ 2097 →
+    2 ^ (w - 1) ≤ h → h < 2 ^ w →
+    P.Finite (r - 52) (mant h w r) × (mant h w r * 2 ^ (r - 52) ≡ h * 2 ^ (r + 1 - w))
+normalize h w r pw cap tail top lower upper =
+    let k = min 52 r + 1 - w in
+    let bound : mant h w r < 2 ^ 53 =
+          B.mul-two-pow-lt-two-pow w k 53 h upper (omega only (cap,tail)) in
+    let norm : (r - 52 ≡ 0) ⊎ (P.base ≤ mant h w r) =
+          elim (dec_lt 52 r) [
+             no low ↦ inl (omega only low)
+           | yes high ↦
+               let e : w - 1 + k ≡ 52 = omega only (pw,cap,high) in
+               let start : 2 ^ (w - 1) * 2 ^ k ≡ P.base =
+                    sym (N.pow-add 2 _ _) ∙ ap (2 ^◌) e in
+               inr (subst (◌≤ mant h w r) start (N.mul-le-mul_right _ lower)) ] in
+    let parts : k + (r - 52) ≡ r + 1 - w = omega only (cap,tail) in
+    ((omega only top,bound,norm),N.mul_assoc _ _ _ ∙ ap (h *◌)
+       (sym (N.pow-add 2 _ _) ∙ ap (2 ^◌) parts))
+
+pub value : (u : ℕ) → u < G.inf → nat ticks *q W.word u ≡ nat (D.scaled u)
+value u lt =
+    let sign : W.sign u ≡ 0 = omega only lt in
+    rw sign (clear _ _ omega)
+
+abbrev pub Positive : ℕ → Type 0
+Positive u = (u < G.inf) × (W.sign u ≡ 0) × (W.field u < 2047) × (𝟘 <q W.word u)
+
+pub decode : (h w r u : ℕ) → S.Window h w r u →
+    Positive u × (D.scaled u ≡ h * 2 ^ (r + 1 - w))
+decode h w r u ok =
+    let norm = normalize h w r ok.0 ok.1 ok.2 ok.3 ok.4 ok.5 in
+    let fields = G.unpack (r - 52) (mant h w r) norm.0 in
+    let finite : u < G.inf = subst (◌< G.inf) (sym ok.6) fields.2 in
+    let field : W.field u < 2047 = omega only finite in
+    let exact : D.scaled u ≡ h * 2 ^ (r + 1 - w) =
+        let v : D.abs u ≡ S.encode h w r = (show-abs u finite) ∙ ok.6 in
+        let m = sym (D.digits u).2 ∙ ap G.mantissa v ∙ fields.1 in
+        let e = sym (D.digits u).0 ∙ ap G.exponent v in
+        ap₂ (λ a b. a * 2 ^ b) m (ap (◌- 1) e ∙ fields.0) ∙ norm.1 in
+    let positive-head : 0 < h = omega only (ok.4,B.two-pow-pos (w - 1)) in
+    let p = N.mul-pos positive-head (B.two-pow-pos (r + 1 - w)) in
+    ((finite,omega only finite,field,
+      restored ticks (W.word u) _ omega p (value u finite ∙ ap nat exact)),exact)
+  where
+    show-abs : (u : ℕ) → u < G.inf → D.abs u ≡ u
+    show-abs u lt = omega
+
+-- The same width and exponent tests as in the original multiply.
+-- In particular a shift below -1074 is declined, even when trailing
+-- zeros in h could have compensated for that shift in another encoding.
+abbrev pub Room : ℕ → ℕ → ℕ → Type 0
+Room w off b = (b ≤ off + 1074) × (off + w ≤ b + 1024)
+
+pub guards : (h w off b : ℕ) → 0 < w → w ≤ 53 → 2 ^ (w - 1) ≤ h → h < 2 ^ w →
+    let r = off + w + 1073 - b in
+    Room w off b ↔ ((b ≤ off + w + 1073) × S.Window h w r (S.encode h w r))
+guards h w off b pos narrow lo hi =
+    (λ bound. (omega only (bound.0,pos),(pos,narrow,omega only (bound.0,pos),omega only bound.1,lo,hi,refl)),
+     λ ok. (omega only (pos,ok.0,ok.1.2),omega only ok.1.3))
+
+pub exact : (h w off b u : ℕ) → S.Window h w (off + w + 1073 - b) u →
+    b ≤ off + 1074 →
+    Positive u × (nat (2 ^ b) *q W.word u ≡ nat (h * 2 ^ off)) ×
+    G.Nearest (h * 2 ^ off) (2 ^ b) u ×
+    D.Exact (h * ticks) × D.Exact (2 ^ (off + 1074 - b))
+exact h w off b u ok safe =
+    let i = off + 1074 - b in
+    let r = off + w + 1073 - b in
+    let raw = decode h w r u ok in
+    let e : D.scaled u ≡ h * 2 ^ i = raw.1 ∙ ap (λ t. h * 2 ^ t)
+              (omega only (safe,ok.0)) in
+    let law : D.scaled u * 2 ^ b ≡ (h * 2 ^ off) * ticks =
+          ap (◌* 2 ^ b) e ∙ N.mul_assoc _ _ _ ∙
+          ap (h *◌) (sym (N.pow-add 2 i b) ∙ ap (2 ^◌) (omega only safe)
+                    ∙ N.pow-add 2 off 1074) ∙ sym (N.mul_assoc _ _ _) in
+    let next : nat (2 ^ b) *q W.word u ≡ nat (h * 2 ^ off) =
+        (U.scale-eq (nat ticks) _ _ (nonzero _ (positive ticks omega))).1
+           (sym (Q.mul_assoc _ _ _) ∙ ap (◌*q W.word u) (Q.mul_comm _ _)
+            ∙ Q.mul_assoc _ _ _ ∙ ap (nat (2 ^ b) *q◌) (value u raw.0.0)
+            ∙ Q.mul_comm _ _ ∙ sym (Q.nat-mul _ _) ∙ ap nat law
+            ∙ Q.nat-mul _ _ ∙ Q.mul_comm _ _) in
+    let fields = D.digits u in
+    let abs : D.abs u ≡ u = omega only raw.0.0 in
+    let correct : G.value (2 ^ b) u ≡ P.scaled (h * 2 ^ off) =
+         ap₂ (λ a j. a * P.spacing (2 ^ b) (j - 1))
+              (sym (ap G.mantissa abs) ∙ fields.2)
+              (sym (ap G.exponent abs) ∙ fields.0) ∙
+         ap (W.magnitude u *◌) (N.mul_comm _ _) ∙ sym (N.mul_assoc _ _ _) ∙ law in
+    let small : h < 2 ^ 53 = omega only (ok.5,B.two-pow-le-two-pow w 53 ok.1) in
+    let operands = D.operands h i small (omega only (ok.0,ok.3,safe)) in
+    (raw.0,next,G.representable _ _ _ (B.two-pow-pos b) (omega only raw.0.0)
+         (sym correct),operands.0,operands.1)
+
+-- A prefix always includes the original offset, so dropping a suffix
+-- of nonzero digits cannot be mistaken for a smaller positive price.
+abbrev pub number : List ℕ → ℕ
+number xs = S.read xs 0 (length xs)
+
+abbrev pub prefix : List ℕ → ℕ → ℕ
+prefix xs i = S.read xs 0 i * 2 ^ (length xs - i)
+
+pub join : (xs : List ℕ) (i k : ℕ) →
+    S.read xs 0 (i + k) ≡ S.read xs 0 i * 2 ^ k + S.read xs i k
+join xs i zero = ap (S.read xs 0) (N.add-zero i) ∙ sym (N.mul-one _) ∙ sym (N.add-zero _)
+join xs i (suc k) =
+    let h = join xs i k in
+    let p = ap (S.at xs) (N.zero-add (i + k)) in
+    let q = N.pow-suc 2 k in
+    let g = N.mul_assoc (S.read xs 0 i) (2 ^ k) 2 ∙ ap (S.read xs 0 i *◌) (sym q) in
+    let e : i + suc k ≡ suc (i + k) = omega in
+    ap (S.read xs 0) e ∙ (omega only (h,p,g))
+
+pub low : (xs : List ℕ) (i k : ℕ) → S.Input xs → i + k ≤ length xs →
+    S.read xs i k < 2 ^ k
+low xs i zero ok len = omega
+low xs i (suc k) ok len =
+    let h = low xs i k ok (omega only len) in
+    omega only (h,ok.3 (i + k) (omega only len),N.pow-suc 2 k)
+
+pub high : (xs : List ℕ) (w : ℕ) → S.Input xs → 0 < w →
+    2 ^ (w - 1) ≤ S.read xs 0 w
+high xs zero ok pos = absurd (omega only pos)
+high xs (suc zero) ok pos = omega only ok.2
+high xs (suc (suc n)) ok pos =
+    let p : 2 ^ (suc n - 1) ≡ 2 ^ n = ap (2 ^◌) omega in
+    let q : 2 ^ (suc (suc n) - 1) ≡ 2 ^ suc n = ap (2 ^◌) omega in
+    omega only (high xs (suc n) ok omega,N.pow-suc 2 n,p,q)
+
+pub leading : (xs : List ℕ) → S.Input xs →
+    (0 < number xs) × (2 ^ (length xs - 1) ≤ number xs) × (number xs < 2 ^ length xs)
+leading xs ok =
+    let h = high xs (length xs) ok ok.0 in
+    (omega only (h,B.two-pow-pos (length xs - 1)),h,low xs 0 (length xs) ok omega)
+
+pub zeroes : (xs : List ℕ) (i k : ℕ) → S.Input xs → i + k ≤ length xs →
+    S.Zeros xs i (i + k) ↔ (S.read xs i k ≡ 0)
+zeroes xs i zero ok len = (λ h. refl,λ h j lo hi. absurd (omega only (lo,hi)))
+zeroes xs i (suc k) ok len =
+    let ih = zeroes xs i k ok (omega only len) in
+    let end = ok.3 (i + k) (omega only len) in
+    (λ z. let prev = ih.0 (λ j left right. z j left (omega only right)) in
+          omega only (prev,z (i + k) omega omega),
+     λ e j left right. elim (dec_lt j (i + k)) [
+       yes prior ↦ ih.1 (omega only e) j left prior
+     | no last ↦ ap (S.at xs) (show-index i k j left right last) ∙ (omega only (end.0,e)) ])
+  where
+    show-index : (i k j : ℕ) → i ≤ j → j < i + suc k → ¬ (j < i + k) → j ≡ i + k
+    show-index i k j l r last = omega
+
+pub remainder : (xs : List ℕ) (i : ℕ) → S.Input xs → i ≤ length xs →
+    (number xs ≡ prefix xs i + S.read xs i (length xs - i)) ×
+    (number xs % (2 ^ (length xs - i)) ≡ S.read xs i (length xs - i))
+remainder xs i ok len =
+    let k = length xs - i in
+    let split : number xs ≡ prefix xs i + S.read xs i k =
+        ap (S.read xs 0) (omega only len) ∙ join xs i k in
+    (split,ap (◌% (2 ^ k)) split ∙
+        N.mul-add-mod_self_right (S.read xs 0 i) (2 ^ k) (S.read xs i k)
+        ∙ N.mod-eq_of_lt (low xs i k ok (omega only len)))
+
+pub whole : (xs : List ℕ) (i : ℕ) → S.Input xs → i ≤ length xs →
+    (S.Zeros xs i (length xs) ↔ (number xs ≡ prefix xs i)) ×
+    (S.Zeros xs i (length xs) ↔ (number xs % (2 ^ (length xs - i)) ≡ 0))
+whole xs i ok le =
+    let r = remainder xs i ok le in
+    let last : i + (length xs - i) ≡ length xs = omega only le in
+    let z : S.Zeros xs i (length xs) ↔ (S.read xs i (length xs - i) ≡ 0) =
+        subst (λ j. S.Zeros xs i j ↔ (S.read xs i (length xs - i) ≡ 0)) last
+          (zeroes xs i (length xs - i) ok (omega only le)) in
+    ((λ h. omega only (r.0,z.0 h),λ e. z.1 (omega only (r.0,e))),
+      (λ h. r.1 ∙ z.0 h,λ e. z.1 (sym r.1 ∙ e)))
+
+-- The factor must fit a single 53-bit normalized significand. The
+-- modular test includes every omitted digit of the denominator.
+abbrev pub right : List ℕ → ℕ
+right ds = length ds - min 53 (length ds)
+
+abbrev pub bits : List ℕ → ℕ
+bits ds = length ds - 1
+
+abbrev pub factor : List ℕ → ℕ
+factor ds =
+    let w = min 53 (length ds) in
+    S.encode (S.read ds 0 w) w 1074
+
+pub denominator : (ds : List ℕ) → S.Input ds →
+    (number ds % (2 ^ right ds) ≡ 0) ↔ S.Scale ds (factor ds)
+denominator ds ok =
+    let w = min 53 (length ds) in
+    let p : 0 < w = omega only ok.0 in
+    let a = whole ds w ok omega in
+    (λ h. (a.1.1 h,(p,omega,omega,omega,high ds w ok p,low ds 0 w ok omega,refl)),
+     λ ack. a.1.0 ack.0)
+
+pub scale : (ds : List ℕ) (u : ℕ) → S.Input ds → S.Scale ds u →
+    Positive u × (u ≡ factor ds) ×
+    (nat (2 ^ bits ds) *q W.word u ≡ nat (number ds)) ×
+    G.Nearest (number ds) (2 ^ bits ds) u
+scale ds u ok ack =
+    let w = min 53 (length ds) in
+    let h = S.read ds 0 w in
+    let shape : right ds + w + 1073 - bits ds ≡ 1074 = omega only ok.0 in
+    let ready = subst (λ top. S.Window h w top u) (sym shape) ack.1 in
+    let e = exact h w (right ds) (bits ds) u ready omega in
+    let all = (whole ds w ok omega).0.0 ack.0 in
+    (e.0,ack.1.6,e.1 ∙ ap nat (sym all),
+        subst (λ n. G.Nearest n (2 ^ bits ds) u) (sym all) e.2)
+
+pub scaled-one : (ds : List ℕ) (u : ℕ) → S.Input ds → S.Scale ds u →
+    ((W.word u ≡ 𝟙) ↔ (number ds ≡ 2 ^ bits ds)) ×
+    ((u ≡ 4607182418800017408) ↔ (W.word u ≡ 𝟙))
+scaled-one ds u ok ack =
+    let b = 2 ^ bits ds in
+    let e = scale ds u ok ack in
+    let one : W.word 4607182418800017408 ≡ 𝟙 =
+        (U.scale-eq (nat ticks) _ _ (nonzero _ (positive ticks omega))).1
+          (value 4607182418800017408 omega ∙ sym (Q.mul-one _)) in
+    let same = λ (h : W.word u ≡ 𝟙). sym e.2 ∙ ap (nat b *q◌) h ∙ Q.mul-one _ in
+    let eq : W.word u ≡ 𝟙 → number ds ≡ b = λ h.
+        omega only (Q.nat_reflects (number ds) b (Q.≤_of_≡ _ _ (same h)),
+                    Q.nat_reflects b (number ds) (Q.≤_of_≡ _ _ (sym (same h)))) in
+    let pos = B.two-pow-pos (bits ds) in
+    ((eq,λ h. (U.scale-eq (nat b) _ _ (nonzero _ (positive b pos))).1
+         (e.2 ∙ ap nat h ∙ sym (Q.mul-one _))),
+     (λ h. ap W.word h ∙ one,λ h.
+         let exact-one : G.Nearest b b 4607182418800017408 =
+             G.representable b b 4607182418800017408 pos omega
+               (N.mul_left_comm b (2 ^ 52) (2 ^ 1022)) in
+         G.unique _ _ _ _ (subst (λ a. G.Nearest a b u) (eq h) e.3) exact-one))
+
+nat-inj : (a b : ℕ) → nat a ≡ nat b → a ≡ b
+nat-inj a b eq =
+    omega only (Q.nat_reflects a b (Q.≤_of_≡ _ _ eq),Q.nat_reflects b a (Q.≤_of_≡ _ _ (sym eq)))
+
+-- Conversely, any exact binary64 scale for this fixed exponent has
+-- enough trailing zeroes. Otherwise even its largest significand
+-- would leave it strictly below the ratio, which is at least one.
+pub necessary : (ds : List ℕ) (u : ℕ) → S.Input ds → Positive u →
+    nat (2 ^ bits ds) *q W.word u ≡ nat (number ds) →
+    number ds % (2 ^ right ds) ≡ 0
+necessary ds u ok pos eq =
+    let b = bits ds in let d = number ds in let e = W.field u - 1 in let m = W.magnitude u in
+    let law : m * 2 ^ e * 2 ^ b ≡ d * ticks =
+        nat-inj _ _ (Q.nat-mul _ _ ∙ ap (◌*q nat (2 ^ b)) (sym (value u pos.0))
+          ∙ Q.mul_assoc _ _ _ ∙ ap (nat ticks *q◌) (Q.mul_comm _ _ ∙ eq)
+          ∙ Q.mul_comm _ _ ∙ sym (Q.nat-mul _ _)) in
+    let min-value : ticks ≤ m * 2 ^ e =
+        N.le_of_mul-le-mul_right {k = 2 ^ b}
+          (omega only (law,N.mul_comm ticks (2 ^ b),N.mul-le-mul_right ticks (leading ds ok).1))
+          (B.two-pow-pos b) in
+    let small : m < 2 ^ 53 = omega only ((D.digits u).2,(G.fields (D.abs u)).1) in
+    let digits : 1022 ≤ e = elim (dec_lt e 1022) [
+        no h ↦ omega only h
+      | yes bad ↦ absurd (omega only (min-value,B.mul-two-pow-lt-two-pow 53 e 1074 m
+                                           small (omega only bad))) ] in
+    elim (dec_lt b 52) [
+      yes tiny ↦
+         let r : right ds ≡ 0 = omega only tiny in
+         rw r (N.mod-one _)
+    | no large ↦
+       let k = e + b - (right ds + 1074) in
+       let shift : e + b ≡ k + right ds + 1074 = omega only (digits,ok.0,large) in
+       let powers : 2 ^ e * 2 ^ b ≡ 2 ^ k * 2 ^ right ds * ticks =
+           sym (N.pow-add _ _ _) ∙ ap (2 ^◌) shift ∙ N.pow-add 2 _ 1074 ∙
+              ap (◌* ticks) (N.pow-add _ _ _) in
+       let multiple : d ≡ m * 2 ^ k * 2 ^ right ds =
+            N.eq_of_mul-eq-mul_right ticks omega _ _
+              (sym law ∙ N.mul_assoc _ _ _ ∙ ap (m *◌) powers ∙
+                 sym (N.mul_assoc _ _ _) ∙ ap (◌* ticks) (sym (N.mul_assoc _ _ _))) in
+       ap (◌% (2 ^ right ds)) multiple ∙ N.mul-mod_left _ _ ]
+
+pub representable : (ds : List ℕ) → S.Input ds →
+    S.Scale ds (factor ds) ↔
+        ((u : ℕ) × Positive u × (nat (2 ^ bits ds) *q W.word u ≡ nat (number ds)))
+representable ds ok =
+    (λ ack. let v = scale ds (factor ds) ok ack in (factor ds,v.0,v.2),
+     λ v. (denominator ds ok).0 (necessary ds v.0 ok v.1 v.2))
+
+-- The byte scanner advances from the high end. Subtracting its width
+-- from size gives exactly the old right shift, including the case
+-- where a boundary is an exact multiple of 53.
+abbrev pub offset : Bool → ℕ → ℕ
+offset false size = size - 53
+offset true size = (size - 1) / 53 * 53
+
+pub position : (aligned : Bool) (size : ℕ) → 0 < size →
+    (0 < S.chunk aligned size) × (S.chunk aligned size ≤ 53) ×
+    (S.chunk aligned size + offset aligned size ≡ size)
+position false size p = (omega,omega,omega)
+position true size p = (omega,omega,omega)
+
+pub append : (xs : List ℕ) (i k : ℕ) → i + k ≤ length xs →
+    prefix xs (i + k) ≡ prefix xs i + S.read xs i k * 2 ^ (length xs - (i + k))
+append xs i k le =
+    let low = length xs - (i + k) in let a = S.read xs 0 i in
+    let pos : k + low ≡ length xs - i = omega only le in
+    let prior : a * 2 ^ k * 2 ^ low ≡ prefix xs i =
+        N.mul_assoc _ _ _ ∙ ap (a *◌) (sym (N.pow-add _ _ _) ∙ ap (2 ^◌) pos) in
+    ap (◌* 2 ^ low) (join xs i k) ∙ N.add-mul _ _ _ ∙ ap (◌+ S.read xs i k * 2 ^ low) prior
+
+pub gap : (xs : List ℕ) (i j : ℕ) → S.Input xs → i ≤ j → j ≤ length xs →
+    S.Zeros xs i j → prefix xs j ≡ prefix xs i
+gap xs i j ok left right blank =
+    let k = j - i in
+    let eq : i + k ≡ j = omega only left in
+    let zeros = (zeroes xs i k ok (omega only (right,eq))).0
+         (subst (S.Zeros xs i) (sym eq) blank) in
+    ap (prefix xs) (sym eq) ∙ append xs i k (omega only (eq,right)) ∙
+        ap (prefix xs i +◌) (ap (◌* 2 ^ (length xs - (i + k))) zeros ∙ N.zero-mul _) ∙ N.add-zero _
+
+pub piece : (ns : List ℕ) (b : ℕ) (a : Bool) (i j u : ℕ) →
+    S.Input ns → S.Piece ns b a i j u →
+    let size = length ns - i in let w = S.chunk a size in
+    let h = S.read ns i w in let off = offset a size in
+    (i < j) × Room w off b × Positive u ×
+    (prefix ns j ≡ prefix ns i + h * 2 ^ off) ×
+    (nat (2 ^ b) *q W.word u ≡ nat (h * 2 ^ off)) ×
+    G.Nearest (h * 2 ^ off) (2 ^ b) u
+piece ns b a i j u ok r =
+    let size = length ns - i in let w = S.chunk a size in
+    let h = S.read ns i w in let off = offset a size in
+    let upper : i + w ≤ length ns = omega only (r.0,r.1) in
+    let slot = position a size (omega only (upper,r.4.0)) in
+    let e : off + w + 1073 - b ≡ size + 1073 - b = omega only slot.2 in
+    let window = subst (λ k. S.Window h w k u) (sym e) r.4 in
+    let range : Room w off b =
+          (omega only (slot.2,r.2),omega only (slot.2,r.4.3)) in
+    let q = exact h w off b u window range.0 in
+    let at : length ns - (i + w) ≡ off = omega only (slot.2,upper) in
+    let p = gap ns (i + w) j ok r.0 r.1 r.3 ∙ append ns i w upper
+             ∙ ap (λ k. prefix ns i + h * 2 ^ k) at in
+    (omega only (r.0,r.4.0),range,q.0,p,q.1,q.2)
+
+abbrev pub sum : List ℕ → ℕ → ℚ
+sum out zero = 𝟘
+sum out (suc k) = sum out k +q W.word (S.at out (suc k))
+
+abbrev pub Sound : List ℕ → ℕ → Type 0
+Sound out k = (i : ℕ) → 0 < i → i ≤ k → Positive (S.at out i)
+
+pub reassemble : (ns : List ℕ) (b : ℕ) (a : Bool) (out : List ℕ) (k j : ℕ) →
+    S.Input ns → S.Parts ns b a out k j →
+    (j ≤ length ns) × (k ≤ j) × Sound out k ×
+    (nat (2 ^ b) *q sum out k ≡ nat (prefix ns j))
+reassemble ns b a out zero j ok end =
+    (omega only end,omega,λ i gt le. absurd (omega only (gt,le)),
+     Q.mul-zero _ ∙ ap nat (sym (N.zero-mul (2 ^ (length ns - 0))) ∙
+                  ap (prefix ns) (sym end)))
+reassemble ns b a out (suc k) j ok run =
+    let i = run.0 in let u = S.at out (suc k) in
+    let rest = reassemble ns b a out k i ok run.1 in
+    let p = piece ns b a i j u ok run.2 in
+    (run.2.1,omega only (p.0,rest.1),λ t lo hi. elim (dec_lt k t) [
+        no earlier ↦ rest.2 t lo (omega only earlier)
+      | yes last ↦ subst (λ r. Positive (S.at out r)) (omega only (hi,last)) p.2 ],
+     Q.mul-add _ _ _ ∙ ap₂ ◌+q◌ rest.3 p.4 ∙ sym (Q.nat-add _ _) ∙ ap nat (sym p.3))
+
+-- A partial packet is exact precisely when *all* omitted bits vanish.
+-- This covers underflow, a declined final chunk and a forged short code.
+pub suffix : (ns : List ℕ) (b : ℕ) (a : Bool) (out : List ℕ) (k j : ℕ) →
+    S.Input ns → S.Parts ns b a out k j →
+    (nat (2 ^ b) *q sum out k ≡ nat (number ns)) ↔ S.Zeros ns j (length ns)
+suffix ns b a out k j ok trace =
+    let p = reassemble ns b a out k j ok trace in
+    let rest = (whole ns j ok p.0).0 in
+    ((λ h. rest.1 (nat-inj _ _ (sym h ∙ p.3))),
+     λ zero-tail. p.3 ∙ ap nat (sym (rest.0 zero-tail)))
+
+-- After flushing a group of zeroes, reading the next digit is
+-- equivalent to a shift and a remainder on the unconsumed integer.
+abbrev pub remaining : List ℕ → ℕ → ℕ
+remaining ns i = S.read ns i (length ns - i)
+
+pub shift : (ns : List ℕ) (b : ℕ) (a : Bool) (i j u : ℕ) →
+    S.Input ns → S.Piece ns b a i j u →
+    let size = length ns - i in let w = S.chunk a size in
+    let high = S.read ns i w in let mask = 2 ^ offset a size in
+    (remaining ns i / mask ≡ high) × (remaining ns i % mask ≡ remaining ns j) ×
+    (remaining ns i - high * mask ≡ remaining ns j)
+shift ns b a i j u ok r =
+    let size = length ns - i in let w = S.chunk a size in
+    let h = S.read ns i w in let off = offset a size in let m = 2 ^ off in
+    let p = piece ns b a i j u ok r in
+    let bound : length ns - j ≤ off =
+        omega only ((position a size (omega only (p.0,r.1))).2,r.0) in
+    let limit : remaining ns j < m = omega only (B.two-pow-le-two-pow _ _ bound,
+              low ns j (length ns - j) ok (omega only r.1)) in
+    let eq : remaining ns i ≡ h * m + remaining ns j =
+        omega only (p.3,(remainder ns i ok (omega only (p.0,r.1))).0,(remainder ns j ok r.1).0) in
+    let rem = ap (◌% m) eq ∙ N.mul-add-mod_self_right h m (remaining ns j) ∙ N.mod-eq_of_lt limit in
+    (N.eq_of_mul-eq-mul_right m (B.two-pow-pos off) _ _
+           (omega only (rem,eq,N.div-add-mod' (remaining ns i) m)),
+     rem,omega only eq)
+
+-- A capacity proof independent of the result-code bound. In both
+-- alignments, each nonempty piece consumes at least one 53-bit block.
+abbrev pub blocks : ℕ → ℕ
+blocks size = (size + 52) / 53
+
+pub progress : (a : Bool) (size : ℕ) → 0 < size →
+    blocks (offset a size) + 1 ≡ blocks size
+progress false size p = omega
+progress true size p = omega
+
+pub count : (ns : List ℕ) (b : ℕ) (a : Bool) (out : List ℕ) (k j : ℕ) →
+    S.Input ns → S.Parts ns b a out k j →
+    (blocks (length ns - j) + k ≤ blocks (length ns)) × (k ≤ 78)
+count ns b a out zero j ok run = (omega only run,omega)
+count ns b a out (suc k) j ok run =
+    let i = run.0 in let size = length ns - i in
+    let prev = count ns b a out k i ok run.1 in
+    let p : 0 < size = omega only (run.2.0,run.2.1,run.2.4.0) in
+    let le : length ns - j ≤ offset a size = omega only (run.2.0,(position a size p).2) in
+    let eq : blocks (length ns - j) + suc k ≤ blocks (length ns) =
+        omega only (le,prev.0,progress a size p) in
+    (eq,omega only (ok.1,eq))
+
+pub scale-range : (ds : List ℕ) (u : ℕ) → S.Input ds → S.Scale ds u →
+    (𝟙 ≤q W.word u) × (W.word u <q nat 2)
+scale-range ds u ok ack =
+    let d = number ds in let m = 2 ^ bits ds in let s = W.word u in
+    let eq = (scale ds u ok ack).2 in
+    let pos = positive m (B.two-pow-pos (bits ds)) in
+    let range = leading ds ok in
+    let top : m * 2 ≡ 2 ^ length ds = sym (N.pow-suc 2 _) ∙ ap (2 ^◌) (omega only ok.0) in
+    ((U.scale-le (nat m) 𝟙 s pos).1
+          (subst (λ z. z ≤q nat m *q s) (sym (Q.mul-one _))
+             (subst (nat m ≤q◌) (sym eq) (Q.nat_mono m d range.1))),
+     (U.scale-lt (nat m) s (nat 2) pos).1
+          (λ bad. let less = subst (λ z. nat m *q nat 2 ≤q z) eq bad in
+                  let impossible = subst (◌≤q nat d) (sym (Q.nat-mul m 2)) less in
+                  omega only (range.2,top,Q.nat_reflects _ _ impossible)))
+
+-- The inverse direction is exact as well. In particular the end check
+-- is necessary even when all words in a shortened prefix are correct.
+pub complete : (ns ds : List ℕ) (a : Bool) (out : List ℕ) (k j : ℕ) →
+    S.Input ns → S.Input ds → S.Scale ds (S.at out 0) →
+    S.Parts ns (bits ds) a out k j →
+    (sum out k ≡ W.word (S.at out 0) *q price (number ns) (number ds)) ↔
+       S.Zeros ns j (length ns)
+complete ns ds a out k j pn pd factor run =
+    let s = W.word (S.at out 0) in let b = 2 ^ bits ds in
+    let n = number ns in let d = number ds in
+    let proof = suffix ns (bits ds) a out k j pn run in
+    let correct : nat b *q (s *q price n d) ≡ nat n =
+         sym (Q.mul_assoc _ _ _) ∙ ap (◌*q price n d) (scale ds _ pd factor).2
+            ∙ clear n d (leading ds pd).0 in
+    (λ h. proof.0 (ap (nat b *q◌) h ∙ correct),
+     λ z. (U.scale-eq (nat b) _ _ (nonzero _ (positive b (B.two-pow-pos (bits ds))))).1
+             (proof.1 z ∙ sym correct))
+
+pub no-truncation : (ns ds : List ℕ) (a : Bool) (out : List ℕ) (k j i : ℕ) →
+    S.Input ns → S.Input ds → S.Scale ds (S.at out 0) →
+    S.Parts ns (bits ds) a out k j → j ≤ i → i < length ns → S.at ns i ≡ 49 →
+    sum out k ≢ W.word (S.at out 0) *q price (number ns) (number ds)
+no-truncation ns ds a out k j i pn pd factor run left right one eq =
+    omega only (one,(complete ns ds a out k j pn pd factor run).0 eq i left right)
+
+pub recovered : (ns ds : List ℕ) (a : Bool) (out : List ℕ) (code : ℕ) →
+    S.Accepted ns ds a out code →
+    Positive (S.at out 0) × Sound out (code - 1) ×
+    (sum out (code - 1) ≡ W.word (S.at out 0) *q price (number ns) (number ds))
+recovered ns ds a out code h =
+    let k = code - 1 in let b = bits ds in let j = length ns in
+    ((scale ds _ h.1 h.5).0,(reassemble ns b a out k j h.0 h.6).2,
+     (complete ns ds a out k j h.0 h.1 h.5 h.6).1 (λ i lo hi. absurd (omega only (lo,hi))))
+
+-- Different legal divisions into words yield the same LP coefficient.
+-- Reordering private fees can only substitute a second *complete*
+-- response. An unavailable aligned response leaves the old fees intact.
+pub realign : (ns ds xs ys : List ℕ) (m n : ℕ) →
+    S.Accepted ns ds false xs m → S.Accepted ns ds true ys n →
+    (S.at xs 0 ≡ S.at ys 0) × (sum xs (m - 1) ≡ sum ys (n - 1))
+realign ns ds xs ys m n first second =
+    let a = recovered ns ds false xs m first in
+    let b = recovered ns ds true ys n second in
+    let same = (scale ds _ first.1 first.5).1 ∙ sym (scale ds _ second.1 second.5).1 in
+    (same,a.2 ∙ ap (λ w. W.word w *q price (number ns) (number ds)) same ∙ sym b.2)
+
+-- The objective in the LP is a sum of separate coefficient products.
+-- It is not a floating point addition of adjacent words.
+abbrev pub fees : List ℕ → ℕ → ℚ → ℚ
+fees out zero y = 𝟘
+fees out (suc k) y = fees out k y +q W.word (S.at out (suc k)) *q y
+
+pub charged : (out : List ℕ) (k : ℕ) (y : ℚ) → fees out k y ≡ sum out k *q y
+charged out zero y = sym (Q.zero-mul _)
+charged out (suc k) y =
+    ap₂ ◌+q◌ (charged out k y ∙ Q.mul_comm _ _) (Q.mul_comm _ _)
+    ∙ sym (Q.mul-add _ _ _) ∙ Q.mul_comm _ _
+
+pub copy : (ns ds : List ℕ) (a : Bool) (out : List ℕ) (code : ℕ) (x y : ℚ) →
+    S.Accepted ns ds a out code → W.word (S.at out 0) *q y ≡ x →
+    fees out (code - 1) y ≡ price (number ns) (number ds) *q x
+copy ns ds a out code x y h row =
+    let p = price (number ns) (number ds) in
+    charged out (code - 1) y ∙ ap (◌*q y) ((recovered ns ds a out code h).2 ∙ Q.mul_comm _ _)
+    ∙ Q.mul_assoc _ _ _ ∙ ap (p *q◌) row
+
+pub unscaled : (ns ds : List ℕ) (a : Bool) (out : List ℕ) (code : ℕ) (x : ℚ) →
+    S.Accepted ns ds a out code → S.at out 0 ≡ 4607182418800017408 →
+    fees out (code - 1) x ≡ price (number ns) (number ds) *q x
+unscaled ns ds a out code x ack bit =
+    let unit = (scaled-one ds _ ack.1 ack.5).1.0 bit in
+    copy ns ds a out code x x ack (Q.mul_comm _ _ ∙ ap (x *q◌) unit ∙ Q.mul-one x)
+
+abbrev pub total : List ℚ → ℚ
+total [] = 𝟘
+total (x ∷ xs) = x +q total xs
+
+abbrev pub grouped : ℚ → List ℚ → ℚ
+grouped c [] = 𝟘
+grouped c (x ∷ xs) = c *q x +q grouped c xs
+
+pub distribute : (c : ℚ) (xs : List ℚ) → c *q total xs ≡ grouped c xs
+distribute c [] = Q.mul-zero _
+distribute c (x ∷ xs) = Q.mul-add _ _ _ ∙ ap (c *q x +q◌) (distribute c xs)
+
+-- Coalescing identical (scale, fee) entries into one auxiliary column
+-- with s*y = sum xs charges each source exactly its own contribution.
+-- This is per fee, so a reused copy works for either priority stage.
+pub shared : (fee s y : ℚ) (xs : List ℚ) → 𝟘 <q s → s *q y ≡ total xs →
+    fee *q y ≡ grouped (fee *q Q.inv s) xs
+shared fee s y xs pos row =
+    let undo : Q.inv s *q (s *q y) ≡ y = sym (Q.mul_assoc _ _ _)
+           ∙ ap (◌*q y) (Q.mul_comm _ _ ∙ Q.mul-inv_of_pos s pos)
+           ∙ Q.mul_comm _ _ ∙ Q.mul-one _ in
+    ap (fee *q◌) (sym undo ∙ ap (Q.inv s *q◌) row) ∙ sym (Q.mul_assoc _ _ _)
+          ∙ distribute (fee *q Q.inv s) xs
+
+-- These are the two postconditions of split_price. A positive unit
+-- signal only authorizes objective normalization for a lone variable.
+-- Code 0 never certifies any initial part of the buffer.
+abbrev pub Contract : List ℕ → List ℕ → ℕ → ℕ → List ℕ → ℕ → Type 0
+Contract ns ds align unit out code =
+    (code ≡ 1 → S.Input ns × S.Input ds × (unit ≡ 1) × (align ≡ 0)) ×
+    (2 ≤ code → S.Accepted ns ds (eqb align 1) out code ×
+        (unit ≡ 1 → (code ≡ 2) × (S.at out 0 ≡ 4607182418800017408)))
+
+pub normalized : (ns ds : List ℕ) (align unit : ℕ) (out : List ℕ) (code : ℕ) (x y : ℚ) →
+    Contract ns ds align unit out code → code ≡ 1 →
+    let p = price (number ns) (number ds) in
+    (unit ≡ 1) × (align ≡ 0) × ((x <q y) ↔ (p *q x <q p *q y)) ×
+    ((x ≤q y) ↔ (p *q x ≤q p *q y)) × ((x ≡ y) ↔ (p *q x ≡ p *q y))
+normalized ns ds align unit out code x y valid one =
+    let h = valid.0 one in
+    let same = single _ _ x y (leading ns h.0).0 (leading ds h.1).0 in
+    (h.2,h.3,same.0,same.1,same.2)
+
+pub direct : (ns ds : List ℕ) (align unit : ℕ) (out : List ℕ) (code : ℕ) →
+    Contract ns ds align unit out code → 2 ≤ code → unit ≡ 1 →
+    (code ≡ 2) × (W.word (S.at out 0) ≡ 𝟙) × (W.word (S.at out 1) ≡ price (number ns) (number ds))
+direct ns ds align unit out code valid hi one =
+    let h = (valid.1 hi).0 in let m = (valid.1 hi).1 one in
+    let scale-one = (scaled-one ds _ h.1 h.5).1.0 m.1 in
+    let p = price (number ns) (number ds) in
+    (m.0,scale-one,sym (Q.add_comm _ _ ∙ Q.add-zero _)
+      ∙ ap (sum out) (show-count code m.0)
+      ∙ (recovered ns ds (eqb align 1) out code h).2 ∙ ap (◌*q p) scale-one
+      ∙ Q.mul_comm _ _ ∙ Q.mul-one _)
+  where
+    show-count : (k : ℕ) → k ≡ 2 → 1 ≡ k - 1
+    show-count k eq = omega
+
+pub declined : (ns ds : List ℕ) (a : Bool) (out : List ℕ) (code : ℕ) → code ≡ 0 →
+    (code ≢ 1) × (¬ S.Accepted ns ds a out code)
+declined ns ds a out code zero-code =
+    (λ one. omega only (one,zero-code),λ h. omega only (h.2,zero-code))
+
+pub endpoints : (S.encode 1 1 0 ≡ 1) × (S.encode 1 1 1074 ≡ 4607182418800017408) ×
+    (S.encode (2 ^ 53 - 1) 53 2097 ≡ G.inf - 1) ×
+    (S.chunk false 54 ≡ 53) × (S.chunk true 54 ≡ 1) ×
+    (¬ Room 1 0 1075) × (¬ Room 1 1024 0)
+endpoints = (refl,refl,refl,refl,refl,λ h. omega only h.0,λ h. omega only h.1)
+
+-- The host checks the unit code against this precise exceptional case.
+-- The two suffixes correspond to indexOf('1',1) and indexOf('1',53).
+-- No signed subtraction is needed for the two bounds on top = |n|-|d|.
+abbrev pub Plain : List ℕ → List ℕ → Type 0
+Plain ns ds = S.Zeros ds 1 (length ds) × S.Zeros ns 53 (length ns) ×
+    (length ns ≤ length ds + 1023) × (length ds + min 53 (length ns) ≤ length ns + 1075)
+
+pub binary-unit : (ds : List ℕ) → S.Input ds →
+    S.Zeros ds 1 (length ds) ↔ S.Scale ds 4607182418800017408
+binary-unit ds ok =
+    let w = min 53 (length ds) in
+    let first : S.read ds 0 1 ≡ 1 = omega only ok.2 in
+    let start : prefix ds 1 ≡ 2 ^ bits ds = ap (◌* 2 ^ bits ds) first ∙ N.one-mul _ in
+    let ratio = (whole ds 1 ok (omega only ok.0)).0 in
+    (λ z. let blank : S.Zeros ds w (length ds) =
+                λ j l r. z j (omega only (ok.0,l)) r in
+          let f = (denominator ds ok).0 ((whole ds w ok omega).1.0 blank) in
+          let test = scaled-one ds (factor ds) ok f in
+          subst (S.Scale ds) (test.1.1 (test.0.1 (ratio.0 z ∙ start))) f,
+     λ ack. let test = scaled-one ds 4607182418800017408 ok ack in
+            ratio.1 (test.0.0 (test.1.0 refl) ∙ sym start))
+
+pub ordinary : (ns ds : List ℕ) → S.Input ns → S.Input ds →
+    Plain ns ds ↔ ((u : ℕ) × S.Scale ds 4607182418800017408 ×
+                                S.Piece ns (bits ds) false 0 (length ns) u)
+ordinary ns ds pn pd =
+    let w = S.chunk false (length ns - 0) in let h = S.read ns 0 w in
+    let a = binary-unit ds pd in
+    let p : 0 < w = omega only pn.0 in
+    (λ t.
+        let word = S.encode h w (length ns - 0 + 1073 - bits ds) in
+        let tail : S.Zeros ns (0 + w) (length ns) =
+             λ j l r. t.1 j (omega only (l,r)) r in
+        (word,a.0 t.0,(omega,omega,omega only (t.3,pd.0),tail,
+          (p,omega,omega only (t.3,pd.0),omega only (t.2,pd.0),
+           high ns w pn p,low ns 0 w pn omega,refl))),
+     λ t. let r = t.2 in
+          (a.1 t.1,λ i l hi. r.3 i (omega only l) hi,
+           omega only (pd.0,r.4.3),omega only (pd.0,r.2)))
+
+pub simple : (ns ds out : List ℕ) →
+    (S.Accepted ns ds false out 2) → S.at out 0 ≡ 4607182418800017408 → Plain ns ds
+simple ns ds out h bit =
+    let r : S.Piece ns (bits ds) false 0 (length ns) (S.at out 1) =
+           subst (λ j. S.Piece ns (bits ds) false j (length ns) (S.at out 1)) h.6.1 h.6.2 in
+    (ordinary ns ds h.0 h.1).1 (S.at out 1,subst (S.Scale ds) bit h.5,r)

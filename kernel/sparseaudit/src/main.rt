@@ -1,0 +1,179 @@
+#![total]
+#![targets("x86_64-linux")]
+
+fn owner(t: &[u32], n: usize, j: usize, field: bool) -> usize
+    requires { n ≤ 96 × j < n × length t.now ≡ n * n }
+    ensures { result ≡ specs.owner t.now n j field n }
+{
+    let mut i = 0usize;
+    let mut old = n;
+    while i < n {
+        let x = t[i*n+j];
+        if field {
+            if x % 32749 != 0 { old = i; }
+        } else if x != 0 {
+            old = if old == n { i } else { n+1 };
+        }
+        i += 1;
+    }
+    old
+}
+
+fn pick(t: &[u32], n: usize, field: bool) -> (usize, usize)
+    requires { n ≤ 96 × length t.now ≡ n * n }
+    ensures { result.0 < n → result.1 < n × specs.owner t.now n result.1 field n ≡ result.0 }
+{
+    let mut j = 0usize;
+    while j < n {
+        let i = owner(t,n,j,field);
+        if i < n { return (i,j); }
+        j += 1;
+    }
+    (n,n)
+}
+
+fn wipe(t: &mut [u32], base: usize, n: usize)
+    requires { base + n ≤ length t.old }
+    ensures { t.new ≡ specs.wipe t.old base n }
+{
+    let mut k = 0usize;
+    while k < n {
+        t[base+k] = 0;
+        k += 1;
+    }
+}
+
+fn mix(t: &mut [u32], base: usize, src: usize, n: usize, c: usize)
+    requires { c < n × base + n ≤ length t.old × src + n ≤ length t.old }
+    ensures {
+        let p = specs.at t.old (src + c) % 32749 in
+        let f = specs.at t.old (base + c) % 32749 in
+        t.new ≡ cond (eqb f 0) t.old (specs.mix t.old base src p f n)
+    }
+{
+    let f = t[base+c] % 32749;
+    if f == 0 { return; }
+    let p = t[src+c] % 32749;
+    let mut k = 0usize;
+    while k < n {
+        let a = t[base+k] % 32749;
+        let b = t[src+k] % 32749;
+        t[base+k] = (p*a + (32749-f)*b) % 32749;
+        k += 1;
+    }
+}
+
+fn eliminate(t: &mut [u32], n: usize, r: usize, c: usize)
+    requires { n ≤ 96 × r < n × c < n × length t.old ≡ n * n }
+    ensures { t.new ≡ specs.eliminate t.old n r c n }
+{
+    let mut i = 0usize;
+    while i < n {
+        if i != r { mix(t,i*n,r*n,n,c); }
+        i += 1;
+    }
+}
+
+fn move_row(t: &mut [u32], n: usize, r: usize, c: usize, field: bool) -> u32
+    requires { n ≤ 96 × r < n × c < n × length t.old ≡ n * n }
+    ensures { t.new ≡ specs.next t.old n r c field × result ≡ specs.code r c field }
+{
+    if field { eliminate(t,n,r,c); }
+    wipe(t,r*n,n);
+    (r*128+c+1) as u32 + if field { 16384u32 } else { 0u32 }
+}
+
+fn step(t: &mut [u32], n: usize, was: bool) -> (u32, bool)
+    requires { n ≤ 96 × length t.old ≡ n * n }
+    ensures { result.0 ≢ 0 → specs.Step n t.old was t.new result.1 result.0 }
+{
+    if !was {
+        let e = pick(t,n,false);
+        if e.0 < n { return (move_row(t,n,e.0,e.1,false),false); }
+    }
+    let m = pick(t,n,true);
+    if m.0 >= n { return (0,true); }
+    (move_row(t,n,m.0,m.1,true),true)
+}
+
+// The independent verifier never reads a pivot, workspace or row order
+// from sparse_solve. A declined partial trace is not a certificate.
+pub fn sparse_rank(t: &mut [u32], out: &mut [u32]) -> bool
+    ensures { result ≡ true → specs.Receipt t.old out.old t.new out.new }
+{
+    let n = out.len();
+    if n == 0 || n > 96 || t.len() != n*n { return false; }
+    let mut i = 0usize;
+    let mut field = false;
+    while i < n {
+        let s = step(t,n,field);
+        if s.0 == 0 { return false; }
+        out[i] = s.0;
+        field = s.1;
+        i += 1;
+    }
+    true
+}
+
+// No pivot search. Check the supplied pivot against the exact support
+// or the current modular column before changing any row.
+fn check_step(t: &mut [u32], n: usize, was: bool, word: u32, product: u32) -> (u32, bool)
+    requires { n ≤ 96 × length t.old ≡ n * n × product < 32749 }
+    ensures { result.0 < 32749 × (result.0 ≢ 0 → specs.Step n t.old was t.new result.1 word) }
+{
+    let field = word >= 16384;
+    if word == 0 || word == 16384 || (was && !field) { return (0,was); }
+    let code = if field { word - 16385 } else { word - 1 };
+    let r = (code / 128) as usize;
+    let c = (code % 128) as usize;
+    if r >= n || c >= n { return (0,was); }
+    if owner(t,n,c,field) != r { return (0,was); }
+    let p = t[r*n+c];
+    if p == 0 { return (0,was); }
+    let next = if field { (product * (p % 32749)) % 32749 } else { product };
+    if move_row(t,n,r,c,field) != word { return (0,was); }
+    (next,field)
+}
+
+pub fn confirm_rank(t: &mut [u32], trace: &[u32]) -> bool
+    ensures { result ≡ true → specs.Audit t.old trace.now t.new }
+{
+    let n = trace.len();
+    if n == 0 || n > 96 || t.len() != n*n { return false; }
+    let mut i = 0usize;
+    let mut field = false;
+    let mut product = 1u32;
+    while i < n {
+        let s = check_step(t,n,field,trace[i],product);
+        if s.0 == 0 { return false; }
+        field = s.1;
+        product = s.0;
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    if rank_word(0,32749,true,false) != 32749 { return 5; }
+    if rank_word(0,1,true,true) != 32748 { return 6; }
+    let mut a = [32749u32,0,0,0,2,1,0,1,2];
+    let mut b = [1u32,2,1,2];
+    let mut out = [0u32;3];
+    if !sparse_rank(&mut a,&mut out) { return 1; }
+    let mut copy = [32749u32,0,0,0,2,1,0,1,2];
+    if !confirm_rank(&mut copy,&out) { return 7; }
+    if confirm_rank(&mut b,&[1,130]) { return 8; }
+    if out[0] != 1 || out[1] < 16384 || out[2] < 16384 { return 2; }
+    if sparse_rank(&mut b,&mut out[..2]) { return 3; }
+    if sparse_rank(&mut a,&mut out[..1]) { return 4; }
+    0
+}
+
+// The last word distinguishes an exact nonzero multiple of the modulus
+// from an absent cell, even when the integer is negative.
+pub fn rank_word(prev: u32, word: u32, last: bool, neg: bool) -> u32
+    ensures { result ≡ specs.append prev word last neg }
+{
+    let r = (((prev % 32749) as u64 * 4294967296 + word as u64) % 32749) as u32;
+    if last && (neg || r == 0) { 32749-r } else { r }
+}

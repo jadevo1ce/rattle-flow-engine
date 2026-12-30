@@ -1,0 +1,535 @@
+-- Narrowing the read set of the continuous-root proposal in linsolve.
+-- The reference is made of displayed binary64 words, including their
+-- sign bits. Neither a provisional scale nor a sum of such scales is an
+-- exact equality suitable for a later LP.
+use Flow.DeferredRootReceipt as D
+use Flow.ForcedBalance as F
+use Flow.ForcedTrace as T
+use Flow.SupportDomain as U
+use PresolveSpec.Forced as M
+use native.Rat as Rat
+use Flow.RangeControlReceipt as G
+use Flow.ProjectionReuse as P
+use Flow.QRoundChecked as Q
+use Flow.RoundRecovery as R
+use Flow.BranchPolicy as B
+use Flow.BranchReceipt as H
+use Flow.SpillCandidate as C
+use RangeControlSpec as K
+use QRoundSpec as S
+use native.Int as Z
+from native.Int use ℤ, 𝟘, of_nat
+from native.Rat use ℚ
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌^◌, ◌<◌
+from native.Bool use eqb, ltb, leb
+from native.List use get_or, length
+from std.List use List, [], ◌∷◌, map
+from std.Bool use Bool, true, false, not, decide_iff, cond, ◌&&◌, ◌||◌
+from std.Option use Option, some, none, none-ne-some
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+use RattleIntegers.Integer as I
+from RattleIeee.Float use Float, fin, binary64
+from RattleIeee.Arithmetic use add
+
+-- In this frame makeFace is skipped. Its numerical spill check cannot
+-- turn on verifySpillFace before the root decision.
+pub face : (f : D.Frame) (reply : Option ℕ) (spills : Bool) →
+    D.defer f reply ≡ true →
+    (f.face ≡ true) × (f.primal ≡ true) × (f.optimal ≡ true) ×
+    (K.strategy f.face f.exact spills ≡ 2) × (f.spill ≡ false)
+face f reply spills ok =
+    let h = (D.conditions f).0 ((D.receipt f reply).0 ok).1 in
+    (h.7,h.10,h.9,rw h.7 refl,h.14)
+
+-- A unit row is newly allocated, with no authored terms or wide
+-- objective. Zero columns are not evaluated by exactQuantity. Its only
+-- live coefficient is one: it either copies a nonzero input unchanged
+-- or leaves the canonical 0/1 in the accumulator.
+abbrev pub Source : Type 0
+Source = ℤ × ℤ
+
+abbrev pub unit : Source → Source
+unit s = cond (Z.eqb s.0 𝟘) (𝟘,of_nat 1) s
+
+abbrev pub bits : Source → ℕ
+bits s = Q.wide-word s.0 s.1
+
+pub coordinate : (s : Source) → bits (unit s) ≡ bits s
+coordinate (n,d) = elim (Z.ℤ_discrete n 𝟘) [
+   yes zero' ↦ let z : Z.nat_abs 𝟘 ≡ 0 = omega Z.linear in
+       rw ((Z.eqb-eq-true_iff n 𝟘).1 zero',zero') (rw z refl)
+ | no nonzero ↦ rw ((Z.eqb-eq-false_iff n 𝟘).1 nonzero) refl ]
+
+-- Successful readings may come from two different paths. Cold and
+-- cached qround and recovery all fix the same signed word; no equality
+-- of JS wrapper identity or table state is required.
+abbrev pub Issued : Source → ℕ → Type 0
+Issued s y =
+    ((u : ℕ) × P.Receipt s.0 s.1 u × (y ≡ P.word s.0 u)) ⊎
+    P.Saved s.0 s.1 y ⊎ R.Recovery s.0 s.1 y
+
+pub unique : (s : Source) (y : ℕ) → Issued s y → y ≡ bits s
+unique (n,d) y (inl cold) = cold.2 ∙ (P.checked n d cold.0 cold.1).3
+unique (n,d) y (inr (inl warm)) = warm.1.3 ∙ (P.checked n d warm.1.0 warm.1.1).3
+unique (n,d) y (inr (inr recovery)) = (R.correct n d y recovery).0
+
+abbrev pub Mixed : Source → ℕ → Type 0
+Mixed s y = Issued s y × (y % (2 ^ 63) < S.infinity) ×
+    (P.support (Z.eqb s.0 𝟘) (some y) ≡ some y)
+
+pub replay : (s : Source) (x y : ℕ) →
+    Mixed s x → Mixed (unit s) y → y ≡ x
+replay s x y a b = unique (unit s) y b.0 ∙ coordinate s ∙ sym (unique s x a.0)
+
+-- A nonzero fractional scale rounded to either signed zero is unavailable.
+pub underflow : (s : Source) (y : ℕ) →
+    s.0 ≢ 𝟘 → y % (2 ^ 63) ≡ 0 → ¬ Mixed s y
+underflow s y nz tiny h =
+    none-ne-some y (rw ((Z.eqb-eq-false_iff s.0 𝟘).1 nz,tiny) at h.2)
+
+-- An unsourced certified unit is dispatched through hard queries, the
+-- wide face and (only if needed) the strict subface. An entry reused
+-- under the same unit key is the previously refined result of this run.
+abbrev pub classify : Bool → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+classify known taint extra wide fixed narrow pinned changed =
+    let step = K.dispatch 1 false false known taint true true extra false false false in
+    let face = K.dispatch 3 false false known taint true true extra wide fixed false in
+    let strict = K.dispatch 4 false false known taint true true extra narrow pinned changed in
+    cond (eqb step 3) (cond (eqb face 4) strict face) step
+
+pub terminal : (known taint extra wide fixed narrow pinned changed : Bool) →
+    let k = classify known taint extra wide fixed narrow pinned changed in
+    (K.dispatch 0 false false false false true true extra false false false ≡ 1) ×
+    ((k ≡ 8) ↔ (known ≡ true)) ×
+    ((k ≡ 8) ⊎ (k ≡ 9) ⊎ (k ≡ 10) ⊎ (k ≡ 11) ⊎ (k ≡ 12) ⊎ (k ≡ 13))
+terminal known taint extra wide fixed narrow pinned changed =
+    (refl,(λ e. grind_qf,λ e. grind_qf),grind_qf)
+
+-- Dispatch 9, in particular, has no preserved hard value. Dispatch 8
+-- can have one. Codes 11..13 have a range but no fixed amount.
+abbrev pub ask : ℕ → Bool → Bool → ℕ
+ask k tried rounded = K.refine tried true true (eqb k 9) rounded (eqb k 8)
+                        (eqb k 8 || eqb k 10) true
+
+abbrev pub present : {A : Type 0} → Option A → Bool
+present none = false
+present (some v) = true
+
+abbrev pub resolve : ℕ → Option ℕ → ℕ
+resolve k word = cond (eqb (ask k false false) 1) (ask k true (present word)) 0
+
+abbrev pub stored : ℕ → ℕ → Option ℕ → Option ℕ
+stored k hard word =
+    let action = resolve k word in
+    cond (eqb action 3 || eqb action 4) word
+         (cond (eqb k 8 && eqb action 0) (some hard) none)
+
+abbrev pub coalesce : Option ℕ → ℕ → ℕ
+coalesce none x = x
+coalesce (some y) x = y
+
+pub incomplete : (hard x : ℕ) (word : Option ℕ) →
+    (ask 9 false false ≡ 0) × (stored 9 hard word ≡ none) ×
+    (coalesce (stored 9 hard word) x ≡ x)
+incomplete hard x word = (refl,refl,refl)
+
+pub refined : (k hard y : ℕ) → k ≢ 9 →
+    (ask k false false ≡ 1) ×
+    (resolve k (some y) ≡ cond (eqb k 8 || eqb k 10) 4 3) ×
+    (stored k hard (some y) ≡ some y) ×
+    ((resolve k (some y) ≡ 4) ↔ ((k ≡ 8) ⊎ (k ≡ 10)))
+refined k hard y complete =
+    let step : ask k false false ≡ 1 = grind_qf in
+    let action : resolve k (some y) ≡ cond (eqb k 8 || eqb k 10) 4 3 = grind_qf in
+    let sets : eqb (resolve k (some y)) 3 || eqb (resolve k (some y)) 4 ≡ true = grind_qf in
+    (step,action,rw sets refl,(λ yes'. grind_qf,λ fixed. grind_qf))
+
+-- Connect both phases to the actual checked range-control receipt.
+pub receipt : (k first next : ℕ) (u v : Option ℕ) →
+    k ≢ 9 →
+    G.receipt (ask k false false) u ≡ some first →
+    G.receipt (ask k true true) v ≡ some next →
+    (first ≡ 1) × (next ≡ cond (eqb k 8 || eqb k 10) 4 3)
+receipt k first next u v done a b =
+    let one = G.sound (ask k false false) u first a in
+    let two = G.sound (ask k true true) v next b in
+    let branch : ask k true true ≡ cond (eqb k 8 || eqb k 10) 4 3 = grind_qf in
+    (one ∙ (refined k 0 0 done).0,two ∙ branch)
+
+-- On dispatch 8 a failed recomputation would instead retain the hard
+-- declaration. This needs a separate agreement check below.
+pub required : (hard : ℕ) → stored 8 hard none ≡ some hard
+required hard = refl
+
+pub same : (s : Source) (k hard x y : ℕ) →
+    Mixed s x → Mixed (unit s) y →
+    coalesce (stored k hard (some y)) x ≡ x
+same s k hard x y one two =
+    by-case (eqb k 9) refl
+  where
+    by-case : (test : Bool) → eqb k 9 ≡ test → coalesce (stored k hard (some y)) x ≡ x
+    by-case true ok =
+        let e : k ≡ 9 = grind_qf in rw e (incomplete hard x (some y)).2
+    by-case false ok = rw (refined k hard y (λ eq. grind_qf)).2 (replay s x y one two)
+
+-- A signed binary64 word is an unsigned bit pattern here. Division by
+-- 2^63 is not needed to compare signs: eqb compares the whole word.
+-- Only finite words can pass, so this is precisely Object.is.
+abbrev pub check : Option Source → Option ℕ → ℕ → Bool
+check none _ x = false
+check (some _) none x = false
+check (some _) (some y) x = ltb (y % (2 ^ 63)) S.infinity && eqb y x
+
+pub tests : (s : Source) (x y : ℕ) →
+    (check none (some y) x ≡ false) × (check (some s) none x ≡ false) ×
+    ((check (some s) (some y) x ≡ true) ↔
+        ((y % (2 ^ 63) < S.infinity) × (y ≡ x))) ×
+    (check (some s) (some 0) (2 ^ 63) ≡ false) ×
+    (check (some s) (some (2 ^ 63)) 0 ≡ false)
+tests s x y = (refl,refl,(λ ok. (grind_qf,grind_qf),λ h. grind_qf (h.0,h.1)),refl,refl)
+
+-- A scale token carries its driver id. Recipe order comes from the
+-- outer driver loop and inner recipe loop, not from sorting by price.
+-- second is the answer that the full report would obtain; no answer
+-- is needed for an incomplete range. Side data is ignored only while
+-- pricing, and is kept by the original report continuation.
+pub record Recipe : Type 0 where
+    pub id : ℕ
+    pub x : ℕ
+    pub source : Option Source
+    pub first : Option ℕ
+    pub second : Option ℕ
+    pub kind : ℕ
+    pub hard : ℕ
+    pub precise : Option ℚ
+
+abbrev pub readable : Recipe → Bool
+readable r = check r.source r.first r.x
+
+abbrev pub issued : Source → Option ℕ → Type 0
+issued s none = Unit
+issued s (some y) = Mixed s y
+
+-- Receipt validity is needed only at inspected coordinates. A hard
+-- declaration is the sole case where losing a later projection could
+-- restore a different value. It requires a live replay or matching pin.
+abbrev pub Stable : Recipe → Type 0
+Stable r = (s : Source) × (r.source ≡ some s) × issued s r.first ×
+    issued (unit s) r.second ×
+    (r.second ≡ none → r.kind ≡ 8 → r.hard ≡ r.x)
+
+abbrev pub shown : Recipe → ℕ
+shown r = coalesce (stored r.kind r.hard r.second) r.x
+
+abbrev pub projected : Recipe → ℕ
+projected r = coalesce r.first r.x
+
+pub missing : (k hard x : ℕ) → (k ≡ 8 → hard ≡ x) →
+    coalesce (stored k hard none) x ≡ x
+missing k hard x h = cases (eqb k 8) refl
+  where
+    cases : (b : Bool) → eqb k 8 ≡ b → coalesce (stored k hard none) x ≡ x
+    cases true ok = let e : k ≡ 8 = grind_qf in rw e (h e)
+    cases false miss =
+        let clear : eqb k 8 && eqb (resolve k none) 0 ≡ false = grind_qf in
+        let no : eqb (resolve k none) 3 || eqb (resolve k none) 4 ≡ false = grind_qf in
+        rw (clear,no) refl
+
+pub scale : (r : Recipe) → readable r ≡ true → Stable r →
+    (projected r ≡ r.x) × (shown r ≡ r.x)
+scale r ok h =
+    let s = h.0 in
+    process s r.first r.second (rw h.1 at ok) h.2 h.3 h.4
+  where
+    process : (s : Source) (v w : Option ℕ) → check (some s) v r.x ≡ true →
+        issued s v → issued (unit s) w → (w ≡ none → r.kind ≡ 8 → r.hard ≡ r.x) →
+        (coalesce v r.x ≡ r.x) × (coalesce (stored r.kind r.hard w) r.x ≡ r.x)
+    process s none w valid one two lost = absurd (grind_qf)
+    process s (some y) none valid one two lost =
+        (((tests s r.x y).2.0 valid).1, missing r.kind r.hard r.x (lost refl))
+    process s (some y) (some z) valid one two lost =
+        let eq = ((tests s r.x y).2.0 valid).1 in
+        (eq,same s r.kind r.hard r.x z (subst (Mixed s) eq one) two)
+
+-- hardQueries traverses a complete partition of LP columns. On a
+-- free unit, each pinned span starts with zero; the span containing
+-- i is unpinned. Hence the sum starts at +0 and is never updated.
+-- Expose the partition facts: all spans have positive length, a span
+-- covers i, and no pinned span contains it. They refer to the LP column
+-- layout, not to the floating-point solution.
+abbrev pub Span : Type 0
+Span = ℕ × ℕ × Bool
+
+abbrev pub contains : ℕ → Span → Bool
+contains i s = leb s.0 i && ltb i s.1
+
+abbrev pub free : ℕ → List Span → Type 0
+free i [] = Unit
+free i (s ∷ spans) =
+    (s.0 < s.1) × (contains i s ≡ true → s.2 ≡ false) × free i spans
+
+abbrev pub covered : ℕ → List Span → Bool
+covered i [] = false
+covered i (s ∷ tail) = contains i s || covered i tail
+
+-- For a unit row, a contributing pin would have to consist solely
+-- of i. The operation on a contributing span is left arbitrary.
+abbrev pub query : (ℕ → Span → ℕ) → ℕ → Bool → List Span → ℕ → Bool × ℕ
+query add' i marked [] sum = (true,sum)
+query add' i marked (s ∷ tail) sum =
+    let used = s.2 && eqb i s.0 && eqb s.1 (suc i) in
+    let result = query add' i marked tail (cond used (add' sum s) sum) in
+    ((used || not (contains i s) || marked) && result.0,result.1)
+
+pub unpinned : (add' : ℕ → Span → ℕ) (i : ℕ) (z : Bool) (spans : List Span) →
+    free i spans →
+    query add' i z spans 0 ≡ (not (covered i spans) || z,0)
+unpinned add' i z [] h = refl
+unpinned add' i z (s ∷ spans) h =
+    let off : s.2 && eqb i s.0 && eqb s.1 (suc i) ≡ false = grind_qf (h.0,h.1) in
+    rw off (rw (unpinned add' i z spans h.2) (ap (λ k. (k,0)) grind_qf))
+
+pub pin : (add' : ℕ → Span → ℕ) (i : ℕ) (z : Bool) (spans : List Span) →
+    free i spans → covered i spans ≡ true →
+    let h = query add' i z spans 0 in
+    let k = K.dispatch 1 false false h.0 false true true false false false false in
+    (k ≡ 8 → (z ≡ true) × (h.1 ≡ 0))
+pin add' i z spans free' in' = rw (unpinned add' i z spans free',in') (λ ok. (grind_qf,refl))
+
+-- A least support closure implies this fact for any nonnegative exact
+-- point satisfying the zero-row implications. In particular the exact
+-- dyadic LP yields those implications via ForcedBalance.closure. For
+-- authored rows, require the same signed support implications; never
+-- assume that a rounded equality alone proves an authored constraint.
+pub marked : (m n : ℕ) (a : F.Source) (b : F.Word) (marks : F.Ids) (x : F.Point) →
+    U.Least m n a b marks →
+    T.Closed (F.rules (F.indices m) (F.indices n) a b) (F.zeros x) →
+    (i : ℕ) → M.marked marks i ≡ true → x i ≡ Rat.𝟘
+marked m n a b marks x least closed i flag =
+    let rs = F.rules (F.indices m) (F.indices n) a b in
+    let valid = (T.valid n rs (F.zeros x) (F.shape m n a b)).0 closed in
+    let covers = least.3 (F.zeros x) (T.vacant n (F.zeros x)) valid in
+    (decide_iff (Rat.ℚ_discrete (x i) Rat.𝟘)).0 (covers i flag)
+
+pub positive-zero : (s : Source) (y : ℕ) → Mixed s y → 0 < Z.nat_abs s.1 →
+    Rat.fraction s.0 (Z.nat_abs s.1) ≡ Rat.𝟘 → y ≡ 0
+positive-zero (n,d) y mixed pos enough =
+    let e : n ≡ 𝟘 = sym (Z.mul-one n) ∙
+       (Rat.fraction-eq_iff n 𝟘 {e = 1} pos omega).0
+         (enough ∙ sym (Rat.zero-fraction 1)) ∙ Z.zero-mul _ in
+    let z : Z.nat_abs n ≡ 0 = omega (Z.linear,e) in
+    unique (n,d) y mixed.0 ∙ rw (z,(Q.signed-input n).2 e) refl
+
+pub hard : (m n : ℕ) (a : F.Source) (b : F.Word) (marks : F.Ids) (x : F.Point)
+    (i : ℕ) (spans : List Span) (add' : ℕ → Span → ℕ) (s : Source) (y : ℕ) →
+    U.Least m n a b marks →
+    T.Closed (F.rules (F.indices m) (F.indices n) a b) (F.zeros x) →
+    free i spans → covered i spans ≡ true → Mixed s y → 0 < Z.nat_abs s.1 →
+    Rat.fraction s.0 (Z.nat_abs s.1) ≡ x i →
+    let h = query add' i (M.marked marks i) spans 0 in
+    let k = K.dispatch 1 false false h.0 false true true false false false false in
+    k ≡ 8 → h.1 ≡ y
+hard m n a b marks x i spans add' s y least closed unbound inside issued' pos source code =
+    let seen = pin add' i (M.marked marks i) spans unbound inside code in
+    let value = marked m n a b marks x least closed i seen.0 in
+    seen.1 ∙ sym (positive-zero s y issued' pos (source ∙ value))
+
+-- For the original dyadic rows the exact point itself entails closure.
+pub physical : (m n : ℕ) (a : F.Source) (b : F.Word) (marks : F.Ids) (x : F.Point)
+    (i : ℕ) (spans : List Span) (add' : ℕ → Span → ℕ) (s : Source) (y : ℕ) →
+    U.Least m n a b marks →
+    F.Ready (F.indices m) (F.indices n) a b →
+    F.source (F.indices m) (F.indices n) a b x →
+    free i spans → covered i spans ≡ true → Mixed s y → 0 < Z.nat_abs s.1 →
+    Rat.fraction s.0 (Z.nat_abs s.1) ≡ x i →
+    let h = query add' i (M.marked marks i) spans 0 in
+    let k = K.dispatch 1 false false h.0 false true true false false false false in
+    k ≡ 8 → h.1 ≡ y
+physical m n a b marks x i spans add' s y least finite sat =
+    hard m n a b marks x i spans add' s y least (F.closure _ _ a b x finite sat)
+
+-- On a duplicate-free driver list, membership in the free discrete
+-- subset is a function of id alone. Scales need not have distinct ids:
+-- all recipes of the same driver share one key. The first component
+-- of D.Scales is specialized to this key here.
+abbrev pub Eligible : Type 0
+Eligible = ℕ → Bool
+
+abbrev pub stable : Eligible → List Recipe → Type 0
+stable keep [] = Unit
+stable keep (r ∷ tail) = (keep r.id ≡ true → Stable r) × stable keep tail
+
+abbrev pub scan : Eligible → List Recipe → Bool
+scan keep [] = true
+scan keep (r ∷ tail) = (not (keep r.id) || readable r) && scan keep tail
+
+abbrev pub full : List Recipe → D.Scales
+full [] = []
+full (r ∷ tail) = (r.id,shown r,r.precise) ∷ full tail
+
+abbrev pub short : Eligible → List Recipe → D.Scales
+short keep [] = []
+short keep (r ∷ tail) =
+    let xs = short keep tail in
+    cond (keep r.id) ((r.id,projected r,none) ∷ xs) xs
+
+abbrev pub row : ℕ → D.Scales → List ℕ
+row id [] = []
+row id (v ∷ tail) =
+    let ys = row id tail in cond (eqb id v.0) (v.1 ∷ ys) ys
+
+-- This is list equality, not equality after a permutation. IEEE
+-- addition here is never reassociated. Recipe notes, ranges and
+-- precise side entries do not serve as inputs to driverAmounts.
+pub ordered : (keep : Eligible) (rs : List Recipe) (id : ℕ) →
+    keep id ≡ true → stable keep rs → scan keep rs ≡ true →
+    row id (short keep rs) ≡ row id (full rs)
+ordered keep [] id chosen valid pass = refl
+ordered keep (r ∷ tail) id chosen valid pass =
+    let rest = ordered keep tail id chosen valid.1 grind_qf in
+    cases (keep r.id) refl rest
+  where
+    cases : (flag : Bool) → keep r.id ≡ flag →
+        row id (short keep tail) ≡ row id (full tail) →
+        row id (cond flag ((r.id,projected r,none) ∷ short keep tail) (short keep tail))
+          ≡ row id (full (r ∷ tail))
+    cases true yes' rest =
+        let e = scale r grind_qf (valid.0 yes') in
+        rw (rest,e.0,e.1) refl
+    cases false no' rest =
+        let skip : eqb id r.id ≡ false = grind_qf in
+        rw skip rest
+
+abbrev pub selected : Eligible → List ℕ → Type 0
+selected keep [] = Unit
+selected keep (id ∷ ids) = (keep id ≡ true) × selected keep ids
+
+abbrev pub Rows : Type 0
+Rows = List (ℕ × List ℕ)
+
+abbrev pub collect : List ℕ → D.Scales → Rows
+collect [] xs = []
+collect (id ∷ ids) xs = (id,row id xs) ∷ collect ids xs
+
+-- Use the same sorted id sequence for both passes. This statement
+-- works for any common order, including empty recipe groups.
+pub grouped : (keep : Eligible) (rs : List Recipe) (ids : List ℕ) →
+    selected keep ids → stable keep rs → scan keep rs ≡ true →
+    collect ids (short keep rs) ≡ collect ids (full rs)
+grouped keep rs [] which valid pass = refl
+grouped keep rs (id ∷ ids) which valid pass =
+    rw (ordered keep rs id which.0 valid pass,grouped keep rs ids which.1 valid pass) refl
+
+-- The driver ABI sums its input in binary64 from positive zero. This
+-- mirrors amounts.prefix. The same decoded word denotes the same IEEE
+-- operand. In particular, we do not discard the sign of a zero here.
+abbrev pub prefix : (ℕ → Float) → List ℕ → ℕ → Float
+prefix decode xs zero = fin false 0 (I.pos 0)
+prefix decode xs (suc i) = add binary64 (prefix decode xs i) (decode (get_or xs i 0))
+
+abbrev pub totals : (ℕ → Float) → Rows → List (ℕ × Float)
+totals decode rows = map (λ pair. (pair.0,prefix decode pair.1 (length pair.1))) rows
+
+pub reference : (keep : Eligible) (rs : List Recipe) (ids : List ℕ) (decode : ℕ → Float) →
+    selected keep ids → stable keep rs → scan keep rs ≡ true →
+    totals decode (collect ids (short keep rs)) ≡ totals decode (collect ids (full rs))
+reference keep rs ids decode keys valid pass =
+    ap (totals decode) (grouped keep rs ids keys valid pass)
+
+-- adapt includes the ordered driver/sum/distance calls and all normal
+-- readbacks. Extensionality on *identical* rows is its only assumption.
+-- The provider receives those amounts, the original outlet domain and
+-- the same allowance. Display and search use the saved LP and must be
+-- independent of call timing. Neither callback can inspect a provisional
+-- scale object. On a refusal it is always the full scales that survive.
+abbrev pub run : {X A Y : Type 0} → Bool → D.Frame → Option ℕ → Eligible →
+    List Recipe → List ℕ → Bool → (D.Scales → D.Details X) → (Rows → A) →
+    C.Domain → C.Domain → ℕ → D.Queue X A Y → (D.Inputs A → D.Attempt Y) →
+    D.Output Y × ℕ
+run uniqueIds f reply keep rs ids source display adapt active pool b q probe =
+    let old = full rs in
+    let finish = λ (s : D.Scales). D.fill f source s (display s) in
+    let read = λ (s : D.Scales). D.inputs f (λ xs. adapt (collect ids xs)) s active pool b in
+    cond (D.defer f reply && uniqueIds && scan keep rs)
+        (let args = read (short keep rs) in D.route b q finish old args.0 (probe args))
+        (D.eager b q finish old read probe,1)
+
+pub refused : {X A Y : Type 0} (uniqueIds : Bool) (f : D.Frame) (reply : Option ℕ)
+    (keep : Eligible) (rs : List Recipe) (ids : List ℕ) (source : Bool)
+    (display : D.Scales → D.Details X) (adapt : Rows → A) (active pool : C.Domain)
+    (b : ℕ) (q : D.Queue X A Y) (probe : D.Inputs A → D.Attempt Y) →
+    ((D.defer f reply ≡ false) ⊎ (uniqueIds ≡ false) ⊎ (scan keep rs ≡ false)) →
+    let finish = λ (s : D.Scales). D.fill f source s (display s) in
+    let read = λ (s : D.Scales). D.inputs f (λ xs. adapt (collect ids xs)) s active pool b in
+    run uniqueIds f reply keep rs ids source display adapt active pool b q probe ≡
+        (D.eager b q finish (full rs) read probe,1)
+refused uniqueIds f reply keep rs ids source display adapt active pool b q probe deny =
+    let off : D.defer f reply && uniqueIds && scan keep rs ≡ false = grind_qf in
+    rw off refl
+
+pub proposal : {X A Y : Type 0} (f : D.Frame) (reply : Option ℕ)
+    (keep : Eligible) (rs : List Recipe) (ids : List ℕ) (source : Bool)
+    (display : D.Scales → D.Details X) (adapt : Rows → A) (active pool : C.Domain)
+    (b : ℕ) (q : D.Queue X A Y) (probe : D.Inputs A → D.Attempt Y) →
+    D.defer f reply ≡ true → selected keep ids → stable keep rs → scan keep rs ≡ true →
+    let finish = λ (s : D.Scales). D.fill f source s (display s) in
+    let original = adapt (collect ids (full rs)) in
+    run true f reply keep rs ids source display adapt active pool b q probe ≡
+       D.route b q finish (full rs) original (probe (original,pool,B.allowance b true true))
+proposal f reply keep rs ids source display adapt active pool b q probe go keys good pass =
+    let xs = full rs in
+    let finish = λ (s : D.Scales). D.fill f source s (display s) in
+    let amounts = λ (s : D.Scales). adapt (collect ids s) in
+    let read = λ (s : D.Scales). D.inputs f amounts s active pool b in
+    let h = (D.commute f reply source display amounts xs active pool b q probe).1 go in
+    let route = λ (s : D.Inputs _). D.route b q finish xs s.0 (probe s) in
+    let eq : read (short keep rs) ≡ read xs = rw (grouped keep rs ids keys good pass) refl in
+    rw (go,pass) (ap route eq ∙ (rw go at h.1))
+
+pub equivalent : {X A Y : Type 0} (uniqueIds : Bool) (f : D.Frame) (reply : Option ℕ)
+    (keep : Eligible) (rs : List Recipe) (ids : List ℕ) (source : Bool)
+    (display : D.Scales → D.Details X) (adapt : Rows → A) (active pool : C.Domain)
+    (b : ℕ) (q : D.Queue X A Y) (probe : D.Inputs A → D.Attempt Y) →
+    (D.defer f reply ≡ true → uniqueIds ≡ true → scan keep rs ≡ true →
+        selected keep ids × stable keep rs) →
+    let finish = λ (s : D.Scales). D.fill f source s (display s) in
+    let read = λ (s : D.Scales). D.inputs f (λ xs. adapt (collect ids xs)) s active pool b in
+    (run uniqueIds f reply keep rs ids source display adapt active pool b q probe).0 ≡
+        D.eager b q finish (full rs) read probe
+equivalent uniqueIds f reply keep rs ids source display adapt active pool b q probe trusted =
+    let xs = full rs in
+    let finish = λ (s : D.Scales). D.fill f source s (display s) in
+    let amounts = λ (s : D.Scales). adapt (collect ids s) in
+    let read = λ (s : D.Scales). D.inputs f amounts s active pool b in
+    let guard = D.defer f reply && uniqueIds && scan keep rs in
+    let cases : (guard ≡ false) ⊎ (guard ≡ true) = grind_qf in
+    elim cases [
+       inl skip ↦ rw skip refl
+     | inr ok ↦
+         let go : D.defer f reply ≡ true = grind_qf in
+         let valid = trusted go grind_qf grind_qf in
+         let eq : read (short keep rs) ≡ read xs =
+             rw (grouped keep rs ids valid.0 valid.1 grind_qf) refl in
+         rw ok (ap (λ (arg : D.Inputs _). (D.route b q finish xs arg.0 (probe arg)).0) eq
+             ∙ D.equivalent true b q finish xs read probe refl) ]
+
+pub restored : {X A Y : Type 0} (f : D.Frame) (reply : Option ℕ)
+    (keep : Eligible) (rs : List Recipe) (ids : List ℕ) (source : Bool)
+    (display : D.Scales → D.Details X) (adapt : Rows → A) (active pool : C.Domain)
+    (b : ℕ) (q : D.Queue X A Y) (probe : D.Inputs A → D.Attempt Y) →
+    D.defer f reply ≡ true → selected keep ids → stable keep rs → scan keep rs ≡ true →
+    let xs = full rs in
+    let report = D.fill f source xs (display xs) in
+    let a = adapt (collect ids xs) in
+    let p = probe (a,pool,B.allowance b true true) in
+    let e = q report a in
+    H.Safe b → H.verdict p.0 ≡ 0 →
+    run true f reply keep rs ids source display adapt active pool b q probe ≡
+        ((e.1,(B.replay b e.0).0,0),1)
+restored f reply keep rs ids source display adapt active pool b q probe go keys good pass safe declined =
+    let finish = λ (s : D.Scales). D.fill f source s (display s) in
+    let a = adapt (collect ids (full rs)) in
+    let p = probe (a,pool,B.allowance b true true) in
+    proposal f reply keep rs ids source display adapt active pool b q probe go keys good pass ∙
+       (D.restored b q finish (full rs) a p safe declined).0

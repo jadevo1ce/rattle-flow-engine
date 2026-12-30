@@ -1,0 +1,813 @@
+-- A parent includes previous path rows and slacks. Append only the
+-- latest row and its ordinary slack, with no auxiliary LP and no cost.
+from Flow.Simplex use augmented, join, split-dot
+from Flow.Certificates use dot, dot_zero, dot_linear, On
+use Flow.ViolationCut as V
+use Flow.ProbeRetry as P
+use Flow.PostCertificate as C
+use Flow.RecoveryRefinement as F
+use Flow.MixedSearch as B
+use Flow.MixedSchedule as G
+use MixedSpec as M
+from native.Decide use ℕ_discrete, dec_lt
+from native.Bool use eqb, ltb, eqb-eq-true_iff, ltb-eq-true_iff
+from native.List use length, length-set, get_or, set, get_or-set_same, get_or-set-ne
+from std.Option use Option, some
+from native.Nat use div-eq_of_lt-le, mul-le-mul, le_refl
+from Prim.Native.Nat use ◌*◌ as ◌*ₙ◌, ◌/◌, ℕ, suc, zero, ◌+◌ as ◌+ₙ◌, ◌-◌, ◌<◌, ◌≤◌ as ◌≤ₙ◌
+use Flow.PhaseSeparation as D
+use Flow.Simplex as S
+use Flow.ExactPivotResult as R
+use Flow.FreePairValue as L
+use Flow.FaceElimination as E
+use Flow.SpillOptimalFace as O
+from native.Rat use ℚ, 𝟘, 𝟙, nat, neg, mul_comm, mul-one, mul-zero, add_comm, add_assoc, ◌+◌, ◌*◌, ◌≤◌, add-zero
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌↔◌, inl, inr, ◌⊎◌
+from std.Path use fun_ext, ◌≡◌, ap, ap₂, subst, sym, refl, ◌∙◌
+
+abbrev pub U : Type 0 → Type 0
+U X = X ⊎ Unit {0}
+
+abbrev pub padded : {I : Type 0} → List I → List (U I)
+padded xs = augmented xs [ tt ]
+
+abbrev pub put : {I : Type 0} → (I → ℚ) → ℚ → U I → ℚ
+put x s = join x (λ _. s)
+
+extend : {I : Type 0} (xs : List I) (Q : I → Type 0) (H : U I → Type 0) →
+    ((i : I) → Q i → H (inl i)) → On xs Q → H (inr tt) → On (padded xs) H
+extend [] Q H f q t = (t,tt)
+extend (i ∷ is) Q H f q t = (f i q.0, extend is Q H f q.1 t)
+
+mod _ {R C : Type 0} (rows : List R) (cols : List C) (A : R → C → ℚ)
+    (b : R → ℚ) (g : C → ℚ) (side : V.Side) (t : ℚ) where
+  abbrev pub hard : U R → U C → ℚ
+  hard (inl i) = put (A i) 𝟘
+  hard (inr u) = put g (V.coefficients side false)
+
+  abbrev pub rhs : U R → ℚ
+  rhs = put b t
+
+  pub realize : (x : C → ℚ) (s : ℚ) → V.HardAt rows cols A b g side t x s →
+      P.Domain (padded rows) (padded cols) hard rhs (put x s)
+  unfolding dot
+  realize x s h =
+      let old = λ (i : R). dot cols x (A i) ≡ b i in
+      let eq = λ (i : U R). dot (padded cols) (put x s) (hard i) ≡ rhs i in
+      let keep = λ (i : R) (e : old i). split-dot cols [ tt ] (put x s) (hard (inl i))
+           ∙ ap (dot cols x (A i) +◌) (dot_zero [ tt ] (λ _. s)) ∙ add-zero _ ∙ e in
+      let step = split-dot cols [ tt ] (put x s) (hard (inr tt))
+           ∙ ap (dot cols x g +◌) (add-zero (s * V.coefficients side false)) ∙ h.2 in
+      (extend cols (λ j. 𝟘 ≤ x j) (λ j. 𝟘 ≤ put x s j) (λ j q. q) h.0.0 h.1,
+       extend rows old eq keep h.0.1 step)
+
+  pub skip : ((z : U C → ℚ) → ¬ P.Domain (padded rows) (padded cols) hard rhs z) →
+      V.Empty rows cols A b g side t
+  skip denied x h =
+      let candidate = V.lift-child rows cols A b g side t x h in
+      let restored = V.restore-branch rows cols A b g side t candidate.0 candidate.1 candidate.2 in
+      denied _ (realize _ _ restored)
+
+  pub prune : (y : U R → ℚ) → P.Refutes (padded rows) (padded cols) hard rhs y →
+      V.Empty rows cols A b g side t
+  prune y h = skip (P.contradiction (padded rows) (padded cols) hard rhs y h)
+
+-- Count the actual bytes equal to one before the slack columns.
+-- The host rejects a byte other than 0 or 1 in this prefix, and checks
+-- every requested index. Distinctness of the group is necessary.
+abbrev pub Mask : Type 0
+Mask = ℕ → Bool
+
+abbrev pub marked : List ℕ → Mask → ℕ
+marked [] f = 0
+marked (i ∷ is) f = cond (f i) 1 0 +ₙ marked is f
+
+abbrev pub bit : Mask → ℕ → ℚ
+bit f j = cond (f j) 𝟙 𝟘
+
+abbrev clear : Mask → ℕ → Mask
+clear f i j = cond (eqb j i) false (f j)
+
+off : (is : List ℕ) (f : Mask) (i : ℕ) → On is (λ j. j ≢ i) →
+    marked is (clear f i) ≡ marked is f
+off [] f i h = refl
+off (j ∷ is) f i h = grind_qf only (h.0,off is f i h.1)
+
+minus-one : (is : List ℕ) (f : Mask) (i : ℕ) → S.Distinct is →
+    S.Present i is → f i ≡ true → marked is f ≡ suc (marked is (clear f i))
+minus-one [] f i dist present h = absurd present
+minus-one (j ∷ is) f i dist (inl e) h =
+    let ok = subst (λ k. On is (λ l. l ≢ k)) e dist.0 in
+    grind_qf only (off is f i ok,e,h)
+minus-one (j ∷ is) f i dist (inr p) h =
+    let ne : j ≢ i = λ e. absent is j (subst (λ v. S.Present v is) (sym e) p) dist.0 in
+    grind_qf only (ne,minus-one is f i dist.1 p h)
+  where
+    absent : (xs : List ℕ) (k : ℕ) → S.Present k xs → On xs (λ u. u ≢ k) → ⊥
+    absent [] k p' h' = p'
+    absent (u ∷ xs) k (inl e) h' = h'.0 e
+    absent (u ∷ xs) k (inr p') h' = absent xs k p' h'.1
+
+pub at-index : {X : Type 0} (xs : List X) (Q : X → Type 0) (j : X) →
+    S.Present j xs → On xs Q → Q j
+at-index [] Q j p h = absurd p
+at-index (k ∷ xs) Q j (inl e) h = subst Q e h.0
+at-index (k ∷ xs) Q j (inr p) h = at-index xs Q j p h.1
+
+abbrev pub Marked : List ℕ → List ℕ → Mask → Type 0
+Marked cols group f = S.Distinct group × (marked cols f ≡ length group) ×
+    On group (λ j. S.Present j cols × (f j ≡ true))
+
+remainder : (cols : List ℕ) (group : List ℕ) (f : Mask) (i : ℕ) →
+    S.Distinct cols → Marked cols (i ∷ group) f → Marked cols group (clear f i)
+remainder cols group f i dist h =
+    let diff = minus-one cols f i dist h.2.0.0 h.2.0.1 in
+    (h.0.1,omega only (diff,h.1),rest group h.0.0 h.2.1)
+  where
+    rest : (xs : List ℕ) → On xs (λ j. j ≢ i) → On xs (λ j. S.Present j cols × (f j ≡ true)) →
+        On xs (λ j. S.Present j cols × (clear f i j ≡ true))
+    rest [] h' q = tt
+    rest (j ∷ xs) h' q =
+        ((q.0.0,grind_qf only (h'.0,q.0.1)),rest xs h'.1 q.1)
+
+-- Every accepted coefficient is the characteristic function of the
+-- supplied group. This rules out a different group of equal size.
+abbrev pub contains : List ℕ → ℕ → Bool
+contains [] j = false
+contains (i ∷ group) j = cond (eqb j i) true (contains group j)
+
+none-marked : (cols : List ℕ) (f : Mask) (j : ℕ) → S.Present j cols →
+    marked cols f ≡ 0 → f j ≡ false
+none-marked [] f j p z = absurd p
+none-marked (i ∷ cols) f j (inl e) z = grind_qf only (e,z)
+none-marked (i ∷ cols) f j (inr p) z = none-marked cols f j p (grind_qf only z)
+
+pub matches : (cols group : List ℕ) (f : Mask) → S.Distinct cols → Marked cols group f →
+    (j : ℕ) → S.Present j cols → f j ≡ contains group j
+matches cols [] f dist h j p = none-marked cols f j p h.1
+matches cols (i ∷ group) f dist h j p =
+    grind_qf only (h.2.0.1,matches cols group (clear f i) dist (remainder cols group f i dist h) j p)
+
+unit : (q : ℚ) → 𝟙 * q ≡ q
+unit q = mul_comm _ _ ∙ mul-one _
+
+separate : (f : Mask) (i : ℕ) → f i ≡ true →
+    bit f ≡ (λ j. 𝟙 * S.identity ℕ_discrete i j + bit (clear f i) j)
+separate f i h = fun_ext λ j. separate-at j (ℕ_discrete j i)
+  where
+    separate-at : (j : ℕ) (d : Dec (j ≡ i)) →
+        bit f j ≡ 𝟙 * S.unit-entry d + bit (clear f i) j
+    separate-at j (yes e) = rw (e,h,(eqb-eq-true_iff i i).1 refl) (sym (ap (◌+ 𝟘) (unit 𝟙) ∙ add-zero _))
+    separate-at j (no ne) =
+        let ok : clear f i j ≡ f j = grind_qf only ne in
+        sym (ap₂ ◌+◌ (mul-zero 𝟙) (ap (λ t. cond t 𝟙 𝟘) ok)
+            ∙ add_comm 𝟘 _ ∙ add-zero _)
+
+pub group-total : (cols group : List ℕ) (f : Mask) → S.Distinct cols → Marked cols group f →
+    (x : ℕ → ℚ) → dot cols x (bit f) ≡ B.activity group x
+unfolding B.activity
+group-total cols [] f dist h x =
+    E.congruent cols x (bit f) (λ _. 𝟘) (empty cols h.1) ∙ dot_zero cols x
+  where
+    empty : (js : List ℕ) → marked js f ≡ 0 → On js (λ j. bit f j ≡ 𝟘)
+    empty [] z = tt
+    empty (j ∷ js) z = (rw (none-marked (j ∷ js) f j (inl refl) z) refl,empty js (grind_qf only z))
+group-total cols (i ∷ group) f dist h x =
+    let e = separate f i h.2.0.1 in
+    ap (dot cols x) e ∙ dot_linear cols x 𝟙 (S.identity ℕ_discrete i) (bit (clear f i))
+      ∙ ap₂ ◌+◌ (unit _ ∙ S.identity-dot ℕ_discrete cols x i dist h.2.0.0)
+        (group-total cols group (clear f i) dist (remainder cols group f i dist h) x)
+
+-- Array positions are enumerated from the last position to zero.
+-- Every unprojected row and every cut is included. A wide row uses
+-- its signed integer coefficients here, never the rounded hint.
+abbrev pub Vec : Type 0
+Vec = ℕ → ℚ
+
+abbrev pub Mat : Type 0
+Mat = ℕ → Vec
+
+pub record Node : Type 0 where
+  pub m : ℕ
+  pub n : ℕ
+  pub depth : ℕ
+  pub A : Mat
+  pub b : Vec
+  pub group : ℕ → List ℕ
+  pub low : ℕ → ℕ
+  pub upper : ℕ → Bool
+
+abbrev pub side : Node → ℕ → V.Side
+side p i = cond (p.upper i) V.lower V.upper
+
+abbrev pub target : Node → ℕ → ℚ
+target p i = nat (cond (p.upper i) (suc (p.low i)) (p.low i))
+
+abbrev pub sign : Node → ℕ → ℚ
+sign p i = V.coefficients (side p i) false
+
+pub orientation : (p : Node) (i : ℕ) → sign p i ≡ cond (p.upper i) (neg 𝟙) 𝟙
+orientation p i = law (p.upper i)
+  where
+    law : (a : Bool) → V.coefficients (cond a V.lower V.upper) false ≡ cond a (neg 𝟙) 𝟙
+    law false = refl
+    law true = refl
+
+abbrev pub rows : Node → List ℕ
+rows p = R.columns (p.m +ₙ p.depth)
+
+abbrev pub cols : Node → List ℕ
+cols p = R.columns (p.n +ₙ p.depth)
+
+abbrev pub Path : Node → Vec → Type 0
+Path p x = S.Equalities (R.columns p.m) (R.columns p.n) p.A p.b x ×
+    ((i : ℕ) → i < p.depth → V.Bound (side p i) (B.activity (p.group i) x) (target p i))
+
+-- Preservation by extendMixedRow, then the two-prefix checks in
+-- matchesCuts(..., false). A bit mask gives the accepted 0/1 prefix,
+-- and the signed identity gives every column after that prefix.
+abbrev pub Original : Node → Mat → Vec → Type 0
+Original p H d = (i : ℕ) → i < p.m →
+    (d i ≡ p.b i) ×
+    ((j : ℕ) → j < p.n → H i j ≡ p.A i j) ×
+    ((k : ℕ) → k < p.depth → H i (p.n +ₙ k) ≡ 𝟘)
+
+abbrev pub Cuts : Node → Mat → Vec → Type 0
+Cuts p H d = (i : ℕ) → i < p.depth →
+    (d (p.m +ₙ i) ≡ target p i) ×
+    (f : Mask) × Marked (R.columns p.n) (p.group i) f ×
+    ((j : ℕ) → j < p.n → H (p.m +ₙ i) j ≡ bit f j) ×
+    ((k : ℕ) → k < p.depth → H (p.m +ₙ i) (p.n +ₙ k) ≡
+       sign p i * S.identity ℕ_discrete i k)
+
+all : (n : ℕ) (Q : ℕ → Type 0) → ((j : ℕ) → j < n → Q j) → On (R.columns n) Q
+all zero Q h = tt
+all (suc n) Q h = (h n omega,all n Q (λ j lt. h j omega))
+
+here : (n j : ℕ) (Q : ℕ → Type 0) → j < n → On (R.columns n) Q → Q j
+here n j Q lt h = at-index _ Q j ((L.range n j).1 lt) h
+
+abbrev pub append : ℕ → Vec → Vec → Vec
+append n x s j = cond (ltb j n) (x j) (s (j - n))
+
+inside : (n : ℕ) (x s : Vec) (j : ℕ) → j < n → append n x s j ≡ x j
+inside n x s j lt = grind_qf only lt
+
+beyond : (n : ℕ) (x s : Vec) (k : ℕ) → append n x s (n +ₙ k) ≡ s k
+beyond n x s k = grind_qf
+
+left-dot : (n : ℕ) (x y a : Vec) → ((j : ℕ) → j < n → x j ≡ y j) →
+    dot (R.columns n) x a ≡ dot (R.columns n) y a
+unfolding dot
+left-dot zero x y a ok = refl
+left-dot (suc n) x y a ok =
+    ap₂ ◌+◌ (ap (◌* a n) (ok n omega)) (left-dot n x y a (λ j h. ok j omega))
+
+pub split : (n k : ℕ) (x s a : Vec) →
+    dot (R.columns (n +ₙ k)) (append n x s) a ≡
+      dot (R.columns n) x a + dot (R.columns k) s (λ j. a (n +ₙ j))
+unfolding dot
+split n zero x s a = let e : n +ₙ 0 ≡ n = omega in rw e
+    (left-dot n _ x a (inside n x s) ∙ sym (add-zero _))
+split n (suc k) x s a =
+    let hi : n +ₙ suc k ≡ suc (n +ₙ k) = omega in
+    let u = s k * a (n +ₙ k) in
+    let v = dot (R.columns n) x a in
+    let t = dot (R.columns k) s (λ j. a (n +ₙ j)) in
+    rw hi (ap₂ ◌+◌ (ap (◌* a (n +ₙ k)) (beyond n x s k)) (split n k x s a)
+      ∙ sym (add_assoc u v t) ∙ ap (◌+ t) (add_comm u v) ∙ add_assoc v u t)
+
+abbrev pub Slack : Node → Vec → ℕ → ℚ → Type 0
+Slack p x i s = (𝟘 ≤ s) × (B.activity (p.group i) x + s * sign p i ≡ target p i)
+
+-- Construct the slack independently for each path inequality. Both
+-- directions preserve every earlier equation.
+pub slack : (p : Node) (x : Vec) (h : Path p x) (i : ℕ) →
+    (s : ℚ) × (i < p.depth → Slack p x i s)
+slack p x h i = make (dec_lt i p.depth)
+  where
+    make : Dec (i < p.depth) → (s : ℚ) × (i < p.depth → Slack p x i s)
+    make (no bad) = (𝟘,λ lt. absurd (bad lt))
+    make (yes lt) =
+        let t = target p i in
+        let u = B.activity (p.group i) x in
+        let q = (V.zero-row (side p i) u t).0 (h.1 i lt) in
+        let v = V.coefficients (side p i) true in
+        let z = add-zero (𝟘 * v) ∙ mul_comm 𝟘 v ∙ mul-zero v in
+        let e = ap (u +◌) (ap (q.0 * sign p i +◌) z ∙ add-zero _) in
+        (q.0,λ _. (q.1,sym e ∙ q.2))
+
+abbrev pub slacks : Node → Vec → Vec → Type 0
+slacks p x s = (i : ℕ) → i < p.depth → Slack p x i (s i)
+
+extend-nonnegative : (p : Node) (x s : Vec) → Path p x → slacks p x s →
+    On (cols p) (λ j. 𝟘 ≤ append p.n x s j)
+extend-nonnegative p x s h ok = all _ (λ j. 𝟘 ≤ append p.n x s j) λ j lt.
+    here-or-there j lt (dec_lt j p.n)
+  where
+    here-or-there : (j : ℕ) → j < p.n +ₙ p.depth → Dec (j < p.n) → 𝟘 ≤ append p.n x s j
+    here-or-there j lt (yes hj) =
+        subst (𝟘 ≤◌) (sym (inside p.n x s j hj)) (here p.n j (λ k. 𝟘 ≤ x k) hj h.0.0)
+    here-or-there j lt (no hj) =
+        let e : p.n +ₙ (j - p.n) ≡ j = omega in
+        let at = sym (ap (append p.n x s) e) ∙ beyond p.n x s (j - p.n) in
+        subst (𝟘 ≤◌) (sym at) (ok (j - p.n) omega).0
+
+mod _ (p : Node) (H : Mat) (d : Vec) (raw : Original p H d) (verified : Cuts p H d)
+    (x s : Vec) (plan : Path p x) (ok : slacks p x s) where
+  abbrev balanced : ℕ → Type 0
+  balanced i = dot (cols p) (append p.n x s) (H i) ≡ d i
+
+  before : (i : ℕ) → i < p.m → balanced i
+  before i hi =
+      let r = raw i hi in
+      let old = here p.m i (λ j. dot (R.columns p.n) x (p.A j) ≡ p.b j) hi plan.0.1 in
+      let front = E.congruent (R.columns p.n) x (H i) (p.A i)
+           (all p.n (λ j. H i j ≡ p.A i j) r.1) in
+      let back = E.congruent (R.columns p.depth) s (λ j. H i (p.n +ₙ j)) (λ _. 𝟘)
+           (all p.depth (λ j. H i (p.n +ₙ j) ≡ 𝟘) r.2) in
+      split p.n p.depth x s (H i)
+        ∙ ap₂ ◌+◌ front (back ∙ dot_zero _ _) ∙ add-zero _ ∙ old ∙ sym r.0
+
+  after : (i : ℕ) → i < p.depth → balanced (p.m +ₙ i)
+  after i hi =
+      let r = verified i hi in
+      let a = H (p.m +ₙ i) in
+      let z = S.identity ℕ_discrete i in
+      let front = E.congruent (R.columns p.n) x a (bit r.1)
+           (all p.n (λ j. a j ≡ bit r.1 j) r.3)
+           ∙ group-total (R.columns p.n) (p.group i) r.1 (R.unique p.n) r.2 x in
+      let back = E.congruent (R.columns p.depth) s (λ j. a (p.n +ₙ j)) (λ j. sign p i * z j)
+           (all p.depth (λ j. a (p.n +ₙ j) ≡ sign p i * z j) r.4)
+           ∙ E.scaled (R.columns p.depth) s z (sign p i)
+           ∙ ap (sign p i *◌) (S.identity-dot ℕ_discrete (R.columns p.depth) s i
+               (R.unique p.depth) ((L.range p.depth i).1 hi)) ∙ mul_comm _ _ in
+      split p.n p.depth x s a ∙ ap₂ ◌+◌ front back ∙ (ok i hi).1 ∙ sym r.0
+
+  pub padded-rows : P.Domain (rows p) (cols p) H d (append p.n x s)
+  padded-rows = (extend-nonnegative p x s plan ok,all _ balanced (λ j lt. at j lt (dec_lt j p.m)))
+    where
+      at : (j : ℕ) → j < p.m +ₙ p.depth → Dec (j < p.m) → balanced j
+      at j lt (yes hj) = before j hj
+      at j lt (no hj) = subst balanced (let e : p.m +ₙ (j - p.m) ≡ j = omega in e)
+         (after (j - p.m) omega)
+
+abbrev pub Empty : Node → Type 0
+Empty p = (x : Vec) → ¬ Path p x
+
+pub whole-path : (p : Node) (H : Mat) (d : Vec) → Original p H d → Cuts p H d →
+    ((z : Vec) → ¬ P.Domain (rows p) (cols p) H d z) → Empty p
+whole-path p H d raw verified denied x h =
+    let s = λ (i : ℕ). (slack p x h i).0 in
+    denied _ (padded-rows p H d raw verified x s h (λ i. (slack p x h i).1))
+
+-- The exact model before Phase I includes source right sides and
+-- entire wide homogeneous rows. The numerical hints justify the
+-- presolve pins only through support, including the sign of each
+-- nonzero coefficient. They are never used as a separating witness.
+mod _ (p : Node) (src : ℕ → D.Row) (flip : ℕ → Bool)
+    (raw : Original p (D.matrix src flip) (D.right src flip))
+    (verified : Cuts p (D.matrix src flip) (D.right src flip)) where
+  pub sourced : (H : Mat) (d : Vec) → D.Support (rows p) (D.matrix src flip) (D.right src flip) H d →
+      (keep : ℕ → Bool) (ps : List D.Pin) → D.Propagated (rows p) H d (cols p) ps →
+      (y : D.Vec) → D.separation (O.pending keep (rows p)) (D.live (cols p) ps)
+        (D.oriented src flip) y ≡ true → Empty p
+  sourced H d support keep ps log y checked =
+      let a = D.matrix src flip in
+      let b = D.right src flip in
+      let propagated = D.supported (rows p) a b H d support (cols p) ps log in
+      let evidence = D.sourced src flip (rows p) (cols p) keep ps y
+           (R.unique (p.m +ₙ p.depth)) propagated checked in
+      whole-path p a b raw verified (P.contradiction (rows p) (cols p) a b evidence.0 evidence.1)
+
+-- The newest branch is given by the host's checked floor, including
+-- the case where the word-size numerator is only a surrogate.
+pub children : (low k : ℕ) (q : ℚ) → q ≡ nat k →
+    let below = V.Bound V.upper q (nat low) in
+    let above = V.Bound V.lower q (nat (suc low)) in
+    (below ⊎ above) × (below → above → ⊥)
+children low k q e = (B.partition low k q e,B.disjoint low q)
+
+-- 'inspect' alone cannot authorize a prune. The direct path requires
+-- the exact flag from lpMin, then a successful decide(1,0,[]).
+abbrev pub shortcut : ℕ → ℕ → ℕ → Bool → Bool → Bool → Bool → ℕ → Bool
+shortcut check depth status canvas builtin certified matched answer =
+    eqb check 2 && ltb 0 depth && eqb status 2 && canvas && builtin &&
+      certified && matched && eqb answer 1
+
+pub eligible : (check depth status : ℕ) (canvas builtin certified matched : Bool) (answer : ℕ) →
+    (shortcut check depth status canvas builtin certified matched answer ≡ true) ↔
+      ((check ≡ 2) × (0 < depth) × (status ≡ 2) × (canvas ≡ true) × (builtin ≡ true) ×
+        (certified ≡ true) × (matched ≡ true) × (answer ≡ 1))
+eligible check depth status canvas builtin certified matched answer =
+    ((λ h. grind_qf only h),λ h. grind_qf only h)
+
+pub actual : (depth m n : ℕ) (bad primal : Bool) →
+    (shortcut (G.inspect depth (G.fits m n depth true) 2 bad primal) depth 2 true true true true
+      (M.action 1 0 []) ≡ true) ↔ ((0 < depth) × M.Fits m n depth true)
+actual depth m n bad primal = ((λ h. grind_qf only h),λ h. grind_qf only h)
+
+-- All sources of infeasibleCertificateComplete for the mixed LP.
+-- A plain impossibleBase refusal does not enter the evidence type.
+-- 'src' is BEFORE orienting rows and includes every path slack.
+mod _ (p : Node) (src : ℕ → D.Row) (flip : ℕ → Bool) (H : Mat) (d : Vec) where
+  abbrev pub problem : C.Problem
+  problem = record {
+      rows = rows p; cols = cols p; a = H; b = d;
+      matrix = D.matrix src flip; rhs = D.right src flip;
+    }
+
+  abbrev kept : List C.Event → List ℕ
+  kept es = C.filtered problem (C.run C.start es)
+
+  pub data Evidence : Type 0 where
+    phase : D.Support (rows p) problem.matrix problem.rhs H d →
+        (keep : ℕ → Bool) (ps : List D.Pin) → D.Propagated (rows p) H d (cols p) ps →
+        (y : D.Vec) → D.separation (O.pending keep (rows p)) (D.live (cols p) ps)
+          (D.oriented src flip) y ≡ true → Evidence
+    single : C.Matches problem → (es : List C.Event) → C.replay problem C.start es ≡ true →
+        (a : C.Audit) → C.check-rows problem es (kept es) (C.action a) ≡ true → Evidence
+    locked : (y : D.Vec) → D.separation (rows p) (cols p) src y ≡ true → Evidence
+    conflict : C.Matches problem → (es : List C.Event) → C.replay problem C.start es ≡ true →
+        (cost : Vec) (s : F.Integers) (v : F.Validation (C.model problem es (kept es) cost) s) →
+        F.release (C.model problem es (kept es) cost) s v ≡ some F.infeasible → Evidence
+
+  pub certified : Original p problem.matrix problem.rhs → Cuts p problem.matrix problem.rhs →
+      Evidence → Empty p
+  certified raw checked (phase support keep ps log y pass) =
+      sourced p src flip raw checked H d support keep ps log y pass
+  certified raw checked (single signs es ok a row) =
+      let v = C.prepared problem es signs ok in
+      let proof = C.witnessed problem es (kept es) v (C.action a) row in
+      whole-path p _ _ raw checked (C.audit problem es (kept es) a proof).0
+  certified raw checked (locked y pass) =
+      whole-path p _ _ raw checked (C.locked problem src y refl refl pass)
+  certified raw checked (conflict signs es ok cost s v e) =
+      whole-path p _ _ raw checked
+        (C.recovered problem es (kept es) cost (C.prepared problem es signs ok) s v e)
+
+-- resume(canvas,false,false) cannot take the early root-bound exit.
+-- Compare the native cursor to the host's independent shadow stack,
+-- which pops upper cuts and then flips the deepest remaining lower cut.
+abbrev pub cursor : Mask → ℕ → ℕ
+cursor upper zero = 0
+cursor upper (suc k) = cond (upper k) (cursor upper k) (k +ₙ 2)
+
+abbrev pub Next : Mask → ℕ → ℕ → Type 0
+Next upper d answer =
+    ((answer ≡ 0) × ((i : ℕ) → i < d → upper i ≡ true)) ⊎
+    ((k : ℕ) × (answer ≡ k +ₙ 2) × (k < d) × (upper k ≡ false) ×
+      ((i : ℕ) → k < i → i < d → upper i ≡ true))
+
+pub sibling : (upper : Mask) (d : ℕ) → Next upper d (cursor upper d)
+sibling upper zero = inl (refl,λ i lt. absurd omega)
+sibling upper (suc k) = inspect (sibling upper k) (upper k) refl
+  where
+    raised : (t : ℕ) → Next upper k t → upper k ≡ true → Next upper (suc k) t
+    raised t (inl end) e =
+        inl (end.0,λ i lt. elim (ℕ_discrete i k) [
+          | yes eq ↦ ap upper eq ∙ e
+          | no ne ↦ end.1 i omega ])
+    raised t (inr live) e =
+        inr (live.0,live.1,omega only live.2,live.3,
+          λ i lo hi. elim (ℕ_discrete i k) [
+            | yes eq ↦ ap upper eq ∙ e
+            | no ne ↦ live.4 i lo omega ])
+    inspect : Next upper k (cursor upper k) → (b : Bool) → upper k ≡ b →
+        Next upper (suc k) (cond b (cursor upper k) (k +ₙ 2))
+    inspect prev true e = raised _ prev e
+    inspect prev false e = inr (k,refl,omega,e,λ i lo hi. absurd omega)
+
+abbrev pub Mirrors : List M.Frame → Mask → ℕ → Type 0
+Mirrors path upper d = (i : ℕ) → i < d → eqb (M.frame path i).3 0 ≡ not (upper i)
+
+pub back : (path : List M.Frame) (upper : Mask) (d : ℕ) → Mirrors path upper d →
+    (M.back path d).1 ≡ cursor upper d
+back path upper zero h = refl
+back path upper (suc k) h = rw (h k omega) (go (back path upper k (λ i lt. h i omega)) (upper k) _)
+  where
+    go : (M.back path k).1 ≡ cursor upper k → (b : Bool) (updated : List M.Frame) →
+        (cond (not b) (updated,k +ₙ 2) (M.back path k)).1 ≡
+          cond b (cursor upper k) (k +ₙ 2)
+    go prev false out = refl
+    go prev true out = prev
+
+abbrev pub flipped : M.Frame → M.Frame
+flipped f = (f.0,f.1,f.2,1)
+
+-- The native rewind writes just one slot. Bytes after that slot are
+-- stale, and the next active path is the prefix ending at the flip.
+trim : (path : List M.Frame) (upper : Mask) (k d : ℕ) → Mirrors path upper d →
+    k < d → ((i : ℕ) → k < i → i < d → upper i ≡ true) →
+    M.back path d ≡ M.back path (suc k)
+trim path upper k zero mirror lt tail = absurd omega
+trim path upper k (suc i) mirror lt tail = elim (ℕ_discrete k i) [
+  | yes eq ↦ ap (λ j. M.back path (suc j)) (sym eq)
+  | no ne ↦ rw (mirror i omega,tail i omega omega)
+      (trim path upper k i (λ j hj. mirror j omega) omega (λ j h q. tail j h omega))
+]
+
+pub rewind : (path : List M.Frame) (upper : Mask) (k d : ℕ) → Mirrors path upper d →
+    d ≤ₙ length path → k < d → upper k ≡ false →
+    ((i : ℕ) → k < i → i < d → upper i ≡ true) →
+    let state = M.back path d in
+    (state.1 ≡ k +ₙ 2) ×
+    (M.frame state.0 k ≡ flipped (M.frame path k)) ×
+    ((j : ℕ) → j < k → M.frame state.0 j ≡ M.frame path j)
+rewind path upper k d mirror fit lt low tail =
+    let next = flipped (M.frame path k) in
+    let default : M.Frame = (0,0,0,0) in
+    rw (trim path upper k d mirror lt tail,mirror k lt,low)
+      (refl,get_or-set_same path k next default omega,λ j hj. get_or-set-ne path k j next default omega)
+
+-- A complete tag on an arbitrary caller-provided callback carries no
+-- mathematical information. Supply the dispatch implications only for
+-- the fixed built-in LP and for the path accepted by the host checker.
+mod _ (p : Node) (src : ℕ → D.Row) (flip : ℕ → Bool) (H : Mat) (d : Vec)
+    (raw : Original p (D.matrix src flip) (D.right src flip))
+    (check status : ℕ) (canvas builtin proved matched : Bool) (answer : ℕ)
+    (cuts : matched ≡ true → Cuts p (D.matrix src flip) (D.right src flip))
+    (origin : builtin ≡ true → status ≡ 2 → proved ≡ true → Evidence p src flip H d) where
+  pub release : shortcut check p.depth status canvas builtin proved matched answer ≡ true →
+      Empty p
+  release h =
+      let auth = (eligible check p.depth status canvas builtin proved matched answer).0 h in
+      certified p src flip H d raw (cuts auth.6) (origin auth.4 auth.2 auth.5)
+
+-- This bridge charges one primary node, preserving the incumbent.
+-- Both a certified shortcut and a positive auxiliary minimum discharge
+-- the same logical obligation of MixedSchedule.drop.
+abbrev pub room : Node → Bool
+room p = G.fits p.m p.n p.depth false
+
+mod _ (valid : Vec → Type 0) (score : Vec → ℚ) (budget : ℕ) where
+  abbrev pub Ledger : List Node → Option Vec → ℕ → Type 0
+  Ledger = G.Run valid score Path room true budget
+
+  pub visit : (p : Node) (rest : List Node) (best : Option Vec) (spent : ℕ) →
+      Ledger (p ∷ rest) best spent → G.Go valid score Path room true budget p rest best spent →
+      Empty p → Ledger rest best (suc spent)
+  visit p rest best spent prev dispatched denied =
+      G.drop prev dispatched (λ x h member. absurd (denied x member))
+
+  pub charged : (p : Node) (rest : List Node) (best : Option Vec) (spent : ℕ) →
+      Ledger (p ∷ rest) best spent → M.Fits p.m p.n p.depth false → spent < budget →
+      Empty p → Ledger rest best (suc spent) × G.Covered valid score Path room true budget rest best (suc spent)
+  charged p rest best spent prev fit lt denied =
+      let next = visit p rest best spent prev (grind_qf only (fit,lt)) denied in
+      (next,G.invariant valid score Path room true budget next)
+
+-- Descent also checks the transported fraction against the original
+-- driver's exact total. Even a surrogate must imply the same integer cut.
+pub exact-floor : (n d a b : ℕ) →
+    let k = a / b in
+    (k *ₙ d < n) → (n < (k +ₙ 1) *ₙ d) →
+    (n / d ≡ k) × ((q : ℕ) (v : ℚ) → v ≡ nat q →
+      (B.Low k v ⊎ B.High k v) × (B.Low k v → B.High k v → ⊥))
+exact-floor n d a b low high =
+    (div-eq_of_lt-le d omega high,λ q v h. children (a / b) q v h)
+
+pub surrogate : (k : ℕ) → (2 *ₙ k +ₙ 1) / 2 ≡ k
+surrogate k = div-eq_of_lt-le 2 omega omega
+
+-- All rows in the actual path must match the host shadow, including
+-- earlier cuts and the one appended slack column per side. This uses
+-- the checked cursor after resume, even if the call itself was faulty.
+pub settlement : (p : Node) (src : ℕ → D.Row) (flip : ℕ → Bool) (H : Mat) (d : Vec) →
+    Original p (D.matrix src flip) (D.right src flip) →
+    (check status : ℕ) (canvas builtin proved matched : Bool) (answer next : ℕ) →
+    (matched ≡ true → Cuts p (D.matrix src flip) (D.right src flip)) →
+    (builtin ≡ true → status ≡ 2 → proved ≡ true → Evidence p src flip H d) →
+    shortcut check p.depth status canvas builtin proved matched answer ≡ true →
+    next ≡ cursor p.upper p.depth →
+    (valid : Vec → Type 0) (score : Vec → ℚ) (budget spent : ℕ) (rest : List Node)
+    (best : Option Vec) → Ledger valid score budget (p ∷ rest) best spent →
+    M.Fits p.m p.n p.depth false → spent < budget →
+    Empty p × Next p.upper p.depth next ×
+    Ledger valid score budget rest best (suc spent) ×
+    G.Covered valid score Path room true budget rest best (suc spent)
+settlement p src flip H d raw check status canvas builtin proved matched answer next cuts origin auth
+    resumed valid score budget spent rest best prev fit lt =
+    let excluded = release p src flip H d raw check status canvas builtin proved matched answer cuts origin auth in
+    let proof = charged valid score budget p rest best spent prev fit lt excluded in
+    (excluded,subst (Next p.upper p.depth) (sym resumed) (sibling p.upper p.depth),proof.0,proof.1)
+
+-- A complete tag can never cause an empty root to be published or
+-- consume a custom solver's assertion. The inspect request and the
+-- exact return from decide are independently necessary.
+pub boundary :
+    (M.action 1 0 [] ≡ 1) ×
+    (shortcut 2 0 2 true true true true 1 ≡ false) ×
+    (shortcut 2 1 2 false true true true 1 ≡ false) ×
+    (shortcut 2 1 2 true false true true 1 ≡ false) ×
+    (shortcut 2 1 2 true true false true 1 ≡ false) ×
+    (shortcut 2 1 2 true true true false 1 ≡ false) ×
+    (shortcut 2 1 2 true true true true 2 ≡ false) ×
+    (shortcut 2 1 1 true true true true 1 ≡ false) ×
+    (shortcut 1 1 2 true true true true 1 ≡ false) ×
+    (shortcut 2 1 2 true true true true 1 ≡ true) ×
+    (M.back [ (2,8,9,0), (6,1,2,1) ] 2 ≡ ([ (2,8,9,1), (6,1,2,1) ],2)) ×
+    (M.back [ (2,8,9,1), (6,1,2,1) ] 2 ≡ ([ (2,8,9,1), (6,1,2,1) ],0))
+boundary = (refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl)
+
+-- The converse check on native output. The staged buffer is zeroed
+-- before each call to branch_row. The marks loop touches only original
+-- columns and the final set writes exactly one signed slack byte.
+abbrev pub InRange : ℕ → List ℕ → Type 0
+InRange n js = On js (λ i. i < n)
+
+outside : (n : ℕ) (js : List ℕ) → InRange n js → (j : ℕ) → n ≤ₙ j → contains js j ≡ false
+outside n [] ok j hj = refl
+outside n (i ∷ is) ok j hj = grind_qf only (hj,ok.0,outside n is ok.1 j hj)
+
+absent : (js : List ℕ) (j : ℕ) → On js (λ i. i ≢ j) → contains js j ≡ false
+absent [] j h = refl
+absent (i ∷ is) j h = grind_qf only (h.0,absent is j h.1)
+
+literal : (n : ℕ) (js : List ℕ) → S.Distinct js → InRange n js →
+    Marked (R.columns n) js (contains js)
+literal n [] unique ok = (tt,count n,tt)
+  where
+    count : (k : ℕ) → marked (R.columns k) (contains []) ≡ 0
+    count zero = refl
+    count (suc k) = omega only (count k)
+literal n (i ∷ is) unique ok =
+    let tail = literal n is unique.1 ok.1 in
+    let p = (L.range n i).1 ok.0 in
+    let hit : contains (i ∷ is) i ≡ true = grind_qf in
+    let count = minus-one (R.columns n) (contains (i ∷ is)) i (R.unique n) p hit in
+    let eq : clear (contains (i ∷ is)) i ≡ contains is =
+        fun_ext λ j. grind_qf only (absent is i unique.0) in
+    (unique,count ∙ ap suc (ap (marked (R.columns n)) eq ∙ tail.1),((p,hit),rest is tail.2))
+  where
+    rest : (xs : List ℕ) → On xs (λ j. S.Present j (R.columns n) × (contains is j ≡ true)) →
+        On xs (λ j. S.Present j (R.columns n) × (contains (i ∷ is) j ≡ true))
+    rest [] h = tt
+    rest (j ∷ xs) h = ((h.0.0,grind_qf only h.0.1),rest xs h.1)
+
+pub mark-read : (n : ℕ) (group bytes : List ℕ) → InRange n group → n ≤ₙ length bytes →
+    (j : ℕ) →
+    get_or (M.marks n group bytes) j 0 ≡ cond (contains group j) 1 (get_or bytes j 0)
+mark-read n [] bytes ok room j = refl
+mark-read n (i ∷ is) bytes ok room j =
+    let e = (ltb-eq-true_iff i n).1 ok.0 in
+    let len : n ≤ₙ length (set bytes i 1) = rw length-set room in
+    let next = mark-read n is (set bytes i 1) ok.1 len j in
+    rw e (next ∙ step (ℕ_discrete i j))
+  where
+    step : Dec (i ≡ j) → cond (contains is j) 1 (get_or (set bytes i 1) j 0) ≡
+        cond (contains (i ∷ is) j) 1 (get_or bytes j 0)
+    step (yes same) = grind_qf only (same,get_or-set_same bytes i 1 0 (omega only (ok.0,room)))
+    step (no ne) = grind_qf only (ne,get_or-set-ne bytes i j 1 0 ne)
+
+size : (n : ℕ) (group bytes : List ℕ) → InRange n group →
+    length (M.marks n group bytes) ≡ length bytes
+size n [] bytes ok = refl
+size n (i ∷ is) bytes ok =
+    rw ((ltb-eq-true_iff i n).1 ok.0) (size n is (set bytes i 1) ok.1 ∙ length-set _ _ _)
+
+-- Only bytes 0, 1 and 255 occur in an honest path row.
+abbrev pub signed : ℕ → ℚ
+signed v = cond (eqb v 255) (neg 𝟙) (nat v)
+
+bit-read : (b : Bool) → signed (cond b 1 0) ≡ cond b 𝟙 𝟘
+bit-read true = refl
+bit-read false = refl
+
+sign-read : (b : Bool) → signed (cond (not b) 1 255) ≡ cond b (neg 𝟙) 𝟙
+sign-read true = refl
+sign-read false = refl
+
+mod _ (p : Node) (path : List M.Frame) (bytes : List ℕ)
+    (width : length bytes ≡ p.n +ₙ p.depth) (fresh : (j : ℕ) → get_or bytes j 0 ≡ 0)
+    (mirror : Mirrors path p.upper p.depth) (i : ℕ) (hi : i < p.depth)
+    (inside : InRange p.n (p.group i)) where
+  abbrev byte : ℕ → ℚ
+  byte j = signed (get_or (M.row p.n (p.group i) bytes path i false) j 0)
+
+  pub prefix : (j : ℕ) → j < p.n → byte j ≡ bit (contains (p.group i)) j
+  prefix j hj =
+      let a = M.marks p.n (p.group i) bytes in
+      let v = cond (eqb (M.frame path i).3 0) 1 255 in
+      rw (get_or-set-ne a (p.n +ₙ i) j v 0 omega,
+        mark-read p.n (p.group i) bytes inside omega j,fresh j) (bit-read _)
+
+  pub diagonal : (k : ℕ) → k < p.depth →
+      byte (p.n +ₙ k) ≡ sign p i * S.identity ℕ_discrete i k
+  diagonal k hk = read (ℕ_discrete k i)
+    where
+      a : List ℕ
+      a = M.marks p.n (p.group i) bytes
+
+      v : ℕ
+      v = cond (eqb (M.frame path i).3 0) 1 255
+
+      read : (decision : Dec (k ≡ i)) →
+          byte (p.n +ₙ k) ≡ sign p i * S.unit-entry decision
+      read (yes e) =
+          let enough : p.n +ₙ i < length a = omega only (size p.n (p.group i) bytes inside,width,hi) in
+          rw (e,get_or-set_same a (p.n +ₙ i) v 0 enough,mirror i hi)
+            (sign-read (p.upper i) ∙ sym (orientation p i) ∙ sym (mul-one _))
+      read (no ne) =
+          let j = p.n +ₙ k in
+          let dif : p.n +ₙ i ≢ j = omega in
+          rw (get_or-set-ne a (p.n +ₙ i) j v 0 dif,
+            mark-read p.n (p.group i) bytes inside omega j,
+            outside p.n (p.group i) inside j omega,fresh j) (sym (mul-zero _))
+
+-- branch_row's bound is the floor for the first side and the next
+-- integer for its sibling. The independent mirror fixes both numbers.
+pub read-bound : (p : Node) (path : List M.Frame) (i : ℕ) →
+    eqb (M.frame path i).3 0 ≡ not (p.upper i) →
+    (M.frame path i).1 ≡ p.low i → (M.frame path i).2 ≡ suc (p.low i) →
+    nat (M.bound (M.frame path i)) ≡ target p i
+read-bound p path i way lo hi = rw (way,lo,hi) (law (p.upper i))
+  where
+    law : (b : Bool) →
+        nat (cond (not b) (p.low i) (suc (p.low i))) ≡
+        nat (cond b (suc (p.low i)) (p.low i))
+    law true = refl
+    law false = refl
+
+pub staged : (p : Node) (H : Mat) (d : Vec) (path : List M.Frame) (bytes : List ℕ) →
+    length path ≡ p.depth → length bytes ≡ p.n +ₙ p.depth →
+    ((j : ℕ) → get_or bytes j 0 ≡ 0) →
+    Mirrors path p.upper p.depth →
+    ((i : ℕ) → i < p.depth →
+        S.Distinct (p.group i) × InRange p.n (p.group i) ×
+        ((M.frame path i).1 ≡ p.low i) × ((M.frame path i).2 ≡ suc (p.low i)) ×
+        (d (p.m +ₙ i) ≡ nat (M.bound (M.frame path i))) ×
+        ((j : ℕ) → j < p.n +ₙ p.depth → H (p.m +ₙ i) j ≡
+            signed (get_or (M.row p.n (p.group i) bytes path i false) j 0))) → Cuts p H d
+staged p H d path bytes size-ok width fresh mirror physical i hi =
+    let c = physical i hi in
+    (c.4 ∙ read-bound p path i (mirror i hi) c.2 c.3,contains (p.group i),
+     literal p.n (p.group i) c.0 c.1,
+     λ j hj. c.5 j omega ∙ prefix p path bytes width fresh mirror i hi c.1 j hj,
+     λ k hk. c.5 (p.n +ₙ k) omega ∙ diagonal p path bytes width fresh mirror i hi c.1 k hk)
+
+-- Specialize the host proof to exact native replies: inspect on
+-- infeasible status, decide with an empty ratio slice, then resume
+-- with accepted = hit = false. There is no second LP visit.
+pub native-step : (p : Node) (src : ℕ → D.Row) (flip : ℕ → Bool) (H : Mat) (d : Vec) →
+    Original p (D.matrix src flip) (D.right src flip) →
+    Cuts p (D.matrix src flip) (D.right src flip) → Evidence p src flip H d →
+    (path : List M.Frame) → length path ≡ p.depth → Mirrors path p.upper p.depth →
+    0 < p.depth → M.Fits p.m p.n p.depth true →
+    (valid : Vec → Type 0) (score : Vec → ℚ) (budget spent : ℕ) (rest : List Node)
+    (best : Option Vec) → Ledger valid score budget (p ∷ rest) best spent → spent < budget →
+    Empty p × Next p.upper p.depth (M.back path (length path)).1 ×
+    Ledger valid score budget rest best (suc spent) ×
+    G.Covered valid score Path room true budget rest best (suc spent)
+native-step p src flip H d raw cuts evidence path len mirror pos fit valid score budget spent rest best prev lt =
+    let check = G.inspect p.depth (G.fits p.m p.n p.depth true) 2 false false in
+    let allowed = (actual p.depth p.m p.n false false).1 (pos,fit) in
+    let resumed = ap (λ k. (M.back path k).1) len ∙ back path p.upper p.depth mirror in
+    let live : M.Fits p.m p.n p.depth false =
+        let m = p.m +ₙ p.depth in
+        let extra = m +ₙ p.n +ₙ p.depth +ₙ 1 in
+        let le : m *ₙ extra ≤ₙ m *ₙ (extra +ₙ 1) = mul-le-mul (le_refl m) omega in
+        (fit.0,fit.1,omega only (fit.2,le)) in
+    settlement p src flip H d raw check 2 true true true true (M.action 1 0 []) _
+      (λ _. cuts) (λ _ _ _. evidence) allowed resumed valid score budget spent rest best prev live lt
+
+-- For inspect's second arm, refusal differs from falling back to the
+-- auxiliary LP. An absent decide export permits the latter. An actual
+-- wrong answer from that export must stop the search immediately.
+abbrev pub probe : ℕ → ℕ → Bool → Bool → Bool → Bool → Bool → Bool → Bool → ℕ → ℕ
+probe depth status rejected primal canvas builtin proved matched available answer =
+    cond (not matched || eqb depth 0 || not (eqb status 2 || (eqb status 1 && rejected && primal)))
+      0 (cond (canvas && builtin && eqb status 2 && proved && available)
+        (cond (eqb answer 1) 1 0) 2)
+
+pub disposition : (depth status : ℕ) (rejected primal canvas builtin proved matched available : Bool)
+    (answer : ℕ) →
+    let tag = probe depth status rejected primal canvas builtin proved matched available answer in
+    ((tag ≡ 1) ↔ ((available ≡ true) ×
+      (shortcut 2 depth status canvas builtin proved matched answer ≡ true))) ×
+    ((tag ≡ 2) ↔ ((matched ≡ true) × (0 < depth) ×
+      ((status ≡ 2) ⊎ ((status ≡ 1) × (rejected ≡ true) × (primal ≡ true))) ×
+      ((canvas && builtin && eqb status 2 && proved && available) ≡ false)))
+disposition depth status rejected primal canvas builtin proved matched available answer =
+    (((λ h. grind_qf only h),λ h. grind_qf only h),((λ h. grind_qf only h),λ h. grind_qf only h))
+
+abbrev pub reserve : Mask → ℕ → ℕ
+reserve upper zero = 1
+reserve upper (suc k) = reserve upper k +ₙ cond (upper k) 0 1
+
+-- Strict mode cannot use this shortcut and reserves a visit for every
+-- pending sibling. Read the same count from the encoded frames.
+pub pending : (path : List M.Frame) (upper : Mask) →
+    Mirrors path upper (length path) → M.pending path ≡ reserve upper (length path)
+pending [] upper h = refl
+pending (f ∷ fs) upper h =
+    let shift = λ (i : ℕ). upper (suc i) in
+    let rest = pending fs shift (λ i hi. h (suc i) omega) in
+    grind_qf only (rest,h 0 omega,rotate upper (length fs))
+  where
+    rotate : (u : Mask) (n : ℕ) →
+        reserve u (suc n) ≡ cond (u 0) 0 1 +ₙ reserve (λ i. u (suc i)) n
+    rotate u zero = omega
+    rotate u (suc n) = omega only (rotate u n)

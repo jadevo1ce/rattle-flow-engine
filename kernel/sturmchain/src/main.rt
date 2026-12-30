@@ -1,0 +1,287 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Poly = [i64; 512];
+ghost { from native.List use get_or };
+
+fn magnitude(x: i64) -> u64
+    ensures { (pos 0 ≤ℤ x → pos result ≡ x) × (x <ℤ pos 0 → pos result ≡ pos 0 -ℤ x) }
+    ensures exact { result ≡ specs.mag x }
+{
+    if x >= 0 { x as u64 } else { (0i128 - x as i128) as u64 }
+}
+
+// One unit per remainder, including the first 0 % b when folding content.
+// MAX is outside the magnitude of every signed input to this routine.
+fn euclid(x: u64, y: u64, budget: u32) -> (u64, u32)
+    ensures replay { result ≡ specs.trace budget x y }
+    ensures exact { result.0 < 18446744073709551615 → result.0 ≡ specs.common x y }
+    ensures cost { result.1 ≤ budget }
+{
+    let mut a = x;
+    let mut b = y;
+    let mut left = budget;
+    while b != 0 {
+        if left == 0 { return (u64::MAX, 0); }
+        left -= 1;
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    (a, left)
+}
+
+// Reject before publishing any truncated quotient.
+fn exact(x: i64, d: i64) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → (pos 0 <ℤ d × v *ℤ d ≡ x) }
+{
+    if d <= 0 { return None; }
+    let Some(v) = x.checked_div(d) else { return None; };
+    let Some(back) = v.checked_mul(d) else { return None; };
+    if back != x { return None; }
+    Some(v)
+}
+
+// The divisor's sign belongs only to the term being subtracted.
+fn multipliers(a: i64, b: i64, budget: u32) -> (i64, i64, u32)
+    ensures positive { result.0 ≢ pos 0 → pos 0 <ℤ result.0 }
+    ensures cost { result.2 ≤ budget }
+    ensures exact {
+        result.0 ≢ pos 0 →
+          (0 < specs.factor_gcd a b)
+          × (result.0 *ℤ pos (specs.factor_gcd a b) ≡ pos (specs.mag a))
+          × (result.1 *ℤ pos (specs.factor_gcd a b) ≡ specs.signed a b)
+          × (result.2 ≡ (specs.trace budget (specs.mag a) (specs.mag b)).1)
+    }
+{
+    if a == 0 || b == 0 || a == i64::MIN || b == i64::MIN { return (0, 0, 0); }
+    let abs_a = magnitude(a);
+    let (g, left) = euclid(abs_a, magnitude(b), budget);
+    if g > i64::MAX as u64 || abs_a > i64::MAX as u64 { return (0, 0, 0); }
+    let Some(factor) = exact(abs_a as i64, g as i64) else { return (0, 0, 0); };
+    if factor <= 0 { return (0, 0, 0); }
+    let signed = if a < 0 { -b } else { b };
+    let Some(scale) = exact(signed, g as i64) else { return (0, 0, 0); };
+    (factor, scale, left)
+}
+
+fn cell(x: i64, y: i64, factor: i64, scale: i64) -> Option<i64>
+    ensures {
+        (z : ℤ) → result ≡ Some z →
+        (pos 0 <ℤ factor × z ≡ x *ℤ factor -ℤ scale *ℤ y) }
+{
+    if factor <= 0 { return None; }
+    let Some(l) = x.checked_mul(factor) else { return None; };
+    let Some(r) = scale.checked_mul(y) else { return None; };
+    l.checked_sub(r)
+}
+
+fn trim(row: &Poly, size: usize) -> usize
+    requires { size ≤ 512 }
+    ensures { result ≤ size }
+    ensures last { 0 < result → get_or row.now (result - 1) (pos 0) ≢ pos 0 }
+    ensures removed { (j : ℕ) → result ≤ j → j < size → get_or row.now j (pos 0) ≡ pos 0 }
+{
+    let mut i = size;
+    while i > 0 {
+        if row[i - 1] != 0 { return i; }
+        i -= 1;
+    }
+    0
+}
+
+// Divide by positive content after each cancellation, exactly when the
+// reference primitive() does. No charge for scanning zeros after g = 1.
+fn primitive(row: &mut Poly, size: usize, budget: u32) -> (bool, u32)
+    ensures normalized { result.0 ≡ true → specs.normalized row.old row.new size }
+    requires { size ≤ 512 }
+    ensures cost { result.1 ≤ budget }
+{
+    let mut g = 0u64;
+    let mut left = budget;
+    for i in 0..size {
+        let (next, spare) = euclid(g, magnitude(row[i]), left);
+        if next > i64::MAX as u64 { return (false, 0); }
+        left = spare;
+        g = next;
+        if g == 1 { return (true, left); }
+    }
+    if g > 1 {
+        for j in 0..size {
+            let Some(v) = exact(row[j], g as i64) else { return (false, 0); };
+            row[j] = v;
+        }
+    }
+    (true, left)
+}
+
+// Row and divisor contain ascending coefficients. The output length is
+// encoded as length + 1. Zero discards the entire private row and cost.
+pub fn remainder(row: &mut Poly, q: &Poly, size: usize, m: usize, budget: u32) -> (u32, u32)
+    ensures rejected { result.0 ≡ 0 → result.1 ≡ 0 }
+    ensures accepted {
+        result.0 ≢ 0 →
+        (result.1 ≤ budget × result.0 ≤ m × result.0 ≤ size + 1 × m ≤ 257 × size ≤ 512) }
+{
+    if size > 512 || m == 0 || m > 257 || q[m - 1] == 0 { return (0, 0); }
+    let mut n = size;
+    let mut left = budget;
+    while n >= m {
+        let (factor, scale, spare) = multipliers(q[m - 1], row[n - 1], left);
+        if factor == 0 || spare < n as u32 { return (0, 0); }
+        let offset = n - m;
+        for i in 0..n {
+            let y = if i < offset { 0 } else { q[i - offset] };
+            let Some(v) = cell(row[i], y, factor, scale) else { return (0, 0); };
+            row[i] = v;
+        }
+        if row[n - 1] != 0 { return (0, 0); }
+        let next = trim(row, n - 1);
+        let (ok, unused) = primitive(row, next, spare - n as u32);
+        if !ok { return (0, 0); }
+        left = unused;
+        n = next;
+    }
+    (n as u32 + 1, budget - left)
+}
+
+fn orient(x: i64, flip: bool) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → v ≡ specs.oriented flip x }
+{
+    if !flip { return Some(x); }
+    if x == i64::MIN { return None; }
+    Some(-x)
+}
+
+// Append one length-prefixed row. Only a final gcd can require changing
+// the sign of the divisor. Chain output keeps the signed divisors verbatim.
+fn append(out: &mut [i64], used: usize, q: &Poly, m: usize, flip: bool) -> usize
+    requires { 0 < m × m ≤ 257 × used ≤ 33410 }
+    ensures { result ≢ 0 → result ≡ used + 1 + m × result ≤ length out.old × result ≤ 33410 }
+    ensures contents { result ≢ 0 → specs.packed out.old out.new used q.now m flip m }
+{
+    let end = used + 1 + m;
+    if end > out.len() || end > 33410 { return 0; }
+    out[used] = m as i64;
+    for i in 0..m {
+        let Some(v) = orient(q[i], flip) else { return 0; };
+        out[used + 1 + i] = v;
+    }
+    end
+}
+
+// A failed negation aborts the whole private sequence. The gcd path
+// never negates a remainder, only its final negative-leading divisor.
+fn opposite(row: &mut Poly, size: usize) -> bool
+    requires { size ≤ 512 }
+    ensures {
+        result ≡ true → (j : ℕ) → j < size →
+          get_or row.new j (pos 0) ≡ pos 0 -ℤ get_or row.old j (pos 0) }
+{
+    for i in 0..size {
+        let Some(x) = orient(row[i], true) else { return false; };
+        row[i] = x;
+    }
+    true
+}
+
+// The writable dividend becomes the next divisor. A nonzero first
+// field is its new length plus one, so strict descent follows even
+// when the first dividend was shorter than the divisor.
+fn stage(p: &mut Poly, q: &Poly, out: &mut [i64], n: usize, m: usize,
+         used: usize, left: u32, chain: bool) -> (usize, u32, usize)
+    requires { 0 < m × m ≤ 257 × used ≤ 33410 × used ≤ length out.old }
+    ensures success {
+        result.0 ≢ 0 → result.0 ≤ m × result.1 ≤ left × used ≤ result.2
+                       × result.2 ≤ 33410 × result.2 ≤ length out.old }
+    ensures final_row { result.0 ≡ 1 → result.2 ≡ used + 1 + m }
+    ensures chain_row { result.0 ≢ 0 → chain ≡ true → result.2 ≡ used + 1 + m }
+    ensures gcd_step { 1 < result.0 → chain ≡ false → result.2 ≡ used }
+    ensures emitted { result.0 ≢ 0 → chain ≡ true → specs.packed out.old out.new used q.now m false m }
+    ensures gcd_nonnegative {
+        result.0 ≡ 1 → chain ≡ false → pos 0 ≤ℤ get_or q.now (m - 1) (pos 0) →
+            specs.packed out.old out.new used q.now m false m }
+    ensures gcd_negative {
+        result.0 ≡ 1 → chain ≡ false → get_or q.now (m - 1) (pos 0) <ℤ pos 0 →
+            specs.packed out.old out.new used q.now m true m }
+{
+    let (len, cost) = remainder(p, q, n, m, left);
+    if len == 0 { return (0, 0, 0); }
+    if chain && !opposite(p, len as usize - 1) { return (0, 0, 0); }
+    let mut end = used;
+    if chain || len == 1 {
+        end = append(out, used, q, m, !chain && q[m - 1] < 0);
+        if end == 0 { return (0, 0, 0); }
+    }
+    (len as usize, left - cost, end)
+}
+
+// Mode 0 computes a gcd, 1 also takes primitive(q) first, and 2
+// produces the Sturm tail after primitive(q). Two private buffers
+// alternate roles. No cost or output may escape a failed transaction.
+pub fn batch(a: &mut Poly, b: &mut Poly, out: &mut [i64], size: usize,
+             divisor: usize, budget: u32, mode: u32) -> (u32, u32)
+    ensures rejected { result.0 ≡ 0 → result.1 ≡ 0 }
+    ensures accepted {
+        result.0 ≢ 0 → result.1 ≤ budget × 2 ≤ result.0 × result.0 ≤ length out.old
+          × result.0 ≤ 33410 × mode ≤ 2 × size ≤ 512 × 0 < divisor × divisor ≤ 257 }
+    ensures chain_size { result.0 ≢ 0 → mode ≡ 2 → divisor + 1 ≤ result.0 }
+    ensures gcd_size { result.0 ≢ 0 → mode < 2 → result.0 ≤ divisor + 1 }
+{
+    if mode > 2 || size > 512 || divisor == 0 || divisor > 257 { return (0, 0); }
+    if b[divisor - 1] == 0 || (size != 0 && a[size - 1] == 0) { return (0, 0); }
+    let mut left = budget;
+    if mode != 0 {
+        let (ok, spare) = primitive(b, divisor, left);
+        if !ok { return (0, 0); }
+        left = spare;
+    }
+    let mut n = size;
+    let mut m = divisor;
+    let mut used = 0usize;
+    let mut reverse = false;
+    while m > 0 {
+        let (len, spare, end) = if reverse {
+            stage(b, a, out, n, m, used, left, mode == 2)
+        } else {
+            stage(a, b, out, n, m, used, left, mode == 2)
+        };
+        if len == 0 { return (0, 0); }
+        if len == 1 { return (end as u32, budget - spare); }
+        used = end;
+        left = spare;
+        reverse = !reverse;
+        n = m;
+        m = len - 1;
+    }
+    (0, 0)
+}
+
+fn main() -> u8 {
+    let mut p = [0i64; 512];
+    let mut q = [0i64; 512];
+    p[0] = -2;
+    p[2] = 1;
+    q[1] = 2;
+    let (len, cost) = remainder(&mut p, &q, 3, 2, 5);
+    if len != 2 || cost != 5 || p[0] != -1 { return 1; }
+    p[0] = -2;
+    p[2] = 1;
+    q[1] = -2;
+    if remainder(&mut p, &q, 3, 2, 4).0 != 0 { return 2; }
+    p[0] = -2;
+    p[2] = 1;
+    if remainder(&mut p, &q, 3, 2, 5).0 != 2 || p[0] != -1 { return 3; }
+    p[0] = i64::MAX;
+    p[2] = 1;
+    if remainder(&mut p, &q, 3, 2, 100).0 != 0 { return 4; }
+    let mut out = [0i64; 5];
+    p[0] = -2;
+    p[1] = 0;
+    p[2] = 1;
+    q[1] = -2;
+    let (used, cost) = batch(&mut p, &mut q, &mut out, 3, 2, 100, 2);
+    if used != 5 || cost != 9 { return 5; }
+    if out[0] != 2 || out[1] != 0 || out[2] != -1 || out[3] != 1 || out[4] != 1 { return 6; }
+    0
+}

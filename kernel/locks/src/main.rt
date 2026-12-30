@@ -1,0 +1,401 @@
+#![total]
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+mod dependencies;
+mod certificate;
+mod commit;
+
+ghost { from native.List use set, get_or };
+
+// Slots 0..9 precede the final minimization. Slot 10 controls the optional
+// lock for numeric reporting after that solve, not the solve itself.
+pub fn active(slot: u32, cost: bool, held: bool, selected: bool, extra: bool) -> bool
+    ensures { result ≡ specs.active slot cost held selected extra }
+{
+    if slot == 0 { return cost; }
+    if slot == 1 { return held & cost; }
+    if slot == 2 { return selected; }
+    if slot == 3 { return selected; }
+    if slot == 4 { return selected | extra; }
+    if slot == 5 { return cost; }
+    if slot == 6 { return held & selected; }
+    if slot == 7 { return held & cost; }
+    if slot == 8 { return selected & cost; }
+    if slot == 9 { return cost; }
+    if slot == 10 { return !selected & cost; }
+    false
+}
+
+// 0 required stage failed. On every success, apply all exact positive-RC
+// pins, even for partial certificates. 1 pins suffice, 2 lock the objective,
+// 3 lock the single utilization coordinate at its unscaled primal value.
+pub fn action(optimal: bool, primal: bool, complete: bool, fair: bool) -> u32
+    ensures { result ≡ specs.action optimal primal complete fair }
+{
+    if !(optimal & primal) { return 0; }
+    if complete { return 1; }
+    if fair { 3 } else { 2 }
+}
+
+// A serial spill trial is optional. It has no required-stage failure bit.
+pub fn serial(optimal: bool, certify: bool, complete: bool) -> bool
+    ensures { result ≡ (optimal && (not certify || complete)) }
+{
+    optimal & (!certify | complete)
+}
+
+// Success, retry without conditioning, unverified boundary, fast conflict,
+// or full IIS. Prior failures still matter after a successful final solve.
+pub fn route(exact: bool, disabled: bool, failed: bool, optimal: bool, primal: bool,
+             unsupported: bool, fast: bool) -> u32
+    ensures { result ≡ specs.route exact disabled failed optimal primal unsupported fast }
+{
+    let ok = optimal & primal;
+    if !exact & !disabled & (failed | !ok) { return 1; }
+    if ok { return 0; }
+    if unsupported { return 2; }
+    if fast { 3 } else { 4 }
+}
+
+ghost { use Rattle.locks.specs.Final as F };
+
+// ok includes both optimal status and a primal. A failed fast probe
+// replays with verification (2), a numeric failure without it (1).
+// Both replays solve the same graph exactly, without conditioning.
+pub fn final_plan(exact: bool, fast: bool, failed: bool, ok: bool, verify: bool,
+                  incomplete: bool, unsupported: bool, breakpoint: bool,
+                  direct: bool, balance: bool) -> (u32, u32, u32)
+    ensures {
+        result ≡ F.plan exact fast failed ok verify incomplete unsupported breakpoint direct balance
+    }
+{
+    let refused = failed | !ok;
+    if refused & (fast | !exact) {
+        if fast { return (0, 2, 2); }
+        return (0, 1, 1);
+    }
+    if !(refused | (verify & incomplete)) { return (0, 0, 0); }
+    let lost = failed & ok;
+    if verify {
+        if unsupported | breakpoint { return (0, 3, 3); }
+        // Keep the original-row query even when a missing required lock
+        // forces both outcomes to be incomplete. Only a proof can give 6.
+        let check = if direct { 1u32 } else { 2u32 };
+        if lost { return (check, 3, 3); }
+        return (check, 3, 6);
+    }
+    if lost { return (0, 3, 3); }
+    if unsupported {
+        if balance { return (0, 4, 4); }
+        return (0, 5, 5);
+    }
+    (0, 7, 7) // Full IIS filtering.
+}
+
+// One call per certified column in discovery order. Return true once.
+pub fn mark(seen: &mut [u8], column: usize) -> bool
+    requires { column < length seen.old }
+    ensures fresh { result ≡ eqb (get_or seen.old column 0) 0 }
+    ensures next { seen.new ≡ set seen.old column 1 }
+{
+    let fresh = seen[column] == 0;
+    seen[column] = 1;
+    fresh
+}
+
+pub fn has_cost(values: &[Scalar]) -> bool
+    ensures { result ≡ specs.has_cost values.now }
+{
+    for &x in values {
+        if x != 0.0 { return true; }
+    }
+    false
+}
+
+pub fn unit_row(row: &mut [Scalar], column: usize)
+    requires { column < length row.old }
+    ensures { (k : ℕ) → k < length row.old → specs.entry row.new k ≡ specs.unit column k }
+{
+    let mut j = 0;
+    while j < row.len() {
+        row[j] = if column == j { 1.0 } else { 0.0 };
+        j += 1;
+    }
+}
+
+ghost { use Rattle.locks.specs.Conflict as C };
+
+// The order is a schedule of independent original-domain trials.
+// A slot alone never authorizes deleting the corresponding constraint.
+pub fn conflict_plan(eligible: bool, original: bool, certified: bool,
+                     counts: &[u32], order: &mut [u32]) -> u32
+    ensures { C.Checked eligible original certified counts.now order.new result }
+    ensures idle { result ≡ 0 → order.new ≡ order.old }
+{
+    let n = order.len();
+    if !eligible || counts.len() != 5 || n > 1048576 { return 0; }
+    let pins = counts[0] as usize;
+    let fixed = counts[1] as usize;
+    let caps = counts[2] as usize;
+    let exports = counts[3] as usize;
+    let imports = counts[4] as usize;
+    if pins > n || fixed > n || caps > n || exports > n || imports > n { return 0; }
+    let b = pins + fixed;
+    let c = b + caps;
+    let d = c + exports;
+    if d + imports != n { return 0; }
+    let mut i = 0;
+    while i < n {
+        order[i] = if i < pins { 0 }
+                   else if i < b { 1 }
+                   else if i < c { 2 }
+                   else if i < d { 3 }
+                   else { 4 };
+        i += 1;
+    }
+    if original & certified { 1 } else { 2 }
+}
+
+fn main() -> u8 {
+    let mut plan = [9u32; 3];
+    if review_conflict_plan(true, false, true, &[1, 0, 0, 2, 0], &mut plan) != 2 { return 4; }
+    if plan[0] != 0 || plan[1] != 3 || plan[2] != 3 { return 5; }
+    if conflict_plan(true, true, true, &[0, 1, 1, 0, 1], &mut plan) != 1 { return 6; }
+    if conflict_plan(false, true, true, &[0, 1, 1, 0, 1], &mut plan) != 0 { return 7; }
+    let mut scratch: [Scalar; 4] = [0.0, 0.0, 0.0, 0.0];
+    certificate::pin_rows(&[1, 0], 2, &mut scratch);
+    assert!(certificate::review_report(true, false, false) == 0);
+    assert!(certificate::report(false, false, false) == 1);
+    assert!(certificate::report(true, true, true) == 2);
+    assert!(certificate::report(true, false, true) == 3);
+    let mut hard: [Scalar; 1] = [0.0];
+    let _ = certificate::review_quantity(&[1.0, 1.0], &[0, 0], &[5.0], &[(0, 2, 0)], &mut hard);
+    assert!(dependencies::review_verification_plan(false, true, true) == 0);
+    assert!(dependencies::verification_plan(true, false, false) == 4);
+    let mut mask = [0u8, 0u8];
+    dependencies::review_incidence(&[1.0, 2.0], &[0, 1], &mut mask);
+    let mut flags = [0u8, 0, 0, 0];
+    let mut slots = [0u32, 0, 0, 0];
+    let _ = dependencies::review_visit(&[], &mut flags, &mut slots, 0);
+    let end = dependencies::review_closure(&[(0, 1), (1, 2), (2, 2), (2, 4)],
+        &[3, 3, 0, 1], &[1, 1], &mut flags, &mut slots);
+    assert!(end == 3 && slots[0] == 1 && slots[1] == 3 && slots[2] == 0 && flags[2] == 0);
+    assert!(review_active(6, false, true, true, false));
+    assert!(!active(6, true, false, true, false));
+    assert!(active(4, false, false, false, true));
+    assert!(!active(10, true, false, true, false));
+    assert!(review_action(true, true, true, true) == 1);
+    assert!(action(true, true, false, true) == 3);
+    assert!(action(true, true, false, false) == 2);
+    assert!(action(true, false, true, false) == 0);
+    assert!(!review_serial(true, true, false));
+    assert!(serial(true, false, false));
+    assert!(review_route(false, false, true, true, true, false, false) == 1);
+    assert!(route(false, true, true, true, true, false, false) == 0);
+    assert!(route(true, false, false, false, true, true, true) == 2);
+    let fast = review_final_plan(true, true, true, true, true, false, false, false, true, true);
+    assert!(fast.0 == 0 && fast.1 == 2 && fast.2 == 2);
+    let locked = final_plan(true, false, true, true, true, false, false, false, false, true);
+    assert!(locked.0 == 2 && locked.1 == 3 && locked.2 == 3);
+    let partial = final_plan(true, false, false, true, true, true, false, false, true, false);
+    assert!(partial.0 == 1 && partial.1 == 3 && partial.2 == 6);
+    let source = final_plan(true, false, false, false, false, false, true, false, false, true);
+    assert!(source.0 == 0 && source.1 == 4 && source.2 == 4);
+    let mut seen = [0u8, 1u8];
+    assert!(mark(&mut seen, 0));
+    assert!(!mark(&mut seen, 0));
+    assert!(!mark(&mut seen, 1));
+    let mut row: [Scalar; 2] = [4.0, 9.0];
+    unit_row(&mut row, 1);
+    assert!(review_has_cost(&row));
+    let mut rhs: [Scalar; 1] = [0.0];
+    assert!(review_build_lock(&[0.0, 0.0], &[1.0, 4.0], &mut row, &mut rhs, 10000.0) == 0);
+    let _ = build_lock(&[-2.0, 1.0], &[1.0, 4.0], &mut row, &mut rhs, 10000.0);
+    let mut prior = [0u8, 1u8];
+    let mut fifo = [9u32, 9u32];
+    let mut pins: [Scalar; 4] = [0.0; 4];
+    let first = commit::review_stage_commit(3, 1, &[1, 0, 0], &mut prior, &mut fifo,
+        &mut pins, &[-2.0, 1.0], &[2.0, 4.0], &mut row, &mut rhs, 10000.0);
+    if first.0 != 4 || first.1 != 1 || fifo[0] != 0 || fifo[1] != 9 { return 1; }
+    if pins[0] != 1.0 || pins[3] != 0.0 || rhs[0] != 4.0 || row[1] != 1.0 { return 2; }
+    let second = commit::stage_commit(3, 2, &[1, 0], &mut prior, &mut fifo,
+        &mut pins, &[-2.0, 1.0], &[2.0, 4.0], &mut row, &mut rhs, 10000.0);
+    if second.0 != 5 || second.1 != 0 || row[0] != -10000.0 || rhs[0] != 0.0 { return 3; }
+    0
+}
+
+fn finite(x: Scalar) -> bool
+    ensures { result ≡ specs.finite x }
+{
+    x.abs() < MaybeNan::new(f64::INFINITY)
+}
+
+fn all_finite(values: &[Scalar]) -> bool
+    ensures { result ≡ specs.all_finite values.now }
+{
+    for &x in values {
+        if !finite(x) { return false; }
+    }
+    true
+}
+
+fn step(x: Scalar, m: Scalar) -> Scalar
+    ensures { result ≡ specs.step x m }
+{
+    if !finite(x) { return MaybeNan::new(f64::INFINITY); }
+    let a = x.abs();
+    if m < a { a } else { m }
+}
+
+fn peak(costs: &[Scalar]) -> Scalar
+    ensures { result ≡ specs.peak costs.now specs.zero64 }
+{
+    let mut m: Scalar = 0.0;
+    for &x in costs {
+        m = step(x, m);
+    }
+    m
+}
+
+fn normalize(costs: &[Scalar], row: &mut [Scalar], scale: Scalar, target: Scalar)
+    requires { length row.old ≡ length costs.now }
+    ensures { (k : ℕ) → k < length row.old → specs.entry row.new k ≡ specs.normalized costs.now scale target k }
+{
+    let mut j = 0;
+    while j < row.len() {
+        let relative = costs[j] / scale;
+        row[j] = relative * target;
+        j += 1;
+    }
+}
+
+fn dot(row: &[Scalar], values: &[Scalar]) -> Scalar
+    requires { length row.now ≡ length values.now }
+    ensures { result ≡ specs.dot row.now values.now (length values.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut i = 0;
+    while i < values.len() {
+        let product = row[i] * values[i];
+        sum = sum + product;
+        i += 1;
+    }
+    sum
+}
+
+// 0 no finite lock, 1 use normalized row and RHS, 2 use original and RHS.
+pub fn build_lock(costs: &[Scalar], values: &[Scalar], row: &mut [Scalar],
+                  rhs: &mut [Scalar], target: Scalar) -> u32
+    requires { length costs.now ≡ length values.now }
+    requires { length row.old ≡ length costs.now }
+    requires { length rhs.old ≡ 1 }
+    ensures mode { result ≡ specs.choice costs.now values.now row.new }
+    ensures idle_row { specs.usable (specs.peak costs.now specs.zero64) ≡ false → row.new ≡ row.old }
+    ensures idle_rhs { result ≡ 0 → rhs.new ≡ rhs.old }
+    ensures scaled {
+        specs.usable (specs.peak costs.now specs.zero64) ≡ true →
+        (k : ℕ) → k < length row.old →
+        specs.entry row.new k ≡ specs.normalized costs.now (specs.peak costs.now specs.zero64) target k
+    }
+    ensures normalized_rhs {
+        result ≡ 1 →
+        specs.entry rhs.new 0 ≡ specs.dot row.new values.now (length values.now)
+    }
+    ensures original_rhs {
+        result ≡ 2 →
+        specs.entry rhs.new 0 ≡ specs.dot costs.now values.now (length values.now)
+    }
+{
+    let scale = peak(costs);
+    if !((scale > 0.0) & (scale < MaybeNan::new(f64::INFINITY))) { return 0; }
+    normalize(costs, row, scale, target);
+    let normalized = dot(row, values);
+    if all_finite(row) & finite(normalized) {
+        rhs[0] = normalized;
+        return 1;
+    }
+    let original = dot(costs, values);
+    if all_finite(costs) & finite(original) {
+        rhs[0] = original;
+        return 2;
+    }
+    0
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_has_cost(values: &[Scalar]) -> bool
+    ensures { result ≡ specs.has_cost values.now }
+{
+    has_cost(values)
+}
+
+pub fn review_active(slot: u32, cost: bool, held: bool, selected: bool, extra: bool) -> bool
+    ensures { result ≡ specs.active slot cost held selected extra }
+{
+    active(slot,cost,held,selected,extra)
+}
+
+pub fn review_action(optimal: bool, primal: bool, complete: bool, fair: bool) -> u32
+    ensures { result ≡ specs.action optimal primal complete fair }
+{
+    action(optimal,primal,complete,fair)
+}
+
+pub fn review_serial(optimal: bool, certify: bool, complete: bool) -> bool
+    ensures { result ≡ (optimal && (not certify || complete)) }
+{
+    serial(optimal,certify,complete)
+}
+
+pub fn review_route(exact: bool, disabled: bool, failed: bool, optimal: bool, primal: bool,
+             unsupported: bool, fast: bool) -> u32
+    ensures { result ≡ specs.route exact disabled failed optimal primal unsupported fast }
+{
+    route(exact,disabled,failed,optimal,primal,unsupported,fast)
+}
+
+pub fn review_build_lock(costs: &[Scalar], values: &[Scalar], row: &mut [Scalar],
+                  rhs: &mut [Scalar], target: Scalar) -> u32
+    requires { length costs.now ≡ length values.now }
+    requires { length row.old ≡ length costs.now }
+    requires { length rhs.old ≡ 1 }
+    ensures mode { result ≡ specs.choice costs.now values.now row.new }
+    ensures idle_row { specs.usable (specs.peak costs.now specs.zero64) ≡ false → row.new ≡ row.old }
+    ensures idle_rhs { result ≡ 0 → rhs.new ≡ rhs.old }
+    ensures scaled {
+        specs.usable (specs.peak costs.now specs.zero64) ≡ true →
+        (k : ℕ) → k < length row.old →
+        specs.entry row.new k ≡ specs.normalized costs.now (specs.peak costs.now specs.zero64) target k
+    }
+    ensures normalized_rhs {
+        result ≡ 1 →
+        specs.entry rhs.new 0 ≡ specs.dot row.new values.now (length values.now)
+    }
+    ensures original_rhs {
+        result ≡ 2 →
+        specs.entry rhs.new 0 ≡ specs.dot costs.now values.now (length values.now)
+    }
+{
+    build_lock(costs,values,row,rhs,target)
+}
+
+pub fn review_final_plan(exact: bool, fast: bool, failed: bool, ok: bool, verify: bool,
+                  incomplete: bool, unsupported: bool, breakpoint: bool,
+                  direct: bool, balance: bool) -> (u32, u32, u32)
+    ensures {
+        result ≡ F.plan exact fast failed ok verify incomplete unsupported breakpoint direct balance
+    }
+{
+    final_plan(exact,fast,failed,ok,verify,incomplete,unsupported,breakpoint,direct,balance)
+}
+
+pub fn review_conflict_plan(eligible: bool, original: bool, certified: bool,
+                     counts: &[u32], order: &mut [u32]) -> u32
+    ensures { C.Checked eligible original certified counts.now order.new result }
+    ensures idle { result ≡ 0 → order.new ≡ order.old }
+{
+    conflict_plan(eligible,original,certified,counts,order)
+}

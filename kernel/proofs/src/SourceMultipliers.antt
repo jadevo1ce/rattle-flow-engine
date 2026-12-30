@@ -1,0 +1,414 @@
+-- Two bounded prices are proposed before source_cut. Their maxima below
+-- concern the proposal inequalities only. The cut has a separate audit
+-- on the original rows, and may decline even an exact proposal.
+use BoxDistanceSpec as S
+use Flow.SourcePriceReceipt as P
+use Flow.BoxDistanceReceipt as D
+use Flow.CutRouteReceipt as C
+use Flow.DyadicUnits as Y
+use Flow.Projection as E
+use Flow.QRoundNearest as R
+use Flow.BoxWideReceipt as W
+use Flow.QueueSearch as Q
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use length
+from native.Decide use dec_lt
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr, ◌↔◌
+from std.Option use Option, some
+from std.Path use ◌≡◌, refl, subst, ap, sym, ◌∙◌
+
+abbrev pub Test : Type 0
+Test = S.PriceRow → ℕ × ℕ
+
+abbrev pub left : Test
+left r = (r.1,r.4 * 16384)
+
+abbrev pub right : ℕ → Test
+right l r = (r.3,r.4 * 16384 + l * r.0 - l * r.1)
+
+-- The actual acceptance test uses products, not a second division.
+-- A zero coefficient imposes no constraint and cannot be a tight row.
+abbrev pub Fits : Test → List S.PriceRow → ℕ → ℕ → Type 0
+Fits test rows k v = (v ≤ 1048576) ×
+    ((i : ℕ) → i < k → let r = S.term rows i in
+        r.6 ≡ 0 → v * (test r).0 ≤ (test r).1)
+
+abbrev pub Tight : Test → List S.PriceRow → ℕ → ℕ → Type 0
+Tight test rows k v = (v ≡ 1048576) ⊎
+    ((i : ℕ) × (i < k) ×
+     (let r = S.term rows i in (r.6 ≡ 0) × ((test r).1 < (v + 1) * (test r).0)))
+
+abbrev pub Checked : Test → List S.PriceRow → ℕ → ℕ → Type 0
+Checked test rows k v = Fits test rows k v × Tight test rows k v
+
+-- A fixed quantity can have a negative reduced coefficient. It is still
+-- included in the subsequent price sum, unchanged.
+pub greatest : (test : Test) (rows : List S.PriceRow) (k v x : ℕ) →
+    Checked test rows k v → (x ≤ v ↔ Fits test rows k x)
+greatest test rows k v x h =
+    ((λ le. (omega only (le,h.0.0),λ i lt free.
+        omega only (N.mul-le-mul_right (test (S.term rows i)).0 le,h.0.1 i lt free))),
+     λ ok. elim h.1 [
+         inl cap ↦ omega only (cap,ok.0)
+       | inr bound ↦
+           let a = (test (S.term rows bound.0)).0 in
+           let y : x * a < (v + 1) * a =
+                omega only (ok.1 bound.0 bound.1 bound.2.0,bound.2.1) in
+           omega only (N.lt_of_mul-lt-mul_right a y) ])
+
+pub unique : (test : Test) (rows : List S.PriceRow) (k v w : ℕ) →
+    Checked test rows k v → Checked test rows k w → v ≡ w
+unique test rows k v w hv hw =
+    omega only ((greatest test rows k v w hv).1 hw.0,(greatest test rows k w v hw).1 hv.0)
+
+abbrev adjust : Test → S.PriceRow → ℕ → ℕ
+adjust test r v =
+    let a = (test r).0 in
+    let q = (test r).1 / a in
+    cond (eqb r.6 0 && ltb 0 a && ltb q v) q v
+
+step : (test : Test) (rows : List S.PriceRow) (k v : ℕ) →
+    Checked test rows k v → Checked test rows (suc k) (adjust test (S.term rows k) v)
+step test rows k v ok =
+    let r = S.term rows k in
+    let a = (test r).0 in
+    let b = (test r).1 in
+    let w = adjust test r v in
+    let next : w ≤ v = grind_qf in
+    let current : r.6 ≡ 0 → w * a ≤ b = λ free.
+          elim (dec_lt 0 a) [
+            yes positive ↦
+                let below : w ≤ b / a = grind_qf only (free,positive) in
+                (N.le-div_iff_mul-le positive).0 below
+          | no skip ↦ let z : a ≡ 0 = omega only skip in omega only (ap (w *◌) z,N.mul-zero w) ] in
+    let previous = (greatest test rows k v w ok).0 next in
+    let tight : Tight test rows (suc k) w = elim (dec_lt w v) [
+         yes change ↦
+            let active : r.6 ≡ 0 = grind_qf only change in
+            let positive : 0 < a = grind_qf only change in
+            let low : b / a < w + 1 = grind_qf only change in
+            inr (k,omega,(active,(N.div-lt_iff_lt-mul positive).0 low))
+       | no same ↦
+            let equal : v ≡ w = omega only (same,next) in
+            subst (Tight test rows (suc k)) equal
+                (elim ok.1 [
+                  inl cap ↦ inl cap
+                | inr row ↦ inr (row.0,omega only row.1,row.2) ]) ] in
+    ((previous.0,λ i range. elim (dec_lt i k) [
+        yes earlier ↦ previous.1 i earlier
+      | no last ↦ let eq : i ≡ k = omega only (range,last) in rw eq current ]),tight)
+
+abbrev pub Valid : List S.PriceRow → ℕ → Type 0
+Valid rows k = (i : ℕ) → i < k → S.validPrice (S.term rows i) ≡ true
+
+-- Invalid rows force zero and the remaining prefix minimum can never
+-- restore a positive first multiplier. Valid rows may also force zero.
+pub inspected : (rows : List S.PriceRow) (k : ℕ) →
+    0 < S.first rows k → Valid rows k
+inspected rows zero pos i h = absurd (omega only h)
+inspected rows (suc k) pos i h =
+    let prior : 0 < S.first rows k = grind_qf only pos in
+    elim (dec_lt i k) [
+      yes earlier ↦ inspected rows k prior i earlier
+    | no last ↦ let eq : i ≡ k = omega only (last,h) in
+        rw eq (grind_qf only pos) ]
+
+initial : (test : Test) (rows : List S.PriceRow) → Checked test rows 0 1048576
+initial test rows = ((omega,λ i lt. absurd (omega only lt)),inl refl)
+
+pub first : (rows : List S.PriceRow) (k : ℕ) → Valid rows k →
+    Checked left rows k (S.first rows k)
+first rows zero valid = initial left rows
+first rows (suc k) valid =
+    let v = S.first rows k in
+    let next : adjust left (S.term rows k) v ≡ S.first rows (suc k) =
+          grind_qf only (valid k omega) in
+    subst (Checked left rows (suc k)) next
+        (step left rows k v (first rows k (λ i lt. valid i (omega only lt))))
+
+pub second : (rows : List S.PriceRow) (l k : ℕ) →
+    Checked (right l) rows k (S.second rows l k)
+second rows l zero = initial (right l) rows
+second rows l (suc k) =
+    let v = S.second rows l k in
+    let next : adjust (right l) (S.term rows k) v ≡ S.second rows l (suc k) = grind_qf in
+    subst (Checked (right l) rows (suc k)) next
+        (step (right l) rows k v (second rows l k))
+
+-- A positive host reply includes both tightness witnesses, even when
+-- their rows differ. No row may be skipped during the input-size checks.
+abbrev pub Pair : List S.PriceRow → ℕ → ℕ → Type 0
+Pair rows l h =
+    (1 ≤ length rows) × (length rows ≤ 192) × Valid rows (length rows) ×
+    (0 < l) × (0 < h) × Checked left rows (length rows) l ×
+    Checked (right l) rows (length rows) h
+
+pub reply : (rows : List S.PriceRow) (l h : ℕ) →
+    Pair rows l h ↔ ((0 < l) × (S.multipliers rows ≡ (l,h)))
+reply rows l h = (forward,backward)
+  where
+    forward : Pair rows l h → (0 < l) × (S.multipliers rows ≡ (l,h))
+    forward p =
+        let k = length rows in
+        let a = unique left rows k (S.first rows k) l (first rows k p.2) p.5 in
+        let b = unique (right l) rows k (S.second rows l k) h (second rows l k) p.6 in
+        (p.3,grind_qf only (p.0,p.1,p.3,p.4,a,b))
+    backward : (0 < l) × (S.multipliers rows ≡ (l,h)) → Pair rows l h
+    backward p =
+        let k = length rows in
+        let a : S.first rows k ≡ l = grind_qf only (p.0,p.1) in
+        let b : S.second rows l k ≡ h = grind_qf only (p.0,p.1,a) in
+        let valid = inspected rows k (omega only (a,p.0)) in
+        (grind_qf only (p.0,p.1),grind_qf only (p.0,p.1),valid,p.0,grind_qf only (p.0,p.1),
+          subst (Checked left rows k) a (first rows k valid),
+          subst (Checked (right l) rows k) b (second rows l k))
+
+-- This is an ordered maximum. It does not optimize the final gap or
+-- jointly maximize both multipliers over all dual-feasible pairs.
+pub maxima : (rows : List S.PriceRow) (l h : ℕ) → Pair rows l h →
+    ((x : ℕ) → x ≤ l ↔ Fits left rows (length rows) x) ×
+    ((y : ℕ) → y ≤ h ↔ Fits (right l) rows (length rows) y)
+maxima rows l h ok =
+    (λ x. greatest left rows (length rows) l x ok.5,
+     λ y. greatest (right l) rows (length rows) h y ok.6)
+
+-- In acceptsMultipliers the signed credit is fee + l * (take - give).
+-- Represent that difference by its two nonnegative parts. The first
+-- inequality makes the subtraction exact, even for a net producer.
+pub credit : (r : S.PriceRow) (l h : ℕ) → l * r.1 ≤ r.4 * 16384 →
+    let a = r.4 * 16384 + l * (r.0 - r.1) in
+    let b = l * (r.1 - r.0) in
+    let v = (right l r).1 in
+    (v + b ≡ a) × (h * r.3 ≤ v ↔ h * r.3 + b ≤ a) ×
+    (v < (h + 1) * r.3 ↔ a < (h + 1) * r.3 + b)
+credit r l h le =
+    let eq : (right l r).1 + l * (r.1 - r.0) ≡ r.4 * 16384 + l * (r.0 - r.1) =
+        omega only (le,N.mul-sub l r.1 r.0,N.mul-sub l r.0 r.1) in
+    (eq,(λ p. omega only (eq,p),λ p. omega only (eq,p)),
+        (λ p. omega only (eq,p),λ p. omega only (eq,p)))
+
+-- Every integer used to check either price fits binary64. This bound
+-- includes the next price used in each strict tightness comparison.
+pub room : (r : S.PriceRow) (l h : ℕ) → S.validPrice r ≡ true →
+    l ≤ 1048576 → h ≤ 1048576 →
+    let fee = r.4 * 16384 in
+    let exact = λ (n : ℕ). Y.Exact (n * D.unit) in
+    (exact fee) × exact (l * (r.0 - r.1)) × exact (l * (r.1 - r.0)) ×
+    exact (fee + l * (r.0 - r.1)) × exact ((right l r).1) ×
+    exact (l * r.1) × exact ((l + 1) * r.1) × exact (h * r.3) × exact ((h + 1) * r.3)
+room r l h valid x y =
+    let a : r.0 ≤ 16777216 = grind_qf only valid in
+    let b : r.1 ≤ 16777216 = grind_qf only valid in
+    let c : r.3 ≤ 16777216 = grind_qf only valid in
+    let f : r.4 ≤ 16777216 = grind_qf only valid in
+    let m : l + 1 ≤ 1048577 = omega only x in
+    let n : h + 1 ≤ 1048577 = omega only y in
+    let fwd = N.mul-le-mul x a in
+    let rev = N.mul-le-mul x b in
+    let diff = N.mul-sub l r.0 r.1 in
+    (word _ (omega only f),word _ (omega only (diff,fwd)),
+     word _ (omega only (N.mul-sub l r.1 r.0,rev)),
+     word _ (omega only (f,fwd,diff)),word _ (omega only (f,fwd)),
+     word _ (omega only rev),word _ (omega only (N.mul-le-mul m b)),
+     word _ (omega only (N.mul-le-mul y c)),word _ (omega only (N.mul-le-mul n c)))
+  where
+    word : (w : ℕ) → w < 35184372088832 → Y.Exact (w * D.unit)
+    word w bound = Y.representable w 1074 (omega only bound) (omega only bound)
+
+row : (r : S.PriceRow) (l h : ℕ) → S.validPrice r ≡ true →
+    (r.6 ≡ 0 → l * r.1 ≤ r.4 * 16384) → (r.6 ≡ 0 → h * r.3 ≤ (right l r).1) →
+    S.PriceOK r l h
+row r l h valid x y =
+    let flag : r.6 ≤ 1 = grind_qf only valid in
+    let ok : (r.6 ≡ 1) ⊎ (S.minus r l h ≤ S.plus r l h) = elim (dec_lt 0 r.6) [
+      yes fixed ↦ inl (omega only (flag,fixed))
+    | no other ↦
+        let free : r.6 ≡ 0 = omega only other in
+        inr (omega only (x free,y free,N.mul_comm l r.0,N.mul_comm l r.1,N.mul_comm h r.3)) ] in
+    (grind_qf only valid,grind_qf only valid,grind_qf only valid,
+     grind_qf only valid,grind_qf only valid,grind_qf only valid,flag,ok)
+
+pub prices : (rows : List S.PriceRow) (l h : ℕ) → Pair rows l h →
+    S.Prices rows l h (length rows)
+prices rows l h verified = go (length rows) omega
+  where
+    go : (k : ℕ) → k ≤ length rows → S.Prices rows l h k
+    go zero le = tt
+    go (suc k) le =
+        (go k (omega only le),
+         row (S.term rows k) l h (verified.2 k le) (verified.5.0.1 k le) (verified.6.0.1 k le))
+-- Compatibility with the old Math.floor(n / d). The nearest-even
+-- division cannot round up to a larger integer: in units of 2^-1074
+-- the error after multiplying back by d is strictly below one.
+pub divided : (n d y : ℕ) → n < 2 ^ 45 → 0 < d → d ≤ 16777216 →
+    P.Reading n d y → y / D.unit ≡ n / d
+divided n d y small pos cap reading =
+    let q = n / d in
+    let w = reading.0 in
+    let unit = D.unit in
+    let width = E.spacing d (R.shift w) in
+    let lo = N.div-mul-le_self n d in
+    let hi : n < (q + 1) * d = (N.div-lt_iff_lt-mul pos).0 omega in
+    let exact = Y.representable q 1074
+          (omega only (small,lo,N.le-mul_of_pos_right q pos))
+          (omega only (small,lo,N.le-mul_of_pos_right q pos)) in
+    let v = R.wide (q * unit) unit in
+    let bound : q * unit * d ≤ n * unit =
+          omega only (lo,N.mul_right_comm q unit d) in
+    let order = R.order (q * unit) unit n d v w omega pos bound exact.1 reading.2 in
+    let le : R.value 1 v ≤ R.value 1 w = elim (dec_lt v w) [
+        yes lt ↦ omega only (R.increasing 1 v w omega lt)
+      | no ge ↦ let eq : v ≡ w = omega only (ge,order) in rw eq omega ] in
+    let rounded = W.up (q * unit) (R.value 1 v) (q * unit) (v,exact.1,refl) exact omega in
+    let low : q ≤ y / unit = (N.le-div_iff_mul-le omega).1
+          (omega only (rounded,le,reading.3)) in
+    let nearest = R.necessary (E.scaled n) d w (R.bracket n d w pos reading.2) in
+    let error : 2 * E.gap (n * unit) (R.value d w) ≤ width = elim nearest.1 [
+        inl infinite ↦ absurd (omega only (infinite.0,reading.1))
+      | inr valid ↦ valid.1.0 ] in
+    let narrow : width < unit = elim (R.finite w reading.1).2 [
+        inl zeroShift ↦ rw zeroShift (omega only cap)
+      | inr normal ↦ omega only (small,error,N.mul-le-mul_right width normal) ] in
+    let scale : R.value d w ≡ d * R.value 1 w =
+          N.mul_left_comm (R.mantissa w) d (2 ^ R.shift w)
+          ∙ ap (λ t. d * (R.mantissa w * t)) (sym (N.one-mul (2 ^ R.shift w))) in
+    let upper : y * d < (q + 1) * unit * d =
+          omega only (error,narrow,hi,scale,ap (d *◌) reading.3,
+              N.mul_comm y d,N.mul_right_comm (q + 1) unit d) in
+    let high : y / unit < q + 1 =
+          (N.div-lt_iff_lt-mul omega).1 (N.lt_of_mul-lt-mul_right d upper) in
+    omega only (low,high)
+-- Only non-fixed rows with a positive divisor actually run the
+-- division. With l accepted, the old second pass sees the same credit.
+pub quotients : (r : S.PriceRow) (l : ℕ) →
+    S.validPrice r ≡ true → l ≤ 1048576 → l * r.1 ≤ r.4 * 16384 →
+    ((y : ℕ) → 0 < r.1 → P.Reading (left r).1 r.1 y →
+         y / D.unit ≡ (left r).1 / r.1) ×
+    ((y : ℕ) → 0 < r.3 → P.Reading (right l r).1 r.3 y →
+         y / D.unit ≡ (right l r).1 / r.3)
+quotients r l valid cap firstOK =
+    let fee : r.4 ≤ 16777216 = grind_qf only valid in
+    let take : r.0 ≤ 16777216 = grind_qf only valid in
+    let equality = (credit r l 0 firstOK).0 in
+    let room : (right l r).1 < 2 ^ 45 =
+          omega only (equality,fee,N.mul-sub l r.0 r.1,N.mul-le-mul cap take) in
+    (λ y pos. divided (left r).1 r.1 y (omega only fee) pos (grind_qf only valid),
+     λ y pos. divided (right l r).1 r.3 y room pos (grind_qf only valid))
+-- No maximality premise appears below. Even for arbitrary proposed
+-- words, the separate source_cut receipt must still pass its own shape,
+-- all free-row inequalities, both monotone prefix scans and the final
+-- strict gap. Totals here are binary64 readings in units of 2^-1074.
+abbrev pub Review : List S.PriceRow → ℕ → ℕ → ℕ → ℕ → Type 0
+Review rows l h hi code =
+    (1 ≤ length rows) × (length rows ≤ 192) ×
+    (1 ≤ l) × (l ≤ 1048576) × (1 ≤ h) × (h ≤ 1048576) ×
+    (hi ≤ 67108864) × S.Prices rows l h (length rows) ×
+    (x y : ℕ) × P.Scan rows l h (length rows) x y ×
+    (hi + 1 < code - 1) × (code - 1 ≤ 67108864) ×
+    (y + (code - 1) * 16384 * D.unit ≤ x) × (x < y + code * 16384 * D.unit)
+
+pub audited : (rows : List S.PriceRow) (l h hi code : ℕ) →
+    Review rows l h hi code → S.SourceCut rows l h hi code
+audited rows l h hi code rec =
+    let exact = P.scan rows l h (length rows) rec.8 rec.9 rec.10 in
+    let proof : P.Audit rows l h hi code =
+          (rec.0,rec.1,rec.2,rec.3,rec.4,rec.5,rec.6,rec.7,exact.0,exact.1,
+           rec.11,rec.12,omega only (rec.13,exact.2,exact.3),
+           omega only (rec.14,exact.2,exact.3)) in
+    (P.audit rows l h hi code).0 proof
+
+-- For a positive proposal these are the remaining obligations on the
+-- same row block. A receipt with the right prices but a wrong floor
+-- cannot satisfy both sides of the final bracket.
+pub issued : (rows : List S.PriceRow) (l h hi code x y : ℕ) →
+    Pair rows l h → hi ≤ 67108864 → P.Scan rows l h (length rows) x y →
+    hi + 1 < code - 1 → code - 1 ≤ 67108864 →
+    y + (code - 1) * 16384 * D.unit ≤ x → x < y + code * 16384 * D.unit →
+    (S.multipliers rows ≡ (l,h)) × Review rows l h hi code × S.SourceCut rows l h hi code
+issued rows l h hi code x y pair limit scan strict cap down up =
+    let review : Review rows l h hi code =
+         (pair.0,pair.1,pair.3,pair.5.0.0,pair.4,pair.6.0.0,limit,prices rows l h pair,
+          x,y,scan,strict,cap,down,up) in
+    (((reply rows l h).0 pair).1,review,audited rows l h hi code review)
+
+-- The incumbent's unrounded source price n/d plus a full tick is
+-- strictly below every original assignment represented by the rows.
+-- Keep the two rounded comparisons separate, without transitivity.
+pub separates : (rows : List S.PriceRow) (l h hi code : ℕ) (bound : Bool)
+    (a b t plus minus : ℕ) (inc : P.Upper hi a) (other : P.SubtreePrice rows b) →
+    Review rows l h hi code →
+    D.Tolerance bound a b t → D.Rounded (a + t) plus → D.Rounded (b - t) minus →
+    ((inc.0 * D.unit + P.tick * inc.1) * other.1 < other.2 * inc.1) ×
+    (plus < b) × (a < minus)
+separates rows l h hi code bound a b t plus minus inc other review tol add sub =
+    let ok = audited rows l h hi code review in
+    let both = P.machine rows l h hi code bound a b t plus minus ok inc other tol add sub in
+    (P.mathematical rows other.0 l h other.1 other.2 hi code inc.0 inc.1
+         ok other.3 inc.2 inc.3,both.0,both.1)
+
+-- Source authorization has no fallback to a distance receipt on failure.
+-- A missing mandatory branch command cannot make a successful transition.
+pub unavailable : (r : C.Request) (t : C.Replies) (stable worse : Bool)
+    (gate next : Option ℕ) (k : ℕ) → C.Paid r → t.price ≡ false →
+    C.run true stable worse (C.obtained r t) gate next ≡ some k →
+    (k ≡ 3) × (gate ≡ some 0) × (next ≡ some 3)
+unavailable r t stable worse gate next k paid miss step =
+    let yes : C.obtained r t ≡ false =
+          grind only (C.zero r.source,(C.authorize r t),paid.1,miss) in
+    let result = C.select true stable worse (C.obtained r t) gate next k
+          (inr (inr (inr yes))) step in
+    (result.0,result.2 refl,result.1)
+
+pub discard : {Box X : Type 0} (legal : X → Type 0) (score : X → Q.Key)
+    (inside : Box → X → Type 0) (hint : Box → Q.Key) (b : Box) (i : X)
+    (r : C.Request) (t : C.Replies) (stable worse : Bool)
+    (gate next : Option ℕ) (tail : List Box) (p : Option Q.Key)
+    (rows : List S.PriceRow) (l h hi code a : ℕ) →
+    legal i → C.Paid r →
+    (t.price ≡ true → Review rows l h hi code) →
+    P.Represents legal score inside hint b rows →
+    P.Upper hi a → P.At (score i) a →
+    C.run true stable worse (C.obtained r t) gate next ≡ some 0 →
+    C.Preserved legal score inside hint b i stable tail p
+discard legal score inside hint b i r t stable worse gate next tail p rows l h hi code a
+        valid paid review domain upper price taken =
+    let wrong : C.Zero r → ⊥ = λ free. absurd (grind_qf only (paid.1,C.zero r.source free.1)) in
+    let checked : C.Sound legal score inside hint b i r t =
+        ((λ win. (rows,l,h,hi,code,a,(P.audit rows l h hi code).1
+             (audited rows l h hi code (review win.3)),domain,upper,price)),
+        (λ d. absurd (wrong d.0)),(λ w. absurd (wrong w.0))) in
+    C.discard legal score inside hint b i r t stable worse gate next tail p valid checked taken
+
+-- The first pass can exhaust the credit needed for a positive second
+-- price. The original independent checker can still accept another pair.
+abbrev trade : List S.PriceRow
+trade = [(16384,0,16384,0,0,4,0),(0,16384,0,16384,16384,0,0)]
+
+pub decline : (S.first trade 2 ≡ 16384) × (S.second trade 16384 2 ≡ 0) ×
+    (S.multipliers trade ≡ (0,0)) × S.SourceCut trade 8192 8192 16384 65537
+decline = (refl,refl,refl,
+    (omega,omega,omega,omega,omega,omega,omega,
+     ((tt,(omega,omega,omega,omega,omega,omega,omega,inr omega)),
+      (omega,omega,omega,omega,omega,omega,omega,inr omega)),
+     omega,omega,omega,omega,omega,refl))
+
+-- A fixed producer contributes a negative charge. Dropping it would
+-- inflate the bound from 114688 to 131072 and admit the second comparison.
+abbrev fixed : List S.PriceRow
+fixed = [(16384,0,16384,0,0,4,0),(0,16384,0,0,0,1,1),
+         (0,16384,0,0,16384,0,0),(0,0,0,16384,16384,0,0)]
+
+pub gap : (S.multipliers fixed ≡ (16384,16384)) ×
+    S.SourceCut fixed 16384 16384 16384 114689 ×
+    ((code : ℕ) → S.SourceCut fixed 16384 16384 114687 code → ⊥)
+gap = (refl,
+    (omega,omega,omega,omega,omega,omega,omega,
+     ((((tt,(omega,omega,omega,omega,omega,omega,omega,inr omega)),
+       (omega,omega,omega,omega,omega,omega,omega,inl refl)),
+       (omega,omega,omega,omega,omega,omega,omega,inr omega)),
+      (omega,omega,omega,omega,omega,omega,omega,inr omega)),
+     omega,omega,omega,omega,omega,refl),λ code cut. omega only cut.12)

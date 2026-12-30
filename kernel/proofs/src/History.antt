@@ -1,0 +1,495 @@
+-- History compression for the breakpoint model. Material and region numbers
+-- occupy distinct namespaces. A list contains just the task-bearing inputs
+-- selected for one processing share. Untagged co-inputs stay in the ledger.
+from Prim.Native.Nat use max, suc, zero, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, and-eq-true_iff, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Flag : Type 0 where
+  material : ℕ → Flag
+  region : ℕ → Flag
+
+pub record Key : Type 0 where
+  pub pool : ℕ
+  pub seen : Flag → Bool
+  pub depth : ℕ
+  pub initial : Bool
+
+pub record Recipe : Type 0 where
+  pub takes : ℕ → Bool
+  pub gives : ℕ → Bool
+  pub area : ℕ
+  pub anchored : Bool
+
+pub record Graph : Type 0 where
+  pub cut : ℕ → Bool
+  pub recipe : ℕ → Recipe
+
+-- Static graph, including every available recipe regardless of actual rates.
+abbrev pub open-input : Graph → ℕ → ℕ → Bool
+open-input g j m =
+    (g.recipe j).takes m && not (g.cut m && (g.recipe j).anchored)
+
+-- Future tests reachable by a finite path, including the length-zero path.
+pub data Future (g : Graph) : ℕ → Flag → Type 0 where
+  here : (m : ℕ) → Future g m (material m)
+  check-area : (m j : ℕ) → open-input g j m ≡ true → g.cut m ≡ true
+      → Future g m (region (g.recipe j).area)
+  follow : (m j n : ℕ) (f : Flag) → open-input g j m ≡ true
+      → (g.recipe j).gives n ≡ true → Future g n f → Future g m f
+
+abbrev pub Mask : Type 0
+Mask = ℕ → Flag → Bool
+
+-- A backwards-closed overapproximation is also safe.
+pub record Covers (g : Graph) (live : Mask) : Type 0 where
+  pub self : (m : ℕ) → live m (material m) ≡ true
+  pub test : (m j : ℕ) → open-input g j m ≡ true → g.cut m ≡ true
+      → live m (region (g.recipe j).area) ≡ true
+  pub edge : (m j n : ℕ) (f : Flag) → open-input g j m ≡ true
+      → (g.recipe j).gives n ≡ true → live n f ≡ true → live m f ≡ true
+
+pub future-covered : (g : Graph) (live : Mask) → Covers g live
+    → (m : ℕ) (f : Flag) → Future g m f → live m f ≡ true
+future-covered g live h _ _ (here m) = h.self m
+future-covered g live h _ _ (check-area m j ok c) = h.test m j ok c
+future-covered g live h _ _ (follow m j n f ok out p) =
+    h.edge m j n f ok out (future-covered g live h n f p)
+
+pub exact-mask : (g : Graph) (live : Mask)
+    → ((m : ℕ) (f : Flag) → Future g m f → live m f ≡ true)
+    → ((m : ℕ) (f : Flag) → live m f ≡ true → Future g m f)
+    → Covers g live
+exact-mask g live mark path = record {
+  self = λ m. mark m (material m) (here m);
+  test = λ m j ok c. mark m (region (g.recipe j).area) (check-area m j ok c);
+  edge = λ m j n f ok out a. mark m f (follow m j n f ok out (path n f a));
+}
+
+unfoldable pub project : Mask → Key → Key
+project live k = record k { seen = λ f. live k.pool f && k.seen f }
+
+pub kept : (live : Mask) (k : Key) (f : Flag) → live k.pool f ≡ true
+    → (project live k).seen f ≡ k.seen f
+unfolding project
+kept live k f e = ap (λ b. b && k.seen f) e
+
+-- Ordinary inputs forward even in an anchored or previously visited area.
+-- At cuts the original-task and visited-area exclusions both apply.
+unfoldable pub accepts : Graph → ℕ → Key → Bool
+accepts g j k = open-input g j k.pool &&
+    not (g.cut k.pool && k.seen (region (g.recipe j).area))
+
+pub ordinary : (g : Graph) (j : ℕ) (k : Key) → g.cut k.pool ≡ false
+    → accepts g j k ≡ (g.recipe j).takes k.pool
+unfolding accepts
+ordinary g j k e = rw e (grind_qf)
+
+pub anchored-excluded : (g : Graph) (j : ℕ) (k : Key)
+    → g.cut k.pool ≡ true → (g.recipe j).anchored ≡ true → accepts g j k ≡ false
+unfolding accepts
+anchored-excluded g j k c a = grind_qf
+
+pub visited-excluded : (g : Graph) (j : ℕ) (k : Key)
+    → g.cut k.pool ≡ true → k.seen (region (g.recipe j).area) ≡ true
+    → accepts g j k ≡ false
+unfolding accepts
+visited-excluded g j k c a = grind_qf
+
+guard-equal : (ok cut a b : Bool) → (ok ≡ true → cut ≡ true → a ≡ b)
+    → (ok && not (cut && a)) ≡ (ok && not (cut && b))
+guard-equal false cut a b eq = refl
+guard-equal true false a b eq = refl
+guard-equal true true a b eq = ap not (eq refl refl)
+
+pub accepts-project : (g : Graph) (live : Mask) → Covers g live → (j : ℕ) (k : Key)
+    → accepts g j (project live k) ≡ accepts g j k
+unfolding accepts project
+accepts-project g live h j k =
+    guard-equal (open-input g j k.pool) (g.cut k.pool)
+      ((project live k).seen (region (g.recipe j).area)) (k.seen (region (g.recipe j).area))
+      (λ ok c. kept live k (region (g.recipe j).area) (h.test k.pool j ok c))
+
+-- One predicate for the whole union. Processing marks the region exactly
+-- once even for a share that only carries tasks on ordinary inputs.
+abbrev pub mark-material : ℕ → Flag → Bool
+mark-material m (material n) = eqb m n
+mark-material m (region n) = false
+
+abbrev pub mark-region : ℕ → Flag → Bool
+mark-region m (material n) = false
+mark-region m (region n) = eqb m n
+
+unfoldable pub merge : ℕ → List Key → Flag → Bool
+merge area [] f = mark-region area f
+merge area (k ∷ ks) f = mark-material k.pool f || k.seen f || merge area ks f
+
+unfoldable pub eligible : Graph → ℕ → List Key → Bool
+eligible g j [] = true
+eligible g j (k ∷ ks) = accepts g j k && eligible g j ks
+
+unfoldable pub round : Graph → List Key → ℕ
+round g [] = zero
+round g (k ∷ ks) = max (cond (g.cut k.pool) (suc k.depth) k.depth) (round g ks)
+
+pub eligible-project : (g : Graph) (live : Mask) → Covers g live → (j : ℕ) (ks : List Key)
+    → eligible g j (map (project live) ks) ≡ eligible g j ks
+unfolding eligible
+eligible-project g live h j [] = refl
+eligible-project g live h j (k ∷ ks) =
+    ap₂ ◌&&◌ (accepts-project g live h j k) (eligible-project g live h j ks)
+
+pub round-project : (g : Graph) (live : Mask) (ks : List Key)
+    → round g (map (project live) ks) ≡ round g ks
+unfolding round project
+round-project g live [] = refl
+round-project g live (k ∷ ks) =
+    ap (max (cond (g.cut k.pool) (suc k.depth) k.depth)) (round-project g live ks)
+
+accepts-open : (g : Graph) (j : ℕ) (k : Key)
+    → accepts g j k ≡ true → open-input g j k.pool ≡ true
+unfolding accepts
+accepts-open g j k a = ((and-eq-true_iff (open-input g j k.pool)
+    (not (g.cut k.pool && k.seen (region (g.recipe j).area)))).0 a).0
+
+-- Holds for any selected tuple, any product n and any flag still live at n.
+pub merge-project : (g : Graph) (live : Mask) → Covers g live
+    → (j n : ℕ) (ks : List Key) (f : Flag)
+    → (g.recipe j).gives n ≡ true → eligible g j ks ≡ true → live n f ≡ true
+    → merge (g.recipe j).area (map (project live) ks) f ≡ merge (g.recipe j).area ks f
+unfolding merge project eligible
+merge-project g live h j n [] f out ok a = refl
+merge-project g live h j n (k ∷ ks) f out ok a =
+    let parts = (and-eq-true_iff (accepts g j k) (eligible g j ks)).0 ok in
+    ap₂ (λ b c. mark-material k.pool f || b || c)
+      (kept live k f (h.edge k.pool j n f (accepts-open g j k parts.0) out a))
+      (merge-project g live h j n ks f out parts.1 a)
+
+-- Test a return against the full post-union history before masking.
+pub revisit-project : (g : Graph) (live : Mask) → Covers g live
+    → (j n : ℕ) (ks : List Key)
+    → (g.recipe j).gives n ≡ true → eligible g j ks ≡ true
+    → merge (g.recipe j).area (map (project live) ks) (material n)
+      ≡ merge (g.recipe j).area ks (material n)
+revisit-project g live h j n ks out ok =
+    merge-project g live h j n ks (material n) out ok (h.self n)
+
+unfoldable pub child : Graph → ℕ → ℕ → List Key → Key
+child g j n ks = record {
+  pool = n;
+  seen = merge (g.recipe j).area ks;
+  depth = round g ks;
+  initial = false;
+}
+
+mask-equal : (flag a b : Bool) → (flag ≡ true → a ≡ b) → (flag && a) ≡ (flag && b)
+mask-equal false a b p = refl
+mask-equal true a b p = p refl
+
+-- A projected representative is already normalized.
+pub idempotent : (live : Mask) (k : Key) → project live (project live k) ≡ project live k
+unfolding project
+idempotent live k = λ i. record k {
+  seen = λ f. mask-equal (live k.pool f) ((project live k).seen f) (k.seen f)
+      (kept live k f) i;
+}
+
+pub child-project : (g : Graph) (live : Mask) → Covers g live
+    → (j n : ℕ) (ks : List Key)
+    → (g.recipe j).gives n ≡ true → eligible g j ks ≡ true
+    → project live (child g j n (map (project live) ks)) ≡ project live (child g j n ks)
+unfolding child project
+child-project g live h j n ks out ok = λ i. record {
+  pool = n;
+  seen = λ f. mask-equal (live n f) (merge (g.recipe j).area (map (project live) ks) f)
+      (merge (g.recipe j).area ks f) (merge-project g live h j n ks f out ok) i;
+  depth = round-project g live ks i;
+  initial = false;
+}
+
+abbrev pub compress : Mask → Option Key → Option Key
+compress live none = none
+compress live (some k) = some (project live k)
+
+abbrev pub nonempty : List Key → Bool
+nonempty [] = false
+nonempty (k ∷ ks) = true
+
+-- Each output pool is queried once per joint share. A blocked return still
+-- exists physically. Only its automatic task is absent.
+unfoldable pub enabled : Graph → ℕ → ℕ → List Key → Bool
+enabled g j n ks = nonempty ks && ((g.recipe j).gives n && eligible g j ks)
+
+unfoldable pub transfer : Graph → ℕ → ℕ → List Key → Option Key
+transfer g j n ks =
+    cond (enabled g j n ks)
+      (cond (merge (g.recipe j).area ks (material n)) none (some (child g j n ks))) none
+
+pub unseeded : (g : Graph) (j n : ℕ) → transfer g j n [] ≡ none
+unfolding transfer enabled
+unseeded g j n = refl
+
+pub return-excluded : (g : Graph) (j n : ℕ) (ks : List Key)
+    → merge (g.recipe j).area ks (material n) ≡ true → transfer g j n ks ≡ none
+unfolding transfer
+return-excluded g j n ks mark = rw mark (grind_qf)
+
+enabled-project : (g : Graph) (live : Mask) → Covers g live
+    → (j n : ℕ) (ks : List Key)
+    → enabled g j n (map (project live) ks) ≡ enabled g j n ks
+unfolding enabled
+enabled-project g live h j n [] = refl
+enabled-project g live h j n (k ∷ ks) =
+    ap (λ b. (g.recipe j).gives n && b) (eligible-project g live h j (k ∷ ks))
+
+ready : (g : Graph) (j n : ℕ) (ks : List Key) → enabled g j n ks ≡ true
+    → ((g.recipe j).gives n ≡ true) × (eligible g j ks ≡ true)
+unfolding enabled
+ready g j n ks e =
+    (and-eq-true_iff ((g.recipe j).gives n) (eligible g j ks)).0
+      ((and-eq-true_iff (nonempty ks) ((g.recipe j).gives n && eligible g j ks)).0 e).1
+
+cond-equal : (live : Mask) (b : Bool) (x y : Option Key)
+    → (b ≡ true → compress live x ≡ compress live y)
+    → compress live (cond b x none) ≡ compress live (cond b y none)
+cond-equal live true x y eq = eq refl
+cond-equal live false x y eq = refl
+
+return-equal : (live : Mask) (b : Bool) (x y : Key)
+    → project live x ≡ project live y
+    → compress live (cond b none (some x)) ≡ compress live (cond b none (some y))
+return-equal live true x y eq = refl
+return-equal live false x y eq = ap (λ k. some k) eq
+
+-- Both rejection and success are preserved, including empty selections,
+-- absent products, excluded inputs, revisits, depth and origin class.
+pub transfer-project : (g : Graph) (live : Mask) → Covers g live
+    → (j n : ℕ) (ks : List Key)
+    → compress live (transfer g j n (map (project live) ks))
+      ≡ compress live (transfer g j n ks)
+unfolding transfer
+transfer-project g live h j n ks =
+    let xs = map (project live) ks in
+    rw (enabled-project g live h j n ks)
+      (cond-equal live (enabled g j n ks)
+        (cond (merge (g.recipe j).area xs (material n)) none (some (child g j n xs)))
+        (cond (merge (g.recipe j).area ks (material n)) none (some (child g j n ks)))
+        (λ e.
+          let good = ready g j n ks e in
+          rw (revisit-project g live h j n ks good.0 good.1)
+            (return-equal live (merge (g.recipe j).area ks (material n))
+              (child g j n xs) (child g j n ks) (child-project g live h j n ks good.0 good.1))))
+
+-- Any independent choices of representatives with the same compressed
+-- tuple have the same projected image. This is the substitution step used
+-- in lifting a split joint share back to full histories.
+pub substitute : (g : Graph) (live : Mask) → Covers g live
+    → (j n : ℕ) (xs ys : List Key)
+    → map (project live) xs ≡ map (project live) ys
+    → compress live (transfer g j n xs) ≡ compress live (transfer g j n ys)
+substitute g live h j n xs ys eq =
+    sym (transfer-project g live h j n xs)
+    ∙ ap (λ ks. compress live (transfer g j n ks)) eq
+    ∙ transfer-project g live h j n ys
+
+-- Compose the result for arbitrary finite derivations. A tape slot records
+-- an optional history, so a rejected branch cannot feed the next join.
+-- Reusing slots represents shared subexpressions. Amounts, capacity and
+-- the common processing share across products belong to the flow model.
+abbrev pub Tape : Type 0
+Tape = ℕ → Option Key
+
+pub record Action : Type 0 where
+  pub inputs : List ℕ
+  pub process : ℕ
+  pub product : ℕ
+  pub destination : ℕ
+
+abbrev pub project-tape : Mask → Tape → Tape
+project-tape live t i = compress live (t i)
+
+abbrev prepend : Option Key → Option (List Key) → Option (List Key)
+prepend none tail = none
+prepend (some k) none = none
+prepend (some k) (some ks) = some (k ∷ ks)
+
+unfoldable pub collect : Tape → List ℕ → Option (List Key)
+collect t [] = some []
+collect t (i ∷ is) = prepend (t i) (collect t is)
+
+abbrev project-tuple : Mask → Option (List Key) → Option (List Key)
+project-tuple live none = none
+project-tuple live (some ks) = some (map (project live) ks)
+
+prepend-project : (live : Mask) (x : Option Key) (xs : Option (List Key))
+    → prepend (compress live x) (project-tuple live xs) ≡ project-tuple live (prepend x xs)
+prepend-project live none xs = refl
+prepend-project live (some k) none = refl
+prepend-project live (some k) (some ks) = refl
+
+collect-project : (live : Mask) (t : Tape) (is : List ℕ)
+    → collect (project-tape live t) is ≡ project-tuple live (collect t is)
+unfolding collect
+collect-project live t [] = refl
+collect-project live t (i ∷ is) =
+    ap (prepend (compress live (t i))) (collect-project live t is)
+    ∙ prepend-project live (t i) (collect t is)
+
+unfoldable pub evaluate : Graph → Action → Option (List Key) → Option Key
+evaluate g a none = none
+evaluate g a (some ks) = transfer g a.process a.product ks
+
+evaluate-project : (g : Graph) (live : Mask) → Covers g live
+    → (a : Action) (xs : Option (List Key))
+    → compress live (evaluate g a (project-tuple live xs)) ≡ compress live (evaluate g a xs)
+unfolding evaluate
+evaluate-project g live h a none = refl
+evaluate-project g live h a (some ks) = transfer-project g live h a.process a.product ks
+
+unfoldable pub write : Tape → ℕ → Option Key → Tape
+write t i x j = cond (eqb i j) x (t j)
+
+compress-branch : (live : Mask) (b : Bool) (x y : Option Key)
+    → cond b (compress live x) (compress live y) ≡ compress live (cond b x y)
+compress-branch live true x y = refl
+compress-branch live false x y = refl
+
+write-project : (live : Mask) (t : Tape) (i : ℕ) (x : Option Key)
+    → write (project-tape live t) i (compress live x) ≡ project-tape live (write t i x)
+unfolding write
+write-project live t i x = fun_ext (λ j. compress-branch live (eqb i j) x (t j))
+
+unfoldable pub step : Graph → (Option Key → Option Key) → Action → Tape → Tape
+step g save a t =
+    write t a.destination (save (evaluate g a (collect t a.inputs)))
+
+pub step-project : (g : Graph) (live : Mask) → Covers g live → (a : Action) (t : Tape)
+    → step g (compress live) a (project-tape live t)
+      ≡ project-tape live (step g (λ x. x) a t)
+unfolding step
+step-project g live h a t =
+    ap (write (project-tape live t) a.destination)
+      (ap (λ xs. compress live (evaluate g a xs)) (collect-project live t a.inputs)
+      ∙ evaluate-project g live h a (collect t a.inputs))
+    ∙ write-project live t a.destination (evaluate g a (collect t a.inputs))
+
+unfoldable pub replay : Graph → (Option Key → Option Key) → List Action → Tape → Tape
+replay g save [] t = t
+replay g save (a ∷ rest) t = replay g save rest (step g save a t)
+
+-- Normalizing after each join equals normalizing only at the very end.
+-- The equality includes every surviving slot and every rejected slot.
+pub replay-project : (g : Graph) (live : Mask) → Covers g live
+    → (actions : List Action) (t : Tape)
+    → replay g (compress live) actions (project-tape live t)
+      ≡ project-tape live (replay g (λ x. x) actions t)
+unfolding replay
+replay-project g live h [] t = refl
+replay-project g live h (a ∷ rest) t =
+    ap (replay g (compress live) rest) (step-project g live h a t)
+    ∙ replay-project g live h rest (step g (λ x. x) a t)
+
+-- Equal keys preserve both eligible and blocked consumption ports. Keeping
+-- initial separate matters when a derived task only used ordinary edges.
+pub same-observations : (g : Graph) (live : Mask) → Covers g live
+    → (x y : Key) → project live x ≡ project live y
+    → (x.pool ≡ y.pool) × (x.depth ≡ y.depth) × (x.initial ≡ y.initial)
+      × ((j : ℕ) → accepts g j x ≡ accepts g j y)
+unfolding project
+same-observations g live h x y p =
+    (ap (λ k. k.pool) p, ap (λ k. k.depth) p, ap (λ k. k.initial) p,
+      λ j. sym (accepts-project g live h j x) ∙ ap (accepts g j) p ∙ accepts-project g live h j y)
+
+-- Search may select actions dynamically using any predicate on the
+-- retained information. The full interpreter stores the original keys.
+abbrev pub Allowed : Type 1
+Allowed = Tape → Action → Type 0
+
+abbrev pub Legal : Graph → (Option Key → Option Key) → Allowed → Tape → List Action → Type 0
+Legal g save permit t [] = Unit
+Legal g save permit t (a ∷ rest) =
+    permit t a × Legal g save permit (step g save a t) rest
+
+abbrev pub via-projection : Mask → Allowed → Allowed
+via-projection live permit t = permit (project-tape live t)
+
+pub legal-project : (g : Graph) (live : Mask) → Covers g live
+    → (permit : Allowed) (t : Tape) (actions : List Action)
+    → Legal g (λ x. x) (via-projection live permit) t actions
+      ↔ Legal g (compress live) permit (project-tape live t) actions
+legal-project g live h permit t [] = (λ p. p, λ p. p)
+legal-project g live h permit t (a ∷ rest) =
+    let ih = legal-project g live h permit (step g (λ x. x) a t) rest in
+    let next : Tape → Type 0 = λ u. Legal g (compress live) permit u rest in
+    let eq = step-project g live h a t in
+    ((λ p. (p.0, subst next (sym eq) (ih.0 p.1))),
+      λ p. (p.0, ih.1 (subst next eq p.1)))
+
+-- Bidirectional reachability of entire tapes. The very same actions
+-- witness both directions, including arbitrary patterns of fan-in.
+pub reachable : (g : Graph) (live : Mask) → Covers g live
+    → (permit : Allowed) (t target : Tape)
+    → ((actions : List Action) × Legal g (λ x. x) (via-projection live permit) t actions
+      × (project-tape live (replay g (λ x. x) actions t) ≡ target))
+      ↔ ((actions : List Action) × Legal g (compress live) permit (project-tape live t) actions
+      × (replay g (compress live) actions (project-tape live t) ≡ target))
+reachable g live h permit t target =
+    ((λ p. (p.0, (legal-project g live h permit t p.0).0 p.1, replay-project g live h p.0 t ∙ p.2)),
+      λ p. (p.0, (legal-project g live h permit t p.0).1 p.1, sym (replay-project g live h p.0 t) ∙ p.2))
+
+-- A proper projection for the joint recipe {0,1} → 2 in region 7.
+-- Input 0 crosses a cut. Input 1 may have visited this area already.
+abbrev pub example-graph : Graph
+example-graph = record {
+  cut = λ m. eqb m 0;
+  recipe = λ j. record {
+    takes = λ m. eqb m 0 || eqb m 1;
+    gives = λ n. eqb n 2;
+    area = 7;
+    anchored = false;
+  };
+}
+
+abbrev pub example-mask : Mask
+example-mask m (material n) = eqb m n || ((eqb m 0 || eqb m 1) && eqb n 2)
+example-mask m (region r) = eqb m 0 && eqb r 7
+
+example-edge : (m j n : ℕ) (f : Flag) → open-input example-graph j m ≡ true
+    → (example-graph.recipe j).gives n ≡ true
+    → example-mask n f ≡ true → example-mask m f ≡ true
+example-edge m j n (material a) ok out mark = grind_qf
+example-edge m j n (region r) ok out mark = grind_qf
+
+pub example-covers : Covers example-graph example-mask
+example-covers = record {
+  self = λ m. grind_qf;
+  test = λ m j ok e. grind_qf;
+  edge = example-edge;
+}
+
+abbrev example-cut : Key
+example-cut = record { pool = 0; seen = λ f. false; depth = 0; initial = true }
+
+abbrev example-ordinary : Key
+example-ordinary = record { pool = 1; seen = mark-region 7; depth = 0; initial = false }
+
+-- Dropping the visited area on the ordinary input is safe. Putting that
+-- flag on the cut input blocks the join. Returning material 2 also blocks
+-- its automatic task. An ordinary transfer alone remains in round zero.
+example-behaviour :
+    ((project example-mask example-ordinary).seen (region 7) ≡ false)
+    × (eligible example-graph 0 [ example-cut, example-ordinary ] ≡ true)
+    × (round example-graph [ example-cut, example-ordinary ] ≡ 1)
+    × (round example-graph [ example-ordinary ] ≡ 0)
+    × (transfer example-graph 0 2 [ example-cut, example-ordinary ]
+      ≡ some (child example-graph 0 2 [ example-cut, example-ordinary ]))
+    × (transfer example-graph 0 2
+      [ record example-cut { seen = mark-region 7 }, example-ordinary ] ≡ none)
+    × (transfer example-graph 0 2
+      [ example-cut, record example-ordinary { seen = mark-material 2 } ] ≡ none)
+unfolding project eligible accepts round transfer enabled merge
+example-behaviour = (refl, refl, refl, refl, refl, refl, refl)

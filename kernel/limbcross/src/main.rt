@@ -1,0 +1,519 @@
+#![total]
+
+// A head x denotes the half-open interval [x,x+1) in the shared
+// scale for its column. Upper bound 2^64 cannot be reached by u32*u32.
+fn dominates(a: u32, b: u32, c: u32, d: u32) -> bool
+    ensures { result ≡ true → (c + 1) * (d + 1) ≤ a * b }
+{
+    let Some(upper) = ((c as u64) + 1).checked_mul((d as u64) + 1) else { return false; };
+    (a as u64) * (b as u64) >= upper
+}
+
+// 1 = less, 3 = greater, 0 = the head intervals overlap.
+pub fn limb_head(a: u32, b: u32, c: u32, d: u32) -> u32
+    ensures {
+        (result ≡ 0 ⊎ result ≡ 1 ⊎ result ≡ 3) ×
+        (result ≡ 1 → (a + 1) * (b + 1) ≤ c * d) ×
+        (result ≡ 3 → (c + 1) * (d + 1) ≤ a * b)
+    }
+{
+    if dominates(a, b, c, d) { return 3; }
+    if dominates(c, d, a, b) { return 1; }
+    0
+}
+
+// Reuse the 32-bit row recurrence from limbmul. Both products stay in
+// scratch memory and no 32768-bit intermediate crosses the boundary.
+// Only the first row needs initialization. Every subsequent row replaces
+// the next previously uninitialized word with its outgoing carry.
+fn clear(out: &mut [u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { specs.low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Multiply by the suffix starting at j=start. An all-zero row still
+// initializes its last word, which may be dirty from a previous call.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], start: usize)
+    requires { i + length ys.now < length out.old × start ≤ length ys.now }
+    ensures {
+        specs.low out.new (i + length ys.now + 1) + specs.power i * a * specs.low ys.now start ≡
+        specs.low out.old (i + length ys.now) + specs.power i * a * specs.value ys.now
+    }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { ys.len() } else { start };
+    while j < ys.len() {
+        // Inline mac in this hot loop so the compiled Wasm does not
+        // rely on the engine inlining a multi-result call per product.
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[i + j] = carry;
+}
+
+fn multiply(xs: &[u32], ys: &[u32], out: &mut [u32]) -> bool
+    ensures shape { result ≡ true ↔ specs.fits xs.now ys.now out.old }
+    ensures exact { result ≡ true → specs.value out.new ≡ specs.value xs.now * specs.value ys.now }
+{
+    if xs.len() == 0 || ys.len() == 0 || xs.len() > 512 || ys.len() > 512 { return false; }
+    if out.len() != xs.len() + ys.len() { return false; }
+    clear(out, ys.len());
+    let mut i = 0usize;
+    while i < xs.len() {
+        add_row(out, i, xs[i], ys, 0);
+        i += 1;
+    }
+    true
+}
+
+fn compare(a: &[u32], b: &[u32]) -> u32
+    requires { length a.now ≡ length b.now }
+    ensures { specs.Order (specs.value a.now) (specs.value b.now) result }
+{
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        if x < y { return 1; }
+        if x > y { return 3; }
+    }
+    2
+}
+
+// 0 = rejected, 1 = less, 2 = equal, 3 = greater. Both products are
+// normalized to the same number of words by zero-extending the factors.
+fn product_order(a: &[u32], b: &[u32], c: &[u32], d: &[u32], left: &mut [u32], right: &mut [u32]) -> u32
+    ensures ready {
+        length left.old ≡ length right.old → specs.fits a.now b.now left.old →
+        specs.fits c.now d.now right.old → result ≢ 0
+    }
+    ensures exact {
+        result ≢ 0 → specs.Order (specs.value a.now * specs.value b.now)
+                                (specs.value c.now * specs.value d.now) result
+    }
+{
+    if left.len() != right.len() { return 0; }
+    if !multiply(a, b, left) { return 0; }
+    if !multiply(c, d, right) { return 0; }
+    compare(left, right)
+}
+
+fn digit(x: u32, y: u32, borrow: u32) -> (u32, u32)
+    requires { borrow ≤ 1 }
+    ensures bound { result.1 ≤ 1 }
+    ensures exact { x + specs.radix * result.1 ≡ y + borrow + result.0 }
+{
+    let z = (x as u64) + 4294967296 - (y as u64) - (borrow as u64);
+    if z < 4294967296 { return (z as u32, 1); }
+    ((z - 4294967296) as u32, 0)
+}
+
+fn subtract(a: &mut [u32], b: &[u32]) -> bool
+    requires { length a.old ≡ length b.now }
+    ensures { result ≡ true → specs.value a.old ≡ specs.value a.new + specs.value b.now }
+{
+    let mut i = 0usize;
+    let mut borrow = 0u32;
+    while i < a.len() {
+        let (x, next) = digit(a[i], b[i], borrow);
+        a[i] = x;
+        borrow = next;
+        i += 1;
+    }
+    borrow == 0
+}
+
+// Remove the common rectangle c*b. The resulting differences are the
+// outer factors, so every zero word cancels an entire product row.
+fn cancel(a: &mut [u32], b: &[u32], c: &[u32], d: &mut [u32],
+          left: &mut [u32], right: &mut [u32]) -> u32
+    requires { (length a.old ≡ length c.now) × (length b.now ≡ length d.old) }
+    ensures {
+        result ≢ 0 → specs.Order (specs.value a.old * specs.value b.now)
+                                (specs.value c.now * specs.value d.old) result
+    }
+{
+    if !subtract(a, c) || !subtract(d, b) { return 0; }
+    product_order(a, b, d, c, left, right)
+}
+
+// All six slices are scratch. The caller stores copies of all inputs
+// and never reads them back. Reject bad dimensions before mutating.
+pub fn limb_cross(a: &mut [u32], b: &mut [u32], c: &mut [u32], d: &mut [u32],
+                  left: &mut [u32], right: &mut [u32]) -> u32
+    ensures {
+        result ≢ 0 → specs.Order (specs.value a.old * specs.value b.old)
+                                (specs.value c.old * specs.value d.old) result
+    }
+{
+    if a.len() == 0 || b.len() == 0 || a.len() > 512 || b.len() > 512 { return 0; }
+    if a.len() != c.len() || b.len() != d.len() { return 0; }
+    if left.len() != a.len() + b.len() || right.len() != left.len() { return 0; }
+    let x = compare(a, c);
+    let y = compare(b, d);
+    if x == 1 && y == 1 { return 1; }
+    if x == 3 && y == 3 { return 3; }
+    if x == 2 && y == 2 { return 2; }
+    if x >= 2 && y <= 2 { return cancel(a, b, c, d, left, right); }
+    cancel(b, a, d, c, left, right)
+}
+
+// Skip high zero words. The carry proof uses the whole unsigned value,
+// so neither a padded positive denominator nor a zero numerator is special.
+fn nonzero(xs: &[u32]) -> bool
+    ensures { result ≡ true ↔ 0 < specs.value xs.now }
+{
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        if xs[i] != 0 { return true; }
+    }
+    false
+}
+
+// Compare the new ratio to the best earlier one, retaining the first
+// occurrence on ties. Both products fit exactly in 2*w words.
+fn choose(nums: &[u32], den: &[u32], left: &mut [u32], right: &mut [u32],
+          width: usize, i: usize, best: usize) -> usize
+    requires {
+        0 < width × width ≤ 512 × length den.now ≡ length nums.now ×
+        length left.old ≡ 2 * width × length right.old ≡ 2 * width ×
+        i * width + width ≤ length nums.now × best ≤ i ×
+        best ≡ specs.pick nums.now den.now width i
+    }
+    ensures bound { result ≤ i }
+    ensures picked { result ≡ specs.pick nums.now den.now width (i + 1) }
+{
+    if i == 0 { return 0; }
+    let lo = i * width;
+    let hi = lo + width;
+    let start = best * width;
+    let stop = start + width;
+    let code = product_order(&nums[lo..hi], &den[start..stop],
+                             &nums[start..stop], &den[lo..hi], left, right);
+    if code == 1 { i } else { best }
+}
+
+// Numerators and denominators are immutable. left and right are scratch,
+// including after rejection. A zero denominator rejects the entire batch.
+pub fn ratio_pick(nums: &[u32], den: &[u32], left: &mut [u32], right: &mut [u32],
+                  width: usize) -> u32
+    ensures shape { result ≢ 0 ↔ specs.Valid nums.now den.now left.old right.old width }
+    ensures exact { result ≢ 0 → specs.Picked nums.now den.now width result }
+{
+    if width == 0 || width > 256 || nums.len() > 65536 || den.len() != nums.len() { return 0; }
+    if nums.len() % width != 0 || left.len() != width * 2 || right.len() != width * 2 { return 0; }
+    let count = nums.len() / width;
+    if count == 0 || count > 4096 { return 0; }
+    let mut best = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        let lo = i * width;
+        let hi = lo + width;
+        if !nonzero(&den[lo..hi]) { return 0; }
+        best = choose(nums, den, left, right, width, i, best);
+        i += 1;
+    }
+    (best + 1) as u32
+}
+
+// One bit for each column in the already verified inverse row. Return a
+// one-based count so zero candidates cannot be confused with rejection.
+// The caller reserves for all comparisons but charges only those needed.
+pub fn repair_plan(signs: &[u32], size: u32, indices: &mut [u32]) -> (u32, u32)
+    ensures shape { result.0 ≢ 0 ↔ specs.RepairShape signs.now size indices.old }
+    ensures exact { result.0 ≢ 0 → specs.Repair signs.now size indices.new result.0 result.1 }
+    ensures rejected { result.0 ≡ 0 → result.1 ≡ 0 }
+    ensures bound {
+        result.0 ≢ 0 → result.0 ≤ length signs.now + 1 ×
+        length signs.now * size ≤ result.1 ×
+        result.1 ≤ specs.charge (length signs.now) size (length signs.now) ×
+        result.1 ≤ 794622
+    }
+{
+    let k = signs.len();
+    if size == 0 || size > 192 || k < 2 || k > 4096 || indices.len() != k { return (0, 0); }
+    let mut used = 0usize;
+    let mut i = 0usize;
+    while i < k {
+        let flag = signs[i];
+        if flag > 1 { return (0, 0); }
+        if flag == 1 {
+            indices[used] = i as u32;
+            used += 1;
+        }
+        i += 1;
+    }
+    let extra = if used == 0 { 0 } else { 2 * ((used as u32) - 1) };
+    ((used as u32) + 1, (k as u32) * size + extra)
+}
+
+// The earlier ratio wins a tie. A column that cannot enter is encoded
+// by (1,0), which loses against every positive denominator. Expose the
+// complete prefix decisions so the caller can check the original work
+// and magnitude guards even on products involving a displaced winner.
+pub fn repair_scan(nums: &[u32], den: &[u32], left: &mut [u32], right: &mut [u32],
+                   path: &mut [u32], width: usize) -> bool
+    ensures shape { result ≡ true ↔ specs.Segment nums.now den.now left.old right.old path.old width }
+    ensures exact { result ≡ true → specs.Picks nums.now den.now path.new width (length path.old) }
+{
+    if width == 0 || width > 512 || nums.len() > 65536 || den.len() != nums.len() { return false; }
+    if nums.len() % width != 0 || left.len() != width * 2 || right.len() != width * 2 { return false; }
+    let count = nums.len() / width;
+    if count == 0 || count > 128 || path.len() != count { return false; }
+    let mut best = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        best = choose(nums, den, left, right, width, i, best);
+        path[i] = best as u32;
+        i += 1;
+    }
+    true
+}
+
+// 0 rejects a malformed packet. Phase 0 selects individual prices (1),
+// a price-only panel (2) or the full price and repair panel (3). Phase 1
+// lets repair_plan run (2) only with every potential comparison reserved.
+// Phase 2 chooses whether to retain (1) or settle (2) the current prefix.
+pub fn repair_window(phase: u32, size: u32, count: u32, used: u32, limit: u32,
+                     amount: u32, ready: bool, stop: bool) -> u32
+    ensures { result ≡ specs.repair_window phase size count used limit amount ready stop }
+    ensures reserve {
+        phase ≡ 1 → result ≡ 2 →
+        used + specs.charge count size count ≤ limit
+    }
+    ensures retain {
+        phase ≡ 2 → result ≡ 1 →
+        (count < 128 × amount < 16 × used + size + 2 * count ≤ limit × ready ≡ false)
+    }
+{
+    if size == 0 || size > 192 { return 0; }
+    if phase == 0 {
+        if !ready || count > 4096 { return 1; }
+        if count >= 8 { return 3; }
+        if size >= 8 && count >= 3 { return 2; }
+        return 1;
+    }
+    if phase == 1 {
+        if !ready || stop || count != amount || count < 2 || count > 4096 { return 1; }
+        let fee = count * size + 2 * (count - 1);
+        if used as u64 + fee as u64 <= limit as u64 { return 2; }
+        return 1;
+    }
+    if phase != 2 || count < 1 || count > 128 || amount >= 32 { return 0; }
+    // The 512-bit group numbered 16 starts at the first 8193-bit value.
+    if ready || count == 128 || amount >= 16 { return 2; }
+    let next = size + 2 * count;
+    if used as u64 + next as u64 > limit as u64 { return 2; }
+    1
+}
+
+ghost { use Rattle.limbcross.specs.Separation as S };
+
+fn product_sign(a: u32, b: u32) -> u32
+    ensures { result ≡ S.sign a b }
+{
+    if a == 1 || b == 1 { return 1; }
+    if a == b { return 2; }
+    0
+}
+
+fn sign_route(p: u32, q: u32) -> u32
+    ensures { result ≡ S.route p q }
+{
+    if p < q { return 1; }
+    if p > q { return 3; }
+    if p == 1 { return 2; }
+    if p == 2 { return 4; }
+    5
+}
+
+// Sign-only decisions 1..3, or oriented magnitudes 4..5. The second
+// call checks the receipt against all four original signs.
+pub fn cross_sign(a: u32, b: u32, c: u32, d: u32, probe: u32) -> u32
+    ensures { result ≡ S.respond (S.route (S.sign a b) (S.sign c d)) probe }
+{
+    let command = sign_route(product_sign(a,b),product_sign(c,d));
+    if probe == 0 { return command; }
+    if probe == command { return 6; }
+    0
+}
+
+fn band(n: u32) -> u32
+    requires { n ≤ 4096 }
+    ensures { result ≡ S.band n }
+{
+    let coarse = if n > 8 { ((n - 1) / 4 - 1) * 16 } else { 0 };
+    let fine = if n > 15 { (n - 15) * 4 } else { 0 };
+    coarse * 16384 + fine
+}
+
+fn high(a: u32, b: u32) -> u32
+    ensures { result ≡ S.high a b }
+    ensures range { a ≤ 4096 × b ≤ 4096 → result ≤ 4096 }
+{
+    if a < b { return b; }
+    a
+}
+
+fn low(a: u32, b: u32) -> u32
+    ensures { result ≡ S.low a b }
+    ensures range { a ≤ 4096 × b ≤ 4096 → result ≤ 4096 }
+{
+    if a < b { return a; }
+    b
+}
+
+// Bits 0/1 exchange factors within one product, bit 2 reverses two
+// negative products. Each column receives ONE pair of common shifts.
+pub fn cross_layout(a: u32, b: u32, c: u32, d: u32, negative: bool) -> (u32,u32,u32)
+    ensures { result ≡ S.layout a b c d negative }
+{
+    if a > 4096 || b > 4096 || c > 4096 || d > 4096 { return (8,0,0); }
+    let first = if a < b { 1u32 } else { 0u32 };
+    let second = if c < d { 2u32 } else { 0u32 };
+    let reverse = if negative { 4u32 } else { 0u32 };
+    (first + second + reverse, band(high(high(a,b),high(c,d))), band(high(low(a,b),low(c,d))))
+}
+
+pub fn review_cross_layout(a: u32, b: u32, c: u32, d: u32, negative: bool) -> (u32,u32,u32)
+    ensures { result ≡ S.layout a b c d negative }
+{
+    cross_layout(a,b,c,d,negative)
+}
+
+fn top(a: u64, tail: bool) -> u64
+    requires { a < 1152921504606846976 }
+    ensures { result ≡ S.top a tail }
+    ensures range { result ≤ 1152921504606846976 }
+{
+    if tail { return a + 1; }
+    a
+}
+
+pub fn cross_bound(a: u64,b: u64,c: u64,d: u64,ta: bool,tb: bool,tc: bool,td: bool,
+                   proposal: u32) -> bool
+    ensures { result ≡ S.bound a b c d ta tb tc td proposal }
+{
+    if a >= 1152921504606846976 || b >= 1152921504606846976 ||
+       c >= 1152921504606846976 || d >= 1152921504606846976 { return false; }
+    if proposal == 1 { return (top(a,ta) as u128 * top(b,tb) as u128) < c as u128 * d as u128; }
+    if proposal == 3 { return (top(c,tc) as u128 * top(d,td) as u128) < a as u128 * b as u128; }
+    false
+}
+
+pub fn review_cross_bound(a: u64,b: u64,c: u64,d: u64,ta: bool,tb: bool,tc: bool,td: bool,
+                          proposal: u32) -> bool
+    ensures { result ≡ S.bound a b c d ta tb tc td proposal }
+{
+    cross_bound(a,b,c,d,ta,tb,tc,td,proposal)
+}
+
+fn main() -> u8 {
+    assert!(cross_sign(0,2,1,2,0) == 1);
+    assert!(cross_sign(0,2,0,2,5) == 6);
+    let (flags, first, second) = review_cross_layout(3,16,9,2,true);
+    assert!(flags == 5 && first == 524292 && second == 0);
+    assert!(review_cross_bound(2,4,3,6,true,true,false,false,1));
+    assert!(!cross_bound(2,4,3,5,true,true,false,false,1));
+    let mut ax = [0u32;2];
+    let mut bx = [0u32;2];
+    if !audit_pair(&[2],&[3],&[1],&[6],&mut ax,&mut bx,1,0,0,true) { return 85; }
+    if audit_pair(&[2],&[3],&[1],&[6],&mut ax,&mut bx,0,1,1,true) { return 86; }
+    if !audit_pair(&[1],&[3],&[2],&[6],&mut ax,&mut bx,3,1,3,false) { return 87; }
+    if ax[0] != 3 || bx[0] != 12 { return 88; }
+    assert!(repair_window(0, 8, 3, 0, 0, 0, true, false) == 2);
+    assert!(repair_window(0, 2, 8, 0, 0, 0, true, false) == 3);
+    assert!(repair_window(1, 2, 8, 40, 69, 8, true, false) == 1);
+    assert!(repair_window(1, 2, 8, 40, 70, 8, true, false) == 2);
+    assert!(repair_window(2, 2, 2, 3, 9, 15, false, false) == 1);
+    assert!(repair_window(2, 2, 2, 3, 9, 16, false, false) == 2);
+    assert!(repair_window(2, 2, 2, 3, 8, 15, false, false) == 2);
+    assert!(repair_window(2, 2, 128, 0, 512, 0, false, false) == 2);
+    if limb_head(3, 3, 2, 2) != 3 || limb_head(2, 2, 3, 3) != 1 { return 1; }
+    if limb_head(u32::MAX, u32::MAX, u32::MAX, u32::MAX) != 0 { return 2; }
+    let mut left = [4u32; 4];
+    let mut right = [7u32; 4];
+    let mut a = [0u32,1];
+    let mut b = [0u32,1];
+    let mut c = [1u32,1];
+    let mut d = [u32::MAX,0];
+    if limb_cross(&mut a, &mut b, &mut c, &mut d, &mut left, &mut right) != 3 { return 3; }
+    let mut u = [1u32,1];
+    let mut v = [u32::MAX,0];
+    let mut w = [0u32,1];
+    let mut z = [0u32,1];
+    if limb_cross(&mut u, &mut v, &mut w, &mut z, &mut left, &mut right) != 1 { return 4; }
+    let mut p = [4u32,8];
+    let mut q = [3u32,6];
+    let mut r = [6u32,12];
+    let mut s = [2u32,4];
+    if limb_cross(&mut p, &mut q, &mut r, &mut s, &mut left, &mut right) != 2 { return 5; }
+    if product_order(&[], &[0], &[1], &[0], &mut left, &mut right) != 0 { return 6; }
+    // Dense maximal-width differences and carries across all 512 words.
+    let mut aa = [u32::MAX; 512];
+    let mut bb = [1431655765u32; 512];
+    let mut cc = [1431655765u32; 512];
+    let mut dd = [u32::MAX; 512];
+    dd[0] = u32::MAX - 1;
+    let mut l = [0u32; 1024];
+    let mut r2 = [0u32; 1024];
+    if limb_cross(&mut aa, &mut bb, &mut cc, &mut dd, &mut l, &mut r2) != 3 { return 7; }
+    let den = [3u32,0,3,0,6,0];
+    if ratio_pick(&[5,0,2,0,4,0], &den, &mut left, &mut right, 2) != 2 { return 8; }
+    if ratio_pick(&[0,0,1,0,0,0], &den, &mut left, &mut right, 2) != 1 { return 9; }
+    if ratio_pick(&[0,0,1,0], &[1,0,0,0], &mut left, &mut right, 2) != 0 { return 10; }
+    if ratio_pick(&[0,1,1,1], &[u32::MAX,0,0,1], &mut left, &mut right, 2) != 2 { return 11; }
+    let mut indices = [99u32; 4];
+    let (r0, f0) = repair_plan(&[0,0,0,0], 5, &mut indices);
+    if r0 != 1 || f0 != 20 { return 12; }
+    let (r1, f1) = repair_plan(&[1,0,0,0], 5, &mut indices);
+    if r1 != 2 || f1 != 20 || indices[0] != 0 { return 13; }
+    let (r2, f2) = repair_plan(&[0,1,0,1], 5, &mut indices);
+    if r2 != 3 || f2 != 22 || indices[0] != 1 || indices[1] != 3 { return 14; }
+    let (bad, fee) = repair_plan(&[1,1,1,2], 5, &mut indices);
+    if bad != 0 || fee != 0 { return 15; }
+    let costs = [1,0,4,0,2,0,0,0];
+    let coeffs = [0,0,4,0,2,0,1,0];
+    if !repair_scan(&costs, &coeffs, &mut left, &mut right, &mut indices, 2) { return 16; }
+    if indices[0] != 0 || indices[1] != 1 || indices[2] != 1 || indices[3] != 3 { return 17; }
+    0
+}
+
+// Replay a reported minimum or one transition of a repair prefix. Left
+// is candidate i times the previous denominator and right is the converse.
+// Earlier indices win equality; the two actual products are also the
+// ordered budget evidence for repair_scan.
+pub fn audit_pair(a: &[u32], b: &[u32], c: &[u32], d: &[u32], left: &mut [u32], right: &mut [u32],
+                  i: u32, best: u32, next: u32, winner: bool) -> bool
+    ensures accepted {
+        result ≡ true ↔
+        (length left.old ≡ length right.old × specs.fits a.now b.now left.old × specs.fits c.now d.now right.old
+         × specs.Accept i best next winner (specs.value a.now * specs.value b.now) (specs.value c.now * specs.value d.now))
+    }
+    ensures products {
+        result ≡ true → (specs.value left.new ≡ specs.value a.now * specs.value b.now
+            × specs.value right.new ≡ specs.value c.now * specs.value d.now)
+    }
+{
+    if left.len() != right.len() { return false; }
+    if !multiply(a,b,left) || !multiply(c,d,right) { return false; }
+    let order = compare(left,right);
+    if winner {
+        if i < best { return order == 3; }
+        return order != 1;
+    }
+    if order == 1 { return next == i; }
+    next == best
+}

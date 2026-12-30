@@ -1,0 +1,342 @@
+-- Ordered support for certificate pricing. The compact arrays can
+-- discard rows, but the caller still owns the full rectangular debit.
+use Flow.PriceIndex as X
+use Flow.PriceThreshold as T
+use Flow.ResidualColumns as C
+use Flow.RadixVerification as D
+use Flow.RadixBalance as K
+use Flow.RadixPricing as R
+use Flow.NetworkCutChecked as I
+use Flow.SupplyCutChecked as S
+use Flow.CertBatch as V
+use Flow.PriceBatch as B
+use Flow.MachineInt as M
+use Flow.SparsePeel as P
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, 𝟘, neg, of_nat, up, down, ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌, ◌-◌ as ◌-ᶻ◌
+from native.List use length, length-map, take
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use inl, inr, ite, if_pos, if_neg
+from std.Option use Option, some, none
+from std.Path use ap, ap₂, refl, sym, subst, ◌∙◌, ◌≡◌, fun_ext
+
+cons : (p : V.Pair) (u v : C.Terms) → C.compact u ≡ C.compact v →
+    C.compact (p ∷ u) ≡ C.compact (p ∷ v)
+cons p u v e = ap (λ zs. ite (C.skip p) zs (p ∷ zs)) e
+
+scan : (a y : D.Vector) (s n : ℕ) →
+    C.compact (C.pairs (X.scan a s n) a y) ≡ C.compact (C.pairs (S.span s n) a y)
+scan a y s zero = refl
+scan a y s (suc n) =
+    let f : List ℕ → C.Terms = λ ids. C.compact (C.pairs ids a y) in
+    let p : V.Pair = (a s,y s) in
+    let ids = X.scan a (suc s) n in
+    let ih = scan a y (suc s) n in
+    elim (Z.ℤ_discrete (a s) 𝟘) [
+      yes e ↦ ap f (if_pos (Z.ℤ_discrete (a s) 𝟘) e ids (s ∷ ids)) ∙
+        ih ∙ sym (if_pos (C.skip p) (inl e) _ _)
+    | no h ↦ ap f (if_neg (Z.ℤ_discrete (a s) 𝟘) h ids (s ∷ ids)) ∙
+        cons p _ _ ih ]
+
+pub projected : (n : ℕ) (a : D.Vector) (is : List ℕ) (y : D.Vector) →
+    X.Indexed n a is →
+    C.compact (C.pairs is a y) ≡ C.compact (C.pairs (S.span 0 n) a y)
+projected n a is y idx = ap (λ ids. C.compact (C.pairs ids a y)) idx ∙ scan a y 0 n
+
+-- Every dense partial sum has a corresponding retained prefix,
+-- even across gaps and through trailing zeroes.
+pub prefix : (n : ℕ) (a : D.Vector) (is : List ℕ) (y : D.Vector) (c : V.Pair) (k : ℕ) →
+    X.Indexed n a is →
+    let small = C.compact (C.pairs is a y) in
+    (j : ℕ) × (j ≤ length small) ×
+    (V.residual c (take j small) ≡ V.residual c (take k (C.pairs (S.span 0 n) a y)))
+prefix n a is y c k idx =
+    let full = C.pairs (S.span 0 n) a y in
+    let eq = projected n a is y idx in
+    let t = C.prefix c full k in
+    (t.0,omega only (ap length eq,t.1),ap (λ ps. V.residual c (take t.0 ps)) eq ∙ t.2)
+
+-- Negate the right factor for the radix path, leaving the
+-- cost-denominator product as a separate initial term.
+abbrev row : V.Pair → D.Vector → D.Vector → List ℕ → C.Job
+row c a y ids = (c,C.pairs ids a y)
+
+pub radix : (n : ℕ) (a : D.Vector) (is : List ℕ) (y : D.Vector) (c : V.Pair) →
+    X.Indexed n a is →
+    D.sparse (R.transform (row c a y is)) ≡
+    D.sparse (R.transform (row c a y (S.span 0 n)))
+radix n a is y c idx =
+    let f : C.Terms → V.Row = λ qs. ((𝟘,𝟘),C.compact ((c.0,neg (neg c.1)) ∷ qs)) in
+    ap f (R.pairs is a y) ∙
+    ap (λ ps. ((𝟘,𝟘),ps))
+      (cons (c.0,neg (neg c.1)) _ _ (projected n a is (λ i. neg (y i)) idx)) ∙
+    ap f (sym (R.pairs (S.span 0 n) a y))
+
+abbrev pub packed : List C.Job → List V.Row
+packed js = D.table (map R.transform js)
+
+abbrev pub Mirrors : List C.Job → List C.Column → ℕ → Type 0
+Mirrors js cs n =
+    (length js ≡ length cs) × B.Width cs n ×
+    (map C.row js ≡ map C.row (C.columns cs)) × (packed js ≡ packed (C.columns cs))
+
+-- Keep original column order and variable identifiers. The index is
+-- consumed only for gathering scalar products, never for metering.
+abbrev pub small : (ℕ → List ℕ) → D.Matrix → D.Vector → (ℕ → V.Pair) → List ℕ → List C.Job
+small idx a y c ids = map (λ i. row (c i) (λ j. a j i) y (idx i)) ids
+
+abbrev pub columns : ℕ → D.Matrix → D.Vector → (ℕ → V.Pair) → D.Vector → List ℕ → List C.Column
+columns n a y c old ids =
+    map (λ i. (i,old i,row (c i) (λ j. a j i) y (S.span 0 n))) ids
+
+pub exact : (n : ℕ) (idx : ℕ → List ℕ) (a : D.Matrix) (y : D.Vector) (c : ℕ → V.Pair)
+    (old : D.Vector) (ids : List ℕ) →
+    ((i : ℕ) → P.Has i ids → X.Indexed n (λ j. a j i) (idx i)) →
+    Mirrors (small idx a y c ids) (columns n a y c old ids) n
+exact n idx a y c old [] ok = (refl,tt,refl,refl)
+exact n idx a y c old (i ∷ ids) ok =
+    let h = exact n idx a y c old ids (λ j p. ok j (inr p)) in
+    let v : D.Vector = λ j. a j i in
+    let width = length-map (S.span 0 n) (λ j. (v j,y j)) ∙ I.span-size 0 n in
+    let e = projected n v (idx i) y (ok i (inl refl)) in
+    (ap suc h.0,(width,h.1),
+     ap₂ ◌∷◌ (ap (λ ps. (C.cost (c i),ps)) e) h.2,
+     ap₂ ◌∷◌ (radix n v (idx i) y (c i) (ok i (inl refl))) h.3)
+
+-- Equality of the entire packed stream includes row ends, the
+-- dynamically chosen widths, and all externally checked input words.
+abbrev snapshot : List V.Row → List ℤ
+snapshot rs =
+    let xs = V.terms rs in
+    map of_nat (V.ends 0 rs) ++
+      (map M.value (D.pack D.left (D.stride D.left xs) xs) ++
+       map M.value (D.pack D.right (D.stride D.right xs) xs))
+
+pub wire : (xs ys : List C.Job) → packed xs ≡ packed ys →
+    D.saved (map R.transform xs) ≡ D.saved (map R.transform ys)
+wire xs ys eq = ap snapshot eq
+
+expected : (xs : List C.Job) (i : ℕ) → i < length xs →
+    D.scan 𝟘 (V.at (packed xs) i).1 ≡ B.expected (V.at xs i)
+expected xs i lt =
+    let h = D.entry (map R.transform xs) i (omega only (length-map xs R.transform,lt)) in
+    ap (λ r. D.scan 𝟘 r.1) (h ∙ ap D.sparse (R.at-transform xs i lt))
+
+pub receipt : (xs ys : List C.Job) (q : List ℤ × ℕ × K.Vec) →
+    length xs ≡ length ys → packed xs ≡ packed ys →
+    B.Receipt xs q.0 q.1 q.2 → B.Receipt ys q.0 q.1 q.2
+receipt xs ys q size eq ok =
+    let left = ap (λ rs. D.stride D.left (V.terms rs)) eq in
+    let right = ap (λ rs. D.stride D.right (V.terms rs)) eq in
+    let e : B.count xs ≡ B.count ys = rw (left,right,size) refl in
+    (ok.0,subst (λ zs. D.Compared zs q.0) (wire xs ys eq) ok.1,
+     ok.2 ∙ e,ok.3,λ i lt.
+        let h : i < length xs = omega only (size,lt) in
+        ap₂ (λ a b. R.decode q.2 a b i) (sym left) (sym right) ∙
+        ok.4 i h ∙ sym (expected xs i h) ∙
+        ap (λ rs. D.scan 𝟘 (V.at rs i).1) eq ∙ expected ys i lt)
+
+pub constructed : (m n : ℕ) (rs : X.Rows) (y : D.Vector) (c : ℕ → V.Pair)
+    (old : D.Vector) (ids : List ℕ) → X.Ordered m n rs →
+    ((i : ℕ) → P.Has i ids → i < n) →
+    let a = λ (i : ℕ). X.scaled (rs i) in
+    Mirrors (small (X.build m n rs) a y c ids) (columns m a y c old ids) m
+constructed m n rs y c old ids ord ok =
+    exact m (X.build m n rs) (λ i. X.scaled (rs i)) y c old ids
+        (λ i h. X.construct m n rs ord i (ok i h))
+
+-- For each selected variable read the actual zero-initialized matrix.
+-- Variables outside the original domain are not assumed to match.
+gather : (n : ℕ) (rs : X.Rows) (idx : ℕ → List ℕ) (y : D.Vector)
+    (c : ℕ → V.Pair) (ids : List ℕ) → ((i : ℕ) → P.Has i ids → i < n) →
+    small idx (X.matrix n rs) y c ids ≡ small idx (λ i. X.scaled (rs i)) y c ids
+gather n rs idx y c [] ok = refl
+gather n rs idx y c (j ∷ ids) ok =
+    let eq : (λ (i : ℕ). X.matrix n rs i j) ≡ (λ i. X.scaled (rs i) j) =
+        fun_ext (λ i. X.read n (rs i) j (ok j (inl refl))) in
+    ap₂ ◌∷◌ (ap (λ a. row (c j) a y (idx j)) eq)
+        (gather n rs idx y c ids (λ i h. ok i (inr h)))
+
+pub frozen : (m n : ℕ) (s : ℕ → X.Source) (y : D.Vector) (c : ℕ → V.Pair)
+    (old : D.Vector) (ids : List ℕ) → ((i : ℕ) → P.Has i ids → i < n) →
+    let rs = X.decoded n s in
+    Mirrors (small (X.build m n rs) (X.matrix n rs) y c ids)
+        (columns m (λ i. X.scaled (rs i)) y c old ids) m
+frozen m n s y c old ids ok =
+    let rs = X.decoded n s in
+    let cs = columns m (λ i. X.scaled (rs i)) y c old ids in
+    let e = gather n rs (X.build m n rs) y c ids ok in
+    subst (λ js. Mirrors js cs m) (sym e) (constructed m n rs y c old ids (X.ordered m n s) ok)
+
+-- The size of the *dense* batch is a guard for both kernels. No
+-- debit has been made yet. Failure to plan falls through to cold.
+abbrev pub Reserve : ℕ → ℕ → ℕ → ℕ → Type 0
+Reserve m k cap used =
+    (0 < m) × (m ≤ 192) × (8 ≤ k) × (k ≤ 4096) ×
+    (m * k ≤ 100000) × (used + m * k ≤ cap)
+
+abbrev pub Allowed : List C.Job → ℕ → ℕ → ℕ → ℤ → C.Plan → B.Reply → Type 0
+Allowed js m cap used bound (some p) reply =
+    Reserve m (length js) cap used × C.Enough bound ×
+    V.Prepared (map C.row js) × V.Receipt (map C.row js) p.0 p.1 p.2 p.3
+Allowed js m cap used bound none none = Unit
+Allowed js m cap used bound none (some q) =
+    Reserve m (length js) cap used × D.Enough bound ×
+    (length js ≤ 192) × D.Supported (map R.transform js)
+
+pub reserved : (js : List C.Job) (cs : List C.Column) (m cap used : ℕ) →
+    Mirrors js cs m → Reserve m (length js) cap used →
+    (C.total cs ≡ m * length js) × (used + C.total cs ≤ cap)
+reserved js cs m cap used mir gate =
+    let eq = B.work cs m mir.1 ∙ ap (m *◌) (sym mir.0) in
+    (eq,omega only (eq,gate.5))
+
+pub admit : (js : List C.Job) (cs : List C.Column) (m cap used : ℕ) (bound : ℤ)
+    (plan : C.Plan) (reply : B.Reply) →
+    Mirrors js cs m → Allowed js m cap used bound plan reply →
+    B.Allowed cs m cap used bound plan reply
+admit js cs m cap used bound (some p) reply h ok =
+    (ok.1,(B.positive cs m ok.0.0 h.1,subst V.Prepared h.2 ok.2,
+     subst (λ rs. V.Receipt rs p.0 p.1 p.2 p.3) h.2 ok.3))
+admit js cs m cap used bound none none h ok = tt
+admit js cs m cap used bound none (some q) h ok =
+    (ok.1,(ok.0.0,ok.0.1,omega only (h.0,ok.0.2),omega only (h.0,ok.2),h.1,
+     subst (λ rs. (D.peak D.left (V.terms rs) < 2 ^ 736) ×
+                  (D.peak D.right (V.terms rs) < 2 ^ 736)) h.3 ok.3,
+     subst (λ k. used + m * k ≤ cap) h.0 ok.0.5))
+
+-- The cursor and debit refer to cs throughout. Only the packed
+-- payload and its inspection come from the indexed traversal.
+mod _ {A : Type 0} where
+  abbrev pub indexed : Bool → C.Action A → ℕ → ℤ → (ℕ → ℕ) →
+      List C.Job → List C.Column → C.Plan → B.Reply → C.State A → C.State A
+  indexed add act cap bound local js cs (some p) reply old =
+      C.route add act cap bound local cs (some p) old
+  indexed add act cap bound local js cs none none old = C.run add act cap bound cs C.cold 0 old
+  indexed add act cap bound local js cs none (some q) old =
+      ite (B.inspect js q.0 q.1 q.2)
+         (C.dispatch add act cap bound local cs (C.order-of local cs) (B.values js q.2) 0 old)
+         (C.run add act cap bound cs C.cold 0 old)
+
+  pub replay : (add : Bool) (act : C.Action A) (cap : ℕ) (bound : ℤ) (local : ℕ → ℕ)
+      (js : List C.Job) (cs : List C.Column) (m : ℕ) (p : C.Plan) (u : B.Reply)
+      (old : C.State A) → Mirrors js cs m →
+      indexed add act cap bound local js cs p u old ≡ B.route add act cap bound local cs p u old
+  replay add act cap bound local js cs m (some p) u old h = refl
+  replay add act cap bound local js cs m none none old h = refl
+  replay add act cap bound local js cs m none (some q) old h =
+      let ds = C.columns cs in
+      let size : length js ≡ length ds = h.0 ∙ sym (length-map cs (λ c. c.2)) in
+      let test = B.inspect js q.0 q.1 q.2 in
+      let dense = B.inspect ds q.0 q.1 q.2 in
+      let left = ap (λ rs. D.stride D.left (V.terms rs)) h.3 in
+      let right = ap (λ rs. D.stride D.right (V.terms rs)) h.3 in
+      let same : B.values js q.2 ≡ B.values ds q.2 = rw (left,right,size) refl in
+      elim test [
+        no bad ↦ if_neg (B.inspect js q.0 q.1 q.2) bad _ _ ∙
+          sym (if_neg dense (λ t. bad (receipt ds js q (sym size) (sym h.3) t)) _ _)
+      | yes good ↦ if_pos (B.inspect js q.0 q.1 q.2) good _ _ ∙
+          ap (λ out. C.dispatch add act cap bound local cs (C.order-of local cs) out 0 old) same ∙
+          sym (if_pos dense (receipt js ds q size h.3 good) _ _) ]
+
+  pub equivalent : (add : Bool) (act : C.Action A) (cap : ℕ) (bound : ℤ) (local : ℕ → ℕ)
+      (js : List C.Job) (cs : List C.Column) (m : ℕ) (p : C.Plan) (u : B.Reply)
+      (old : C.State A) → C.Aborts act → Mirrors js cs m → Allowed js m cap old.0 bound p u →
+      indexed add act cap bound local js cs p u old ≡ C.run add act cap bound cs C.cold 0 old
+  equivalent add act cap bound local js cs m p u old abort h ok =
+      replay add act cap bound local js cs m p u old h ∙
+      B.equivalent add act cap bound local cs m p u old abort
+        (admit js cs m cap old.0 bound p u h ok)
+
+  -- The prefix and the entire list may have chosen different
+  -- backends. A stop in the prefix survives every suffix unchanged.
+  pub irrevocable : (add : Bool) (act : C.Action A) (cap : ℕ) (bound : ℤ) (local : ℕ → ℕ)
+      (xs ys : List C.Column) (js ks : List C.Job) (m : ℕ) (p q : C.Plan)
+      (u v : B.Reply) (old : C.State A) (used : ℕ) (a : A) (e : C.Stop) →
+      C.Aborts act → Mirrors js xs m → Mirrors ks (xs ++ ys) m →
+      Allowed js m cap old.0 bound p u → Allowed ks m cap old.0 bound q v →
+      indexed add act cap bound local js xs p u old ≡ (used,a,some e) →
+      indexed add act cap bound local ks (xs ++ ys) q v old ≡ (used,a,some e)
+  irrevocable add act cap bound local xs ys js ks m p q u v old used a e abort x y ok valid done =
+      replay add act cap bound local ks _ m q v old y ∙
+      B.irrevocable add act cap bound local xs ys m p q u v old used a e abort
+        (admit js xs m cap old.0 bound p u x ok)
+        (admit ks _ m cap old.0 bound q v y valid)
+        (sym (replay add act cap bound local js xs m p u old x) ∙ done)
+
+debit : (xs : List C.Column) (c : C.Column) (ys : List C.Column) (m : ℕ) →
+    B.Width (xs ++ (c ∷ ys)) m → (C.total xs ≡ m * length xs) × (length c.2.1 ≡ m)
+debit [] c ys m w = (B.work [] m tt,w.0)
+debit (x ∷ xs) c ys m w =
+    let p = debit xs c ys m w.1 in
+    (omega only (w.0,p.0,N.mul-suc m (length xs)),p.1)
+
+-- Crossing the budget edge at the negative column reports an
+-- exhausted ledger instead of observing its sign.
+pub first : (repair : Bool) (d b : ℤ) (l r cap : ℕ) (bound : ℤ) (local : ℕ → ℕ)
+    (xs : List C.Column) (c : C.Column) (ys : List C.Column) (js : List C.Job)
+    (m used : ℕ) (a : C.Prices) (plan : C.Plan) (reply : B.Reply) →
+    let cs = xs ++ (c ∷ ys) in
+    Mirrors js cs m → Allowed js m cap used bound plan reply →
+    D.Enough bound → B.Nonnegative xs → B.Mass c.2 → C.value c <ᶻ 𝟘 →
+    used + m * length xs ≤ cap →
+    let answer = indexed false (C.classify repair d b l r) cap bound local js cs plan reply (used,a,none) in
+    let paid = used + m * length xs + m in
+    (paid ≤ cap → answer ≡ (paid,C.collect repair d b l r xs a,some (C.reason repair c.0))) ×
+    (cap < paid → answer ≡ (suc cap,C.collect repair d b l r xs a,some C.exhausted))
+first repair d b l r cap bound local xs c ys js m used a plan reply mir ok h pos small lt room =
+    let run = equivalent false (C.classify repair d b l r) cap bound local js _ m plan reply
+        (used,a,none) (λ j old k. refl) mir ok in
+    let e = debit xs c ys m mir.1 in
+    ((λ fits. run ∙ B.first repair d b l r cap bound xs c ys used a h pos small lt
+        (omega only (fits,e.0,e.1)) ∙
+        ap (λ k. (k,C.collect repair d b l r xs a,some (C.reason repair c.0)))
+            (omega only (e.0,e.1))),
+      λ short. run ∙ B.blocked repair d b l r cap bound xs c ys used a h pos small
+           (omega only (room,e.0)) (omega only (short,e.0,e.1)))
+
+-- Reuse the same index with a different vector and zero prices.
+-- This also preserves the extra debits made by ratio comparisons.
+pub inverse : (m n cap used : ℕ) (bound d : ℤ) (s : ℕ → X.Source) (y old : D.Vector)
+    (ids : List ℕ) (p : C.Plan) (u : B.Reply) (inc : Option C.Candidate) →
+    ((i : ℕ) → P.Has i ids → i < n) →
+    let rs = X.decoded n s in
+    let a = λ (i : ℕ). X.scaled (rs i) in
+    let c : ℕ → V.Pair = λ i. (𝟘,d) in
+    let js = small (X.build m n rs) (X.matrix n rs) y c ids in
+    let cs = columns m a y c old ids in
+    Allowed js m cap used bound p u →
+    indexed true (C.repair-step cap bound) cap bound (λ i. i) js cs p u (used,inc,none) ≡
+      C.run true (C.repair-step cap bound) cap bound cs C.cold 0 (used,inc,none)
+inverse m n cap used bound d s y old ids p u inc ok gate =
+    equivalent true (C.repair-step cap bound) cap bound (λ i. i) _ _ m p u (used,inc,none)
+      (λ j a k. refl) (frozen m n s y (λ i. (𝟘,d)) old ids ok) gate
+
+-- The forest-certified single component has identity local indexing.
+-- Reuse the exact support of the scaled (possibly locked) rows, then
+-- compose the once-prepared threshold with the old LP callback.
+pub component : (repair : Bool) (d b e t : ℤ) (m n cap used : ℕ) (bound : ℤ)
+    (s : ℕ → X.Source) (y costs old : D.Vector) (ids : List ℕ)
+    (p : C.Plan) (u : B.Reply) (prices : C.Prices) →
+    𝟘 <ᶻ d → 𝟘 ≤ᶻ b → ((i : ℕ) → P.Has i ids → i < n) →
+    let rs = X.decoded n s in
+    let a = λ (i : ℕ). X.scaled (rs i) in
+    let c : ℕ → V.Pair = λ i. (costs i,d) in
+    let js = small (X.build m n rs) (X.matrix n rs) y c ids in
+    let cs = columns m a y c old ids in
+    Allowed js m cap used bound p u →
+    indexed false (T.action repair (T.prepare repair cs d b e t)) cap bound
+        (λ i. i) js cs p u (used,prices,none) ≡
+    C.run false (C.classify repair d b (up (e -ᶻ t)) (down (e -ᶻ t)))
+        cap bound cs C.cold 0 (used,prices,none)
+component repair d b e t m n cap used bound s y costs old ids p u prices hd hb ok gate =
+    let rs = X.decoded n s in
+    let c : ℕ → V.Pair = λ i. (costs i,d) in
+    let cs = columns m (λ i. X.scaled (rs i)) y c old ids in
+    equivalent false (T.action repair (T.prepare repair cs d b e t)) cap bound
+      (λ i. i) _ cs m p u (used,prices,none) (λ j a k. refl)
+      (frozen m n s y c old ids ok) gate ∙
+    T.component repair d b e t cap bound cs C.cold 0 (used,prices,none) hd hb

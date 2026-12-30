@@ -1,0 +1,153 @@
+ghost { use Rattle.reduction.specs.Affine as A };
+
+type Form = (i64,i64);
+type Term = (i64,usize,usize);
+type Span = (usize,usize);
+type Row = (i64,i64,i64);
+
+// k (u*t+v) (w*t+z). All products and both mixed summands are
+// signed, including the scaled unit (0,D) at slot zero.
+fn term(fs: &[Form], t: Term) -> (bool, Row)
+    ensures { result.0 ≡ true → result.1 ≡ A.term fs.now t }
+{
+    if t.1 >= fs.len() || t.2 >= fs.len() { return (false,(0,0,0)); }
+    let (u,v) = fs[t.1];
+    let (w,z) = fs[t.2];
+    let Some(ku) = t.0.checked_mul(u) else { return (false,(0,0,0)); };
+    let Some(a) = ku.checked_mul(w) else { return (false,(0,0,0)); };
+    let Some(uz) = u.checked_mul(z) else { return (false,(0,0,0)); };
+    let Some(vw) = v.checked_mul(w) else { return (false,(0,0,0)); };
+    let Some(mix) = uz.checked_add(vw) else { return (false,(0,0,0)); };
+    let Some(b) = t.0.checked_mul(mix) else { return (false,(0,0,0)); };
+    let Some(kv) = t.0.checked_mul(v) else { return (false,(0,0,0)); };
+    let Some(c) = kv.checked_mul(z) else { return (false,(0,0,0)); };
+    (true,(a,b,c))
+}
+
+// Independent product order for the reviewer. Form the factor products
+// first, then apply k. The adapter reserves enough bits for either order.
+fn review_term(fs: &[Form], t: Term) -> (bool,Row)
+    ensures { result.0 ≡ true → result.1 ≡ A.term fs.now t }
+{
+    if t.1 >= fs.len() || t.2 >= fs.len() { return (false,(0,0,0)); }
+    let (u,v) = fs[t.1];
+    let (w,z) = fs[t.2];
+    let Some(vz) = v.checked_mul(z) else { return (false,(0,0,0)); };
+    let Some(c) = t.0.checked_mul(vz) else { return (false,(0,0,0)); };
+    let Some(vw) = v.checked_mul(w) else { return (false,(0,0,0)); };
+    let Some(uz) = u.checked_mul(z) else { return (false,(0,0,0)); };
+    let Some(mix) = vw.checked_add(uz) else { return (false,(0,0,0)); };
+    let Some(b) = t.0.checked_mul(mix) else { return (false,(0,0,0)); };
+    let Some(uw) = u.checked_mul(w) else { return (false,(0,0,0)); };
+    let Some(a) = t.0.checked_mul(uw) else { return (false,(0,0,0)); };
+    (true,(a,b,c))
+}
+
+fn advance(p: Row, q: Row) -> (bool,Row)
+    ensures { result.0 ≡ true → result.1 ≡ A.add p q }
+{
+    let Some(a) = p.0.checked_add(q.0) else { return (false,(0,0,0)); };
+    let Some(b) = p.1.checked_add(q.1) else { return (false,(0,0,0)); };
+    let Some(c) = p.2.checked_add(q.2) else { return (false,(0,0,0)); };
+    (true,(a,b,c))
+}
+
+fn retract(p: Row, q: Row) -> (bool,Row)
+    ensures { result.0 ≡ true → A.add result.1 q ≡ p }
+{
+    let Some(a) = p.0.checked_sub(q.0) else { return (false,(0,0,0)); };
+    let Some(b) = p.1.checked_sub(q.1) else { return (false,(0,0,0)); };
+    let Some(c) = p.2.checked_sub(q.2) else { return (false,(0,0,0)); };
+    (true,(a,b,c))
+}
+
+fn forward(fs: &[Form], ts: &[Term], span: Span) -> (bool,Row)
+    requires { span.0 + span.1 ≤ length ts.now }
+    ensures { result.0 ≡ true → result.1 ≡ A.row fs.now ts.now span }
+{
+    let mut p = (0i64,0i64,0i64);
+    let mut i = 0usize;
+    while i < span.1 {
+        let (ok,q) = term(fs,ts[span.0+i]);
+        if !ok { return (false,(0,0,0)); }
+        let (saved,next) = advance(p,q);
+        if !saved { return (false,(0,0,0)); }
+        p = next;
+        i += 1;
+    }
+    (true,p)
+}
+
+// Reverse each signed addition, including i64::MIN. For a correct
+// report each subtraction reconstructs a representable prefix.
+fn reverse(fs: &[Form], ts: &[Term], span: Span, report: Row) -> bool
+    requires { span.0 + span.1 ≤ length ts.now }
+    ensures { result ≡ true → report ≡ A.row fs.now ts.now span }
+{
+    let mut p = report;
+    let mut i = span.1;
+    while i > 0 {
+        i -= 1;
+        let (ok,q) = review_term(fs,ts[span.0+i]);
+        if !ok { return false; }
+        let (saved,prev) = retract(p,q);
+        if !saved { return false; }
+        p = prev;
+    }
+    (p.0 == 0) & (p.1 == 0) & (p.2 == 0)
+}
+
+// Spans partition the input in constraint then objective order. Reject
+// gaps, overlaps, trailing terms, invalid factor indices and overflow.
+pub fn affine_project(fs: &[Form], ts: &[Term], spans: &[Span], out: &mut [Row]) -> bool
+    ensures { result ≡ true → out.new ≡ A.emit fs.now ts.now spans.now out.old (length spans.now) }
+    ensures layout { result ≡ true → A.Complete ts.now spans.now out.new }
+{
+    if fs.len() == 0 || fs.len() > 65 || ts.len() > 8192 { return false; }
+    if spans.len() > 528 || out.len() != spans.len() { return false; }
+    let mut j = 0usize;
+    let mut start = 0usize;
+    while j < spans.len() {
+        let s = spans[j];
+        if s.0 != start || s.0 > 8192 || s.1 > 8192 || s.0+s.1 > ts.len() { return false; }
+        let (ok,row) = forward(fs,ts,s);
+        if !ok { return false; }
+        out[j] = row;
+        start = s.0+s.1;
+        j += 1;
+    }
+    start == ts.len()
+}
+
+pub fn review_affine_project(fs: &[Form], ts: &[Term], spans: &[Span], out: &[Row]) -> bool
+    ensures { result ≡ true → A.Checked fs.now ts.now spans.now out.now (length spans.now) }
+    ensures layout { result ≡ true → A.Complete ts.now spans.now out.now }
+{
+    if fs.len() == 0 || fs.len() > 65 || ts.len() > 8192 { return false; }
+    if spans.len() > 528 || out.len() != spans.len() { return false; }
+    let mut j = 0usize;
+    let mut start = 0usize;
+    while j < spans.len() {
+        let s = spans[j];
+        if s.0 != start || s.0 > 8192 || s.1 > 8192 || s.0+s.1 > ts.len() { return false; }
+        if !reverse(fs,ts,s,out[j]) { return false; }
+        start = s.0+s.1;
+        j += 1;
+    }
+    start == ts.len()
+}
+
+pub fn smoke() -> u8 {
+    let fs: [Form; 3] = [(0,3),(2,-5),(-1,4)];
+    let ts: [Term; 3] = [(-3,1,2),(2,2,0),(1,0,0)];
+    let spans: [Span; 2] = [(0,3),(3,0)];
+    let mut out: [Row; 2] = [(7,8,9); 2];
+    if !affine_project(&fs,&ts,&spans,&mut out) { return 1; }
+    if out[0].0 != 6 || out[0].1 != -45 || out[0].2 != 93 { return 2; }
+    if !review_affine_project(&fs,&ts,&spans,&out) { return 3; }
+    out[1] = (0,1,0);
+    if review_affine_project(&fs,&ts,&spans,&out) { return 4; }
+    if affine_project(&fs,&ts,&[(0,2),(1,2)],&mut out) { return 5; }
+    if affine_project(&fs,&[(i64::MAX,1,1)],&[(0,1)],&mut [(0,0,0)]) { return 6; }
+    0
+}

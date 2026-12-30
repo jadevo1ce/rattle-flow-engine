@@ -1,0 +1,814 @@
+-- Postsolve dispatch inside lpMinWithPreparation.  The numerical calls
+-- are parameters, not feasibility oracles.  We compare their invocation
+-- order, shared counters, exit kind and the whole opaque LP payload.
+use RecoverPlanSpec as P
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌
+use native.Nat as N
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌, false≢true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌↔◌
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌, subst
+
+-- attached is !!mixedRhs?.size after presolve. locked refers to the
+-- original A0, so the two tests need not agree.
+pub record Options : Type 0 where
+  pub face : Bool
+  pub requested : Bool
+  pub partial : Bool
+  pub attached : Bool
+  pub locked : Bool
+  pub equation : Bool
+  pub mixed : Bool
+  pub forced : Bool
+  pub m : ℕ
+  pub n : ℕ
+  pub rows : ℕ
+  pub cells : ℕ
+
+pub record Budget : Type 0 where
+  pub spent : ℕ
+  pub pivots : ℕ
+  pub exhausted : Bool
+  pub ambiguous : Bool
+
+pub data Status : Type 0 where
+  optimal : Status
+  infeasible : Status
+  ray : Status
+  other : Status
+
+abbrev pub is-opt : Status → Bool
+is-opt optimal = true
+is-opt infeasible = false
+is-opt ray = false
+is-opt other = false
+
+abbrev pub is-empty : Status → Bool
+is-empty optimal = false
+is-empty infeasible = true
+is-empty ray = false
+is-empty other = false
+
+abbrev pub is-ray : Status → Bool
+is-ray optimal = false
+is-ray infeasible = false
+is-ray ray = true
+is-ray other = false
+
+pub record Result (X : Type 0) : Type 0 where
+  pub status : Status
+  pub complete : Bool
+  pub proved : Bool
+  pub partial : Bool
+  pub value : X
+
+-- Independent guards of the previous straight-line implementation.
+-- Finite/shape checks are local to the respective numerical action.
+abbrev pub balance : Options → Budget → Bool → Bool
+balance o b complete =
+    o.face && not complete && not b.exhausted && ltb b.pivots 16 &&
+      leb o.m o.rows && leb (o.m * o.n) o.cells
+
+abbrev pub repair : Options → Budget → Bool → Bool
+repair o b complete =
+    (o.face || b.ambiguous) && not complete && leb o.m 24 && leb o.n 32
+
+abbrev pub sign : Options → Bool → Bool → Bool
+sign o complete suspect = o.face && (suspect || o.requested) && not complete
+
+abbrev pub removed : Options → Bool → Bool
+removed o complete = o.partial && o.face && not complete && o.forced
+
+-- This is the nested if (hasMixedLock(A0)) ... else if ... block.
+abbrev pub conflict : Options → Bool → Bool → ℕ
+conflict o complete proved =
+    cond ((o.equation || o.requested) && not complete)
+      (cond o.locked (cond (not proved) 3 0)
+        (cond (o.equation && not (o.mixed && proved)) 4 0)) 0
+
+abbrev pub take : Options → Bool → Bool → Bool
+take o empty opt = not empty || not opt || o.requested || (o.attached && not o.partial)
+
+-- Controller responses for a local fallback. The physical after field
+-- identifies actions already considered, including those whose host
+-- guard did not pass. No exhausted test is added to the pivot branch.
+abbrev pub retry : Options → Budget → Bool → ℕ → ℕ
+retry o b complete after =
+    cond (eqb after 0 && balance o b complete) 1
+      (cond (leb after 1 && repair o b complete) 2 0)
+
+abbrev pub accept : Options → Bool → Bool → Bool → Bool → ℕ
+accept o present empty opt proved =
+    cond present (cond (take o empty opt) 1 (cond (proved && o.partial) 2 0)) 0
+
+abbrev pub audit : Options → Bool → Bool → Bool → ℕ → ℕ
+audit o complete suspect proved after =
+    cond (eqb after 0 && sign o complete suspect) 1
+      (cond (leb after 1 && removed o complete) 2
+        (cond (leb after 2) (conflict o complete proved) 0))
+
+abbrev pub kernel-retry : Options → Budget → Bool → ℕ → ℕ
+kernel-retry o b done after =
+    P.post_retry after o.face done b.ambiguous b.exhausted b.pivots o.m o.n o.rows o.cells
+
+abbrev pub kernel-accept : Options → Bool → Bool → Bool → Bool → ℕ
+kernel-accept o present empty opt proved =
+    P.post_accept present empty opt o.requested o.attached o.partial proved
+
+abbrev pub kernel-audit : Options → Bool → Bool → Bool → ℕ → ℕ
+kernel-audit o done suspect proved after =
+    P.post_audit after done o.face suspect o.requested o.partial o.forced o.equation o.locked o.mixed proved
+
+pub retry-rule : (o : Options) (b : Budget) (done : Bool) (after : ℕ) →
+    kernel-retry o b done after ≡ retry o b done after
+retry-rule o b done after = grind_qf
+
+pub accept-rule : (o : Options) (present empty opt proved : Bool) →
+    kernel-accept o present empty opt proved ≡ accept o present empty opt proved
+accept-rule o present empty opt proved = grind_qf
+
+pub audit-rule : (o : Options) (done suspect proved : Bool) (after : ℕ) →
+    kernel-audit o done suspect proved after ≡ audit o done suspect proved after
+audit-rule o done suspect proved after = grind_qf
+
+pub partial-rule : (o : Options) (present empty opt proved : Bool) →
+    (kernel-accept o present empty opt proved ≡ 2) ↔
+      ((present ≡ true) × (empty ≡ true) × (opt ≡ true) ×
+       (o.requested ≡ false) × (o.partial ≡ true) × (proved ≡ true))
+partial-rule o present empty opt proved = ((λ h. grind_qf only h),λ h. grind_qf only h)
+
+pub lock-rule : (o : Options) (done suspect proved : Bool) →
+    let cmd = kernel-audit o done suspect proved 2 in
+    ((cmd ≡ 3) ↔ ((o.locked ≡ true) × (done ≡ false) × (proved ≡ false) ×
+      ((o.equation || o.requested) ≡ true))) ×
+    ((cmd ≡ 4) ↔ ((o.locked ≡ false) × (done ≡ false) × (o.equation ≡ true) ×
+      ((o.mixed && proved) ≡ false)))
+lock-rule o done suspect proved =
+    (((λ h. grind_qf only h),λ h. grind_qf only h),
+     ((λ h. grind_qf only h),λ h. grind_qf only h))
+
+-- An absent reply covers disabled execution, a failed guard or a trap.
+-- The verifier compares a returned tag with the independently computed
+-- branch. A discrepancy discards the tag, never the current budget.
+abbrev pub Raw : Type 0
+Raw = Option ℕ
+
+abbrev pub verify : ℕ → Raw → Raw
+verify wanted none = none
+verify wanted (some code) = cond (eqb code wanted) (some code) none
+
+abbrev pub resume : ℕ → Raw → ℕ
+resume wanted none = wanted
+resume wanted (some code) = code
+
+abbrev pub route : ℕ → Raw → ℕ
+route wanted raw = resume wanted (verify wanted raw)
+
+pub fallback : (wanted : ℕ) (raw : Raw) → route wanted raw ≡ wanted
+fallback wanted none = refl
+fallback wanted (some code) = by-code (eqb code wanted) refl
+  where
+    by-code : (b : Bool) → eqb code wanted ≡ b →
+        resume wanted (cond b (some code) none) ≡ wanted
+    by-code false e = refl
+    by-code true e = (eqb-eq-true_iff _ _).0 e
+
+pub accepted : (wanted actual : ℕ) → actual ≡ wanted → verify wanted (some actual) ≡ some actual
+accepted wanted actual h = rw ((eqb-eq-true_iff _ _).1 h) refl
+
+-- The first argument to each receipt is the corresponding Rattle
+-- contract value. An implementation may always return it, never do so,
+-- or fail after any prefix of the run.
+pub record Replies (X : Type 0) : Type 0 where
+  pub retry : ℕ → Budget → Result X → ℕ → Raw
+  pub accept : Budget → Result X → Option (Result X) → ℕ → Raw
+  pub audit : ℕ → Budget → Result X → ℕ → Raw
+
+pub record Charge : Type 0 where
+  pub work : ℕ
+  pub moves : ℕ
+  pub exhausted : Bool
+  pub ambiguous : Bool
+
+abbrev pub debit : Budget → Charge → Budget
+debit b d = record {
+    spent = b.spent + d.work; pivots = b.pivots + d.moves;
+    exhausted = d.exhausted; ambiguous = d.ambiguous;
+  }
+
+-- A probe reports the elapsed work even if it returns no replacement.
+-- The balance callback returns only the result of certifiedRetry.
+pub record Host (X : Type 0) : Type 0 where
+  pub domainFinite : Bool
+  pub existsTrial : Bool
+  pub rhsLength : Bool
+  pub originalFinite : Bool
+  pub wrong : Bool
+  pub zeroRow : Bool
+  pub contradiction : X
+  pub scaled : Budget → Result X → Charge × Option (Result X)
+  pub recover : Budget → Result X → Charge × Option (Result X)
+  pub locked : Budget → Result X → Charge × Bool
+  pub ordinary : Budget → Result X → Charge × Option X
+
+abbrev pub Entry : Type 0
+Entry = ℕ × ℕ × ℕ
+
+pub record State (X : Type 0) : Type 0 where
+  pub result : Result X
+  pub budget : Budget
+  pub returned : Bool
+  pub log : List Entry
+
+abbrev pub initial : {X : Type 0} → Budget → Result X → State X
+initial b r = record { result = r; budget = b; returned = false; log = []; }
+
+abbrev pub commit : {X : Type 0} → State X → ℕ → Charge → Result X → Bool → State X
+commit s i d r stop = record {
+    result = r; budget = debit s.budget d; returned = stop;
+    log = (i,d.work,d.moves) ∷ s.log;
+  }
+
+abbrev free : Budget → Charge
+free b = record { work = 0; moves = 0; exhausted = b.exhausted; ambiguous = b.ambiguous; }
+
+abbrev pub mark : {X : Type 0} → Result X → Result X
+mark r = record {
+    status = r.status; complete = r.complete; proved = r.proved;
+    partial = true; value = r.value;
+  }
+
+abbrev pub reject : {X : Type 0} → X → Bool → Result X
+reject payload proof = record {
+    status = infeasible; complete = false; proved = proof;
+    partial = false; value = payload;
+  }
+
+abbrev pub changed : {X : Type 0} → Result X → Option (Result X) → Result X
+changed old none = old
+changed old (some r) = r
+
+-- Two-way dispatch on nonzero action ids.
+abbrev choose : {A : Type 0} → ℕ → A → A → A → A
+choose k x y z = cond (eqb k 1) x (cond (eqb k 2) y z)
+
+choose-rule : {A : Type 0} (g h : Bool) (x y z : A) →
+    choose (cond g 1 (cond h 2 0)) x y z ≡ cond g x (cond h y z)
+choose-rule true h x y z = refl
+choose-rule false true x y z = refl
+choose-rule false false x y z = refl
+
+-- Post-acceptance is independent of retries. In the marking branch
+-- the only changed field is partialDomainInfeasible.
+mod _ {X : Type 0} (o : Options) where
+  abbrev pub original-accept : Result X → Option (Result X) → Result X
+  original-accept old none = old
+  original-accept old (some r) =
+      cond (take o (is-empty r.status) (is-opt old.status)) r
+        (cond (r.proved && o.partial) (mark old) old)
+
+  abbrev pub receive : Result X → Option (Result X) → Raw → Result X
+  receive old none raw =
+      let a = accept o false false (is-opt old.status) false in
+      choose (route a raw) old (mark old) old
+  receive old (some r) raw =
+      let a = accept o true (is-empty r.status) (is-opt old.status) r.proved in
+      choose (route a raw) r (mark old) old
+
+  pub preserves : (old : Result X) (proposal : Option (Result X)) (raw : Raw) →
+      receive old proposal raw ≡ original-accept old proposal
+  preserves old none raw = rw fallback refl
+  preserves old (some r) raw = rw fallback
+      (choose-rule (take o (is-empty r.status) (is-opt old.status)) (r.proved && o.partial) r (mark old) old)
+
+  pub kept : (old r : Result X) (raw : Raw) →
+      kernel-accept o true (is-empty r.status) (is-opt old.status) r.proved ≡ 2 →
+      (receive old (some r) raw ≡ mark old) × (r.status ≡ infeasible) ×
+      (old.status ≡ optimal) × (r.proved ≡ true) × (o.partial ≡ true) × (o.requested ≡ false)
+  kept old r raw h =
+      let info = (partial-rule o true (is-empty r.status) (is-opt old.status) r.proved).0 h in
+      (rw (fallback,← accept-rule o true (is-empty r.status) (is-opt old.status) r.proved,h) refl,empty r.status info.1,best old.status info.2,info.5,info.4,info.3)
+    where
+      empty : (k : Status) → is-empty k ≡ true → k ≡ infeasible
+      empty optimal x = absurd (false≢true x)
+      empty infeasible x = refl
+      empty ray x = absurd (false≢true x)
+      empty other x = absurd (false≢true x)
+
+      best : (k : Status) → is-opt k ≡ true → k ≡ optimal
+      best optimal x = refl
+      best infeasible x = absurd (false≢true x)
+      best ray x = absurd (false≢true x)
+      best other x = absurd (false≢true x)
+
+-- Numerical action boundaries. The two sign checks are free and may
+-- replace the current result, but only the last two actions can return
+-- from the wrapper before mapping the surviving variable indices.
+mod _ {X : Type 0} (h : Host X) where
+  abbrev pub attempt : State X → State X
+  attempt s =
+      let v = h.scaled s.budget s.result in
+      cond h.existsTrial (commit s 1 v.0 (changed s.result v.1) false) s
+
+  abbrev pub check : ℕ → Bool → State X → State X
+  check i witness s =
+      commit s i (free s.budget)
+        (cond (h.originalFinite && witness) (reject h.contradiction true) s.result) false
+
+  abbrev pub by-lock : State X → State X
+  by-lock s =
+      let v = h.locked s.budget s.result in
+      commit s 5 v.0 (cond v.1 (reject h.contradiction true) s.result) v.1
+
+  abbrev by-witness : State X → Charge → Option X → State X
+  by-witness s d none = commit s 6 d s.result false
+  by-witness s d (some q) = commit s 6 d (reject q false) true
+
+  abbrev pub by-equation : State X → State X
+  by-equation s =
+      let v = h.ordinary s.budget s.result in
+      by-witness s v.0 v.1
+
+-- Direct translation of the five successive if blocks. A failed
+-- balance keeps its debit and can still change the ambiguity flag.
+mod _ {X : Type 0} (o : Options) (h : Host X) where
+  abbrev pub old-pivot : State X → State X
+  old-pivot s =
+      let v = h.recover s.budget s.result in
+      commit s 2 v.0 (original-accept o s.result v.1) false
+
+  abbrev pub old-second : State X → State X
+  old-second s =
+      cond (repair o s.budget s.result.complete && h.rhsLength && h.domainFinite) (old-pivot s) s
+
+  abbrev pub old-retry : State X → State X
+  old-retry s = old-second
+      (cond (balance o s.budget s.result.complete && h.domainFinite) (attempt h s) s)
+
+  abbrev pub old-conflict : State X → State X
+  old-conflict s =
+      cond ((o.equation || o.requested) && not s.result.complete)
+        (cond o.locked
+          (cond (not s.result.proved) (by-lock h s) s)
+          (cond (o.equation && not (o.mixed && s.result.proved)) (by-equation h s) s)) s
+
+  abbrev pub old-removed : State X → State X
+  old-removed s = old-conflict (cond (removed o s.result.complete) (check h 4 h.zeroRow s) s)
+
+  abbrev pub old-audit : State X → State X
+  old-audit s = old-removed (cond (sign o s.result.complete (is-ray s.result.status))
+                                      (check h 3 h.wrong s) s)
+
+  abbrev pub baseline : State X → State X
+  baseline s = old-audit (old-retry s)
+
+abbrev pub running : Options → Budget → Bool → Bool
+running o b done = not done && (o.face || b.ambiguous)
+
+abbrev pub diagnosing : Options → Bool → Bool
+diagnosing o done = not done && (o.face || o.equation || o.requested)
+
+-- Locked equation diagnostics are queried only when requested. The
+-- early guard is not the surviving mixedRhs test of post_accept.
+abbrev pub diagnostic : Options → Bool → Bool → Bool → ℕ → ℕ
+diagnostic o done suspect proved after =
+    P.post_audit after done o.face suspect o.requested o.partial o.forced o.equation
+      ((o.requested || o.equation) && o.locked) o.mixed proved
+
+pub diagnostic-rule : (o : Options) (done suspect proved : Bool) (after : ℕ) →
+    diagnostic o done suspect proved after ≡ audit o done suspect proved after
+diagnostic-rule o done suspect proved after = grind_qf
+
+abbrev pub primary : {X : Type 0} → Options → Result X → Option (Result X) → ℕ
+primary o old none = kernel-accept o false false (is-opt old.status) false
+primary o old (some r) = kernel-accept o true (is-empty r.status) (is-opt old.status) r.proved
+
+-- Concrete loop unfolded by the cursor. A successful balance can only
+-- go to the second query. Wrong-sign can only go to after=1, and a
+-- removed-row check only to after=2.
+mod _ {X : Type 0} (o : Options) (h : Host X) (raw : Replies X) where
+  abbrev pub ask : State X → ℕ → ℕ
+  ask s after =
+      let done = s.result.complete in
+      let code = kernel-retry o s.budget done after in
+      route (retry o s.budget done after) (raw.retry after s.budget s.result code)
+
+  abbrev pub inspect : State X → ℕ → ℕ
+  inspect s after =
+      let r = s.result in let suspect = is-ray r.status in
+      let code = diagnostic o r.complete suspect r.proved after in
+      route (audit o r.complete suspect r.proved after) (raw.audit after s.budget r code)
+
+  abbrev pub pivot : State X → State X
+  pivot s =
+      let v = h.recover s.budget s.result in
+      let code = primary o s.result v.1 in
+      let out = raw.accept (debit s.budget v.0) s.result v.1 code in
+      cond h.rhsLength (commit s 2 v.0 (receive o s.result v.1 out) false) s
+
+  abbrev pub after-balance : State X → State X
+  after-balance s = cond (eqb (ask s 1) 2) (pivot s) s
+
+  abbrev pub attempts : State X → State X
+  attempts s =
+      cond (running o s.budget s.result.complete)
+        (cond h.domainFinite
+           (choose (ask s 0) (after-balance (attempt h s)) (pivot s) s) s) s
+
+  abbrev pub finish : State X → ℕ → State X
+  finish s k =
+      cond (eqb k 3) (by-lock h s) (cond (eqb k 4) (by-equation h s) s)
+
+  abbrev pub last : State X → State X
+  last s = finish s (inspect s 2)
+
+  abbrev pub following : State X → State X
+  following s =
+      let k = inspect s 1 in
+      cond (eqb k 2) (last (check h 4 h.zeroRow s)) (finish s k)
+
+  abbrev pub audits : State X → State X
+  audits s =
+      let k = inspect s 0 in
+      cond (diagnosing o s.result.complete)
+        (choose k (following (check h 3 h.wrong s))
+          (last (check h 4 h.zeroRow s)) (finish s k)) s
+
+  abbrev pub run : State X → State X
+  run s = audits (attempts s)
+
+  pub pivot-eq : (s : State X) → pivot s ≡ cond h.rhsLength (old-pivot o h s) s
+  pivot-eq s = rw preserves refl
+
+  pub retry-eq : (s : State X) (after : ℕ) →
+      ask s after ≡ retry o s.budget s.result.complete after
+  retry-eq s after = fallback _ _
+
+  pub audit-eq : (s : State X) (after : ℕ) → let r = s.result in
+      inspect s after ≡ audit o r.complete (is-ray r.status) r.proved after
+  audit-eq s after = fallback _ _
+
+  pub second-eq : (s : State X) → h.domainFinite ≡ true →
+      after-balance s ≡ old-second o h s
+  second-eq s good = rw (retry-eq,pivot-eq) (grind_qf only good)
+
+  pub attempts-eq : (s : State X) → attempts s ≡ old-retry o h s
+  attempts-eq s = rw (retry-eq s 0,pivot-eq s) (grind_qf only (second-eq (attempt h s)))
+
+  pub last-eq : (s : State X) → last s ≡ old-conflict o h s
+  last-eq s = rw audit-eq grind_qf
+
+  pub following-eq : (s : State X) → following s ≡ old-removed o h s
+  following-eq s = rw (audit-eq,last-eq) grind_qf
+
+  pub audits-eq : (s : State X) → audits s ≡ old-audit o h s
+  audits-eq s = rw (audit-eq s 0,following-eq (check h 3 h.wrong s),last-eq (check h 4 h.zeroRow s)) grind_qf
+
+  pub equivalent : (s : State X) → run s ≡ baseline o h s
+  equivalent s = audits-eq (attempts s) ∙ ap (old-audit o h) (attempts-eq s)
+
+  -- These two interpreters mirror the loops, including their breaks.
+  -- Running out of fuel would return none. The bounds below hold even
+  -- if every observation, including every receipt, changes on re-entry.
+  abbrev pub retry-loop : ℕ → ℕ → State X → Option (State X)
+  retry-loop zero after s = none
+  retry-loop (suc fuel) after s =
+      let k = ask s after in
+      cond (eqb k 0 || (eqb after 0 && not h.domainFinite)) (some s)
+        (cond (eqb k 1) (retry-loop fuel k (attempt h s)) (some (pivot s)))
+
+  abbrev pub audit-loop : ℕ → ℕ → State X → Option (State X)
+  audit-loop zero after s = none
+  audit-loop (suc fuel) after s =
+      let k = inspect s after in
+      cond (eqb k 0) (some s)
+        (cond (eqb k 3) (some (by-lock h s))
+          (cond (eqb k 4) (some (by-equation h s))
+            (audit-loop fuel k (cond (eqb k 1) (check h 3 h.wrong s) (check h 4 h.zeroRow s)))))
+
+  pub progress : (s : State X) (after : ℕ) →
+      let k = ask s after in let q = inspect s after in
+      (k ≤ 2) × (k ≡ 1 → after ≡ 0) × (k ≡ 2 → after ≤ 1) ×
+      (q ≤ 4) × (q ≡ 1 → after ≡ 0) × (q ≡ 2 → after < 2) ×
+      (0 < q → after ≤ 2)
+  progress s after = rw (retry-eq s after,audit-eq s after) grind_qf
+
+  pub retry-once : (fuel : ℕ) (s : State X) →
+      retry-loop (suc fuel) 1 s ≡ some (after-balance s)
+  retry-once fuel s = grind_qf only (progress s 1)
+
+  pub retry-twice : (fuel : ℕ) (s : State X) →
+      cond (running o s.budget s.result.complete) (retry-loop (suc (suc fuel)) 0 s) (some s) ≡
+        some (attempts s)
+  retry-twice fuel s = grind_qf only (progress s 0,retry-once fuel (attempt h s))
+
+  pub audit-once : (fuel : ℕ) (s : State X) →
+      audit-loop (suc fuel) 2 s ≡ some (last s)
+  audit-once fuel s = grind_qf only (progress s 2)
+
+  pub audit-twice : (fuel : ℕ) (s : State X) →
+      audit-loop (suc (suc fuel)) 1 s ≡ some (following s)
+  audit-twice fuel s = grind_qf only
+      (progress s 1,audit-once fuel (check h 4 h.zeroRow s))
+
+  pub audit-thrice : (fuel : ℕ) (s : State X) →
+      cond (diagnosing o s.result.complete) (audit-loop (suc (suc (suc fuel))) 0 s) (some s) ≡
+        some (audits s)
+  audit-thrice fuel s =
+      intro (diagnosing o s.result.complete) (inspect s 0) (progress s 0).3
+    where
+      intro : (b : Bool) (k : ℕ) → k ≤ 4 →
+          cond b
+            (cond (eqb k 0) (some s)
+              (cond (eqb k 3) (some (by-lock h s))
+                (cond (eqb k 4) (some (by-equation h s))
+                  (audit-loop (suc (suc fuel)) k
+                    (cond (eqb k 1) (check h 3 h.wrong s) (check h 4 h.zeroRow s)))))) (some s) ≡
+          some (cond b (choose k (following (check h 3 h.wrong s))
+                    (last (check h 4 h.zeroRow s)) (finish s k)) s)
+      intro false k le = refl
+      intro true zero le = refl
+      intro true (suc zero) le = audit-twice fuel (check h 3 h.wrong s)
+      intro true (suc (suc zero)) le = audit-once (suc fuel) (check h 4 h.zeroRow s)
+      intro true (suc (suc (suc zero))) le = refl
+      intro true (suc (suc (suc (suc zero)))) le = refl
+      intro true (suc (suc (suc (suc (suc i))))) le = absurd (omega only le)
+
+  abbrev pub tail : ℕ → Option (State X) → Option (State X)
+  tail fuel none = none
+  tail fuel (some s) =
+      cond (diagnosing o s.result.complete) (audit-loop fuel 0 s) (some s)
+
+  abbrev pub execute : ℕ → ℕ → State X → Option (State X)
+  execute f g s = tail g (cond (running o s.budget s.result.complete) (retry-loop f 0 s) (some s))
+
+  pub terminates : (f g : ℕ) (s : State X) →
+      execute (suc (suc f)) (suc (suc (suc g))) s ≡ some (baseline o h s)
+  terminates f g s =
+      rw (retry-twice f s) (audit-thrice g (attempts s) ∙ ap some (equivalent s))
+
+-- Events are prepended, so their stage numbers must strictly decrease.
+-- Original-lock and ordinary equality diagnostics share the final stage.
+abbrev pub stage : ℕ → ℕ
+stage i = cond (eqb i 6) 5 i
+
+abbrev pub Ordered : ℕ → List Entry → Type 0
+Ordered bound [] = Unit
+Ordered bound (e ∷ es) =
+    let k = stage e.0 in
+    (0 < k) × (k ≤ bound) × Ordered (k - 1) es
+
+abbrev pub bill : List Entry → ℕ
+bill [] = 0
+bill (e ∷ es) = bill es + e.1
+
+abbrev pub moves : List Entry → ℕ
+moves [] = 0
+moves (e ∷ es) = moves es + e.2
+
+abbrev pub Paid : {X : Type 0} → Budget → ℕ → State X → Type 0
+Paid start k s =
+    Ordered k s.log ×
+    (s.budget.spent ≡ start.spent + bill s.log) ×
+    (s.budget.pivots ≡ start.pivots + moves s.log)
+
+abbrev pub Count : ℕ → List Entry → ℕ
+Count k [] = 0
+Count k (e ∷ es) = Count k es + cond (eqb (stage e.0) k) 1 0
+
+pub visits : (es : List Entry) (k i : ℕ) → Ordered k es →
+    (length es ≤ k) × (Count i es ≤ 1) × (k < i → Count i es ≡ 0)
+visits [] k i h = (omega,omega,λ _. refl)
+visits (e ∷ es) k i h =
+    let prev = visits es (stage e.0 - 1) i h.2 in
+    (omega only (h.0,h.1,prev.0),grind_qf only (h.0,h.1,prev.1,prev.2),
+      λ gt. grind_qf only (h.0,h.1,prev.2,gt))
+
+mod _ {X : Type 0} (start : Budget) where
+  weaken : (k u : ℕ) (s : State X) → k ≤ u → Paid start k s → Paid start u s
+  weaken k u s le h = (go s.log h.0,h.1,h.2)
+    where
+      go : (es : List Entry) → Ordered k es → Ordered u es
+      go [] _ = tt
+      go (e ∷ es) ok = (ok.0,omega only (ok.1,le),ok.2)
+
+  charged : (k i : ℕ) (s : State X) (d : Charge) (r : Result X) (stop : Bool) →
+      stage i ≡ suc k → Paid start k s → Paid start (suc k) (commit s i d r stop)
+  charged k i s d r stop e ok =
+      let sub : stage i - 1 ≡ k = omega only (e) in
+      ((omega only e,omega only e,subst (λ z. Ordered z s.log) (sym sub) ok.0),
+        omega only (ok.1),omega only (ok.2))
+
+  guard : (k : ℕ) (b : Bool) (x y : State X) → Paid start k x → Paid start k y →
+      Paid start k (cond b x y)
+  guard k true x y left right = left
+  guard k false x y left right = right
+
+  balanced : (h : Host X) (s : State X) → Paid start 0 s → Paid start 1 (attempt h s)
+  balanced h s ok =
+      let v = h.scaled s.budget s.result in
+      guard 1 h.existsTrial _ _ (charged 0 1 s v.0 (changed s.result v.1) false refl ok)
+        (weaken 0 1 s omega ok)
+
+  pivoted : (o : Options) (h : Host X) (s : State X) →
+      Paid start 1 s → Paid start 2 (old-second o h s)
+  pivoted o h s ok =
+      let v = h.recover s.budget s.result in
+      guard 2 (repair o s.budget s.result.complete && h.rhsLength && h.domainFinite)
+        _ _ (charged 1 2 s v.0 (original-accept o s.result v.1) false refl ok)
+            (weaken 1 2 s omega ok)
+
+  retried : (o : Options) (h : Host X) (s : State X) →
+      Paid start 0 s → Paid start 2 (old-retry o h s)
+  retried o h s ok =
+      pivoted o h _ (guard 1 (balance o s.budget s.result.complete && h.domainFinite)
+        _ _ (balanced h s ok) (weaken 0 1 s omega ok))
+
+  resolved : (h : Host X) (s : State X) (d : Charge) (v : Option X) →
+      Paid start 4 s → Paid start 5 (by-witness h s d v)
+  resolved h s d none ok = charged 4 6 s d s.result false refl ok
+  resolved h s d (some q) ok = charged 4 6 s d (reject q false) true refl ok
+
+  final : (o : Options) (h : Host X) (s : State X) →
+      Paid start 4 s → Paid start 5 (old-conflict o h s)
+  final o h s ok =
+      let l = h.locked s.budget s.result in let v = h.ordinary s.budget s.result in
+      let off = weaken 4 5 s omega ok in
+      let used = charged 4 5 s l.0 (cond l.1 (reject h.contradiction true) s.result) l.1 refl ok in
+      guard 5 ((o.equation || o.requested) && not s.result.complete) _ _
+        (guard 5 o.locked _ _
+          (guard 5 (not s.result.proved) _ _ used off)
+          (guard 5 (o.equation && not (o.mixed && s.result.proved)) _ _
+             (resolved h s v.0 v.1 ok) off)) off
+
+  tested : (k i : ℕ) (h : Host X) (s : State X) (eligible yes-row : Bool) →
+      stage i ≡ suc k → Paid start k s →
+      Paid start (suc k) (cond eligible (check h i yes-row s) s)
+  tested k i h s eligible yes-row e ok =
+      guard (suc k) eligible _ _
+        (charged k i s (free s.budget)
+          (cond (h.originalFinite && yes-row) (reject h.contradiction true) s.result) false e ok)
+        (weaken k (suc k) s omega ok)
+
+  audited : (o : Options) (h : Host X) (s : State X) →
+      Paid start 2 s → Paid start 5 (old-audit o h s)
+  audited o h s ok =
+      let g = sign o s.result.complete (is-ray s.result.status) in
+      let y = cond g (check h 3 h.wrong s) s in
+      let seen = tested 2 3 h s g h.wrong refl ok in
+      final o h _ (tested 3 4 h y (removed o y.result.complete) h.zeroRow refl seen)
+
+pub ledger : {X : Type 0} (o : Options) (h : Host X) (raw : Replies X)
+    (start : Budget) (r : Result X) →
+    let end = run o h raw (initial start r) in
+    Paid start 5 end × (length end.log ≤ 5) × ((i : ℕ) → Count i end.log ≤ 1)
+ledger o h raw start r =
+    let s = initial start r in
+    let init : Paid start 0 s = (tt,omega,omega) in
+    let a = retried start o h s init in
+    let done = audited start o h (old-retry o h s) a in
+    let es = (baseline o h s).log in
+    rw (equivalent o h raw s)
+        (done,(visits es 5 0 done.0).0,λ i. (visits es 5 i done.0).1)
+
+pub deterministic : {X : Type 0} (o : Options) (h : Host X) (a b : Replies X) (s : State X) →
+    run o h a s ≡ run o h b s
+deterministic o h a b s = equivalent o h a s ∙ sym (equivalent o h b s)
+
+pub completed : {X : Type 0} (o : Options) (h : Host X) (raw : Replies X)
+    (s : State X) → s.result.complete ≡ true → run o h raw s ≡ s
+completed o h raw s done = rw done refl
+
+pub kernel : {X : Type 0} → Replies X
+kernel = record {
+    retry = λ _ _ _ k. some k;
+    accept = λ _ _ _ k. some k;
+    audit = λ _ _ _ k. some k;
+  }
+
+pub disabled : {X : Type 0} → Replies X
+disabled = record {
+    retry = λ _ _ _ _. none;
+    accept = λ _ _ _ _. none;
+    audit = λ _ _ _ _. none;
+  }
+
+-- A successful kernel response passes the independent adapter check.
+-- The equivalence result does not depend on falling back on good data.
+pub authentic : (o : Options) (b : Budget) (done suspect proved present empty opt : Bool)
+    (after : ℕ) →
+    let k = kernel-retry o b done after in
+    let r = kernel-accept o present empty opt proved in
+    let q = diagnostic o done suspect proved after in
+    (verify (retry o b done after) (some k) ≡ some k) ×
+    (verify (accept o present empty opt proved) (some r) ≡ some r) ×
+    (verify (audit o done suspect proved after) (some q) ≡ some q)
+authentic o b done suspect proved present empty opt after =
+    (accepted _ _ (retry-rule o b done after),
+     accepted _ _ (accept-rule o present empty opt proved),
+     accepted _ _ (diagnostic-rule o done suspect proved after))
+
+pub settlement : {X : Type 0} (o : Options) (h : Host X) (raw : Replies X)
+    (start : Budget) (r : Result X) →
+    let s = initial start r in
+    let end = baseline o h s in
+    (execute o h raw 2 3 s ≡ some end) ×
+    (run o h kernel s ≡ end) × (run o h disabled s ≡ end) ×
+    Paid start 5 end × (length end.log ≤ 5) × ((i : ℕ) → Count i end.log ≤ 1)
+settlement o h raw start r =
+    let s = initial start r in
+    let proof = rw (equivalent o h raw s) at (ledger o h raw start r) in
+    (terminates o h raw 0 0 s,equivalent o h kernel s,equivalent o h disabled s,
+      proof.0,proof.1,proof.2)
+
+-- A success at either stage inhibits all remaining retries and audits.
+-- Conversely, the exhausted guard is NOT applied by the dispatcher to
+-- recovery. The recovery implementation checks its own remaining work.
+pub after-success : (o : Options) (b : Budget) (suspect proved : Bool) (k : ℕ) →
+    (kernel-retry o b true k ≡ 0) × (diagnostic o true suspect proved k ≡ 0)
+after-success o b suspect proved k = (refl,refl)
+
+pub requery : {X : Type 0} (o : Options) (h : Host X) (raw : Replies X) (s : State X) →
+    h.existsTrial ≡ true →
+    let v = h.scaled s.budget s.result in
+    let current = changed s.result v.1 in
+    let b = debit s.budget v.0 in
+    (ask o h raw (attempt h s) 1 ≡ cond (repair o b current.complete) 2 0) ×
+    ((attempt h s).budget.spent ≡ s.budget.spent + v.0.work) ×
+    ((attempt h s).budget.pivots ≡ s.budget.pivots + v.0.moves)
+requery o h raw s trial = rw (retry-eq o h raw,trial) (refl,refl,refl)
+
+-- The original equation check is allowed to return a distinct witness
+-- after a sign proof. A locked or mixed check is suppressed in that case.
+pub established : {X : Type 0} (o : Options) (h : Host X) (raw : Replies X) (s : State X) →
+    s.result.proved ≡ true →
+    last o h raw s ≡ cond (o.equation && not o.locked && not o.mixed && not s.result.complete)
+       (by-equation h s) s
+established o h raw s proof = rw (last-eq o h raw) (grind_qf only proof)
+
+pub no-lock-fallthrough : {X : Type 0} (o : Options) (h : Host X) (raw : Replies X)
+    (s : State X) → o.locked ≡ true →
+    last o h raw s ≡ cond ((o.requested || o.equation) && not s.result.complete && not s.result.proved)
+      (by-lock h s) s
+no-lock-fallthrough o h raw s lock = rw (last-eq o h raw) (grind_qf only lock)
+
+pub prepared : {X : Type 0} (o : Options) (h : Host X) (raw : Replies X)
+    (s : State X) → h.domainFinite ≡ false → attempts o h raw s ≡ s
+prepared o h raw s failed = grind_qf only failed
+
+-- The product in the row guard is formed in u64, never wrapping at
+-- 32 bits. It is enough to compare it to the original u32 cell cap.
+pub product-bound : (m n : ℕ) → m ≤ 4294967295 → n ≤ 4294967295 → m * n < 18446744073709551616
+product-bound m n left right = omega only (N.mul-le-mul left right)
+
+pub boundary :
+    (P.post_retry 0 true false false false 15 0 0 0 0 ≡ 1) ×
+    (P.post_retry 1 true false false true 16 24 32 24 768 ≡ 2) ×
+    (P.post_retry 0 false false true true 16 24 32 0 0 ≡ 2) ×
+    (P.post_retry 0 true false false false 0 65536 65536 65536 0 ≡ 0) ×
+    (P.post_accept true true true false true true true ≡ 2) ×
+    (P.post_accept true true true false true false true ≡ 1) ×
+    (P.post_accept true true true false false false true ≡ 0) ×
+    (P.post_audit 2 false true false true false false true true false true ≡ 0) ×
+    (P.post_audit 2 false true false true false false true false false true ≡ 4)
+boundary = (refl,refl,refl,refl,refl,refl,refl,refl,refl)
+
+-- A failed balance still contributes two pivots. Recovery sees both
+-- and consumes a third. An ordinary equality witness remains eligible
+-- after both cheap checks, even when a reduced lock was attached.
+abbrev demo-options : Options
+demo-options = record {
+    face = true; requested = true; partial = true; attached = true;
+    locked = false; equation = true; mixed = false; forced = true;
+    m = 1; n = 1; rows = 1; cells = 1;
+  }
+
+abbrev demo-cost : ℕ → ℕ → Charge
+demo-cost d k = record { work = d; moves = k; exhausted = false; ambiguous = false; }
+
+abbrev demo-host : Host ℕ
+demo-host = record {
+    domainFinite = true; existsTrial = true; rhsLength = true; originalFinite = true;
+    wrong = true; zeroRow = true; contradiction = 13;
+    scaled = λ _ _. (demo-cost 7 2,none);
+    recover = λ b _. (demo-cost (cond (eqb b.pivots 15) 3 77) 1,none);
+    locked = λ _ _. (demo-cost 17 0,true);
+    ordinary = λ _ r. (demo-cost 1 0,some (cond r.proved 30 40));
+  }
+
+abbrev demo-start : State ℕ
+demo-start = initial
+    (record { spent = 2; pivots = 13; exhausted = false; ambiguous = false; })
+    (record { status = ray; complete = false; proved = false; partial = false; value = 7; })
+
+pub full-run : (raw : Replies ℕ) →
+    execute demo-options demo-host raw 2 3 demo-start ≡
+      some (record {
+        result = reject 30 false; returned = true;
+        budget = record { spent = 13; pivots = 16; exhausted = false; ambiguous = false; };
+        log = (6,1,0) ∷ (4,0,0) ∷ (3,0,0) ∷ (2,3,1) ∷ (1,7,2) ∷ [];
+      })
+full-run raw = terminates demo-options demo-host raw 0 0 demo-start

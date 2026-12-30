@@ -1,0 +1,265 @@
+#![total]
+
+// One participating input: pool, breakpoint, depth, visited pools, visited regions, initial.
+// ID sets are sparse. Material and region IDs are separate namespaces.
+pub type Input = (u32, bool, u32, Vec<u32>, Vec<u32>, bool);
+
+pub fn seen(ids: &[u32], id: u32) -> bool
+    ensures { result ≡ specs.member id ids.now }
+{
+    for &x in ids {
+        if x == id { return true; }
+    }
+    false
+}
+
+// The unfiltered union includes all consumed pools. The current region is
+// added separately when projecting the region history.
+pub fn carries(inputs: &[Input], id: u32, area: bool) -> bool
+    ensures { result ≡ specs.inherited area id inputs.now }
+{
+    for source in inputs {
+        if area {
+            if seen(&source.4, id) { return true; }
+        } else {
+            if source.0 == id { return true; }
+            if seen(&source.3, id) { return true; }
+        }
+    }
+    false
+}
+
+pub fn eligible(inputs: &[Input], region: u32, anchored: bool) -> bool
+    ensures { result ≡ specs.permitted region anchored inputs.now }
+{
+    for source in inputs {
+        if source.1 {
+            if anchored { return false; }
+            if seen(&source.4, region) { return false; }
+        }
+    }
+    true
+}
+
+// Increment only the inputs that cross a breakpoint, then take the maximum.
+pub fn merge_depth(inputs: &[Input]) -> u64
+    ensures { result ≡ specs.depth inputs.now }
+{
+    let mut best = 0u64;
+    for source in inputs {
+        let next = (source.2 as u64) + if source.1 { 1 } else { 0 };
+        if next > best { best = next; }
+    }
+    best
+}
+
+// Keep previously visited IDs in mask order. No pool or region is added here.
+pub fn retain(history: &[u32], live: &[u32]) -> Vec<u32>
+    ensures { result ≡ specs.intersection history.now live.now }
+{
+    let mut kept = Vec::new();
+    for &id in live {
+        if seen(history, id) {
+            kept.push(id);
+        }
+    }
+    kept
+}
+
+pub fn seed(pool: u32, cut: bool, origin_regions: &[u32], areas: &[u32]) -> Input
+    ensures { result ≡ (pool, cut, 0, [], specs.intersection origin_regions.now areas.now, true) }
+{
+    (pool, cut, 0, Vec::new(), retain(origin_regions, areas), true)
+}
+
+pub fn compress_input(source: &Input, pools: &[u32], areas: &[u32]) -> Input
+    ensures { result ≡ specs.clip source.now pools.now areas.now }
+{
+    (source.0, source.1, source.2, retain(&source.3, pools), retain(&source.4, areas), source.5)
+}
+
+pub fn covers(source: &[u32], needed: &[u32]) -> bool
+    ensures { result ≡ specs.covers source.now needed.now }
+{
+    for &id in needed {
+        if !seen(source, id) { return false; }
+    }
+    true
+}
+
+// Check this once per participating edge when building the possible route graph.
+// Include inactive recipe alternatives too. All edges passing is sufficient
+// for route_compressed, even across strongly connected component boundaries.
+pub fn supports(cut: bool, dest: u32, region: u32, source_pools: &[u32],
+                source_areas: &[u32], pools: &[u32], areas: &[u32]) -> bool
+    ensures { result ≡ specs.supports cut dest region source_pools.now source_areas.now pools.now areas.now }
+{
+    seen(source_pools, dest) && (!cut || seen(source_areas, region))
+        && covers(source_pools, pools) && covers(source_areas, areas)
+}
+
+// A sorted, duplicate-free future mask gives a canonical sparse output key.
+pub fn project(inputs: &[Input], live: &[u32], region: u32, area: bool) -> Vec<u32>
+    ensures { result ≡ specs.project area region inputs.now live.now }
+{
+    let mut kept = Vec::new();
+    for &id in live {
+        if (area && region == id) || carries(inputs, id, area) {
+            kept.push(id);
+        }
+    }
+    kept
+}
+
+// Call for one selected, task-bearing input tuple and one recipe output.
+// Graph membership and shared batch accounting belong to the caller. Check
+// eligible first if the ledger distinguishes blocked inputs from returns.
+// No incoming task means no derived task. Test returns before projection.
+pub fn route(inputs: &[Input], dest: u32, region: u32, anchored: bool,
+             pools: &[u32], areas: &[u32]) -> Option<(u64, Vec<u32>, Vec<u32>)>
+    ensures { result ≡ specs.route inputs.now dest region anchored pools.now areas.now }
+{
+    if inputs.is_empty() { return None; }
+    if !eligible(inputs, region, anchored) { return None; }
+    if carries(inputs, dest, false) { return None; }
+    Some((merge_depth(inputs), project(inputs, pools, region, false),
+          project(inputs, areas, region, true)))
+}
+
+// Return a reusable input key. Ok(None) is a blocked task. Err(depth) reports
+// an out-of-range input chain and must not be interpreted as blocked.
+pub fn forward(inputs: &[Input], dest: u32, dest_cut: bool, region: u32, anchored: bool,
+               pools: &[u32], areas: &[u32]) -> Result<Option<Input>, u64>
+    ensures {
+        result ≡ specs.next_key dest dest_cut
+            (specs.route inputs.now dest region anchored pools.now areas.now)
+    }
+{
+    match route(inputs, dest, region, anchored, pools, areas) {
+        None => Ok(None),
+        Some((depth, materials, regions)) => {
+            if depth > 4294967295 { return Err(depth); }
+            Ok(Some((dest, dest_cut, depth as u32, materials, regions, false)))
+        }
+    }
+}
+
+fn check_masks() {
+    // The source must still know the destination, this breakpoint's region,
+    // and both of the outgoing masks.
+    assert!(supports(true, 7, 5, &[1, 7], &[2, 5], &[1], &[2]));
+    assert!(!supports(true, 7, 5, &[1], &[2, 5], &[1], &[2]));
+    assert!(!supports(true, 7, 5, &[1, 7], &[2], &[1], &[2]));
+    assert!(!supports(true, 7, 5, &[1, 7], &[5], &[1], &[2]));
+    assert!(!supports(true, 7, 5, &[7], &[2, 5], &[1], &[2]));
+    assert!(supports(false, 7, 5, &[1, 7], &[2], &[1], &[2]));
+
+    let a: Input = (1, true, 3, vec![11, 4, 4], vec![2, 10], false);
+    let b: Input = (3, false, 6, vec![9, 12], vec![5, 30], false);
+    let compact = [
+        compress_input(&a, &[1, 4, 7, 9], &[2, 5]),
+        compress_input(&b, &[1, 4, 7, 9], &[2, 5]),
+    ];
+    assert!(compact[0].3.len() == 1 && compact[0].4.len() == 1);
+    assert!(!carries(&compact, 11, false));
+    match route(&compact, 7, 5, false, &[1, 4, 7, 9], &[2, 5]) {
+        Some((depth, pools, areas)) => {
+            assert!(depth == 6 && pools.len() == 3 && areas.len() == 2);
+            assert!(seen(&pools, 1) && seen(&pools, 4) && seen(&pools, 9));
+            assert!(seen(&areas, 2) && seen(&areas, 5));
+        }
+        None => panic!(),
+    }
+}
+
+fn check_depth() {
+    let deep: [Input; 1] = [(0, true, 4294967295, Vec::new(), Vec::new(), false)];
+    assert!(merge_depth(&deep) == 4294967296);
+    match forward(&deep, 2, true, 3, false, &[], &[]) {
+        Err(d) => assert!(d == 4294967296),
+        Ok(_) => panic!(),
+    }
+    let ordinary: [Input; 1] = [(0, false, 2, Vec::new(), vec![5], false)];
+    assert!(eligible(&ordinary, 5, true));
+    match route(&ordinary, 3, 7, true, &[], &[7]) {
+        Some((d, pools, areas)) => {
+            assert!(d == 2 && pools.len() == 0);
+            assert!(seen(&areas, 7));
+        }
+        None => panic!(),
+    }
+}
+
+// Ordinary propagation can leave no flags and a zero crossing count.
+fn check_initial() {
+    let initial = seed(1, false, &[4, 9], &[4]);
+    let first = compress_input(&initial, &[], &[]);
+    assert!(first.5 && first.4.len() == 0);
+    match forward(&[first], 2, true, 6, false, &[], &[]) {
+        Ok(Some(next)) => {
+            assert!(!next.5 && next.1 && next.0 == 2 && next.2 == 0);
+            assert!(next.3.len() == 0 && next.4.len() == 0);
+        }
+        _ => panic!(),
+    }
+}
+
+fn check_chain() {
+    let first = seed(1, true, &[], &[]);
+    match forward(&[first], 2, false, 6, false, &[1, 2], &[6]) {
+        Ok(Some(next)) => {
+            assert!(next.2 == 1);
+            match forward(&[next], 1, false, 7, false, &[], &[]) {
+                Ok(None) => (),
+                _ => panic!(),
+            }
+        }
+        _ => panic!(),
+    }
+}
+
+fn main() {
+    check_initial();
+    check_chain();
+    check_masks();
+    check_depth();
+    assert!(!seen(&[], 0));
+    assert!(seen(&[2, 7, 8], 7));
+    assert!(!seen(&[2, 7, 8], 9));
+    let inputs: [Input; 3] = [
+        (2, true, 4, vec![9, 10], vec![3], false),
+        (5, false, 5, vec![6, 12], vec![1, 8], false),
+        (7, true, 6, vec![11], vec![4], false),
+    ];
+    assert!(eligible(&inputs, 8, false));
+    assert!(!eligible(&inputs, 4, false));
+    assert!(!eligible(&inputs, 8, true));
+    assert!(merge_depth(&inputs) == 7);
+    match route(&inputs, 1, 8, false, &[1, 2, 6, 7, 9], &[1, 3, 7, 8]) {
+        Some((depth, pools, areas)) => {
+            assert!(depth == 7);
+            assert!(pools.len() == 4);
+            assert!(areas.len() == 3);
+            assert!(seen(&pools, 6) && seen(&pools, 7));
+            assert!(!seen(&pools, 5) && !seen(&pools, 1));
+            assert!(seen(&areas, 8) && !seen(&areas, 7));
+        }
+        None => panic!(),
+    }
+    match route(&inputs, 1, 4, false, &[], &[]) {
+        Some(_) => panic!(),
+        None => (),
+    }
+    match route(&inputs, 11, 8, false, &[], &[]) {
+        Some(_) => panic!(),
+        None => (),
+    }
+    match route(&inputs, 5, 8, false, &[], &[]) {
+        Some(_) => panic!(),
+        None => (),
+    }
+    match route(&[], 1, 8, false, &[], &[]) {
+        Some(_) => panic!(),
+        None => (),
+    }
+}

@@ -1,0 +1,468 @@
+-- Diagnostic replay in store.ts, after the projected solve. A task denotes
+-- its full model and relevant public result, with the same exact mode,
+-- independent of hit counters and rebased integer-limit metadata. The key
+-- serialization must be injective on these data. Budgets and counters are natural
+-- numbers. A factory version must name the same proposal capabilities
+-- throughout the runtime. The current version is read before a sweep.
+use Flow.BudgetReplay as B
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Decide use ℕ_discrete, dec_le
+from std.Bool use Bool, true, false, Bool-discrete
+from std.HLevel use Discrete, ×_discrete
+from std.List use List, [], ◌∷◌, List-discrete
+from std.Logic use ◌≢◌, ◌↔◌, ite, if_pos, if_neg
+from std.Logic.Dec use and
+from std.Option use Option, some, none, none-ne-some
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+abbrev pub Code : Type 0
+Code = List ℕ
+
+abbrev codes : Discrete Code
+codes = List-discrete ℕ_discrete
+
+-- Codes describe complete observations such as the ordered diagnostic
+-- list. Sorted visible material and process IDs matter even for the same
+-- underlying graph. A conflict additionally depends on its evidence and
+-- the actual list of materials excluded by the thermal sidecar.
+abbrev pub Cycle : Type 0
+Cycle = Code × (Code × (Code × (Bool × ℕ)))
+
+abbrev pub Conflict : Type 0
+Conflict = Code × (Code × (Code × (Code × (Code × ℕ))))
+
+abbrev pub cycles : Discrete Cycle
+cycles = ×_discrete codes (×_discrete codes (×_discrete codes (×_discrete Bool-discrete ℕ_discrete)))
+
+abbrev pub conflicts : Discrete Conflict
+conflicts = ×_discrete codes (×_discrete codes (×_discrete codes (×_discrete codes
+    (×_discrete codes ℕ_discrete))))
+
+-- n is the supplied integer allowance, defaulting to 16 here.
+abbrev pub cycle : Code → Code → Code → Bool → ℕ → Cycle
+cycle task materials processes heat n = (task, (materials, (processes, (heat, ite (dec_le n 16) n 16))))
+
+abbrev pub conflict : Code → Code → Code → Code → Code → Option ℕ → Conflict
+conflict task facts exclusions materials processes none = (task, (facts, (exclusions, (materials, (processes, 512)))))
+conflict task facts exclusions materials processes (some n) = (task, (facts, (exclusions, (materials, (processes, n)))))
+
+-- The trace of an analyzer at a fixed task and factory version. Each ask
+-- costs one proof attempt before the solver responds. The continuation
+-- follows the actual response, possibly asking again or failing. The
+-- other branch supplies the result if no probe is allowed. In particular
+-- blockers need no probes. A failed diagnosis (none) differs from a
+-- successful diagnosis with no findings (some []).
+pub data Script : Type 0 where
+  stop : Option Code → Script
+  ask : Option Code → Script → Script
+
+abbrev pub Result : Type 0
+Result = Option Code × ℕ
+
+unfoldable pub run : ℕ → ℕ → Script → Result
+run cap left (stop value) = (value,left)
+run zero left (ask limited next) = (limited,left)
+run (suc cap) zero (ask limited next) = (limited,0)
+run (suc cap) (suc left) (ask limited next) = run cap left next
+
+pub bounds : (cap left : ℕ) (p : Script) →
+    (run cap left p).1 ≤ left × (left - (run cap left p).1 ≤ cap)
+unfolding run
+bounds cap left (stop value) = (omega,omega)
+bounds zero left (ask limited next) = (omega,omega)
+bounds (suc cap) zero (ask limited next) = (omega,omega)
+bounds (suc cap) (suc left) (ask limited next) =
+    let t = bounds cap left next in (omega t.0, omega (t.0,t.1))
+
+-- At a given body, generation and incoming credit the analyzer is
+-- deterministic, including the availability of its dependencies. No
+-- equality of scripts at distinct inputs is assumed.
+abbrev pub Analyze : Type 0 → Type 0
+Analyze K = K → ℕ → ℕ → Script
+
+-- The store suppresses zero-cycle checks on any thermal sidecar. At
+-- zero remaining it returns [] even if an analyzer would have failed.
+abbrev pub gated : Analyze Cycle → Analyze Cycle
+gated f k epoch zero = stop (some [])
+gated f k epoch (suc left) = elim k.1.1.1.0 [ true ↦ stop (some []) | false ↦ f k epoch (suc left) ]
+
+abbrev pub Key : Type 0 → Type 0
+Key K = K × (ℕ × ℕ)
+
+abbrev pub Entry : Type 0 → Type 0
+Entry K = Key K × ℕ × Code
+
+abbrev pub Slot : Type 0 → Type 0
+Slot K = Option (Entry K)
+
+mod _ {K : Type 0} where
+  -- The actual cache key also includes factory generation and *incoming*
+  -- proof credit. Cost equality alone cannot replace either comparison.
+  abbrev pub keys : Discrete K → Discrete (Key K)
+  keys eq = ×_discrete eq (×_discrete ℕ_discrete ℕ_discrete)
+
+  abbrev pub Can : Key K → Entry K → Type 0
+  Can k e = (e.0 ≡ k) × (e.1 ≤ k.1.1)
+
+  abbrev pub check : Discrete K → (k : Key K) (e : Entry K) → Dec (Can k e)
+  check eq k e = and (keys eq e.0 k) (dec_le e.1 k.1.1)
+
+  abbrev pub probe : Discrete K → Key K → Slot K → Slot K
+  probe eq k none = none
+  probe eq k (some e) = ite (check eq k e) (some e) none
+
+  pub hit : (eq : Discrete K) (k : Key K) (e : Entry K) →
+      probe eq k (some e) ≡ some e ↔ Can k e
+  hit eq k e =
+      ((λ h. elim (check eq k e) [
+        yes ok ↦ ok
+      | no err ↦ absurd (none-ne-some _ (sym (if_neg (check eq k e) err _ _) ∙ h)) ]),
+       λ ok. if_pos (check eq k e) ok _ _)
+
+  pub miss : (eq : Discrete K) (k : Key K) (e : Entry K) →
+      (Can k e → ⊥) → probe eq k (some e) ≡ none
+  miss eq k e bad = if_neg (check eq k e) bad _ _
+
+  pub changedFactory : (eq : Discrete K) (k : Key K) (e : Entry K) →
+      e.0.1.0 ≢ k.1.0 → probe eq k (some e) ≡ none
+  changedFactory eq k e ne = miss eq k e (λ h. ne (ap (λ z. z.1.0) h.0))
+
+  pub changedCredit : (eq : Discrete K) (k : Key K) (e : Entry K) →
+      e.0.1.1 ≢ k.1.1 → probe eq k (some e) ≡ none
+  changedCredit eq k e ne = miss eq k e (λ h. ne (ap (λ z. z.1.1) h.0))
+
+  pub short : (eq : Discrete K) (k : Key K) (e : Entry K) →
+      k.1.1 < e.1 → probe eq k (some e) ≡ none
+  short eq k e h = miss eq k e (λ yes. absurd (omega only (yes.1,h)))
+
+  abbrev pub cold : Analyze K → ℕ → Key K → Result
+  cold f cap k = run cap k.1.1 (f k.0 k.1.0 k.1.1)
+
+  abbrev pub pay : Key K → Entry K → Result
+  pay k e = (some e.2, k.1.1 - e.1)
+
+  abbrev pub choose : Analyze K → ℕ → Key K → Slot K → Result
+  choose f cap k none = cold f cap k
+  choose f cap k (some e) = pay k e
+
+  abbrev pub warm : Discrete K → Analyze K → ℕ → Key K → Slot K → Result
+  warm eq f cap k slot = choose f cap k (probe eq k slot)
+
+  -- Only cacheable jobs are presented for a write. An interrupted
+  -- diagnosis still consumes any already spent credit, but writes nothing.
+  abbrev pub save : Key K → Result → Slot K → Slot K
+  save k (none,rest) old = old
+  save k (some value,rest) old = some (k,k.1.1 - rest,value)
+
+  -- Origin refers to a prior execution of the script at the entry's
+  -- own inputs. It does not posit any equality with a *new* evaluation.
+  abbrev pub Origin : Analyze K → ℕ → Slot K → Type 0
+  Origin f cap none = Unit
+  Origin f cap (some e) = (rest : ℕ) × (cold f cap e.0 ≡ (some e.2,rest))
+      × (e.1 ≡ e.0.1.1 - rest)
+
+  pub stored : (f : Analyze K) (cap : ℕ) (k : Key K) (r : Result) (old : Slot K) →
+      Origin f cap old → cold f cap k ≡ r → Origin f cap (save k r old)
+  stored f cap k (none,rest) old prior h = prior
+  stored f cap k (some v,rest) old prior h = (rest,h,refl)
+
+  -- In the embedded zero-cycle slot there need not be a second explicit
+  -- price guard. A matching incoming balance and provenance imply it.
+  pub funded : (f : Analyze K) (cap : ℕ) (k : Key K) (e : Entry K) →
+      Origin f cap (some e) → e.0 ≡ k → Can k e
+  funded f cap k e prior same = (same, omega only (prior.2, ap (λ q. q.1.1) same))
+
+  receipt : (f : Analyze K) (cap : ℕ) (e : Entry K) →
+      Origin f cap (some e) → pay e.0 e ≡ cold f cap e.0
+  receipt f cap e h =
+      let b = bounds cap e.0.1.1 (f e.0.0 e.0.1.0 e.0.1.1) in
+      let rem : e.0.1.1 - e.1 ≡ h.0 = omega only (ap (λ r. r.1) h.1,b.0,h.2) in
+      ap (λ n. (some e.2,n)) rem ∙ sym h.1
+
+  pub one : (eq : Discrete K) (f : Analyze K) (cap : ℕ) (k : Key K) (old : Slot K) →
+      Origin f cap old → warm eq f cap k old ≡ cold f cap k
+  one eq f cap k none h = refl
+  one eq f cap k (some e) h = elim (check eq k e) [
+      no bad ↦ ap (choose f cap k) (miss eq k e bad)
+    | yes ok ↦ ap (choose f cap k) ((hit eq k e).1 ok) ∙
+        subst (λ z. pay z e ≡ cold f cap z) ok.0 (receipt f cap e h) ]
+
+  -- Any finite sequence of writes can use a warm or a cold result, even
+  -- if two different keys alias the same physical cache slot.
+  unfoldable pub update : Discrete K → Analyze K → ℕ → List (Key K) → Slot K
+  update eq f cap [] = none
+  update eq f cap (k ∷ ks) =
+      let slot = update eq f cap ks in save k (warm eq f cap k slot) slot
+
+  pub history : (eq : Discrete K) (f : Analyze K) (cap : ℕ) (ks : List (Key K)) →
+      Origin f cap (update eq f cap ks)
+  unfolding update
+  history eq f cap [] = tt
+  history eq f cap (k ∷ ks) =
+      let slot = update eq f cap ks in
+      let ih = history eq f cap ks in
+      stored f cap k (warm eq f cap k slot) slot ih (sym (one eq f cap k slot ih))
+
+-- A record for each component includes its visible outcome (including
+-- refusal) and the actual cost. The final field is the shared remainder.
+abbrev pub Events : Type 0
+Events = List (Option Code × ℕ)
+
+abbrev pub Tape : Type 0
+Tape = Events × ℕ
+
+abbrev pub Usage : ℕ → ℕ → Events → Type 0
+Usage cap left [] = Unit
+Usage cap left (x ∷ xs) = (x.1 ≤ cap) × (x.1 ≤ left) × Usage cap (left - x.1) xs
+
+unfoldable pub spent : Events → ℕ
+spent [] = 0
+spent (x ∷ xs) = x.1 + spent xs
+
+abbrev pub Paid : ℕ → ℕ → Tape → Type 0
+Paid cap left t = Usage cap left t.0 × (spent t.0 + t.1 ≡ left)
+
+abbrev pub emit : ℕ → Result → Tape → Tape
+emit left r tail = ((r.0,left - r.1) ∷ tail.0,tail.1)
+
+step : (cap left : ℕ) (r : Result) (tail : Tape) → r.1 ≤ left →
+    left - r.1 ≤ cap → Paid cap r.1 tail → Paid cap left (emit left r tail)
+unfolding spent
+step cap left r tail h p rest =
+    let back : left - (left - r.1) ≡ r.1 = omega in
+    ((p,omega,subst (λ z. Usage cap z tail.0) (sym back) rest.0),omega only (rest.1,h))
+
+-- A lookup may return the history of *any* slot, including one already
+-- updated in this sweep. [] models both a miss and an ineligible lookup.
+abbrev pub Memory : Type 0 → Type 0
+Memory K = Key K → List (Key K)
+
+mod _ {K : Type 0} (eq : Discrete K) (f : Analyze K) (cap : ℕ) (memory : Memory K) where
+  abbrev pub select : Bool → Key K → Result
+  select false k = cold f cap k
+  select true k = warm eq f cap k (update eq f cap (memory k))
+
+  pub sameStep : (reuse : Bool) (k : Key K) → select reuse k ≡ cold f cap k
+  sameStep false k = refl
+  sameStep true k = one eq f cap k (update eq f cap (memory k)) (history eq f cap (memory k))
+
+  unfoldable pub sweep : Bool → ℕ → List K → ℕ → Tape
+  sweep reuse epoch [] left = ([],left)
+  sweep reuse epoch (body ∷ rest) left =
+    let r = select reuse (body,(epoch,left)) in
+    emit left r (sweep reuse epoch rest r.1)
+
+  pub sameSweep : (epoch : ℕ) (jobs : List K) (left : ℕ) →
+      sweep true epoch jobs left ≡ sweep false epoch jobs left
+  unfolding sweep
+  sameSweep epoch [] left = refl
+  sameSweep epoch (body ∷ rest) left =
+      let k : Key K = (body,(epoch,left)) in
+      ap (λ r. emit left r (sweep true epoch rest r.1)) (sameStep true k)
+      ∙ ap (emit left (cold f cap k)) (sameSweep epoch rest (cold f cap k).1)
+
+  pub accounting : (reuse : Bool) (epoch : ℕ) (jobs : List K) (left : ℕ) →
+      Paid cap left (sweep reuse epoch jobs left)
+  unfolding sweep spent
+  accounting reuse epoch [] left = (tt,omega)
+  accounting reuse epoch (body ∷ rest) left =
+      let k : Key K = (body,(epoch,left)) in
+      let r = select reuse k in
+      let h = subst (λ x. (x.1 ≤ left) × (left - x.1 ≤ cap)) (sym (sameStep reuse k))
+          (bounds cap left (f body epoch left)) in
+      step cap left r (sweep reuse epoch rest r.1) h.0 h.1 (accounting reuse epoch rest r.1)
+
+-- As in the store, component order matters to each pass. The two pools
+-- themselves are disjoint. In particular zero-cycle work on an eventually
+-- withheld component can reduce the credit of a later component.
+abbrev pub Tasks : Type 0
+Tasks = List Cycle × List Conflict
+
+pub record Runtime : Type 0 where
+  pub generation : ℕ
+  pub zeros : Analyze Cycle
+  pub issues : Analyze Conflict
+  pub embedded : Memory Cycle
+  pub separate : Memory Conflict
+
+abbrev pub diagnostics : Runtime → Bool → Tasks → Tape × Tape
+diagnostics r reuse jobs =
+    (sweep cycles (gated r.zeros) 3 r.embedded reuse r.generation jobs.0 3,
+     sweep conflicts r.issues 12 r.separate reuse r.generation jobs.1 12)
+
+pub sameDiagnostics : (r : Runtime) (jobs : Tasks) →
+    diagnostics r true jobs ≡ diagnostics r false jobs
+sameDiagnostics r jobs =
+    ap₂ (λ a b. (a,b))
+        (sameSweep cycles (gated r.zeros) 3 r.embedded r.generation jobs.0 3)
+        (sameSweep conflicts r.issues 12 r.separate r.generation jobs.1 12)
+
+pub budgets : (r : Runtime) (reuse : Bool) (jobs : Tasks) →
+    Paid 3 3 (diagnostics r reuse jobs).0 × Paid 12 12 (diagnostics r reuse jobs).1
+budgets r reuse jobs =
+    (accounting cycles (gated r.zeros) 3 r.embedded reuse r.generation jobs.0 3,
+     accounting conflicts r.issues 12 r.separate reuse r.generation jobs.1 12)
+
+-- B.Consistent only constrains the main solve. A paid, completed job has
+-- a genuine origin and a repeatable representative and charge. It imposes
+-- no repeatability across budgets or versions on either diagnostic.
+-- Layout uses the current canvas, not the visibility of a previous hit.
+-- A retry does not publish a partially diagnosed component prefix.
+mod _ {K A : Type 0} (eq : Discrete K) (r : Runtime) (layout : List (B.Receipt A) → Tasks) where
+  abbrev pub plan : B.Publication A → Tasks
+  plan (B.retry used limit) = ([],[])
+  plan (B.release rows rest) = layout rows
+
+  abbrev pub observe : Bool → B.Publication A → B.Publication A × (Tape × Tape)
+  observe reuse p = (p, diagnostics r reuse (plan p))
+
+  abbrev pub solve : Bool → List (B.Job K A) → B.Budget → B.Publication A × (Tape × Tape)
+  solve reuse js left = observe reuse (B.publish eq reuse js left)
+
+  pub equivalent : (js : List (B.Job K A)) (left : B.Budget) → B.Consistent js →
+      solve true js left ≡ solve false js left
+  equivalent js left h =
+      let p = B.publish eq false js left in
+      ap (observe true) (B.samePublication eq js h left) ∙
+      ap (λ t. (p,t)) (sameDiagnostics r (plan p))
+
+  pub fourLedgers : (reuse : Bool) (js : List (B.Job K A)) (left : B.Budget) →
+      let result = solve reuse js left in
+      B.Accounted left result.0 × (Paid 3 3 result.1.0 × Paid 12 12 result.1.1)
+  fourLedgers reuse js left =
+      (B.sharedBudget eq reuse js left, budgets r reuse (plan (B.publish eq reuse js left)))
+
+-- Omit ONLY the factory generation and keep both the price test and
+-- the incoming proof credit. Even equal charges may hide a diagnostic.
+abbrev pub legacy : Analyze Cycle → Key Cycle → Slot Cycle → Result
+legacy f k none = cold f 3 k
+legacy f k (some e) =
+    let same = and (cycles e.0.0 k.0) (ℕ_discrete e.0.1.1 k.1.1) in
+    ite (and same (dec_le e.1 k.1.1)) (pay k e) (cold f 3 k)
+
+-- One eligible SCC. Without the factory the charged probe is inconclusive
+-- and a normal empty list is cached. Once installed, it proves zero-only.
+abbrev example : Analyze Cycle
+example k zero credit = ask (some []) (stop (some []))
+example k (suc epoch) credit = ask (some []) (stop (some [ 41 ]))
+
+abbrev inlet : Cycle
+inlet = cycle [ 1 ] [ 2 ] [ 3 ] false 512
+
+abbrev previous : Key Cycle
+previous = (inlet,(0,3))
+
+abbrev current : Key Cycle
+current = (inlet,(1,3))
+
+abbrev saved : Slot Cycle
+saved = update cycles (gated example) 3 [ previous ]
+
+mod _ where
+  unfolding update run sweep ×_discrete List-discrete ℕ_discrete dec_le and
+
+  pub factory : (saved ≡ some (previous,1,[])) ×
+      (legacy (gated example) current saved ≡ (some [],2)) ×
+      (probe cycles current saved ≡ none) ×
+      (warm cycles (gated example) 3 current saved ≡ (some [ 41 ],2)) ×
+      (cold (gated example) 3 current ≡ (some [ 41 ],2))
+  factory = (refl,refl,refl,refl,refl)
+
+  pub stale : legacy (gated example) current saved ≢ cold (gated example) 3 current
+  stale eq = absurd (subst empty eq tt)
+    where
+      empty : Result → Type 0
+      empty (none,n) = ⊥
+      empty (some [],n) = Unit
+      empty (some (x ∷ xs),n) = ⊥
+
+  -- Visibility, heat, effective limit and incoming proof credit are
+  -- distinct inputs. Two integer limits above the local cap are equivalent.
+  pub filters :
+      (probe cycles (cycle [ 1 ] [] [ 3 ] false 512,(0,3)) saved ≡ none) ×
+      (probe cycles (cycle [ 1 ] [ 2 ] [] false 512,(0,3)) saved ≡ none) ×
+      (probe cycles (cycle [ 1 ] [ 2 ] [ 3 ] true 512,(0,3)) saved ≡ none) ×
+      (probe cycles (cycle [ 1 ] [ 2 ] [ 3 ] false 15,(0,3)) saved ≡ none) ×
+      (probe cycles (inlet,(0,2)) saved ≡ none) ×
+      (probe cycles (cycle [ 1 ] [ 2 ] [ 3 ] false 16,(0,3)) saved ≡ saved)
+  filters = (refl,refl,refl,refl,refl,refl)
+
+  -- Same main answer on both calls. The earlier one-credit run could
+  -- only afford one probe. Its cached cost still fits the new budget,
+  -- but cold diagnosis with two available probes returns more evidence.
+  abbrev followup : Analyze Conflict
+  followup k epoch credit = ask (some []) (ask (some [ 7 ]) (stop (some [ 7,8 ])))
+
+  abbrev group : Conflict
+  group = conflict [ 9 ] [ 10 ] [ 11 ] [ 12 ] [ 13 ] none
+
+  abbrev last : Key Conflict
+  last = (group,(1,1))
+
+  abbrev earlier : Slot Conflict
+  earlier = update conflicts followup 12 [ last ]
+
+  pub counterfactual :
+      (earlier ≡ some (last,1,[ 7 ])) ×
+      (probe conflicts (group,(1,2)) earlier ≡ none) ×
+      (probe conflicts (group,(2,1)) earlier ≡ none) ×
+      (probe conflicts (conflict [ 9 ] [ 10 ] [] [ 12 ] [ 13 ] none,(1,1)) earlier ≡ none) ×
+      (probe conflicts (conflict [ 9 ] [ 10 ] [ 11 ] [ 12 ] [ 13 ] (some 16),(1,1)) earlier ≡ none) ×
+      (warm conflicts followup 12 (group,(1,2)) earlier ≡ (some [ 7,8 ],0))
+  counterfactual = (refl,refl,refl,refl,refl,refl)
+
+  -- A refusal after a counterfactual preserves the previous cache entry.
+  -- The next job still sees one fewer unit of credit.
+  abbrev interrupted : Analyze Conflict
+  interrupted k zero credit = stop (some [])
+  interrupted k (suc epoch) credit = ask (some []) (stop none)
+
+  pub partial :
+      (sweep conflicts interrupted 12 (λ _. []) true 1 [ group,group ] 1
+          ≡ ([ (none,1), (some [],0) ],0)) ×
+      (update conflicts interrupted 12 [ (group,(1,12)),(group,(0,12)) ]
+          ≡ some ((group,(0,12)),0,[]))
+  partial = (refl,refl)
+
+  abbrev heated : Cycle
+  heated = cycle [ 1 ] [ 2 ] [ 3 ] true 512
+
+  pub exhaustion :
+      sweep cycles (gated example) 3 (λ _. [ previous ]) true 1
+         [ heated,inlet,inlet,inlet,inlet ] 3 ≡
+         ([ (some [],0), (some [ 41 ],1), (some [ 41 ],1), (some [ 41 ],1), (some [],0) ],0)
+  exhaustion = refl
+
+  -- The very same completed main entry can be replayed after installing
+  -- the factory. The hit rebases the limit from 2 to 5 and still debits both main pools.
+  -- This refreshes the diagnostic while retaining the main result.
+  abbrev certified : B.Job ℕ ℕ
+  certified = record {
+    task = 1;
+    cached = some (record { task = 1; cost = (2,1); payload = 19; });
+    cold = B.fixed (2,1) 19;
+    valid = B.fixedValid (2,1) 19;
+  }
+
+  abbrev installed : Runtime
+  installed = record {
+    generation = 1;
+    zeros = example;
+    issues = followup;
+    embedded = λ k. [ previous ];
+    separate = λ k. [];
+  }
+
+  abbrev prepare : List (B.Receipt ℕ) → Tasks
+  prepare [] = ([],[])
+  prepare (row ∷ rest) = ([ inlet ],[])
+
+  pub rebase :
+      (B.probe ℕ_discrete certified (5,1) certified.cached ≡ B.solved (2,1) 19) ×
+      (solve ℕ_discrete installed prepare true [ certified ] (5,1)
+          ≡ (B.release [ (19,(2,1),5) ] (3,0), (([ (some [ 41 ],1) ],2), ([],12)))) ×
+      (solve ℕ_discrete installed prepare true [ certified ] (5,1)
+          ≡ solve ℕ_discrete installed prepare false [ certified ] (5,1))
+  unfolding B.probe B.fixed B.fits B.publish B.proceed B.prepend
+  rebase = (refl,refl,equivalent ℕ_discrete installed prepare [ certified ] (5,1)
+      (B.repeatFixed (2,1) 19,λ h. ((2,1),refl),tt))

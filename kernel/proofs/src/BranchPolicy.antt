@@ -1,0 +1,242 @@
+-- Ordinary integer search in linsolve. A valid event means that the
+-- bounds tightened, even when solving that child yields no frontier entry.
+-- Observations from the LP, certificate checker and residual solver are
+-- inputs here. These theorems concern the controller consuming them.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌+◌, ◌-◌
+from native.Bool use leb, ltb, eqb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ◌≢◌
+from std.Path use ◌≡◌
+
+-- Charge returns zero on failure. The ordinary queue keeps its previous
+-- counter in this case. The root is charged even before the first split.
+abbrev pub charge : ℕ → ℕ → ℕ
+charge spent budget = cond (leb budget spent) 0 (spent + 1)
+
+abbrev pub Ledger : Type 0
+Ledger = ℕ × Bool
+
+abbrev pub root : ℕ → Ledger
+root b = (charge 0 b, eqb b 0)
+
+abbrev pub enqueue : ℕ → Bool → Ledger → Ledger
+enqueue b valid s =
+    let next = charge s.0 b in
+    let try = valid && not s.1 in
+    (cond (try && ltb 0 next) next s.0, s.1 || (try && eqb next 0))
+
+-- Events are newest first, so both this ledger and the abstract demand
+-- extend a common prefix by one attempted enqueue. Events after cutoff
+-- can be omitted without changing the ledger.
+unfoldable pub replay : ℕ → List Bool → Ledger
+replay b [] = root b
+replay b (v ∷ vs) = enqueue b v (replay b vs)
+
+unfoldable pub demand : List Bool → ℕ
+demand [] = 1
+demand (v ∷ vs) = demand vs + cond v 1 0
+
+abbrev pub Accounted : ℕ → ℕ → Ledger → Type 0
+Accounted b d s =
+    ((s.1 ≡ false) × (s.0 ≡ d) × (d ≤ b)) ⊎ ((s.1 ≡ true) × (s.0 ≡ b) × (b < d))
+
+pub extend : (b d : ℕ) (v : Bool) (s : Ledger) →
+    Accounted b d s → Accounted b (d + cond v 1 0) (enqueue b v s)
+extend b d v s h = grind_qf
+
+pub ordinary-ledger : (b : ℕ) (vs : List Bool) → Accounted b (demand vs) (replay b vs)
+unfolding demand replay
+ordinary-ledger b [] = grind_qf
+ordinary-ledger b (v ∷ vs) = extend b (demand vs) v (replay b vs) (ordinary-ledger b vs)
+
+pub last-slot : (b : ℕ) (vs : List Bool) → demand vs ≡ b →
+    ((replay b vs).0 ≡ b) × ((replay b vs).1 ≡ false) ×
+    ((replay b (false ∷ vs)).1 ≡ false) × ((replay b (true ∷ vs)).1 ≡ true)
+unfolding replay
+last-slot b vs full = let h = ordinary-ledger b vs in grind_qf
+
+pub cutoff-sticky : (b : ℕ) (s : Ledger) (v : Bool) →
+    s.1 ≡ true → ((enqueue b v s).0 ≡ s.0) × ((enqueue b v s).1 ≡ true)
+cutoff-sticky b s v cut = grind_qf
+
+-- Native proposals are speculative. The Wasm all-ones marker is read as
+-- -1n by the host. The caller only passes nonnegative safe integers.
+abbrev pub disabled : ℕ
+disabled = 18446744073709551615
+
+abbrev pub allowance : ℕ → Bool → Bool → ℕ
+allowance b numerical shared =
+    cond (eqb b 0 || not numerical || not shared) disabled (b - 1)
+
+pub reserve-root : (b : ℕ) (n s : Bool) → b ≤ disabled →
+    ((allowance b n s < disabled) ↔ ((0 < b) × (n ≡ true) × (s ≡ true))) ×
+    (allowance b n s < disabled → charge (allowance b n s) b ≡ b)
+reserve-root b n s h = grind_qf
+
+-- 0 ordinary queue, 1 verify fixed counts, 2 finish residual,
+-- 3 return without recording acceptance, 4 return and record acceptance.
+abbrev pub publication : ℕ → Bool → Bool → ℕ
+publication phase present verified =
+    cond (eqb phase 2) (cond (present && verified) 4 3)
+      (cond (not present || not verified) 0
+        (cond (eqb phase 0) 1 (cond (eqb phase 1) 2 0)))
+
+pub record Trial : Type 0 where
+    pub numerical : Bool
+    pub shared : Bool
+    pub proposed : Bool
+    pub nonconflict : Bool
+    pub candidate : Bool
+    pub certified : Bool
+    pub spent : ℕ
+    pub searched : Bool
+    pub verified : Bool
+
+abbrev pub attempt : ℕ → Trial → ℕ
+attempt b t =
+    let first = publication 0 t.proposed t.nonconflict in
+    let second = publication first t.candidate t.certified in
+    cond (ltb (allowance b t.numerical t.shared) disabled && eqb first 1 && t.proposed &&
+          eqb second 2 && t.candidate && ltb 0 (charge t.spent b))
+      (publication second t.searched t.verified) 0
+
+abbrev pub Admissible : ℕ → Trial → Type 0
+Admissible b t =
+    (t.numerical ≡ true) × (t.shared ≡ true) × (t.proposed ≡ true) ×
+    (t.nonconflict ≡ true) × (t.candidate ≡ true) × (t.certified ≡ true) × (t.spent + 1 ≤ b)
+
+pub native-accept : (b : ℕ) (t : Trial) → b ≤ disabled →
+    (attempt b t ≡ 4) ↔ (Admissible b t × (t.searched ≡ true) × (t.verified ≡ true))
+native-accept b t h = grind_qf
+
+pub native-pending : (b : ℕ) (t : Trial) → b ≤ disabled →
+    (attempt b t ≡ 3) ↔ (Admissible b t × ((t.searched ≡ false) ⊎ (t.verified ≡ false)))
+native-pending b t h = grind_qf
+
+-- Cost passed to finishPlan, before any residual search. A rejected
+-- proposal cannot change the ordinary root charge.
+abbrev pub initial-cost : ℕ → Trial → ℕ
+initial-cost b t = cond (eqb (attempt b t) 0) (root b).0 (charge t.spent b)
+
+pub native-budget : (b : ℕ) (t : Trial) → b ≤ disabled →
+    (initial-cost b t ≤ b) ×
+    (attempt b t ≡ 0 → initial-cost b t ≡ charge 0 b) ×
+    (attempt b t ≢ 0 → (initial-cost b t ≡ t.spent + 1) ×
+        (t.spent ≤ allowance b t.numerical t.shared) × (allowance b t.numerical t.shared < b))
+native-budget b t h = grind_qf
+
+pub native-fallback : (b : ℕ) (t : Trial) → b ≤ disabled →
+    ((attempt b t ≡ 0) ↔ ¬ (Admissible b t)) ×
+    (¬ (Admissible b t) → initial-cost b t ≡ (root b).0)
+native-fallback b t h = grind_qf
+
+-- Ordinary leaves do not become incumbents merely by returning from
+-- exactCandidate. Certify dispatches to Audit (5), Compare (6) or Exclude
+-- (9). The resulting action is Remember (7), Commit (8), Exclude or Queue.
+pub record Leaf : Type 0 where
+    pub found : Bool
+    pub checked : Bool
+    pub violates : Bool
+    pub improves : Bool
+
+abbrev pub leaf-action : Bool → Leaf → ℕ
+leaf-action best x =
+    let step = cond x.found (cond x.checked 6 5) 9 in
+    cond (eqb step 5) (cond x.violates 9 7)
+      (cond (eqb step 6) (cond (not best || x.improves) 8 0) step)
+
+abbrev pub Certified : Leaf → Type 0
+Certified x = (x.found ≡ true) × (x.checked ≡ true)
+
+abbrev pub Unresolved : Leaf → Type 0
+Unresolved x = (x.found ≡ true) × (x.checked ≡ false) × (x.violates ≡ false)
+
+pub leaf-commit : (best : Bool) (x : Leaf) →
+    ((leaf-action best x ≡ 8) ↔ (Certified x × ((best ≡ false) ⊎ (x.improves ≡ true)))) ×
+    ((leaf-action best x ≡ 7) ↔ Unresolved x)
+leaf-commit best x = grind_qf
+
+-- First flag is incumbent presence, second is unverifiedCandidate
+-- presence. No ordering assumptions on improves are needed for these.
+abbrev pub elect : List Leaf → Bool × Bool
+elect [] = (false, false)
+elect (x ∷ xs) =
+    let old = elect xs in
+    let action = leaf-action old.0 x in
+    (old.0 || eqb action 8, old.1 || eqb action 7)
+
+abbrev pub Seen : {A : Type 0} → (A → Type 0) → List A → Type 0
+Seen p [] = ⊥
+Seen p (x ∷ xs) = p x ⊎ Seen p xs
+
+pub election : (xs : List Leaf) →
+    (((elect xs).0 ≡ true) ↔ Seen Certified xs) ×
+    (((elect xs).1 ≡ true) ↔ Seen Unresolved xs)
+election [] = grind_qf
+election (x ∷ xs) =
+    let ih = election xs in
+    (grind_qf ih.0, grind_qf ih.1)
+
+-- A split event records the two nonnegative bounds. The lower child
+-- imposes k >= lower and the upper child imposes k <= upper.
+pub record Split : Type 0 where
+    pub atRoot : Bool
+    pub lower : ℕ
+    pub upper : ℕ
+
+abbrev pub partition : Bool → Split → Bool
+partition prev x = prev || (x.atRoot && ltb 0 x.lower && eqb (x.lower - 1) x.upper)
+
+abbrev pub CoversRoot : Split → Type 0
+CoversRoot x = (x.atRoot ≡ true) × ((k : ℕ) → (k ≤ x.upper) ↔ ¬ (x.lower ≤ k))
+
+pub partition-cover : (prev : Bool) (x : Split) →
+    (partition prev x ≡ true) ↔ ((prev ≡ true) ⊎ CoversRoot x)
+partition-cover prev x =
+    ((λ h. elim (adj h) [ inl e ↦ inl e | inr w ↦ inr (w.0, λ k. grind_qf w.1) ]),
+     (λ h. elim h [ inl e ↦ grind_qf | inr cover ↦
+        grind_qf (cover.0, cover.1 x.upper, cover.1 (x.upper + 1)) ]))
+  where
+    adj : partition prev x ≡ true →
+        (prev ≡ true) ⊎ ((x.atRoot ≡ true) × (x.lower ≡ x.upper + 1))
+    adj h = grind_qf
+
+abbrev pub partitioned : List Split → Bool
+partitioned [] = false
+partitioned (x ∷ xs) = partition (partitioned xs) x
+
+pub partition-history : (xs : List Split) →
+    (partitioned xs ≡ true) ↔ Seen CoversRoot xs
+partition-history [] = grind_qf
+partition-history (x ∷ xs) =
+    grind_qf (partition-cover (partitioned xs) x, partition-history xs)
+
+-- The queue acts on the three histories at the same poll. Code 18
+-- invokes finishPlan, whose residual search can still be incomplete.
+-- Codes 17 and 19 report no proof of conflict even if the queue is empty.
+abbrev pub queue : Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+queue cutoff pending unknown best uncertain split =
+    cond cutoff (cond best 14 (cond unknown 15 16))
+    (cond pending 1 (cond unknown 17 (cond best 18
+        (cond (uncertain && not split) 19 20))))
+
+mod _ (b : ℕ) (vs : List Bool) (xs : List Leaf) (cuts : List Split) (pending uncertain : Bool) where
+  abbrev pub poll : ℕ
+  poll = queue (replay b vs).1 pending (elect xs).1 (elect xs).0 uncertain (partitioned cuts)
+
+  pub ordinary-cutoff : ((14 ≤ poll) × (poll ≤ 16)) ↔ (b < demand vs)
+  ordinary-cutoff = grind_qf (ordinary-ledger b vs)
+
+  pub ordinary-finish : (poll ≡ 18) ↔
+      ((demand vs ≤ b) × (pending ≡ false) × ¬ (Seen Unresolved xs) × Seen Certified xs)
+  ordinary-finish = grind_qf (ordinary-ledger b vs, election xs)
+
+  pub ordinary-unknown : (poll ≡ 17) ↔
+      ((demand vs ≤ b) × (pending ≡ false) × Seen Unresolved xs)
+  ordinary-unknown = grind_qf (ordinary-ledger b vs, election xs)
+
+  pub ordinary-conflict : (poll ≡ 20) ↔
+      ((demand vs ≤ b) × (pending ≡ false) × ¬ (Seen Unresolved xs) × ¬ (Seen Certified xs) ×
+       ((uncertain ≡ false) ⊎ Seen CoversRoot cuts))
+  ordinary-conflict = grind_qf (ordinary-ledger b vs, election xs, partition-history cuts)

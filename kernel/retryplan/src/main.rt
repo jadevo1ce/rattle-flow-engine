@@ -1,0 +1,149 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Decision = (u32, u32, u32);
+
+// Quotas are fresh allocations. Node receipts are cumulative and never
+// truncated to the requested quota, including on an overrun.
+fn start(budget: u32, flags: u32, axes: u32, depth: u32) -> Decision
+    ensures { result ≡ specs.start budget flags axes depth }
+{
+    if budget >= 256 && flags == 5 && axes >= 8 && depth <= 40 {
+        return (1, 0, 0); // fold axes
+    }
+    (2, budget, 0) // solve the original model
+}
+
+fn folded(budget: u32, flags: u32) -> Decision
+    ensures { result ≡ specs.folded budget flags }
+{
+    if flags == 1 { return (3, budget / 2, 0); } // reduce and try at depth zero
+    (2, budget, 0)
+}
+
+fn pilot(phase: u32, budget: u32, trial: u32, status: u32, flags: u32) -> Decision
+    ensures { result ≡ specs.pilot phase budget trial status flags }
+{
+    if trial > budget / 2 { return (4, 0, trial); } // branch overrun
+    if phase == 2 {
+        if status == 2 { return (5, 0, trial); } // pilot infeasibility
+        if status == 1 { return (6, 0, trial); } // lift and replay
+    } else if flags == 1 {
+        return (7, 0, trial); // publish verified optimum
+    }
+    (2, budget - trial, trial)
+}
+
+fn original(phase: u32, budget: u32, used: u32, status: u32, flags: u32) -> Decision
+    ensures { result ≡ specs.original phase budget used status flags }
+{
+    if used < budget {
+        if phase == 4 {
+            if status == 3 { return (8, budget - used, used); } // reduce original
+        } else if flags == 1 {
+            return (10, budget - used, used); // retry changed model
+        }
+    }
+    (9, 0, used) // keep first report
+}
+
+fn retry(phase: u32, budget: u32, used: u32, status: u32, flags: u32) -> Decision
+    ensures { result ≡ specs.retry phase budget used status flags }
+{
+    if used > budget { return (11, 0, used); }
+    if phase == 6 {
+        if status == 2 && flags == 0 { return (12, 0, used); } // no incumbent
+        if status == 1 { return (13, 0, used); } // replay on original model
+    } else if flags == 3 {
+        return (7, 0, used); // exact and no worse than incumbent
+    }
+    (11, 0, used) // pending first report, updated node count
+}
+
+// One callback boundary at a time. Trial, first and next are the three
+// individual solve receipts. The caller supplies zero for unused fields.
+pub fn retry_plan(phase: u32, budget: u32, trial: u32, first: u32, next: u32,
+                  status: u32, flags: u32, axes: u32, depth: u32) -> Decision
+    ensures { result ≡ specs.plan phase budget trial first next status flags axes depth }
+{
+    if phase > 7 || budget > 65536 || trial > 536870911 || first > 536870911 ||
+       next > 536870911 || status > 3 || flags > 15 {
+        return (0, 0, 0);
+    }
+    if phase == 0 { return start(budget, flags, axes, depth); }
+    if phase == 1 { return folded(budget, flags); }
+    if phase < 4 { return pilot(phase, budget, trial, status, flags); }
+    let used = trial + first;
+    if phase < 6 { return original(phase, budget, used, status, flags); }
+    retry(phase, budget, used + next, status, flags)
+}
+
+// Callback order: dominance, box implication, binding, then commit.
+// Slot zero names the input. No callback mutates an earlier model.
+pub fn reduce_step(done: u32, prior: u32, offer: bool) -> (u32, u32)
+    ensures { result ≡ specs.step done prior offer }
+{
+    if done > 3 { return (0, 0); }
+    if done == 0 {
+        if prior != 0 || offer { return (0, 0); }
+        return (1, 0);
+    }
+    if prior >= done { return (0, 0); }
+    (done + 1, if offer { done } else { prior })
+}
+
+// 1 infeasible, 2 optimal, 3 partial incumbent, 4 capacity, 5 missing.
+// A complete rational proof of infeasibility needs no coordinate lift.
+pub fn lift_result(status: u32, missing: bool, lifted: bool) -> u32
+    ensures { result ≡ specs.lift status missing lifted }
+    ensures optimal { result ≡ 2 ↔ (status ≡ 1 × missing ≡ false × lifted ≡ true) }
+    ensures infeasible { result ≡ 1 ↔ (status ≡ 0 × missing ≡ false) }
+{
+    if status > 3 { return 0; }
+    if missing { return if status == 2 { 5 } else { 0 }; }
+    if status == 0 { return 1; }
+    if !lifted { return 4; }
+    if status == 1 { return 2; }
+    3
+}
+
+fn main() {
+    assert!(reduce_step(0, 0, false).0 == 1);
+    assert!(reduce_step(0, 0, true).0 == 0);
+    assert!(reduce_step(1, 0, true).1 == 1);
+    assert!(reduce_step(2, 1, false).1 == 1);
+    let last = reduce_step(3, 1, true);
+    assert!(last.0 == 4 && last.1 == 3);
+    assert!(reduce_step(3, 3, true).0 == 0);
+    assert!(reduce_step(4, 0, true).0 == 0);
+    assert!(lift_result(0, false, false) == 1);
+    assert!(lift_result(1, false, true) == 2);
+    assert!(lift_result(2, false, true) == 3);
+    assert!(lift_result(1, false, false) == 4);
+    assert!(lift_result(2, true, true) == 5);
+    assert!(lift_result(1, true, true) == 0);
+    let request = retry_plan(0, 257, 0, 0, 0, 0, 5, 8, 40);
+    assert!(request.0 == 1 && request.1 == 0 && request.2 == 0);
+    assert!(retry_plan(0, 257, 0, 0, 0, 0, 7, 8, 40).0 == 2);
+    let trial = retry_plan(1, 257, 0, 0, 0, 0, 1, 0, 0);
+    assert!(trial.0 == 3 && trial.1 == 128 && trial.2 == 0);
+    assert!(retry_plan(2, 257, 129, 0, 0, 2, 0, 0, 0).0 == 4);
+    assert!(retry_plan(2, 257, 128, 0, 0, 2, 0, 0, 0).0 == 5);
+    assert!(retry_plan(2, 257, 128, 0, 0, 1, 0, 0, 0).0 == 6);
+    let resume = retry_plan(3, 257, 128, 0, 0, 0, 0, 0, 0);
+    assert!(resume.0 == 2 && resume.1 == 129 && resume.2 == 128);
+    assert!(retry_plan(4, 257, 128, 129, 0, 3, 0, 0, 0).0 == 9);
+    assert!(retry_plan(4, 257, 128, 120, 0, 3, 0, 0, 0).0 == 8);
+    let again = retry_plan(5, 257, 128, 120, 0, 0, 1, 0, 0);
+    assert!(again.0 == 10 && again.1 == 9 && again.2 == 248);
+    assert!(retry_plan(6, 257, 128, 120, 9, 2, 1, 0, 0).0 == 11);
+    assert!(retry_plan(6, 257, 128, 120, 9, 2, 0, 0, 0).0 == 12);
+    assert!(retry_plan(6, 257, 128, 120, 9, 1, 0, 0, 0).0 == 13);
+    assert!(retry_plan(7, 257, 128, 120, 9, 0, 1, 0, 0).0 == 11);
+    let done = retry_plan(7, 257, 128, 120, 9, 0, 3, 0, 0);
+    assert!(done.0 == 7 && done.1 == 0 && done.2 == 257);
+    let over = retry_plan(7, 257, 128, 120, 10, 0, 3, 0, 0);
+    assert!(over.0 == 11 && over.2 == 258);
+    assert!(retry_plan(6, 0, 536870911, 536870911, 536870911, 0, 0, 0, 0).2 == 1610612733);
+    assert!(retry_plan(6, 0, 0, 0, 536870912, 0, 0, 0, 0).0 == 0);
+}

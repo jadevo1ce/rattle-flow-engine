@@ -1,0 +1,617 @@
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { from RattleIntegers.Integer use magnitude };
+
+// The absolute value of i64::MIN fits in an unsigned word.
+fn mag(x: i64) -> u64
+    ensures { result ≡ magnitude x }
+{
+    if x >= 0 { x as u64 } else { (0i128 - x as i128) as u64 }
+}
+
+fn euclid(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.common x y }
+{
+    let mut a = x;
+    let mut b = y;
+    while b > 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn quotient(x: i64, g: u64) -> Option<i64>
+    requires { (0 < g) × (g ≤ 9223372036854775807) }
+    ensures { (v : ℤ) → result ≡ Some v → v *ℤ pos g ≡ x }
+{
+    if g == 1 || x == 0 { return Some(x); }
+    let Some(v) = x.checked_div(g as i64) else { return None; };
+    let Some(back) = v.checked_mul(g as i64) else { return None; };
+    if back != x { return None; }
+    Some(v)
+}
+
+// After a unit gcd, no later coefficient can affect the divisor.
+fn next_factor(g: u64, x: i64) -> u64
+    ensures { result ≡ specs.common g (magnitude x) }
+{
+    if g == 1 { return 1; }
+    if x == 0 { return g; }
+    euclid(g, mag(x))
+}
+
+fn factor(xs: &[i64], base: usize, n: usize) -> u64
+    requires { base + n ≤ length xs.now }
+    ensures { result ≡ specs.divisor (specs.content xs.now base n) }
+{
+    let mut g = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        if g == 1 { return 1; }
+        let x = xs[base + i];
+        if x != 0 { g = next_factor(g, x); }
+        i += 1;
+    }
+    if g == 0 { 1 } else { g }
+}
+
+fn divide(xs: &mut [i64], base: usize, n: usize, d: u64) -> bool
+    requires { (base + n ≤ length xs.old) × (0 < d) × (d ≤ 9223372036854775807) }
+    ensures { result ≡ true → specs.Edit xs.old xs.new base n (specs.Divide xs.old base d) }
+{
+    if d == 1 { return true; }
+    let mut k = 0usize;
+    while k < n {
+        let Some(v) = quotient(xs[base + k], d) else { return false; };
+        xs[base + k] = v;
+        k += 1;
+    }
+    true
+}
+
+fn primitive(xs: &mut [i64], base: usize, n: usize) -> bool
+    requires { base + n ≤ length xs.old }
+    ensures { result ≡ true → specs.Primitive xs.old xs.new base n }
+{
+    let g = factor(xs, base, n);
+    if g == 0 || g > 9223372036854775807 { return false; }
+    divide(xs, base, n, g)
+}
+
+fn selected(mask: u8, x: i64) -> i64
+    ensures { result ≡ cond (eqb mask 0) x (pos 0) }
+{
+    if mask == 0 { x } else { 0 }
+}
+
+fn pin(xs: &mut [i64], base: usize, mask: &[u8])
+    requires { base + length mask.now ≤ length xs.old }
+    ensures { specs.Pinned xs.old xs.new base mask.now }
+{
+    let mut k = 0usize;
+    while k < mask.len() {
+        let v = selected(mask[k], xs[base + k]);
+        xs[base + k] = v;
+        k += 1;
+    }
+}
+
+fn scale(p: i64, r: i64) -> Option<(i64, i64)>
+    ensures { (v : ℤ × ℤ) → result ≡ Some v → specs.Scale v.0 v.1 p r }
+{
+    if p <= 0 { return None; }
+    let g = euclid(mag(p), mag(r));
+    if g == 0 || g > 9223372036854775807 { return None; }
+    let Some(a) = quotient(p, g) else { return None; };
+    let Some(b) = quotient(r, g) else { return None; };
+    if a <= 0 { return None; }
+    Some((a, b))
+}
+
+fn cell(x: i64, p: i64, a: i64, b: i64, k: usize, j: usize) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → v ≡ cond (eqb k j) (pos 0) ((x *ℤ a) -ℤ (p *ℤ b)) }
+{
+    if k == j { return Some(0); }
+    if p == 0 && (a == 1 || x == 0) { return Some(x); }
+    let Some(left) = x.checked_mul(a) else { return None; };
+    let Some(right) = p.checked_mul(b) else { return None; };
+    left.checked_sub(right)
+}
+
+// The free prefix is scaled too. Pivot rows may have arrived out of order.
+fn combine(xs: &mut [i64], base: usize, pivot: usize, n: usize, j: usize, a: i64, b: i64) -> u64
+    requires { (base + n ≤ length xs.old) × (pivot + n ≤ base) }
+    ensures {
+        result ≢ 0 → specs.Combine xs.old xs.new base pivot n j a b ×
+           (result ≡ specs.divisor (specs.content xs.new base n))
+    }
+{
+    // Fold the content into the update so a primitive row needs one pass.
+    let mut k = 0usize;
+    let mut g = 0u64;
+    while k < n {
+        let Some(v) = cell(xs[base + k], xs[pivot + k], a, b, k, j) else { return 0; };
+        xs[base + k] = v;
+        g = next_factor(g, v);
+        k += 1;
+    }
+    if g == 0 { 1 } else { g }
+}
+
+// A unit scale leaves the free prefix and every zero of the pivot
+// untouched. The pivot is nonzero, so its own cell is still visited.
+fn unit_mix(xs: &mut [i64], base: usize, pivot: usize, n: usize, j: usize, b: i64) -> bool
+    requires {
+        (base + n ≤ length xs.old) × (pivot + n ≤ base) ×
+        (specs.at xs.old (pivot + j) ≢ pos 0)
+    }
+    ensures { result ≡ true → specs.Combine xs.old xs.new base pivot n j (pos 1) b }
+{
+    let mut k = 0usize;
+    while k < n {
+        let p = xs[pivot + k];
+        if p != 0 {
+            let Some(v) = cell(xs[base + k], p, 1, b, k, j) else { return false; };
+            xs[base + k] = v;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn eliminate(xs: &mut [i64], base: usize, pivot: usize, n: usize, j: usize) -> bool
+    requires { (base + n ≤ length xs.old) × (pivot + n ≤ base) × (j < n) }
+    ensures { result ≡ true → specs.Eliminate xs.old xs.new base pivot n j }
+{
+    let Some(f) = scale(xs[pivot + j], xs[base + j]) else { return false; };
+    if f.0 == 1 {
+        if !unit_mix(xs, base, pivot, n, j, f.1) { return false; }
+        return primitive(xs, base, n);
+    }
+    let d = combine(xs, base, pivot, n, j, f.0, f.1);
+    if d == 0 || d > 9223372036854775807 { return false; }
+    divide(xs, base, n, d)
+}
+
+// The work counter charges a whole row only on a genuine elimination.
+fn column(xs: &mut [i64], cols: &[u32], base: usize, work: usize, j: usize) -> usize
+    requires {
+        (base + length cols.now ≤ length xs.old) × (length cols.now ≤ 4096) ×
+        (j < length cols.now) × (work ≤ 5000000)
+    }
+    ensures {
+        result ≤ 5000000 → specs.Column xs.old cols.now base (length cols.now) work j xs.new result
+    }
+{
+    let n = cols.len();
+    let k = cols[j] as usize;
+    if xs[base + j] == 0 || k == 0 { return work; }
+    if work + n > 5000000 || k > 4096 { return 5000001; }
+    let pivot = (k - 1) * n;
+    if pivot + n > base { return 5000001; }
+    if !eliminate(xs, base, pivot, n, j) { return 5000001; }
+    work + n
+}
+
+fn sweep(xs: &mut [i64], cols: &[u32], base: usize, work: usize) -> usize
+    requires {
+        (base + length cols.now ≤ length xs.old) × (length cols.now ≤ 4096) × (work ≤ 5000000)
+    }
+    ensures {
+        result ≤ 5000000 →
+        specs.Sweep xs.old cols.now base (length cols.now) work (length cols.now) xs.new result
+    }
+{
+    let mut paid = work;
+    let mut j = 0usize;
+    while j < cols.len() {
+        let next = column(xs, cols, base, paid, j);
+        if next > 5000000 { return 5000001; }
+        paid = next;
+        j += 1;
+    }
+    paid
+}
+
+fn reduce(xs: &mut [i64], cols: &[u32], mask: &[u8], base: usize, work: usize) -> usize
+    requires {
+        (base + length mask.now ≤ length xs.old) × (length mask.now ≤ 4096) ×
+        (length cols.now ≡ length mask.now) × (work ≤ 5000000)
+    }
+    ensures { result ≤ 5000000 → specs.Reduce xs.old xs.new cols.now mask.now base work result }
+{
+    pin(xs, base, mask);
+    let paid = sweep(xs, cols, base, work);
+    if paid > 5000000 { return 5000001; }
+    if !primitive(xs, base, cols.len()) { return 5000001; }
+    paid
+}
+
+fn first(xs: &[i64], base: usize, n: usize) -> usize
+    requires { base + n ≤ length xs.now }
+    ensures {
+        (result ≤ n) × specs.Zero xs.now base result ×
+        (result < n → specs.at xs.now (base + result) ≢ pos 0)
+    }
+{
+    let mut j = 0usize;
+    while j < n {
+        if xs[base + j] != 0 { return j; }
+        j += 1;
+    }
+    n
+}
+
+fn clean(xs: &[i64], base: usize, mask: &[u8]) -> bool
+    requires { base + length mask.now ≤ length xs.now }
+    ensures { result ≡ true → specs.Clean xs.now base mask.now (length mask.now) }
+{
+    let mut j = 0usize;
+    while j < mask.len() {
+        if mask[j] == 1 && xs[base + j] != 0 { return false; }
+        j += 1;
+    }
+    true
+}
+
+// A fresh snapshot precedes the input rows. Authenticate its layout at
+// entry, even for a query. Zero denotes a free column, rows are one-based.
+fn prefix(xs: &[i64], cols: &[u32], mask: &[u8], start: usize) -> bool
+    requires { (length cols.now ≡ length mask.now) × (length mask.now ≤ 4096) × (start ≤ 4096) }
+    ensures {
+        result ≡ true → specs.Prefix xs.now cols.now mask.now start (length mask.now) ×
+        (specs.Count cols.now (length mask.now) ≡ start)
+    }
+{
+    let n = mask.len();
+    let mut j = 0usize;
+    let mut count = 0usize;
+    while j < n {
+        let k = cols[j] as usize;
+        if mask[j] > 1 || k > start { return false; }
+        if k != 0 {
+            let base = (k - 1) * n;
+            if base + n > xs.len() || mask[j] != 0 { return false; }
+            if first(xs, base, n) != j || xs[base + j] <= 0 { return false; }
+            if !clean(xs, base, mask) { return false; }
+            count += 1;
+        }
+        j += 1;
+    }
+    count == start
+}
+
+fn full(cols: &[u32], mask: &[u8]) -> bool
+    requires { length cols.now ≡ length mask.now }
+    ensures closed { result ≡ true → specs.Full cols.now mask.now (length mask.now) }
+    ensures open { result ≡ false → specs.Open cols.now mask.now }
+{
+    let mut j = 0usize;
+    while j < mask.len() {
+        if mask[j] != 1 && cols[j] == 0 { return false; }
+        j += 1;
+    }
+    true
+}
+
+fn oriented(x: i64, flip: bool) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → v ≡ cond flip (pos 0 -ℤ x) x }
+{
+    if flip { return 0i64.checked_sub(x); }
+    Some(x)
+}
+
+fn orient(xs: &mut [i64], base: usize, n: usize, flip: bool) -> bool
+    requires { base + n ≤ length xs.old }
+    ensures { result ≡ true → specs.Edit xs.old xs.new base n (specs.Signed xs.old base flip) }
+{
+    if !flip { return true; }
+    let mut k = 0usize;
+    while k < n {
+        let Some(v) = oriented(xs[base + k], flip) else { return false; };
+        xs[base + k] = v;
+        k += 1;
+    }
+    true
+}
+
+// Only basis rows receive a positive leading coefficient. Reversing a
+// query here would exchange its minimum and maximum.
+fn install(xs: &mut [i64], cols: &mut [u32], mask: &[u8], i: usize, query: bool) -> bool
+    requires {
+        (i < 4096) × (length cols.old ≡ length mask.now) × (length mask.now ≤ 4096) ×
+        (i * length mask.now + length mask.now ≤ length xs.old)
+    }
+    ensures { result ≡ true → specs.Install xs.old xs.new cols.old cols.new mask.now i query }
+{
+    if query { return true; }
+    let n = mask.len();
+    let base = i * n;
+    let j = first(xs, base, n);
+    if j == n { return true; }
+    if mask[j] != 0 || cols[j] != 0 { return false; }
+    let flip = xs[base + j] < 0;
+    if !orient(xs, base, n, flip) { return false; }
+    if xs[base + j] <= 0 { return false; }
+    cols[j] = (i + 1) as u32;
+    true
+}
+
+fn step(xs: &mut [i64], cols: &mut [u32], mask: &[u8], query: bool, i: usize, work: usize) -> usize
+    requires {
+        (i < 4096) × (length cols.old ≡ length mask.now) × (length mask.now ≤ 4096) ×
+        (i * length mask.now + length mask.now ≤ length xs.old) × (work ≤ 5000000) ×
+        ((query ≡ true) ⊎ specs.Open cols.old mask.now)
+    }
+    ensures { result ≤ 5000000 → specs.Step xs.old cols.old mask.now query i work xs.new cols.new result }
+{
+    let next = reduce(xs, cols, mask, i * mask.len(), work);
+    if next > 5000000 { return 5000001; }
+    if !install(xs, cols, mask, i, query) { return 5000001; }
+    next
+}
+
+// A failed call may have changed scratch. Only a positive code commits
+// the result. Subtract one from that code to recover the cumulative work.
+pub fn face_basis(rows: &mut [i64], map: &mut [u32], mask: &[u8],
+                  start: usize, mode: bool, work: usize) -> u32
+    ensures {
+        result ≢ 0 → specs.Accepted rows.old map.old mask.now start mode work rows.new map.new result
+    }
+{
+    let n = mask.len();
+    if n == 0 || n > 4096 || map.len() != n || rows.len() > 1048576 { return 0; }
+    let m = rows.len() / n;
+    if m > 4096 || m * n != rows.len() { return 0; }
+    if start > m || start > n || work > 5000000 { return 0; }
+    if !prefix(rows, map, mask, start) { return 0; }
+    let mut k = 0usize;
+    let mut paid = work;
+    while k < m - start {
+        if !mode && full(map, mask) { return (paid + 1) as u32; }
+        let i = start + k;
+        let next = step(rows, map, mask, mode, i, paid);
+        if next > 5000000 { return 0; }
+        paid = next;
+        k += 1;
+    }
+    (paid + 1) as u32
+}
+
+// Validate the same source snapshot independently of the proposed rows.
+// The checker uses a separate scale, update, normalization and pivot path.
+// A term in the pivot column is known to cancel and need not fit i64.
+fn audit_cell(x: i64, p: i64, a: i64, b: i64, k: usize, j: usize) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → v ≡ cond (eqb k j) (pos 0) ((x *ℤ a) -ℤ (p *ℤ b)) }
+{
+    if k == j { return Some(0); }
+    if a == 1 && p == 0 { return Some(x); }
+    let Some(right) = p.checked_mul(b) else { return None; };
+    if a == 1 { return x.checked_sub(right); }
+    let Some(left) = x.checked_mul(a) else { return None; };
+    left.checked_sub(right)
+}
+
+fn audit_mix(xs: &mut [i64], base: usize, pivot: usize, n: usize, j: usize, a: i64, b: i64) -> bool
+    requires {
+        (base + n ≤ length xs.old) × (pivot + n ≤ base) ×
+        (specs.at xs.old (pivot + j) ≢ pos 0)
+    }
+    ensures { result ≡ true → specs.Combine xs.old xs.new base pivot n j a b }
+{
+    let mut k = 0usize;
+    while k < n {
+        let p = xs[pivot + k];
+        if a != 1 || p != 0 {
+            let Some(z) = audit_cell(xs[base + k], p, a, b, k, j) else { return false; };
+            xs[base + k] = z;
+        }
+        k += 1;
+    }
+    true
+}
+
+// Replay starts the Euclidean reduction from the opposite operand.
+// It scans the materialized row separately and can stop on a unit gcd.
+fn audit_gcd(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.common x y }
+{
+    if x == 1 { return 1; }
+    let mut a = y;
+    let mut b = x;
+    while b > 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn audit_factor(xs: &[i64], base: usize, n: usize) -> u64
+    requires { base + n ≤ length xs.now }
+    ensures { result ≡ specs.divisor (specs.content xs.now base n) }
+{
+    let mut d = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        if d == 1 { return 1; }
+        let x = xs[base + i];
+        if x != 0 { d = audit_gcd(d, mag(x)); }
+        i += 1;
+    }
+    if d == 0 { return 1; }
+    d
+}
+
+// The proposal folds a divisor into its writes. Replay reads content
+// from the completed row in a separate pass, even for a free prefix.
+fn audit_normal(xs: &mut [i64], base: usize, n: usize) -> bool
+    requires { base + n ≤ length xs.old }
+    ensures { result ≡ true → specs.Primitive xs.old xs.new base n }
+{
+    let g = audit_factor(xs, base, n);
+    if g > 9223372036854775807 || g == 0 { return false; }
+    if g == 1 { return true; }
+    divide(xs, base, n, g)
+}
+
+fn audit_eliminate(xs: &mut [i64], base: usize, pivot: usize, n: usize, j: usize) -> bool
+    requires { (base + n ≤ length xs.old) × (pivot + n ≤ base) × (j < n) }
+    ensures { result ≡ true → specs.Eliminate xs.old xs.new base pivot n j }
+{
+    let d = xs[base + j];
+    let v = xs[pivot + j];
+    if v <= 0 { return false; }
+    let g = audit_gcd(mag(v), mag(d));
+    if g > 9223372036854775807 || g == 0 { return false; }
+    let Some(b) = quotient(d, g) else { return false; };
+    let Some(a) = quotient(v, g) else { return false; };
+    if a <= 0 || !audit_mix(xs, base, pivot, n, j, a, b) { return false; }
+    audit_normal(xs, base, n)
+}
+
+fn audit_sweep(xs: &mut [i64], cols: &[u32], base: usize, work: usize) -> usize
+    requires { (base + length cols.now ≤ length xs.old) × (length cols.now ≤ 4096) × (work ≤ 5000000) }
+    ensures {
+        result ≤ 5000000 →
+        specs.Sweep xs.old cols.now base (length cols.now) work (length cols.now) xs.new result
+    }
+{
+    let n = cols.len();
+    let mut paid = work;
+    let mut j = 0usize;
+    while j < n {
+        let slot = cols[j] as usize;
+        if slot != 0 && xs[base + j] != 0 {
+            if slot > 4096 || paid > 5000000 - n { return 5000001; }
+            let pivot = (slot - 1) * n;
+            if pivot + n > base || !audit_eliminate(xs, base, pivot, n, j) { return 5000001; }
+            paid += n;
+        }
+        j += 1;
+    }
+    paid
+}
+
+fn audit_insert(xs: &mut [i64], cols: &mut [u32], mask: &[u8], i: usize, query: bool) -> bool
+    requires {
+        (i < 4096) × (length cols.old ≡ length mask.now) × (length mask.now ≤ 4096) ×
+        (i * length mask.now + length mask.now ≤ length xs.old)
+    }
+    ensures { result ≡ true → specs.Install xs.old xs.new cols.old cols.new mask.now i query }
+{
+    if query { return true; }
+    let n = mask.len();
+    let base = i * n;
+    let mut j = 0usize;
+    while j < n {
+        let v = xs[base + j];
+        if v != 0 {
+            if cols[j] != 0 || mask[j] != 0 { return false; }
+            if !orient(xs, base, n, v < 0) || xs[base + j] <= 0 { return false; }
+            cols[j] = (i + 1) as u32;
+            return true;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn audit_step(xs: &mut [i64], cols: &mut [u32], mask: &[u8], query: bool, i: usize, work: usize) -> usize
+    requires {
+        (i < 4096) × (length cols.old ≡ length mask.now) × (length mask.now ≤ 4096) ×
+        (i * length mask.now + length mask.now ≤ length xs.old) × (work ≤ 5000000) ×
+        ((query ≡ true) ⊎ specs.Open cols.old mask.now)
+    }
+    ensures { result ≤ 5000000 → specs.Step xs.old cols.old mask.now query i work xs.new cols.new result }
+{
+    let n = mask.len();
+    let base = i * n;
+    pin(xs, base, mask);
+    let paid = audit_sweep(xs, cols, base, work);
+    if paid > 5000000 || !audit_normal(xs, base, n) { return 5000001; }
+    if !audit_insert(xs, cols, mask, i, query) { return 5000001; }
+    paid
+}
+
+// No proposed output, pivot or charge is an input to this replay.
+pub fn face_replay(rows: &mut [i64], map: &mut [u32], mask: &[u8],
+                   start: usize, mode: bool, work: usize) -> (u32,u32)
+    ensures {
+        result.0 ≢ 0 →
+        specs.Reviewed rows.old map.old mask.now start mode work rows.new map.new result.0 result.1
+    }
+{
+    let n = mask.len();
+    if map.len() != n || n == 0 || n > 4096 || rows.len() > 1048576 { return (0,0); }
+    let m = rows.len() / n;
+    if start > m || start > n || work > 5000000 || m > 4096 || m * n != rows.len() { return (0,0); }
+    if !prefix(rows, map, mask, start) { return (0,0); }
+    let mut k = 0usize;
+    let mut paid = work;
+    while k < m - start {
+        if !mode && full(map, mask) { return ((paid + 1) as u32,k as u32); }
+        let next = audit_step(rows, map, mask, mode, start + k, paid);
+        if next > 5000000 { return (0,0); }
+        paid = next;
+        k += 1;
+    }
+    ((paid + 1) as u32,k as u32)
+}
+
+// A complete map stops at the last insertion, even if the unused tail
+// contains only zeros. Check closure here directly against the final
+// mask and ids, independently of the full() test in both row loops.
+pub fn confirm_extent(cols: &[u32], mask: &[u8], start: usize, mode: bool, total: usize, seen: usize) -> bool
+    ensures { result ≡ true → specs.Extent cols.now mask.now start mode total seen }
+{
+    if cols.len() != mask.len() || mask.len() == 0 || mask.len() > 4096 { return false; }
+    if total > 4096 || start > total || seen > total - start { return false; }
+    if mode { return start + seen == total; }
+    let mut j = 0usize;
+    let mut top = 0usize;
+    while j < cols.len() {
+        let id = cols[j] as usize;
+        if id == 0 && mask[j] != 1 { return start + seen == total; }
+        if top < id { top = id; }
+        j += 1;
+    }
+    top == start + seen
+}
+
+fn main() -> u8 {
+    let mut rows = [0i64, 2, 1, 1, -1, 0];
+    let mut cols = [0u32; 3];
+    if face_basis(&mut rows, &mut cols, &[0, 0, 0], 0, false, 0) != 4 { return 1; }
+    if rows[3] != 2 || rows[4] != 0 || rows[5] != 1 { return 2; }
+    if cols[0] != 2 || cols[1] != 1 || cols[2] != 0 { return 3; }
+
+    // Reuse an independently supplied basis for two costs. The first
+    // residue is negative, the second vanishes. Each costs one row.
+    let mut costs = [0i64, 2, 1, -1, 1, 0, 0, 4, 2];
+    let mut known = [0u32, 1, 0];
+    if face_basis(&mut costs, &mut known, &[0, 0, 0], 1, true, 4999994) != 5000001 { return 4; }
+    if costs[3] != -2 || costs[4] != 0 || costs[5] != -1 || costs[8] != 0 { return 5; }
+    if known[0] != 0 || known[1] != 1 || known[2] != 0 { return 6; }
+
+    // The wide tail stays untouched once pins and pivots cover every axis.
+    let mut pinned = [-3i64, 7, i64::MIN, i64::MAX];
+    let mut ids = [0u32; 2];
+    if face_basis(&mut pinned, &mut ids, &[0, 1], 0, false, 0) != 1 { return 7; }
+    if pinned[0] != 1 || pinned[1] != 0 || pinned[2] != i64::MIN || pinned[3] != i64::MAX { return 8; }
+
+    let mut overflow = [0i64, 2, 1, i64::MAX, 1, 0];
+    if face_basis(&mut overflow, &mut known, &[0, 0, 0], 1, true, 0) != 0 { return 9; }
+    let mut short = [0i64, 2, 1, 1, 1, 0];
+    if face_basis(&mut short, &mut known, &[0, 0, 0], 1, true, 4999998) != 0 { return 10; }
+    let mut src = [0i64,2,1,1,-1,0];
+    let mut axes = [0u32; 3];
+    let rec = face_replay(&mut src, &mut axes, &[0,0,0], 0, false, 0);
+    if rec.0 != 4 || rec.1 != 2 || src[3] != 2 || src[5] != 1 { return 11; }
+    if !confirm_extent(&axes, &[0,0,0], 0, false, 2, 2) { return 12; }
+    if confirm_extent(&axes, &[0,0,0], 0, false, 2, 1) { return 13; }
+    0
+}

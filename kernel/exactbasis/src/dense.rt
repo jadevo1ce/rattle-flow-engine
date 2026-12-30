@@ -1,0 +1,147 @@
+ghost { use Rattle.exactbasis.specs.Dense as D };
+
+// A column is represented exactly by one sign byte per entry. The
+// sentinel n means no pivot. Read all bytes, retaining the earliest hit.
+fn choose(column: u32, signs: &[u8]) -> u32
+    requires { length signs.now ≤ 192 }
+    ensures { result ≡ D.select column signs.now (length signs.now) }
+{
+    let n = signs.len();
+    let mut i = 0usize;
+    let mut p = n;
+    while i < n {
+        if i >= column as usize && signs[i] != 0 && p == n {
+            p = i;
+        }
+        i += 1;
+    }
+    p as u32
+}
+
+// A partial plan executes the affordable prefix before reporting
+// exhaustion. An earlier failed division or over-wide numerator wins.
+fn issue(op: u32, row: u32, column: u32, need: u32, room: u32) -> (u32,u32,u32,u32)
+    requires { op ≤ 4 }
+    ensures { result ≡ D.issue op row column need room }
+{
+    if room < need { (op + 5,row,column,room) } else { (op,row,column,need) }
+}
+
+fn ahead(step: u32, n: u32, room: u32, signs: &[u8]) -> (u32,u32,u32,u32)
+    requires { step + 1 < n × n ≤ 192 × n ≡ length signs.now }
+    ensures { result ≡ D.ahead step n room signs.now }
+{
+    let p = choose(step,signs);
+    if p == n { return (1,0,0,0); }
+    let width = n - step;
+    issue(2,p,step,(width - 1) * width,room)
+}
+
+// Forward elimination, the final diagonal, reverse substitution, and
+// orientation are consecutive stages. No charge for a singular column,
+// the initial back-substitution seed, or normalization.
+pub fn wide_plan(step: u32, room: u32, signs: &[u8]) -> (u32,u32,u32,u32)
+    ensures { result ≡ D.plan step room signs.now }
+{
+    if signs.len() == 0 || signs.len() > 192 { return (0,0,0,0); }
+    let n = signs.len() as u32;
+    if step >= 2 * n { return (0,0,0,0); }
+    if step + 1 < n { return ahead(step,n,room,signs); }
+    if step + 1 == n {
+        if signs[(n-1) as usize] == 0 { return (1,0,0,0); }
+        return (3,n-1,n,0);
+    }
+    if step + 1 < 2 * n {
+        let row = 2 * n - 2 - step;
+        return issue(4,row,row,n-row,room);
+    }
+    if signs[(n-1) as usize] == 2 { return (6,0,0,0); }
+    (5,0,0,0)
+}
+
+// Emit individual matrix coordinates, including the RHS as column n.
+// Forward: row-major suffix. Reverse: RHS first, then increasing columns.
+// Only the prefix requested by the current stage is materialized.
+fn job(column: u32, width: u32, back: bool, i: u32) -> (u32,u32)
+    requires { column < 192 × 0 < width × width ≤ 192 × i < 36864 }
+    ensures { result ≡ D.job column width back i }
+{
+    if back {
+        if i == 0 { return (column,column+width); }
+        return (column,column+i);
+    }
+    (column+1+i/width,column+1+i%width)
+}
+
+pub fn wide_jobs(column: u32, width: u32, back: bool, out: &mut [(u32,u32)]) -> bool
+    ensures shape { result ≡ D.valid column width (length out.old) }
+    ensures filled { result ≡ true → out.new ≡ D.jobs column width back out.old (length out.old) }
+{
+    if column >= 192 || width == 0 || width > 192 || out.len() > 36864 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < out.len() {
+        out[i] = job(column,width,back,i as u32);
+        i += 1;
+    }
+    true
+}
+
+pub fn wide_request(n: u32, step: u32, used: u64, limit: u64) -> (u32,u32,u32)
+    ensures { result ≡ D.request n step used limit }
+    ensures cursor { 0 < result.0 → (result.0 ≡ step + 1) × (result.0 ≤ 2 * n) × (result.1 < n) × (result.2 ≤ 36864) }
+{
+    if n == 0 || n > 192 { return (0,0,0); }
+    if step >= 2*n { return (0,0,0); }
+    let room = if used < limit { limit - used } else { 0u64 };
+    (step+1, if step < n { step } else { n-1 }, if room < 36864 { room as u32 } else { 36864 })
+}
+
+pub fn wide_settle(op: u32, count: u32, prefix: u32, event: u32) -> (u32,u32)
+    ensures { result ≡ D.settle op count prefix event }
+    ensures complete { result.0 ≡ 1 → (event ≡ 0) × (count ≡ prefix) × (result.1 ≡ count) × ((op ≡ 2) ⊎ (op ≡ 4)) }
+    ensures failed { 0 < result.0 → event ≢ 0 → result.1 ≡ prefix }
+    ensures short { result.0 ≡ 2 → event ≡ 0 → (result.1 ≡ count + 1) × ((op ≡ 7) ⊎ (op ≡ 9)) }
+{
+    if op != 2 && op != 4 && op != 7 && op != 9 { return (0,0); }
+    if count > 36864 || prefix > count { return (0,0); }
+    if event == 0 {
+        if prefix != count { return (0,0); }
+        return if op == 7 || op == 9 { (2,count+1) } else { (1,count) };
+    }
+    if event == 1 { return (3,prefix); }
+    if event == 2 { return (2,prefix); }
+    (0,0)
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_wide_request(n: u32, step: u32, used: u64, limit: u64) -> (u32,u32,u32)
+    ensures { result ≡ D.request n step used limit }
+    ensures cursor { 0 < result.0 → (result.0 ≡ step + 1) × (result.0 ≤ 2 * n) × (result.1 < n) × (result.2 ≤ 36864) }
+{
+    wide_request(n,step,used,limit)
+}
+
+pub fn review_wide_plan(step: u32, room: u32, signs: &[u8]) -> (u32,u32,u32,u32)
+    ensures { result ≡ D.plan step room signs.now }
+{
+    wide_plan(step,room,signs)
+}
+
+pub fn review_wide_jobs(column: u32, width: u32, back: bool, out: &mut [(u32,u32)]) -> bool
+    ensures shape { result ≡ D.valid column width (length out.old) }
+    ensures filled { result ≡ true → out.new ≡ D.jobs column width back out.old (length out.old) }
+{
+    wide_jobs(column,width,back,out)
+}
+
+pub fn review_wide_settle(op: u32, count: u32, prefix: u32, event: u32) -> (u32,u32)
+    ensures { result ≡ D.settle op count prefix event }
+    ensures complete { result.0 ≡ 1 → (event ≡ 0) × (count ≡ prefix) × (result.1 ≡ count) × ((op ≡ 2) ⊎ (op ≡ 4)) }
+    ensures failed { 0 < result.0 → event ≢ 0 → result.1 ≡ prefix }
+    ensures short { result.0 ≡ 2 → event ≡ 0 → (result.1 ≡ count + 1) × ((op ≡ 7) ⊎ (op ≡ 9)) }
+{
+    wide_settle(op,count,prefix,event)
+}

@@ -1,0 +1,379 @@
+-- Growth of the automatic task ledger, independently of physical circulation.
+-- Quantities are in an arbitrary common exact unit.  A rate may be fractional.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bridge use le_prop
+from native.Decide use dec_le
+from native.List use length
+from native.Nat use
+    add_left_comm, le-div_iff_mul-le, le_of_mul-le-mul_left, mul-le-mul_left,
+    mul-le-mul_right, mul-pos, one-le-pow, pow-le-pow_left, pow-suc, ℕ_set
+from std.List use
+    List, Mem, Perm, [], eq-or-mem_of_mem-cons, flat_map, foldr, map, not-mem-nil, ◌++◌, ◌∷◌
+use std.List.Perm
+use std.Logic.Or
+from std.Path use refl, ◌≡◌
+
+pub record Rate : Type 0 where
+  pub num : ℕ
+  pub den : ℕ
+  pub positive : 0 < den
+
+unfoldable pub total : List ℕ → ℕ
+total [] = 0
+total (x ∷ xs) = x + total xs
+
+-- One share of a process.  Each credited input may itself come from a split.
+-- Each outgoing share is recorded once, even when several inputs are merged.
+pub record Batch : Type 0 where
+  pub inputs : List ℕ
+  pub outputs : List ℕ
+
+-- ticks / scale is the activity of this share.  need is a positive input
+-- coefficient supported by the tagged inputs.  yieldCap counts ALL products
+-- together.  Stopped products need not propagate any further credit.
+pub record Supported (r : Rate) (b : Batch) : Type 0 where
+  pub ticks : ℕ
+  pub scale : ℕ
+  pub scaled : 0 < scale
+  pub need : ℕ
+  pub consumes : 0 < need
+  pub yieldCap : ℕ
+  pub backed : need * ticks ≤ scale * total b.inputs
+  pub emitted : scale * total b.outputs ≤ yieldCap * ticks
+  pub ratio : r.den * yieldCap ≤ r.num * need
+
+pub batch-gain : (r : Rate) (b : Batch) → Supported r b →
+    r.den * total b.outputs ≤ r.num * total b.inputs
+batch-gain r b p = le_of_mul-le-mul_left {k = p.scale}
+    (omega (mul-le-mul_left r.den p.emitted, mul-le-mul_right p.ticks p.ratio,
+            mul-le-mul_left r.num p.backed)) p.scaled
+
+abbrev pub Layer : Type 0
+Layer = List Batch
+
+unfoldable pub supported : Rate → Layer → Type 0
+supported r [] = Unit {0}
+supported r (b ∷ bs) = Supported r b × supported r bs
+
+unfoldable pub used : Layer → ℕ
+used [] = 0
+used (b ∷ bs) = total b.inputs + used bs
+
+unfoldable pub made : Layer → ℕ
+made [] = 0
+made (b ∷ bs) = total b.outputs + made bs
+
+-- The gain of an arbitrary layer follows from local coefficients and activity.
+pub layer-gain : (r : Rate) (bs : Layer) → supported r bs →
+    r.den * made bs ≤ r.num * used bs
+unfolding supported made used
+layer-gain r [] legit = omega
+layer-gain r (b ∷ bs) legit =
+    omega (batch-gain r b legit.0, layer-gain r bs legit.1)
+
+abbrev pub Ledger : Type 0
+Ledger = List Layer
+
+-- Pool all still available credits from smaller histories.  A layer cannot
+-- spend its own production.  Only its unspent balance carries over with it.
+unfoldable pub funded : Rate → ℕ → Ledger → Type 0
+funded r pool [] = Unit {0}
+funded r pool (bs ∷ xs) =
+    supported r bs × (used bs ≤ pool) × funded r (pool - used bs + made bs) xs
+
+unfoldable pub credited : Ledger → ℕ
+credited [] = 0
+credited (bs ∷ xs) = used bs + credited xs
+
+unfoldable pub forwarded : Ledger → ℕ
+forwarded [] = 0
+forwarded (bs ∷ xs) = made bs + forwarded xs
+
+unfoldable pub remaining : ℕ → Ledger → ℕ
+remaining pool [] = pool
+remaining pool (bs ∷ xs) = remaining (pool - used bs + made bs) xs
+
+-- No double spending across layers, including credits that skip a layer.
+pub reconciliation : (r : Rate) (s : ℕ) (xs : Ledger) → funded r s xs →
+    credited xs + remaining s xs ≡ s + forwarded xs
+unfolding funded credited remaining forwarded
+reconciliation r s [] ok = omega
+reconciliation r s (bs ∷ xs) ok =
+    omega (ok.1, reconciliation r (s - used bs + made bs) xs ok.2)
+
+extend : (d a h t m rest : ℕ) →
+    d * (t + m) ≤ a * t →
+    d ^ h * (t + m + rest) ≤ a ^ h * (t + m) →
+    d ^ suc h * (t + (m + rest)) ≤ a ^ suc h * t
+extend d a h t m rest now later =
+    rw (pow-suc d h, pow-suc a h)
+      (omega (mul-le-mul_left d later, mul-le-mul_left (a ^ h) now))
+
+-- t is a running upper bound on the cumulative arrivals before this suffix.
+-- h is an externally chosen depth cap, independent of the candidate.
+pub arrivals-bound : (r : Rate) (s t h : ℕ) (xs : Ledger) →
+    funded r s xs → s ≤ t → length xs ≤ h →
+    r.den ^ h * (t + forwarded xs) ≤ (r.den + r.num) ^ h * t
+unfolding funded forwarded
+arrivals-bound r s t h [] ok st depth =
+    omega (mul-le-mul_right t
+      (pow-le-pow_left {n = r.den} {m = r.den + r.num} omega h))
+arrivals-bound r s t zero (bs ∷ xs) ok st depth = absurd omega
+arrivals-bound r s t (suc h) (bs ∷ xs) ok st depth =
+    extend r.den (r.den + r.num) h t (made bs) (forwarded xs)
+      (omega (layer-gain r bs ok.0, mul-le-mul_left r.num ok.1, mul-le-mul_left r.num st))
+      (arrivals-bound r (s - used bs + made bs) (t + made bs) h xs ok.2 omega omega)
+
+-- For every funded ledger with independent supply ≤ cap and at most h
+-- layers, credited inputs are bounded by (1 + num / den)^h times cap.
+pub credit-bound : (r : Rate) (s cap h : ℕ) (xs : Ledger) →
+    funded r s xs → s ≤ cap → length xs ≤ h →
+    r.den ^ h * credited xs ≤ (r.den + r.num) ^ h * cap
+credit-bound r s cap h xs ok limit depth =
+    omega (arrivals-bound r s cap h xs ok limit depth, mul-le-mul_left
+      {m = credited xs} {n = cap + forwarded xs} (r.den ^ h)
+      (omega (reconciliation r s xs ok)))
+
+-- A single integer upper bound works for the entire family, regardless of
+-- recipe choices, share denominators, or branching width.
+pub uniform-bound : (r : Rate) (cap h : ℕ) →
+    (limit : ℕ) × ((s : ℕ) (xs : Ledger) →
+      funded r s xs → s ≤ cap → length xs ≤ h → credited xs ≤ limit)
+uniform-bound r cap h =
+    ((r.den + r.num) ^ h * cap / r.den ^ h,
+     λ s xs ok supply depth.
+       (le-div_iff_mul-le (one-le-pow h r.den r.positive)).1
+         (omega (credit-bound r s cap h xs ok supply depth)))
+
+-- Zero at the source means no positive entry anywhere, not merely zero net.
+unfoldable pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every p [] = Unit {0}
+Every p (a ∷ xs) = p a × Every p xs
+
+unfoldable pub dormant : Batch → Type 0
+dormant b = Every (λ v. v ≡ 0) b.inputs × Every (λ v. v ≡ 0) b.outputs
+
+entries-zero : (vs : List ℕ) → total vs ≡ 0 → Every (λ v. v ≡ 0) vs
+unfolding total Every
+entries-zero [] eq = tt
+entries-zero (v ∷ vs) eq = (omega, entries-zero vs omega)
+
+layer-zero : (bs : Layer) → used bs ≡ 0 → made bs ≡ 0 → Every dormant bs
+unfolding used made Every dormant
+layer-zero [] u m = tt
+layer-zero (b ∷ bs) u m =
+    ((entries-zero b.inputs omega, entries-zero b.outputs omega), layer-zero bs omega omega)
+
+ledger-zero : (xs : Ledger) → credited xs ≡ 0 → forwarded xs ≡ 0 → Every (Every dormant) xs
+unfolding credited forwarded Every
+ledger-zero [] c f = tt
+ledger-zero (bs ∷ xs) c f = (layer-zero bs omega omega, ledger-zero xs omega omega)
+
+pub zero-source : (r : Rate) (xs : Ledger) → funded r 0 xs →
+    (credited xs ≡ 0) × (forwarded xs ≡ 0) × Every (Every dormant) xs
+zero-source r xs ok =
+    let off : forwarded xs ≤ 0 = le_of_mul-le-mul_left
+          (omega (arrivals-bound r 0 0 (length xs) xs ok omega omega))
+          (one-le-pow (length xs) r.den r.positive)
+    in let idle : credited xs ≡ 0 = omega (reconciliation r 0 xs ok)
+    in (idle, omega, ledger-zero xs idle omega)
+
+pub no-unsupported-activity : (r : Rate) (b : Batch) (p : Supported r b) →
+    total b.inputs ≡ 0 → p.ticks ≡ 0
+no-unsupported-activity r b p eq =
+    let off : p.ticks ≤ 0 = le_of_mul-le-mul_left
+          (omega (p.backed, mul-le-mul_left {m = total b.inputs} {n = 0} p.scale omega))
+          p.consumes
+    in omega
+
+-- Recipe ratios use integer coefficients after clearing denominators.
+-- Choosing the larger rate by cross multiplication yields a common rate
+-- for an arbitrary finite catalog before any activity is chosen.
+abbrev pub covers : Rate → Rate → Type 0
+covers r p = r.den * p.num ≤ r.num * p.den
+
+covers-trans : (r q p : Rate) → covers r q → covers q p → covers r p
+covers-trans r q p rq qp = le_of_mul-le-mul_left
+    (omega (mul-le-mul_left r.den qp, mul-le-mul_right p.den rq)) q.positive
+
+abbrev pub CatalogBound : List Rate → Type 0
+CatalogBound ps = (r : Rate) × ((p : Rate) → Mem p ps → covers r p)
+
+enlarge : (p : Rate) (ps : List Rate) (old : CatalogBound ps) →
+    Dec (covers p old.0) → CatalogBound (p ∷ ps)
+enlarge p ps old (yes h) = (p, λ q m.
+    Or.elim le_prop (eq-or-mem_of_mem-cons m)
+      (λ eq. rw eq omega) (λ tail. covers-trans p old.0 q h (old.1 q tail)))
+enlarge p ps old (no h) = (old.0, λ q m.
+    Or.elim le_prop (eq-or-mem_of_mem-cons m)
+      (λ eq. rw eq omega) (old.1 q))
+
+pub catalog-bound : (ps : List Rate) → CatalogBound ps
+catalog-bound [] = (record { num = 0; den = 1; positive = omega },
+                    λ p m. absurd (not-mem-nil m))
+catalog-bound (p ∷ ps) =
+    let old = catalog-bound ps
+    in enlarge p ps old (dec_le (p.den * old.0.num) (p.num * old.0.den))
+
+pub catalog-share : (ps : List Rate) (p : Rate) (b : Batch) → Mem p ps →
+    (ticks scale : ℕ) → 0 < scale →
+    p.den * ticks ≤ scale * total b.inputs →
+    scale * total b.outputs ≤ p.num * ticks →
+    Supported (catalog-bound ps).0 b
+catalog-share ps p b member ticks scale pos inputs outputs = record {
+  ticks = ticks; scale = scale; scaled = pos;
+  need = p.den; consumes = p.positive; yieldCap = p.num;
+  backed = inputs; emitted = outputs; ratio = (catalog-bound ps).1 p member;
+}
+
+-- Local source accounting.  At this rank a source distributes its shares,
+-- settles blocked use and inventory, and carries only pending credit.
+pub record Split : Type 0 where
+  pub shares : List ℕ
+  pub blocked : ℕ
+  pub inventory : ℕ
+  pub pending : ℕ
+
+unfoldable pub arrival : Split → ℕ
+arrival a = total a.shares + a.blocked + a.inventory + a.pending
+
+-- Both permutations respect multiplicity.  They match one settlement to
+-- each available amount and one batch input to each allocated share.
+-- Pending entries can be allocated at any later rank.  At the end the
+-- unused pool expires.  Eligibility of individual routes is separate.
+unfoldable pub settled : Rate → List ℕ → Ledger → Type 0
+settled r pool [] = Unit {0}
+settled r pool (bs ∷ xs) =
+    (rows : List Split) ×
+    Perm (map arrival rows) pool ×
+    Perm (flat_map (λ a. a.shares) rows) (flat_map (λ b. b.inputs) bs) ×
+    supported r bs ×
+    settled r (map (λ a. a.pending) rows ++ flat_map (λ b. b.outputs) bs) xs
+
+sum-append : (xs ys : List ℕ) → total (xs ++ ys) ≡ total xs + total ys
+unfolding total
+sum-append [] ys = omega
+sum-append (x ∷ xs) ys = omega (sum-append xs ys)
+
+sum-fold : (xs : List ℕ) → total xs ≡ foldr ◌+◌ 0 xs
+unfolding total
+sum-fold [] = refl
+sum-fold (x ∷ xs) = omega (sum-fold xs)
+
+sum-perm : {xs ys : List ℕ} → Perm xs ys → total xs ≡ total ys
+sum-perm {xs} {ys} p =
+    rw (sum-fold xs, sum-fold ys) (Perm.foldr-eq ℕ_set ◌+◌ add_left_comm p 0)
+
+input-total : (bs : Layer) → total (flat_map (λ b. b.inputs) bs) ≡ used bs
+unfolding flat_map used total
+input-total [] = refl
+input-total (b ∷ bs) = omega (input-total bs, sum-append b.inputs (flat_map (λ x. x.inputs) bs))
+
+output-total : (bs : Layer) → total (flat_map (λ b. b.outputs) bs) ≡ made bs
+unfolding flat_map made total
+output-total [] = refl
+output-total (b ∷ bs) = omega (output-total bs, sum-append b.outputs (flat_map (λ x. x.outputs) bs))
+
+split-budget : (rows : List Split) →
+    total (flat_map (λ a. a.shares) rows) + total (map (λ a. a.pending) rows) ≤
+    total (map arrival rows)
+unfolding flat_map arrival total
+split-budget [] = omega
+split-budget (a ∷ rows) =
+    omega (split-budget rows, sum-append a.shares (flat_map (λ x. x.shares) rows))
+
+-- Forgetting the separation into source records can only make the aggregate
+-- pool more permissive.  This direction suffices to bound every local ledger.
+pub settled-funded : (r : Rate) (pool : List ℕ) (s : ℕ) (xs : Ledger) →
+    settled r pool xs → total pool ≤ s → funded r s xs
+unfolding settled funded
+settled-funded r pool s [] local enough = tt
+settled-funded r pool s (bs ∷ xs) local enough =
+    let pending = map (λ a. a.pending) local.0
+    in let products = flat_map (λ b. b.outputs) bs
+    in let balance : used bs + total pending ≤ s =
+         omega (sum-perm local.1, sum-perm local.2, input-total bs, split-budget local.0)
+    in (local.3, omega, settled-funded r (pending ++ products) (s - used bs + made bs) xs local.4
+          (omega (sum-append pending products, output-total bs)))
+
+pub settled-bound : (r : Rate) (pool : List ℕ) (cap h : ℕ) (xs : Ledger) →
+    settled r pool xs → total pool ≤ cap → length xs ≤ h →
+    r.den ^ h * credited xs ≤ (r.den + r.num) ^ h * cap
+settled-bound r pool cap h xs local enough depth =
+    credit-bound r (total pool) cap h xs (settled-funded r pool (total pool) xs local omega)
+      enough depth
+
+pub settled-zero-source : (r : Rate) (pool : List ℕ) (xs : Ledger) →
+    settled r pool xs → total pool ≡ 0 →
+    (credited xs ≡ 0) × (forwarded xs ≡ 0) × Every (Every dormant) xs
+settled-zero-source r pool xs local empty =
+    zero-source r xs (settled-funded r pool 0 xs local omega)
+
+-- Each finite rational ledger may use a different denominator u.  Only the
+-- rate, rational source cap and depth enter this common rational bound.
+pub uniform-rational : (r cap : Rate) (h : ℕ) →
+    (limit : Rate) × ((pool : List ℕ) (u : ℕ) (xs : Ledger) →
+      settled r pool xs → 0 < u → cap.den * total pool ≤ cap.num * u →
+      length xs ≤ h → limit.den * credited xs ≤ limit.num * u)
+uniform-rational r cap h =
+    (record {
+      num = (r.den + r.num) ^ h * cap.num;
+      den = r.den ^ h * cap.den;
+      positive = mul-pos (one-le-pow h r.den r.positive) cap.positive;
+    }, λ pool u xs local pos supply depth.
+       omega (mul-le-mul_left cap.den
+                (settled-bound r pool (total pool) h xs local omega depth),
+              mul-le-mul_left ((r.den + r.num) ^ h) supply))
+
+-- Two branches each turn 2 units into 3; the merge forwards 4 + 5 once.
+-- The input credits are 4 + 6.  Four initial units cannot fund both layers
+-- at the same rank, even though that rank would have enough outputs.
+abbrev example-rate : Rate
+example-rate = record { num = 3; den = 2; positive = omega }
+
+abbrev branch : Batch
+branch = record { inputs = [ 2 ]; outputs = [ 3 ] }
+
+abbrev merge : Batch
+merge = record { inputs = [ 3, 3 ]; outputs = [ 4, 5 ] }
+
+branch-ok : Supported example-rate branch
+unfolding total
+branch-ok = record {
+  ticks = 1; scale = 1; scaled = omega; need = 2; consumes = omega;
+  yieldCap = 3; backed = omega; emitted = omega; ratio = omega;
+}
+
+merge-ok : Supported example-rate merge
+unfolding total
+merge-ok = record {
+  ticks = 3; scale = 1; scaled = omega; need = 2; consumes = omega;
+  yieldCap = 3; backed = omega; emitted = omega; ratio = omega;
+}
+
+abbrev example : Ledger
+example = [ [ branch, branch ], [ merge ] ]
+
+abbrev allocate : List ℕ → Split
+allocate qs = record { shares = qs; blocked = 0; inventory = 0; pending = 0 }
+
+split-local : settled example-rate [ 4 ] example
+unfolding settled supported arrival total flat_map
+split-local =
+    ([ allocate [ 2, 2 ] ], Perm.rfl, Perm.rfl, (branch-ok, (branch-ok, tt)),
+     ([ allocate [ 3 ], allocate [], allocate [ 3 ] ],
+      Perm.swap 0 3 [ 3 ], Perm.rfl, (merge-ok, tt), tt))
+
+split-merge : funded example-rate 4 example × (credited example ≡ 10) × (remaining 4 example ≡ 9)
+unfolding used made total credited remaining
+split-merge =
+    (settled-funded example-rate [ 4 ] 4 example split-local omega, refl, refl)
+
+deny-same-layer : funded example-rate 4 [ [ branch, branch, merge ] ] → ⊥
+unfolding funded used total
+deny-same-layer ok = omega ok.1
+
+deny-free-product : (r : Rate) → Supported r (record { inputs = []; outputs = [ 1 ] }) → ⊥
+unfolding total
+deny-free-product r p =
+    omega (batch-gain r (record { inputs = []; outputs = [ 1 ] }) p, r.positive)

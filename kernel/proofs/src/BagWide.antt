@@ -1,0 +1,692 @@
+-- bagwide. Pack the least important objective first. Every allowed
+-- row adds exactly the same number of biased contributions. No sign
+-- bit is compared as an unsigned magnitude and no field may carry
+-- into the next priority.
+use Flow.IntegerTree as T
+use Flow.BagElimination as E
+use Flow.MultiDivision as M
+use Flow.LimbCross as C
+from Flow.MultiDivision use B, Words, value, space, room
+from Flow.LimbDigit use same-space, words-append, value-append
+from Prim.Native.Nat use ℕ, zero, suc, suc-le-suc, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, of_nat, linear
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use length, length-append, take, drop, take_left, drop_left, get_or, set,
+    get_or-drop, get_or-take, length-set, get_or-set_same, get_or-set-ne, ext_get_or
+from std.Bool use Bool, true, false, cond, false≢true
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌↔◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, ap, ap₂, refl, sym, subst, ◌∙◌
+
+-- m i = 0 denotes a compact single-word field. Wider fields use
+-- m i magnitude words and one headroom word, independently per level.
+abbrev pub Columns : Type 0
+Columns = ℕ → ℕ
+
+abbrev pub scale : ℕ → ℕ
+scale zero = 16777216
+scale (suc m) = B ^ suc m
+
+pub room-field : (m : ℕ) → 128 * scale m < B ^ suc m
+room-field zero = omega
+room-field (suc m) =
+    let p : 0 < B ^ suc m = N.pow-le-pow_right {n = B} omega {i = 0} omega in
+    omega only (p,N.pow-succ' B (suc m))
+
+abbrev pub bias : ℕ → ℕ → ℕ
+bias m k = k * scale m
+
+abbrev pub Inside : ℕ → ℕ → ℤ → Type 0
+Inside m k x = (Z.neg (of_nat (bias m k)) Z.< x) × (x Z.< of_nat (bias m k))
+
+abbrev pub Small : Columns → ℕ → List ℕ → T.Score → Type 0
+Small m k [] s = Unit
+Small m k (i ∷ is) s = Inside (m i) k (s i) × Small m k is s
+
+abbrev pub code : ℕ → ℕ → ℤ → ℕ
+code m k x = Z.up (x Z.+ of_nat (bias m k))
+
+pub unbiased : (m k : ℕ) (x : ℤ) → Inside m k x →
+    of_nat (code m k x) ≡ x Z.+ of_nat (bias m k)
+unbiased m k x h = Z.of_nat-up {a = x Z.+ of_nat (bias m k)} (omega (linear,h.0))
+
+-- One extra u32 word per field suffices even at 64 contributions,
+-- with no limit on the number of magnitude words.
+pub field-bound : (m k : ℕ) (x : ℤ) → k ≤ 64 → Inside m k x →
+    (code m k x < 128 * scale m) × (code m k x < B ^ suc m)
+field-bound m k x cap h =
+    let a : code m k x < bias m k + bias m k =
+        Z.of_nat-<.0 (omega (linear,unbiased m k x h,h.1,Z.of_nat-add (bias m k) (bias m k))) in
+    let b = N.mul-le-mul_right (scale m) cap in
+    (omega only (a,b),omega only (a,b,room-field m))
+
+increment : (m k : ℕ) → of_nat (bias m (suc k)) ≡
+    of_nat (bias m k) Z.+ of_nat (bias m 1)
+increment m k = ap of_nat (N.suc-mul k (scale m) ∙ ap (bias m k +◌) (sym (N.one-mul _)))
+    ∙ Z.of_nat-add (bias m k) (bias m 1)
+
+pub extend : (m : Columns) (k : ℕ) (is : List ℕ) (s t : T.Score) →
+    Small m k is s → Small m 1 is t → Small m (suc k) is (T.plus s t)
+extend m k [] s t h l = tt
+extend m k (i ∷ is) s t h l =
+    ((omega (linear,increment (m i) k,h.0.0,l.0.0),omega (linear,increment (m i) k,h.0.1,l.0.1)),
+     extend m k is s t h.1 l.1)
+
+add-code : (m k : ℕ) (x y : ℤ) → Inside m k x → Inside m 1 y →
+    code m (suc k) (x Z.+ y) ≡ code m k x + code m 1 y
+add-code m k x y h l =
+    let p : Inside m (suc k) (x Z.+ y) =
+        (omega (linear,increment m k,h.0,l.0),omega (linear,increment m k,h.1,l.1)) in
+    Z.of_nat_inj (omega (linear,unbiased m (suc k) _ p,unbiased m k x h,
+        unbiased m 1 y l,increment m k,Z.of_nat-add (code m k x) (code m 1 y)))
+
+-- Repeated division writes a fixed-width little-endian field,
+-- including leading zeros. Distinct valid arrays of equal length
+-- cannot represent the same natural number.
+abbrev pub digits : ℕ → ℕ → List ℕ
+digits zero n = []
+digits (suc w) n = n % B ∷ digits w (n / B)
+
+width : (w n : ℕ) → length (digits w n) ≡ w
+width zero n = refl
+width (suc w) n = ap suc (width w (n / B))
+
+exact : (w n : ℕ) → n < B ^ w →
+    Words (digits w n) × (value (digits w n) ≡ n)
+exact zero n bound = (tt,omega)
+exact (suc w) n bound =
+    let b = subst (λ t. n < t) (N.pow-suc B w) bound in
+    let h = exact w (n / B) ((N.div-lt_iff_lt-mul {k = B} omega).1 b) in
+    ((N.mod-lt n omega,h.0),ap (λ v. n % B + B * v) h.1 ∙ N.add_comm _ _ ∙ N.div-add-mod n B)
+
+canonical : (xs : List ℕ) → Words xs → digits (length xs) (value xs) ≡ xs
+canonical [] h = refl
+canonical (x ∷ xs) h =
+    let lo = N.add-mul-mod_self_left x B (value xs) ∙ N.mod-eq_of_lt h.0 in
+    let hi = N.add-mul-div_left x (value xs) {y = B} omega ∙ (omega only (N.div-eq_of_lt h.0)) in
+    ap₂ ◌∷◌ lo (ap (digits (length xs)) hi ∙ canonical xs h.1)
+
+abbrev pub size : Columns → List ℕ → ℕ
+size m [] = 0
+size m (i ∷ is) = size m is + suc (m i)
+
+abbrev pub pack : Columns → ℕ → List ℕ → T.Score → List ℕ
+pack m k [] s = []
+pack m k (i ∷ is) s = pack m k is s ++ digits (suc (m i)) (code (m i) k (s i))
+
+pub length-pack : (m : Columns) (k : ℕ) (is : List ℕ) (s : T.Score) → length (pack m k is s) ≡ size m is
+length-pack m k [] s = refl
+length-pack m k (i ∷ is) s = length-append (pack m k is s) _
+    ∙ ap₂ ◌+◌ (length-pack m k is s) (width (suc (m i)) _)
+
+pub valid : (m : Columns) (k : ℕ) (is : List ℕ) (s : T.Score) → k ≤ 64 → Small m k is s →
+    Words (pack m k is s)
+valid m k [] s cap h = tt
+valid m k (i ∷ is) s cap h = words-append _ _ (valid m k is s cap h.1)
+    (exact (suc (m i)) _ (field-bound (m i) k (s i) cap h.0).1).0
+
+step-value : (m : Columns) (k i : ℕ) (is : List ℕ) (s : T.Score) → k ≤ 64 →
+    Inside (m i) k (s i) → let lo = pack m k is s in
+    value (pack m k (i ∷ is) s) ≡ value lo + space lo * code (m i) k (s i)
+step-value m k i is s cap h =
+    let lo = pack m k is s in
+    value-append lo (digits (suc (m i)) (code (m i) k (s i))) ∙
+      ap (λ v. value lo + space lo * v) (exact (suc (m i)) _ (field-bound (m i) k (s i) cap h).1).1
+
+weight : (m : Columns) (k l : ℕ) (is : List ℕ) (s t : T.Score) →
+    space (pack m k is s) ≡ space (pack m l is t)
+weight m k l is s t = same-space _ _ (length-pack m k is s ∙ sym (length-pack m l is t))
+
+pub additive : (m : Columns) (k : ℕ) (is : List ℕ) (s t : T.Score) →
+    suc k ≤ 64 → Small m k is s → Small m 1 is t →
+    value (pack m (suc k) is (T.plus s t)) ≡ value (pack m k is s) + value (pack m 1 is t)
+additive m k [] s t cap h l = refl
+additive m k (i ∷ is) s t cap h l =
+    let u = T.plus s t in
+    let w = space (pack m k is s) in
+    let p = code (m i) k (s i) in
+    let q = code (m i) 1 (t i) in
+    let a = step-value m k i is s omega h.0 in
+    let b = step-value m 1 i is t omega l.0 ∙
+          ap (λ z. value (pack m 1 is t) + z * q) (weight m 1 k is t s) in
+    step-value m (suc k) i is u cap (extend m k (i ∷ is) s t h l).0
+    ∙ ap₂ ◌+◌ (additive m k is s t cap h.1 l.1)
+        (ap₂ ◌*◌ (weight m (suc k) k is u s) (add-code (m i) k _ _ h.0 l.0)
+         ∙ N.mul-add w p q)
+    ∙ (omega only (a,b))
+
+-- The sweep is the physical u32 pass, with a u64 temporary and
+-- a one-bit carry. A carry out would contradict the result bound.
+pub sweep : (xs ys zs : List ℕ) → Words xs → Words ys → Words zs →
+    length xs ≡ length zs → length ys ≡ length zs →
+    value zs ≡ value xs + value ys → M.sweep M.add-word 0 xs ys ≡ (zs,0)
+sweep xs ys zs hx hy hz a b eq =
+    let r = M.sweep M.add-word 0 xs ys in
+    let s = M.add-sweep ys xs hy (hx,a ∙ sym b) 0 omega in
+    let small : value zs < space ys = subst (value zs <◌) (same-space zs ys (sym b)) (room zs hz) in
+    let bad : ¬ (0 < r.1) = λ p.
+        omega only (s.2,eq,small,N.le-mul_of_pos_right (space ys) p) in
+    let end : r.1 ≡ 0 = omega only bad in
+    let v : value r.0 ≡ value zs =
+        omega only (s.2,eq,ap (space ys *◌) end,N.mul-zero (space ys)) in
+    let out = sym (canonical r.0 s.0.0)
+          ∙ ap₂ digits (s.0.1 ∙ b) v ∙ canonical zs hz in
+    λ i. (out i,end i)
+
+-- A zero-objective problem uses one zero sentinel instead of a
+-- zero-length payload. It still has a distinct allowed bit.
+abbrev pub payload : Columns → ℕ → List ℕ → T.Score → List ℕ
+payload m k [] s = [ 0 ]
+payload m k (i ∷ is) s = pack m k (i ∷ is) s
+
+pub add : (m : Columns) (k : ℕ) (is : List ℕ) (s t : T.Score) →
+    suc k ≤ 64 → Small m k is s → Small m 1 is t →
+    M.sweep M.add-word 0 (payload m k is s) (payload m 1 is t) ≡
+        (payload m (suc k) is (T.plus s t),0)
+add m k [] s t cap h l = refl
+add m k (i ∷ is) s t cap h l =
+    let js = i ∷ is in
+    let width-sum = length-pack m (suc k) js (T.plus s t) in
+    sweep _ _ _ (valid m k js s omega h) (valid m 1 js t omega l)
+      (valid m (suc k) js _ cap (extend m k js s t h l))
+      (length-pack m k js s ∙ sym width-sum) (length-pack m 1 js t ∙ sym width-sum)
+      (additive m k js s t cap h l)
+
+-- The head objective occupies the high field. If it differs, the
+-- entire suffix is smaller than one unit at that field's position.
+pub order : (m : Columns) (k : ℕ) (is : List ℕ) (s t : T.Score) → k ≤ 64 →
+    Small m k is s → Small m k is t →
+    (value (pack m k is s) ≤ value (pack m k is t)) ↔ T.Lex is s t
+order m k [] s t cap h l = (λ _. tt,λ _. omega)
+order m k (i ∷ is) s t cap h l =
+    let a = pack m k is s in
+    let b = pack m k is t in
+    let x = code (m i) k (s i) in
+    let y = code (m i) k (t i) in
+    let p = space a in
+    let wa = step-value m k i is s cap h.0 in
+    let wb = step-value m k i is t cap l.0 ∙
+          ap (λ z. value b + z * y) (weight m k k is t s) in
+    let ex = unbiased (m i) k (s i) h.0 in
+    let ey = unbiased (m i) k (t i) l.0 in
+    let lo = room a (valid m k is s cap h.1) in
+    let hi = subst (value b <◌) (weight m k k is t s) (room b (valid m k is t cap l.1)) in
+    let ih = order m k is s t cap h.1 l.1 in
+    elim (Z.<_trichotomy (s i) (t i)) [
+      inl lt ↦
+        let xy : x < y = Z.of_nat-<.0 (omega (linear,lt,ex,ey)) in
+        ((λ _. (Z.≤_of_< lt,λ e. absurd (omega (linear,lt,e)))),
+         λ _. omega only (wa,wb,C.high x y (value a) (value b) p lo xy))
+    | inr cmp ↦ elim cmp [
+        inl e ↦
+          let z = ap (λ w. p * code (m i) k w) e in
+          ((λ q. (Z.≤_of_≡ e,λ _. ih.0 (omega only (q,z,wa,wb)))),
+           λ q. omega only (z,wa,wb,ih.1 (q.1 e)))
+      | inr gt ↦
+          let yx : y < x = Z.of_nat-<.0 (omega (linear,gt,ex,ey)) in
+          ((λ q. absurd (omega only (wa,wb,C.high y x (value b) (value a) p hi yx,q))),
+           λ q. absurd (omega (linear,q.0,gt))) ] ]
+
+-- Compare the actual words, most significant first. Code 3 means
+-- that the incoming row strictly improves the old one. Codes 1 and
+-- 2 leave both the incumbent payload and its label unchanged.
+abbrev pub cmp : List ℕ → List ℕ → ℕ
+cmp xs ys = C.compare xs ys (length xs)
+
+pub compare : (m : Columns) (k : ℕ) (is : List ℕ) (s t : T.Score) → k ≤ 64 →
+    Small m k is s → Small m k is t →
+    (cmp (payload m k is s) (payload m k is t) ≡ 3) ↔ (¬ T.Lex is s t)
+compare m k [] s t cap h l = ((λ e a. absurd (unequal e)),λ n. absurd (n tt))
+  where
+    unequal : cmp [ 0 ] [ 0 ] ≡ 3 → ⊥
+    unequal e = elim (C.compare-value [ 0 ] [ 0 ] 1 (omega,tt) (omega,tt) refl refl) [
+        inl a ↦ omega only a.1
+      | inr a ↦ elim a [ inl b ↦ omega only (e,b.0) | inr b ↦ omega only b.1 ] ]
+compare m k (i ∷ is) s t cap h l =
+    let js = i ∷ is in
+    let a = pack m k js s in
+    let b = pack m k js t in
+    let e = order m k js s t cap h l in
+    elim (C.compare-value a b (length a) (valid m k js s cap h) (valid m k js t cap l) refl
+        (length-pack m k js t ∙ sym (length-pack m k js s))) [
+      inl lt ↦ ((λ c. absurd (omega only (lt.0,c))),λ n. absurd (n (e.0 (omega only lt.1))))
+    | inr q ↦ elim q [
+        inl eq ↦ ((λ c. absurd (omega only (eq.0,c))),λ n. absurd (n (e.0 (omega only eq.1))))
+      | inr gt ↦ ((λ c a. omega only (gt.1,e.1 a)),λ n. gt.0) ] ]
+
+-- Decode one priority at its offset and subtract the common bias
+-- once per participating table, not once per nonzero summand.
+abbrev pub read : Columns → ℕ → List ℕ → List ℕ → T.Score
+read m k [] xs i = Z.𝟘
+read m k (j ∷ is) xs i = elim (ℕ_discrete i j) [
+    yes _ ↦ of_nat (value (drop (size m is) xs)) Z.- of_nat (bias (m j) k)
+  | no _ ↦ read m k is (take (size m is) xs) i ]
+
+pub decode : (m : Columns) (k : ℕ) (is : List ℕ) (s : T.Score) → k ≤ 64 → Small m k is s →
+    (i : ℕ) → T.Member i is → read m k is (pack m k is s) i ≡ s i
+decode m k [] s cap h i u = absurd u
+decode m k (j ∷ is) s cap h i u =
+    let a = pack m k is s in
+    let b = digits (suc (m j)) (code (m j) k (s j)) in
+    let xs = a ++ b in
+    let low = ap (λ n. take n xs) (sym (length-pack m k is s)) ∙ take_left a b in
+    let high = ap (λ n. drop n xs) (sym (length-pack m k is s)) ∙ drop_left a b in
+    let v = ap value high ∙ (exact (suc (m j)) _ (field-bound (m j) k (s j) cap h.0).1).1 in
+    elim (ℕ_discrete i j) as (λ d. (elim d [
+        yes _ ↦ of_nat (value (drop (size m is) xs)) Z.- of_nat (bias (m j) k)
+      | no _ ↦ read m k is (take (size m is) xs) i ]) ≡ s i) [
+      yes e ↦ (omega (linear,ap of_nat v,unbiased (m j) k (s j) h.0,ap s e))
+    | no n ↦ ap (λ z. read m k is z i) low ∙ decode m k is s cap h.1 i
+        (elim u [ inl e ↦ absurd (n e) | inr a ↦ a ]) ]
+
+pub roundtrip : (m : Columns) (k : ℕ) (is : List ℕ) (s : T.Score) → k ≤ 64 → Small m k is s →
+    (i : ℕ) → T.Member i is → read m k is (payload m k is s) i ≡ s i
+roundtrip m k [] s cap h i u = absurd u
+roundtrip m k (j ∷ is) s cap h i u = decode m k (j ∷ is) s cap h i u
+
+-- A missing offset denotes a forbidden cell. These operations are
+-- defined on successfully checked slices. A short slice or rejected
+-- batch has no mathematical interpretation as a forbidden cell.
+abbrev pub Cost : Type 0
+Cost = Option (List ℕ)
+
+abbrev pub Cell : Type 0
+Cell = Option (ℕ × List ℕ)
+
+abbrev pub raw : Columns → ℕ → List ℕ → Option T.Score → Cost
+raw m k is none = none
+raw m k is (some s) = some (payload m k is s)
+
+abbrev pub Fits : Columns → ℕ → List ℕ → Option T.Score → Type 0
+Fits m k is none = Unit
+Fits m k is (some s) = Small m k is s
+
+abbrev pub plus : Cost → Cost → Cost
+plus none b = none
+plus (some a) none = none
+plus (some a) (some b) = some (M.sweep M.add-word 0 a b).0
+
+pub combine : (m : Columns) (k : ℕ) (is : List ℕ) (s t : Option T.Score) →
+    suc k ≤ 64 → Fits m k is s → Fits m 1 is t →
+    Fits m (suc k) is (E.combine s t) ×
+    (plus (raw m k is s) (raw m 1 is t) ≡ raw m (suc k) is (E.combine s t))
+combine m k is none t cap h l = (tt,refl)
+combine m k is (some s) none cap h l = (tt,refl)
+combine m k is (some s) (some t) cap h l =
+    (extend m k is s t h l,ap (λ p. some p.0) (add m k is s t cap h l))
+
+abbrev pub Valid : Columns → List ℕ → E.Bag → T.Labels → Type 0
+Valid m is [] x = Unit
+Valid m is (g ∷ gs) x = Fits m 1 is (g.1 x) × Valid m is gs x
+
+abbrev pub accumulate : Columns → List ℕ → E.Bag → T.Labels → Cost → Cost
+accumulate m is [] x r = r
+accumulate m is (g ∷ gs) x r =
+    accumulate m is gs x (plus r (raw m 1 is (g.1 x)))
+
+pub sum : (m : Columns) (k : ℕ) (is : List ℕ) (gs : E.Bag) (x : T.Labels) (c : Option T.Score) →
+    k + length gs ≤ 64 → Fits m k is c → Valid m is gs x →
+    Fits m (k + length gs) is (E.accumulate gs x c) ×
+    (accumulate m is gs x (raw m k is c) ≡ raw m (k + length gs) is (E.accumulate gs x c))
+sum m k is [] x c cap h l = rw (N.add-zero k) (h,refl)
+sum m k is (g ∷ gs) x c cap h l =
+    let p = combine m k is c (g.1 x) omega h l.0 in
+    let r = sum m (suc k) is gs x (E.combine c (g.1 x)) omega p.0 l.1 in
+    let a = E.accumulate gs x (E.combine c (g.1 x)) in
+    let e : suc k + length gs ≡ k + length (g ∷ gs) = omega in
+    (subst (λ n. Fits m n is a) e r.0,
+     ap (accumulate m is gs x) p.1 ∙ r.1 ∙ ap (λ n. raw m n is a) e)
+
+abbrev pub wire : Columns → ℕ → List ℕ → E.Cell → Cell
+wire m k is none = none
+wire m k is (some p) = some (p.0,payload m k is p.1)
+
+abbrev pub Safe : Columns → ℕ → List ℕ → E.Cell → Type 0
+Safe m k is none = Unit
+Safe m k is (some p) = Small m k is p.1
+
+abbrev pub tag : ℕ → Cost → Cell
+tag i none = none
+tag i (some p) = some (i,p)
+
+abbrev pub choose : Cell → Cell → Cell
+choose none q = q
+choose (some p) none = some p
+choose (some p) (some q) = elim (ℕ_discrete (cmp p.1 q.1) 3) [
+    yes _ ↦ some q | no _ ↦ some p ]
+
+tagged : (m : Columns) (k : ℕ) (is : List ℕ) (i : ℕ) (c : Option T.Score) →
+    Fits m k is c → Safe m k is (E.tag i c) × (tag i (raw m k is c) ≡ wire m k is (E.tag i c))
+tagged m k is i none h = (tt,refl)
+tagged m k is i (some c) h = (h,refl)
+
+pub update : (m : Columns) (k : ℕ) (is : List ℕ) (p q : E.Cell) → k ≤ 64 →
+    Safe m k is p → Safe m k is q →
+    Safe m k is (E.merge is p q) ×
+    (choose (wire m k is p) (wire m k is q) ≡ wire m k is (E.merge is p q))
+update m k is none q cap h l = (l,refl)
+update m k is (some p) none cap h l = (h,refl)
+update m k is (some p) (some q) cap h l =
+    let a = payload m k is p.1 in
+    let b = payload m k is q.1 in
+    let d = compare m k is p.1 q.1 cap h l in
+    elim (ℕ_discrete (cmp a b) 3) as (λ e.
+        Safe m k is (E.merge is (some p) (some q)) ×
+        ((elim e [ yes _ ↦ some (q.0,b) | no _ ↦ some (p.0,a) ]) ≡
+            wire m k is (E.merge is (some p) (some q)))) [
+      yes e ↦ rw (E.better is p q (d.0 e)) (l,refl)
+    | no n ↦ elim (T.compare is p.1 q.1) [
+        inl le ↦ rw (E.first is p q le) (h,refl)
+      | inr gt ↦ absurd (n (d.1 gt.0)) ] ]
+
+abbrev pub scan : List ℕ → (ℕ → Cost) → Cell → Cell
+scan [] g w = w
+scan (a ∷ ds) g w = scan ds g (choose w (tag a (g a)))
+
+pub scan-law : (m : Columns) (k : ℕ) (is ds : List ℕ) (f : ℕ → Option T.Score) (g : ℕ → Cost)
+    (r : E.Cell) → k ≤ 64 → Safe m k is r →
+    ((a : ℕ) → T.Member a ds → Fits m k is (f a) × (g a ≡ raw m k is (f a))) →
+    Safe m k is (E.forward is ds f r) ×
+    (scan ds g (wire m k is r) ≡ wire m k is (E.forward is ds f r))
+scan-law m k is [] f g r cap h good = (h,refl)
+scan-law m k is (a ∷ ds) f g r cap h good =
+    let c = good a (inl refl) in
+    let w = tagged m k is a (f a) c.0 in
+    let b = E.tag a (f a) in
+    let p = update m k is r b cap h w.0 in
+    let t = scan-law m k is ds f g (E.merge is r b) cap p.0 (λ i u. good i (inr u)) in
+    (t.0,ap (scan ds g) (ap (choose (wire m k is r)) (ap (tag a) c.1 ∙ w.1) ∙ p.1) ∙ t.1)
+
+-- The local table is the first (possibly forbidden) contribution.
+-- Children arrive in insertion order. The zero accumulator is shared
+-- by every label, and counts as no biased contribution.
+abbrev pub slots : Columns → List ℕ → ℕ
+slots m [] = 1
+slots m (i ∷ is) = size m (i ∷ is)
+
+pub payload-length : (m : Columns) (k : ℕ) (is : List ℕ) (s : T.Score) →
+    length (payload m k is s) ≡ slots m is
+payload-length m k [] s = refl
+payload-length m k (i ∷ is) s = length-pack m k (i ∷ is) s
+
+pub payload-words : (m : Columns) (k : ℕ) (is : List ℕ) (s : T.Score) →
+    k ≤ 64 → Small m k is s → Words (payload m k is s)
+payload-words m k [] s cap h = (omega,tt)
+payload-words m k (i ∷ is) s cap h = valid m k (i ∷ is) s cap h
+
+abbrev pub clear : Columns → List ℕ → List ℕ
+clear m is = digits (slots m is) 0
+
+pub start : (m : Columns) (is : List ℕ) (c : Option T.Score) → Fits m 1 is c →
+    plus (some (clear m is)) (raw m 1 is c) ≡ raw m 1 is c
+start m is none h = refl
+start m is (some s) h =
+    let a = payload m 1 is s in
+    let b = payload-words m 1 is s omega h in
+    let r = exact (slots m is) 0 (N.pow-le-pow_right {n = B} omega {i = 0} omega) in
+    let eq = width (slots m is) 0 ∙ sym (payload-length m 1 is s) in
+    ap (λ p. some p.0) (sweep (clear m is) a a r.0 b b eq refl (omega only r.1))
+
+-- gs and fs are respectively the child messages and the original
+-- factors. The projected rows use the very same parent assignment.
+mod _ (m : Columns) (is ds : List ℕ) (v : ℕ) (gs fs : E.Bag) (x : T.Labels) where
+  abbrev pub count : ℕ
+  count = 1 + length (E.hit v gs)
+
+  abbrev pub Input : Type 0
+  Input = (a : ℕ) → T.Member a ds →
+      let y = E.write x v a in
+      Fits m 1 is (E.eval (E.hit v fs) y) × Valid m is (E.hit v gs) y
+
+  abbrev pub score : ℕ → Cost
+  score a =
+      let y = E.write x v a in
+      let c = raw m 1 is (E.eval (E.hit v fs) y) in
+      accumulate m is (E.hit v gs) y (plus (some (clear m is)) c)
+
+  abbrev pub table : Cell
+  table = scan ds score none
+
+  pub receive : count ≤ 64 → Input →
+      let answer = E.best is ds v (E.stack gs fs) x in
+      Safe m count is answer × (table ≡ wire m count is answer)
+  receive cap h =
+      let f = λ (a : ℕ). let y = E.write x v a in
+            E.accumulate (E.hit v gs) y (E.eval (E.hit v fs) y) in
+      let r = scan-law m count is ds f score none cap tt (λ a u.
+            let y = E.write x v a in
+            let c = E.eval (E.hit v fs) y in
+            let w = h a u in
+            let t = sum m 1 is (E.hit v gs) y c cap w.0 w.1 in
+            (t.0,ap (accumulate m is (E.hit v gs) y) (start m is c w.0) ∙ t.1)) in
+      let eq = E.receive is ds v gs fs x in
+      (subst (Safe m count is) eq r.0,r.1 ∙ ap (wire m count is) eq)
+
+  pub forbidden : count ≤ 64 → Input →
+      (table ≡ none) ↔ (E.best is ds v (E.stack gs fs) x ≡ none)
+  forbidden cap h =
+      let r = receive cap h in
+      ((λ bad. empty _ (sym r.1 ∙ bad)),λ e. r.1 ∙ ap (wire m count is) e)
+    where
+      empty : (a : E.Cell) → wire m count is a ≡ none → a ≡ none
+      empty none e = refl
+      empty (some p) e = absurd (std.Option.some-ne-none _ e)
+
+  pub winner : count ≤ 64 → Input → (a : ℕ) (s : T.Score) →
+      E.best is ds v (E.stack gs fs) x ≡ some (a,s) →
+      (ys : List ℕ) × (table ≡ some (a,ys)) × Small m count is s ×
+          ((i : ℕ) → T.Member i is → read m count is ys i ≡ s i)
+  winner cap h a s eq =
+      let r = receive cap h in
+      let valid-result = subst (Safe m count is) eq r.0 in
+      (payload m count is s,r.1 ∙ ap (wire m count is) eq,valid-result,
+       roundtrip m count is s cap valid-result)
+
+-- Array forms used in the Rattle postconditions. Slice records the
+-- offset into a flat value or winner buffer. Words outside that slice
+-- do not participate in the arithmetic.
+abbrev pub Slice : List ℕ → ℕ → List ℕ → Type 0
+Slice buf base xs = (i : ℕ) → i < length xs → get_or buf (base + i) 0 ≡ get_or xs i 0
+
+pub slice : (buf : List ℕ) (base n : ℕ) → length (take n (drop base buf)) ≡ n →
+    Slice buf base (take n (drop base buf))
+slice buf base n h i p =
+    sym (get_or-take n (drop base buf) i 0 (omega only (p,h)) ∙ get_or-drop base buf i 0)
+
+abbrev pub pass : ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ × ℕ
+pass c t buf base zero = (t,c)
+pass c t buf base (suc i) =
+    let p = pass c t buf base i in
+    let u = get_or p.0 i 0 + get_or buf (base + i) 0 + p.1 in
+    (set p.0 i (u % B),u / B)
+
+abbrev push : ℕ → List ℕ × ℕ → List ℕ × ℕ
+push d r = (d ∷ r.0,r.1)
+
+head : (c x : ℕ) (xs buf : List ℕ) (base n : ℕ) →
+    let u = x + get_or buf (base + 0) 0 + c in
+    pass c (x ∷ xs) buf base (suc n) ≡
+       push (u % B) (pass (u / B) xs buf (suc base) n)
+head c x xs buf base zero = refl
+head c x xs buf base (suc n) =
+    let step : ℕ → List ℕ × ℕ → ℕ → List ℕ × ℕ = λ i p j.
+          let z = get_or p.0 i 0 + get_or buf j 0 + p.1 in (set p.0 i (z % B),z / B) in
+    ap₂ (step (suc n)) (head c x xs buf base n) (N.add-suc base n ∙ sym (N.suc-add base n))
+
+pub pass-sweep : (c : ℕ) (xs ys buf : List ℕ) (base : ℕ) →
+    length xs ≡ length ys → Slice buf base ys →
+    pass c xs buf base (length xs) ≡ M.sweep M.add-word c xs ys
+pass-sweep c [] [] buf base len h = refl
+pass-sweep c [] (y ∷ ys) buf base len h = absurd (omega only len)
+pass-sweep c (x ∷ xs) [] buf base len h = absurd (omega only len)
+pass-sweep c (x ∷ xs) (y ∷ ys) buf base len h =
+    let step = λ (u : ℕ). push (u % B) (pass (u / B) xs buf (suc base) (length xs)) in
+    let v = M.add-word c x y in
+    let eq : x + get_or buf (base + 0) 0 + c ≡ v = omega only (h 0 omega) in
+    head c x xs buf base (length xs) ∙ ap step eq
+    ∙ ap (push (v % B)) (pass-sweep (v / B) xs ys buf (suc base) (omega only len)
+      (λ i p. ap (λ j. get_or buf j 0) (N.suc-add base i ∙ sym (N.add-suc base i))
+             ∙ h (suc i) (suc-le-suc p)))
+
+pub indexed-add : (m : Columns) (k : ℕ) (is : List ℕ) (s t : T.Score) (buf : List ℕ) (base : ℕ) →
+    suc k ≤ 64 → Small m k is s → Small m 1 is t → Slice buf base (payload m 1 is t) →
+    let a = payload m k is s in
+    pass 0 a buf base (length a) ≡ (payload m (suc k) is (T.plus s t),0)
+indexed-add m k is s t buf base cap h l hit =
+    pass-sweep 0 (payload m k is s) (payload m 1 is t) buf base
+      (payload-length m k is s ∙ sym (payload-length m 1 is t)) hit
+    ∙ add m k is s t cap h l
+
+abbrev pub less : List ℕ → List ℕ → ℕ → ℕ → Bool
+less t out start zero = false
+less t out start (suc i) =
+    let x = get_or t i 0 in
+    let y = get_or out (start + i) 0 in
+    cond (eqb x y) (less t out start i) (ltb x y)
+
+-- cmp compares the incumbent against the challenger, so the
+-- Boolean test has the opposite operand order.
+abbrev pick : (x y k : ℕ) → Dec (x < y) → Dec (y < x) → ℕ
+pick x y k p q = elim p [ yes _ ↦ 1 | no _ ↦ elim q [ yes _ ↦ 3 | no _ ↦ k ] ]
+
+digit : (x y k : ℕ) (b : Bool) (p : Dec (x < y)) (q : Dec (y < x)) →
+    ((b ≡ true) ↔ (k ≡ 3)) →
+    (cond (eqb y x) b (ltb y x) ≡ true) ↔ (pick x y k p q ≡ 3)
+digit x y k b (yes a) q h = rw ((eqb-eq-false_iff y x).1 (λ e. omega))
+    ((λ z. omega only (a,(ltb-eq-true_iff y x).0 z)),λ z. absurd (omega only z))
+digit x y k b (no a) (yes c) h = rw ((eqb-eq-false_iff y x).1 (λ e. omega))
+    (λ z. refl,λ z. (ltb-eq-true_iff y x).1 c)
+digit x y k b (no a) (no c) h = rw ((eqb-eq-true_iff y x).1 omega) h
+
+pub less-cmp : (xs ys out : List ℕ) (start n : ℕ) →
+    n ≤ length xs → Slice out start xs →
+    (less ys out start n ≡ true) ↔ (C.compare xs ys n ≡ 3)
+less-cmp xs ys out start zero len h =
+    ((λ e. absurd (false≢true e)),λ e. absurd (omega only e))
+less-cmp xs ys out start (suc i) len h =
+    let x = get_or xs i 0 in
+    let y = get_or ys i 0 in
+    rw (h i len) (digit x y (C.compare xs ys i) (less ys out start i)
+        (dec_lt x y) (dec_lt y x) (less-cmp xs ys out start i omega h))
+
+pub indexed-less : (m : Columns) (k : ℕ) (is : List ℕ) (s t : T.Score) (out : List ℕ) (start : ℕ) →
+    k ≤ 64 → Small m k is s → Small m k is t → Slice out start (payload m k is s) →
+    (less (payload m k is t) out start (length (payload m k is t)) ≡ true) ↔ (¬ T.Lex is s t)
+indexed-less m k is s t out start cap h l hit =
+    let xs = payload m k is s in
+    let ys = payload m k is t in
+    let e = payload-length m k is t ∙ sym (payload-length m k is s) in
+    let p = less-cmp xs ys out start (length xs) omega hit in
+    let a = compare m k is s t cap h l in
+    rw e ((λ z. a.0 (p.0 z)),λ z. p.1 (a.1 z))
+
+-- The winning row is copied in increasing address order. The same
+-- loop with zero source (default value) initializes the scratch area.
+abbrev pub store : List ℕ → List ℕ → ℕ → ℕ → List ℕ
+store xs buf base zero = buf
+store xs buf base (suc i) = set (store xs buf base i) (base + i) (get_or xs i 0)
+
+store-len : (xs buf : List ℕ) (base n : ℕ) →
+    length (store xs buf base n) ≡ length buf
+store-len xs buf base zero = refl
+store-len xs buf base (suc i) =
+    length-set _ _ _ ∙ store-len xs buf base i
+
+stored : (xs buf : List ℕ) (base n i : ℕ) → base + n ≤ length buf → i < n →
+    get_or (store xs buf base n) (base + i) 0 ≡ get_or xs i 0
+stored xs buf base zero i bound h = absurd omega
+stored xs buf base (suc j) i bound h =
+    elim (ℕ_discrete i j) [
+      yes e ↦ rw e (get_or-set_same (store xs buf base j) (base + j) (get_or xs j 0) 0
+            (omega only (bound,store-len xs buf base j)))
+    | no n ↦ get_or-set-ne (store xs buf base j) (base + j) (base + i) (get_or xs j 0)
+          0 (λ e. omega) ∙ stored xs buf base j i omega omega ]
+
+pub written : (xs buf : List ℕ) (base : ℕ) → base + length xs ≤ length buf →
+    Slice (store xs buf base (length xs)) base xs
+written xs buf base bound i h = stored xs buf base (length xs) i bound h
+
+pub untouched : (xs buf : List ℕ) (base n i : ℕ) →
+    (base ≤ i → base + n ≤ i) → get_or (store xs buf base n) i 0 ≡ get_or buf i 0
+untouched xs buf base zero i out = refl
+untouched xs buf base (suc j) i out =
+    get_or-set-ne (store xs buf base j) (base + j) i (get_or xs j 0) 0
+       (λ e. omega only (e,out (omega only e))) ∙
+    untouched xs buf base j i (λ h. omega only (out h))
+
+blank : (n i : ℕ) → get_or (digits n 0) i 0 ≡ 0
+blank zero i = refl
+blank (suc n) zero = refl
+blank (suc n) (suc i) = blank n i
+
+pub initialized : (m : Columns) (is buf : List ℕ) → length buf ≡ slots m is →
+    store [] buf 0 (length buf) ≡ clear m is
+initialized m is buf h =
+    let z = store [] buf 0 (length buf) in
+    let l = store-len [] buf 0 (length buf) in
+    ext_get_or 0 z (clear m is) (l ∙ h ∙ sym (width (slots m is) 0))
+      (λ i e. ap (λ j. get_or z j 0) (sym (N.zero-add i))
+        ∙ stored [] buf 0 (length buf) i omega (omega only (e,l)) ∙ sym (blank (slots m is) i))
+
+-- A real label is always below eight. The sentinel is unambiguous,
+-- even if every child is blocked or there are no active objectives.
+abbrev pub mark : Cell → ℕ
+mark none = 8
+mark (some p) = p.0
+
+abbrev Bounded : Cell → Type 0
+Bounded none = Unit
+Bounded (some p) = p.0 < 8
+
+preserve : (p q : Cell) → Bounded p → Bounded q → Bounded (choose p q)
+preserve none q h l = l
+preserve (some p) none h l = h
+preserve (some p) (some q) h l =
+    elim (ℕ_discrete (cmp p.1 q.1) 3) as (λ e.
+      Bounded (elim e [ yes _ ↦ some q | no _ ↦ some p ])) [
+        yes _ ↦ l | no _ ↦ h ]
+
+marked : (a : ℕ) (c : Cost) → a < 8 → Bounded (tag a c)
+marked a none h = tt
+marked a (some c) h = h
+
+labels : (ds : List ℕ) (g : ℕ → Cost) (r : Cell) →
+    ((a : ℕ) → T.Member a ds → a < 8) → Bounded r → Bounded (scan ds g r)
+labels [] g r domain h = h
+labels (a ∷ ds) g r domain h =
+    labels ds g (choose r (tag a (g a))) (λ i u. domain i (inr u))
+      (preserve r _ h (marked a (g a) (domain a (inl refl))))
+
+pub sentinel : (ds : List ℕ) (g : ℕ → Cost) →
+    ((a : ℕ) → T.Member a ds → a < 8) →
+    (mark (scan ds g none) ≡ 8) ↔ (scan ds g none ≡ none)
+sentinel ds g domain = (empty _ (labels ds g none domain tt),ap mark)
+  where
+    empty : (r : Cell) → Bounded r → mark r ≡ 8 → r ≡ none
+    empty none h e = refl
+    empty (some p) h e = absurd (omega only (h,e))
+
+-- Public row contract for the adapter. A tag of eight means an
+-- impossible assignment. Every real tag selects the same label as
+-- the exact first-minimum scan and its signed scores round-trip.
+pub published : (m : Columns) (is ds : List ℕ) (v : ℕ) (gs fs : E.Bag) (x : T.Labels) →
+    1 + length (E.hit v gs) ≤ 64 → Input m is ds v gs fs x →
+    ((a : ℕ) → T.Member a ds → a < 8) →
+    let r = table m is ds v gs fs x in
+    let k = 1 + length (E.hit v gs) in
+    let ans = E.best is ds v (E.stack gs fs) x in
+    ((mark r ≡ 8) ↔ (ans ≡ none)) ×
+    ((a : ℕ) (s : T.Score) → ans ≡ some (a,s) →
+       (ys : List ℕ) × (r ≡ some (a,ys)) × (a < 8) ×
+       Small m k is s × ((i : ℕ) → T.Member i is → read m k is ys i ≡ s i))
+published m is ds v gs fs x cap h domain =
+    let g = score m is ds v gs fs x in
+    let b = sentinel ds g domain in
+    let f = forbidden m is ds v gs fs x cap h in
+    (((λ e. f.0 (b.0 e)),λ e. b.1 (f.1 e)),
+     λ a s e. let p = winner m is ds v gs fs x cap h a s e in
+       (p.0,p.1,subst Bounded p.1 (labels ds g none domain tt),p.2,p.3))

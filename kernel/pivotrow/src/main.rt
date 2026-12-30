@@ -1,0 +1,186 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Term = (i64, u64);
+type Cell = (i64, u64, u32);
+
+// Eight little-endian base-256 digits. Once each operand has digits
+// <=96, a sum has digits <=192 and adding the bias cannot carry.
+fn admissible(key: u64) -> bool {
+    if (key & 9259542123273814144u64) != 0 { return false; }
+    let Some(biased) = key.checked_add(2242545357980376863u64) else { return false; };
+    (biased & 9259542123273814144u64) == 0
+}
+
+fn product(x: Term, y: Term) -> Option<Term>
+    ensures {
+        (c : ℤ) (k : ℕ) → result ≡ Some (c,k) →
+        (c ≡ x.0 *ℤ y.0 × k ≡ x.1 + y.1)
+    }
+{
+    let Some(key) = x.1.checked_add(y.1) else { return None; };
+    let Some(biased) = key.checked_add(2242545357980376863u64) else { return None; };
+    if (biased & 9259542123273814144u64) != 0 { return None; }
+    let Some(value) = x.0.checked_mul(y.0) else { return None; };
+    Some((value, key))
+}
+
+// Charge every insertion attempt, including additions that sum to zero.
+// A pair also costs one unit before its n-unit insertion.
+fn debit(n: usize, group: usize, count: usize, width: usize, left: usize) -> Option<usize>
+    ensures {
+        (r : ℕ) → result ≡ Some r → (r ≤ left ×
+          r + (n * group + (n + 1) * count * width) ≡ left)
+    }
+{
+    if n > 80 || group > 8192 || count > 8192 || width > 8192 { return None; }
+    left.checked_sub(n * group + (n + 1) * count * width)
+}
+
+// Linear probing in a caller-owned scratch array. A dirty link is
+// accepted only if the current append log points back to its slot.
+// A zero coefficient retains the slot until the key is reinserted.
+fn insert(term: Term, next: &mut [Cell], slots: &mut [u32], used: usize) -> Option<usize>
+    requires { used ≤ length next.old × length next.old ≤ 8192 × length slots.old ≤ 16381 }
+    ensures {
+        (k : ℕ) → result ≡ Some k → (used ≤ k × k ≤ used + 1 × k ≤ length next.old)
+    }
+    ensures exact {
+        (k : ℕ) → result ≡ Some k → specs.update term used next.old slots.old next.new slots.new k
+    }
+{
+    if slots.len() == 0 { return None; }
+    let mut slot = term.1 as usize % slots.len();
+    for probe in 0..64usize {
+        let old = slots[slot] as usize;
+        if old < used {
+            let c = next[old];
+            if c.2 as usize == slot {
+                if c.1 != term.1 {
+                    slot += 1;
+                    if slot == slots.len() { slot = 0; }
+                    continue;
+                }
+                if c.0 != 0 {
+                    let Some(v) = c.0.checked_add(term.0) else { return None; };
+                    next[old] = (v, term.1, c.2);
+                    return Some(used);
+                }
+            }
+        }
+        if used >= next.len() { return None; }
+        next[used] = (term.0, term.1, slot as u32);
+        slots[slot] = used as u32;
+        return Some(used + 1);
+    }
+    None
+}
+
+fn extend(group: &[Term], begin: usize, end: usize, scale: i64,
+          out: &[Term], count: usize, base: &[Term],
+          next: &mut [Cell], slots: &mut [u32]) -> Option<usize>
+    requires {
+        begin ≤ end × end ≤ length group.now × count ≤ length out.now ×
+        length next.old ≤ 8192 × length slots.old ≤ 16381
+    }
+    ensures { (k : ℕ) → result ≡ Some k → k ≤ length next.old }
+{
+    let mut used = 0usize;
+    for i in begin..end {
+        let Some(x) = product(group[i], (scale,0)) else { return None; };
+        let Some(len) = insert(x, next, slots, used) else { return None; };
+        used = len;
+    }
+    for j in 0..count {
+        for k in 0..base.len() {
+            let Some(x) = product(out[j], base[k]) else { return None; };
+            let Some(len) = insert(x, next, slots, used) else { return None; };
+            used = len;
+        }
+    }
+    Some(used)
+}
+
+fn compact(next: &[Cell], used: usize, out: &mut [Term]) -> usize
+    requires { used ≤ length next.now × length next.now ≤ length out.old }
+    ensures { result ≤ used }
+    ensures exact { (out.new, result) ≡ specs.compact next.now out.old used }
+{
+    let mut count = 0usize;
+    for i in 0..used {
+        let x = next[i];
+        if x.0 != 0 {
+            out[count] = (x.0,x.1);
+            count += 1;
+        }
+    }
+    count
+}
+
+fn valid(ts: &[Term]) -> bool {
+    for i in 0..ts.len() {
+        if ts[i].0 == 0 || !admissible(ts[i].1) { return false; }
+    }
+    true
+}
+
+// Coefficients of z^j occupy [cuts[j],cuts[j+1]). The host has
+// already charged for grouping and for the signed pivot numerator.
+// Return (out length + 1, consumed work), or (0,0) for a full retry.
+pub fn project(input: &[Term], cuts: &[u32], base: &[Term], q: i64,
+               dim: usize, budget: usize, out: &mut [Term], next: &mut [Cell],
+               slots: &mut [u32], counts: &mut [u32]) -> (u32, u32)
+    ensures { result.0 ≡ 0 → result.1 ≡ 0 }
+    ensures accepted {
+        result.0 ≢ 0 → (result.0 ≤ length out.old + 1 × result.0 ≤ 8193 ×
+            result.1 ≤ budget × pos 0 <ℤ q × dim ≤ 80 × budget ≤ 3000000)
+    }
+{
+    if dim == 0 || dim > 80 || budget > 3000000 || q <= 0 { return (0,0); }
+    if input.len() > 8192 || base.len() > 8192 || out.len() > 8192 { return (0,0); }
+    if out.len() != next.len() || slots.len() > 16381 { return (0,0); }
+    if cuts.len() < 2 || cuts.len() > 98 || counts.len() != cuts.len()-1 { return (0,0); }
+    if cuts[0] != 0 || !valid(input) || !valid(base) { return (0,0); }
+    let mut j = cuts.len() - 2;
+    let mut end = cuts[j] as usize;
+    if cuts[j+1] as usize != input.len() || end > input.len() { return (0,0); }
+    let mut count = input.len() - end;
+    if count > out.len() { return (0,0); }
+    for i in 0..count {
+        out[i] = input[end+i];
+    }
+    counts[j] = count as u32;
+    let mut scale = 1i64;
+    let mut left = budget;
+    while j != 0 {
+        j -= 1;
+        let begin = cuts[j] as usize;
+        if begin > end { return (0,0); }
+        let Some(spare) = debit(dim, end-begin, count, base.len(), left) else { return (0,0); };
+        let Some(factor) = scale.checked_mul(q) else { return (0,0); };
+        let Some(used) = extend(input, begin, end, factor, out, count, base, next, slots)
+            else { return (0,0); };
+        count = compact(next, used, out);
+        counts[j] = count as u32;
+        scale = factor;
+        left = spare;
+        end = begin;
+    }
+    ((count+1) as u32,(budget-left) as u32)
+}
+
+fn main() -> u8 {
+    let mut slots = [0u32; 17];
+    let mut log = [(0i64,0u64,0u32); 6];
+    let mut out = [(0i64,0u64); 6];
+    let mut counts = [0u32; 3];
+    let p = [(3i64,1u64),(1,0)];
+    let b = [(1i64,0u64),(1,1)];
+    let (words,cost) = project(&p,&[0,1,1,2],&b,2,2,20,&mut out,&mut log,&mut slots,&mut counts);
+    if words != 4 || cost != 20 { return 1; }
+    if out[0].0 != 14 || out[0].1 != 1 || out[1].0 != 1 || out[1].1 != 0 { return 2; }
+    if out[2].0 != 1 || out[2].1 != 2 || counts[1] != 2 { return 3; }
+    if project(&p,&[0,1,1,2],&b,2,2,19,&mut out,&mut log,&mut slots,&mut counts).0 != 0 { return 4; }
+    if !admissible(96) || admissible(97) || admissible(128) { return 5; }
+    0
+}

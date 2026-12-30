@@ -1,0 +1,711 @@
+-- Sparse coefficient arithmetic for Bareiss updates. Evaluate a live
+-- region in an arbitrary commutative ring, so division gives a symbolic
+-- identity even at specializations where the denominator later vanishes.
+use CadMinorSpec as G
+use PscMinorSpec as P
+use Flow.PscInsert as I
+use Flow.PscProduct as A
+use Flow.CadDeterminant as D
+use Flow.CadSpecialization as S
+use Flow.CadPivot as C
+use Flow.PscKernel as K₀
+use Flow.MachineInt as M
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, 𝟙 as 𝟙ʳ, neg as negʳ, ◌*◌ as ◌*ʳ◌
+from reals.Field.FieldLaws use mul_comm as mul_commʳ, mul_assoc as mul_assocʳ, one-mul as one-mulʳ, mul-one as mul-oneʳ, rat-mul, algebra
+from reals.Solver.Ring use rat-neg
+from native.Rat use of_int-mul, of_int-neg, of_int-of_nat
+use native.Int as Z
+from std.Algebra.Ring use CommRing
+from RattleIntegers.Integer use pos, ◌+ℤ◌, ◌*ℤ◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌ as ◌+ₙ◌, ◌-◌ as ◌-ₙ◌, ◌*◌ as ◌*ₙ◌, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌, ◌/◌, ◌%◌
+from native.List use length, set, get_or-set_same, get_or-set-ne, length-set
+from native.Bool use eqb, leb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use dec_le, dec_lt, ℕ_discrete
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌, ◌↔◌
+from std.Path use ap, ap₂, subst, sym, refl, ◌≡◌, ◌∙◌
+
+abbrev pub Valid : G.Buffer → ℕ → ℕ → Type 0
+Valid xs s n = (i : ℕ) → i <ₙ n → G.valid (G.at xs (s +ₙ i)).0
+
+abbrev pub Row : G.Buffer → G.Row → Type 0
+Row xs r = Valid xs r.0 r.1
+
+abbrev pub Kept : G.Buffer → G.Buffer → ℕ → Type 0
+Kept xs ys s = (i : ℕ) → i <ₙ s → (i <ₙ 2048) ⊎ (2176 ≤ₙ i) → G.at ys i ≡ G.at xs i
+
+protected : (r : G.Row) (s i : ℕ) → G.Source s r → i <ₙ r.1 →
+    (r.0 +ₙ i <ₙ 2048) ⊎ (2176 ≤ₙ r.0 +ₙ i)
+protected r s i source lt = elim (dec_lt r.0 2176) [
+    yes h ↦ inl (omega only (lt,source.2 h))
+  | no h ↦ inr (omega only h) ]
+
+pub still : (xs ys : G.Buffer) (s : ℕ) (r : G.Row) →
+    Kept xs ys s → G.Source s r → Row xs r → Row ys r
+still xs ys s r same source valid i lt =
+    subst (λ t. G.valid t.0) (sym (same _ (omega only (lt,source.1)) (protected r s i source lt)))
+      (valid i lt)
+
+-- The two kernels share the insertion protocol, including deletion by
+-- shifting a suffix. Only the exponent guard and semantics differ.
+locate-law : (xs : G.Buffer) (s k n : ℕ) → G.locate xs s k n ≡ P.locate xs s k n
+locate-law xs s k zero = refl
+locate-law xs s k (suc n) =
+    ap (λ h. cond (eqb (G.at xs (s +ₙ n)).0 k) (n +ₙ 1) h) (locate-law xs s k n)
+
+erase-law : (xs : G.Buffer) (i n : ℕ) → G.erase xs i n ≡ P.erase xs i n
+erase-law xs i zero = refl
+erase-law xs i (suc n) =
+    ap (λ ys. set ys (i +ₙ n) (G.at ys (i +ₙ n +ₙ 1))) (erase-law xs i n)
+
+locate : (xs : G.Buffer) (s k n : ℕ) → I.Last xs s k n (G.locate xs s k n)
+locate xs s k n = subst (I.Last xs s k n) (sym (locate-law xs s k n)) (I.locate xs s k n)
+
+erase : (xs : G.Buffer) (i m : ℕ) → i +ₙ m <ₙ length xs → I.Shifted xs (G.erase xs i m) i m
+erase xs i m fit =
+    subst (λ ys. I.Shifted xs ys i m) (sym (erase-law xs i m)) (I.erase xs i m fit)
+
+abbrev merged : G.Buffer → ℕ → G.Term → G.Term
+merged xs i t = (t.0,t.1 +ℤ (G.at xs i).1)
+
+mod _ {ℓ} where
+    branch : (A : G.Terms → Type ℓ) (d : Bool) (a b : G.Terms) →
+        (d ≡ true → A a) → (d ≡ false → A b) → A (cond d a b)
+    branch A true a b u _ = u refl
+    branch A false a b _ v = v refl
+
+    -- Split the actual specification once. In both hit cases expose
+    -- the matching key and a proof that its old position was live.
+    cases : (xs : G.Buffer) (s n : ℕ) (t : G.Term) (a : G.Terms → Type ℓ) →
+        (G.is_zero t.1 ≡ true → a (xs,n)) →
+        (G.is_zero t.1 ≡ false → G.locate xs s t.0 n ≡ 0 → a (set xs (s +ₙ n) t,n +ₙ 1)) →
+        ((i m : ℕ) → s ≤ₙ i → i +ₙ m +ₙ 1 ≡ s +ₙ n → (G.at xs i).0 ≡ t.0 →
+          G.is_zero (merged xs i t).1 ≡ true → a (G.erase xs i m,n -ₙ 1)) →
+        ((i : ℕ) → s ≤ₙ i → i <ₙ s +ₙ n → (G.at xs i).0 ≡ t.0 →
+          G.is_zero (merged xs i t).1 ≡ false → a (set xs i (merged xs i t),n)) →
+        a (G.insert xs s n t)
+    cases xs s n t a skip push drop write =
+        let h = G.locate xs s t.0 n in
+        let p = locate xs s t.0 n in
+        let i = s +ₙ h -ₙ 1 in
+        let u = merged xs i t in
+        branch a (G.is_zero t.1) (xs,n) _ skip
+          (λ nz. branch a (eqb h 0) (set xs (s +ₙ n) t,n +ₙ 1) _
+            (λ miss. push nz ((eqb-eq-true_iff h 0).0 miss))
+            (λ hit.
+              let ne = (eqb-eq-false_iff h 0).0 hit in
+              let key = p.1 (omega only ne) in
+              branch a (G.is_zero u.1) (G.erase xs i (n -ₙ h),n -ₙ 1) (set xs i u,n)
+                (drop i (n -ₙ h) (omega only ne) (omega only (ne,p.0)) key)
+                (write i (omega only ne) (omega only (ne,p.0)) key)))
+
+mod _ {ℓ} {R : Type ℓ} (K : CommRing R) where
+  infixl 65 ◌+◌
+  infixl 70 ◌*◌
+  open K use 𝟘, 𝟙, ◌+◌, ◌*◌, neg, mul_assoc, mul_comm, mul-one, mul-add,
+      add_assoc, add_comm, add-zero, add-neg
+
+  abbrev pub signed : Bool → R → R
+  signed false x = x
+  signed true x = neg x
+
+  abbrev pub Laws : (G.Term → R) → Type ℓ
+  Laws f = (f (0,pos 1) ≡ 𝟙)
+      × ((t : G.Term) → G.is_zero t.1 ≡ true → f t ≡ 𝟘)
+      × ((a t : G.Term) → a.0 ≡ t.0 → f (t.0,t.1 +ℤ a.1) ≡ f a + f t)
+      × ((a b : G.Term) (sub : Bool) → G.valid a.0 → G.valid b.0 →
+          f (G.product a b sub) ≡ signed sub (f a * f b))
+
+  abbrev pub eval : (G.Term → R) → G.Buffer → ℕ → ℕ → R
+  eval f xs s zero = 𝟘
+  eval f xs s (suc i) = eval f xs s i + f (G.at xs (s +ₙ i))
+
+  abbrev pub read : (G.Term → R) → G.Buffer → G.Row → R
+  read f xs r = eval f xs r.0 r.1
+
+  pub eval-cong : (f : G.Term → R) (xs ys : G.Buffer) (s n : ℕ) →
+      ((j : ℕ) → j <ₙ n → G.at xs (s +ₙ j) ≡ G.at ys (s +ₙ j)) →
+      eval f xs s n ≡ eval f ys s n
+  eval-cong f xs ys s zero h = refl
+  eval-cong f xs ys s (suc n) h =
+      ap₂ ◌+◌ (eval-cong f xs ys s n (λ j k. h j (omega only k))) (ap f (h n omega))
+
+  swap : (a b c : R) → (a + b) + c ≡ (a + c) + b
+  swap a b c = add_assoc _ _ _ ∙ ap (a +◌) (add_comm b c) ∙ sym (add_assoc _ _ _)
+
+  -- A single live slot gains x, and every other live slot is unchanged.
+  gain : (f : G.Term → R) (xs ys : G.Buffer) (s n i : ℕ) (x : R) →
+      s ≤ₙ i → i <ₙ s +ₙ n →
+      ((j : ℕ) → j ≢ i → G.at ys j ≡ G.at xs j) →
+      f (G.at ys i) ≡ f (G.at xs i) + x →
+      eval f ys s n ≡ eval f xs s n + x
+  gain f xs ys s zero i x lo hi same hit = absurd (omega only (lo,hi))
+  gain f xs ys s (suc n) i x lo hi same hit =
+      elim (dec_lt i (s +ₙ n)) [
+        yes lt ↦ ap₂ ◌+◌ (gain f xs ys s n i x lo lt same hit)
+              (ap f (same (s +ₙ n) (λ e. omega only (e,lt)))) ∙ swap _ _ _
+      | no ge ↦ ap₂ ◌+◌
+            (eval-cong f ys xs s n (λ j k. same (s +ₙ j) (λ e. omega only (ge,e,k))))
+            (subst (λ p. f (G.at ys p) ≡ f (G.at xs p) + x) (omega only (hi,ge)) hit)
+            ∙ sym (add_assoc _ _ _) ]
+
+  -- Deleting a cancelled slot drops exactly its old contribution. The
+  -- suffix reference shifts by one even when the deleted slot is first.
+  cancel : (f : G.Term → R) (xs ys : G.Buffer) (s n i : ℕ) (x : R) →
+      s ≤ₙ i → i ≤ₙ s +ₙ n →
+      ((j : ℕ) → j <ₙ i → G.at ys j ≡ G.at xs j) →
+      ((j : ℕ) → i ≤ₙ j → j <ₙ s +ₙ n → G.at ys j ≡ G.at xs (suc j)) →
+      f (G.at xs i) + x ≡ 𝟘 →
+      eval f ys s n ≡ eval f xs s (suc n) + x
+  cancel f xs ys s zero i x lo hi same shift hit =
+      let h = subst (λ p. f (G.at xs p) + x ≡ 𝟘) (omega only (lo,hi)) hit in
+      sym (add_assoc _ _ _ ∙ ap (𝟘 +◌) h ∙ add-zero _)
+  cancel f xs ys s (suc n) i x lo hi same shift hit =
+      elim (dec_le i (s +ₙ n)) [
+        yes le ↦
+            let j : suc (s +ₙ n) ≡ s +ₙ suc n = omega in
+            ap₂ ◌+◌ (cancel f xs ys s n i x lo le same
+                (λ k a b. shift k a (omega only b)) hit)
+                (ap f (shift (s +ₙ n) le omega ∙ ap (G.at xs) j))
+            ∙ swap _ _ _
+      | no gt ↦
+            let h = subst (λ p. f (G.at xs p) + x ≡ 𝟘) (omega only (hi,gt)) hit in
+            eval-cong f ys xs s (suc n) (λ j k. same (s +ₙ j) (omega only (gt,k))) ∙
+            sym (add_assoc _ _ _ ∙ ap (eval f xs s (suc n) +◌) h ∙ add-zero _) ]
+
+  -- The cap on the result is local to this insert. In particular an
+  -- append to a full row cannot be certified by a later cancellation.
+  abbrev Update : G.Buffer → ℕ → ℕ → G.Term → G.Terms → Type ℓ
+  Update xs s n t q =
+      q.1 ≤ₙ 128 →
+      (length q.0 ≡ length xs) × I.Outside xs q.0 s ×
+      ((f : G.Term → R) → Laws f → eval f q.0 s q.1 ≡ eval f xs s n + f t) ×
+      (Valid xs s n → G.valid t.0 → Valid q.0 s q.1)
+
+  external : (xs : G.Buffer) (s i : ℕ) (t : G.Term) →
+      s ≤ₙ i → i <ₙ s +ₙ 128 → I.Outside xs (set xs i t) s
+  external xs s i t lo hi j h = get_or-set-ne xs i j t (0,pos 0)
+      (λ e. elim h [ inl a ↦ omega only (e,a,lo) | inr b ↦ omega only (e,b,hi) ])
+
+  extend : (xs : G.Buffer) (s n : ℕ) (t : G.Term) →
+      s +ₙ 128 ≤ₙ length xs → Update xs s n t (set xs (s +ₙ n) t,n +ₙ 1)
+  extend xs s n t room cap =
+      let ys = set xs (s +ₙ n) t in
+      let same = λ (j : ℕ) (k : j <ₙ n). get_or-set-ne xs (s +ₙ n) (s +ₙ j) t (0,pos 0)
+          (λ e. omega only (k,e)) in
+      let last = get_or-set_same xs (s +ₙ n) t (0,pos 0) (omega only (room,cap)) in
+      let plus : n +ₙ 1 ≡ suc n = omega in
+      (length-set xs (s +ₙ n) t, external xs s (s +ₙ n) t omega (omega only cap),
+        (λ f law. ap (eval f ys s) plus ∙ ap₂ ◌+◌ (eval-cong f ys xs s n same) (ap f last)),
+        λ v w j h. elim (dec_lt j n) [
+          yes k ↦ subst (λ a. G.valid a.0) (sym (same j k)) (v j k)
+        | no k ↦ subst (λ a. G.valid a.0)
+            (sym last ∙ ap (G.at ys) (omega only (h,k))) w ])
+
+  replace : (xs : G.Buffer) (s n i : ℕ) (t : G.Term) →
+      s +ₙ 128 ≤ₙ length xs → n ≤ₙ 128 → s ≤ₙ i → i <ₙ s +ₙ n →
+      (G.at xs i).0 ≡ t.0 → Update xs s n t (set xs i (merged xs i t),n)
+  replace xs s n i t room cap lo hi key _ =
+      let u = merged xs i t in
+      let ys = set xs i u in
+      let hit = get_or-set_same xs i u (0,pos 0) (omega only (room,cap,hi)) in
+      (length-set xs i u, external xs s i u lo (omega only (cap,hi)),
+        (λ f law. gain f xs ys s n i (f t) lo hi
+            (λ j e. get_or-set-ne xs i j u (0,pos 0) (λ h. e (omega only h)))
+            (ap f hit ∙ law.2 (G.at xs i) t key)),
+        λ v w j h. elim (ℕ_discrete i (s +ₙ j)) [
+          yes a ↦ subst (λ z. G.valid z.0) (sym hit ∙ ap (G.at ys) a) w
+        | no b ↦ subst (λ z. G.valid z.0)
+              (sym (get_or-set-ne xs i (s +ₙ j) u (0,pos 0) (λ e. b (omega only e)))) (v j h) ])
+
+  compact : (xs : G.Buffer) (s n i m : ℕ) (t : G.Term) →
+      s +ₙ 128 ≤ₙ length xs → n ≤ₙ 128 → s ≤ₙ i → i +ₙ m +ₙ 1 ≡ s +ₙ n →
+      (G.at xs i).0 ≡ t.0 → G.is_zero (merged xs i t).1 ≡ true →
+      Update xs s n t (G.erase xs i m,n -ₙ 1)
+  compact xs s n i m t room cap lo end key z _ =
+      let p = erase xs i m (omega only (room,cap,end)) in
+      let ys = G.erase xs i m in
+      let size : suc (n -ₙ 1) ≡ n = omega only (lo,end) in
+      (p.0, (λ j h. p.1 j (elim h [
+          inl a ↦ inl (omega only (lo,a))
+        | inr b ↦ inr (omega only (cap,end,b)) ])),
+        (λ f law. cancel f xs ys s (n -ₙ 1) i (f t) lo (omega only end)
+            (λ j a. p.1 j (inl a))
+            (λ j a b. p.2 j a (omega only (b,lo,end)))
+            (sym (law.2 (G.at xs i) t key) ∙ law.1 (merged xs i t) z)
+            ∙ ap (λ k. eval f xs s k + f t) size),
+        λ v w j h. elim (dec_lt (s +ₙ j) i) [
+          yes a ↦ subst (λ z. G.valid z.0) (sym (p.1 (s +ₙ j) (inl a))) (v j (omega only h))
+        | no b ↦
+            let idx : suc (s +ₙ j) ≡ s +ₙ suc j = omega in
+            subst (λ z. G.valid z.0) (sym
+              (p.2 (s +ₙ j) (omega only b) (omega only (end,h)) ∙ ap (G.at xs) idx))
+              (v (suc j) (omega only h)) ])
+
+  inserted : (xs : G.Buffer) (s n : ℕ) (t : G.Term) →
+      s +ₙ 128 ≤ₙ length xs → n ≤ₙ 128 → Update xs s n t (G.insert xs s n t)
+  inserted xs s n t room cap =
+      cases xs s n t (Update xs s n t)
+        (λ z _. (refl, (λ _ _. refl),
+          (λ f law. sym (ap (eval f xs s n +◌) (law.1 t z) ∙ add-zero _)), λ v _. v))
+        (λ _ _. extend xs s n t room)
+        (λ i m. compact xs s n i m t room cap)
+        (λ i lo hi key _. replace xs s n i t room cap lo hi key)
+
+  pub kept : (f : G.Term → R) (xs ys : G.Buffer) (s : ℕ) (r : G.Row) →
+      Kept xs ys s → G.Source s r → read f ys r ≡ read f xs r
+  kept f xs ys s r same source =
+      eval-cong f ys xs r.0 r.1
+        (λ i lt. same _ (omega only (source.1,lt)) (protected r s i source lt))
+
+  zero-add : (x : R) → 𝟘 + x ≡ x
+  zero-add x = add_comm _ _ ∙ add-zero _
+
+  zero-mul : (x : R) → 𝟘 * x ≡ 𝟘
+  zero-mul x = mul_comm _ _ ∙ D.mul-zero K _
+
+  signed-zero : (sub : Bool) → signed sub 𝟘 ≡ 𝟘
+  signed-zero false = refl
+  signed-zero true = D.neg-zero K
+
+  sign-law : (sub : Bool) (x : R) → signed sub x ≡ signed sub 𝟙 * x
+  sign-law false x = sym (mul_comm _ _ ∙ mul-one _)
+  sign-law true x = sym (mul_comm _ _ ∙ D.mul-neg K _ _ ∙ ap neg (mul-one _))
+
+  distribute : (sub : Bool) (a b : R) → signed sub a + signed sub b ≡ signed sub (a + b)
+  distribute sub a b = ap₂ ◌+◌ (sign-law sub a) (sign-law sub b)
+      ∙ sym (mul-add _ _ _) ∙ sym (sign-law sub _)
+
+  inner-step : (sub : Bool) (x a b c : R) →
+      x + signed sub (a * b) + signed sub (a * c) ≡ x + signed sub (a * (b + c))
+  inner-step sub x a b c = add_assoc _ _ _ ∙ ap (x +◌)
+      (distribute sub _ _ ∙ ap (signed sub) (sym (mul-add _ _ _)))
+
+  outer-step : (sub : Bool) (x a b c : R) →
+      x + signed sub (a * c) + signed sub (b * c) ≡ x + signed sub ((a + b) * c)
+  outer-step sub x a b c = add_assoc _ _ _ ∙ ap (x +◌)
+      (distribute sub _ _ ∙ ap (signed sub)
+         (ap₂ ◌+◌ (mul_comm _ _) (mul_comm _ _) ∙ sym (mul-add _ _ _) ∙ mul_comm _ _))
+
+  abbrev pub Change : (G.Term → R) → ℕ → G.Terms → G.Terms → R → Type ℓ
+  Change f s z y x = (length y.0 ≡ length z.0) × (y.1 ≤ₙ 128)
+      × I.Outside z.0 y.0 s × Valid y.0 s y.1
+      × (eval f y.0 s y.1 ≡ eval f z.0 s z.1 + x)
+
+  outside : (s a n i : ℕ) → A.Away s a n → i <ₙ n →
+      (a +ₙ i <ₙ s) ⊎ (s +ₙ 128 ≤ₙ a +ₙ i)
+  outside s a n i away lt = elim (dec_lt a (s +ₙ 128)) [
+      yes e ↦ inl (omega only (lt,away e))
+    | no e ↦ inr (omega only e) ]
+
+  unchanged : (f : G.Term → R) (xs ys : G.Buffer) (s a n : ℕ) → I.Outside xs ys s → A.Away s a n →
+      eval f ys a n ≡ eval f xs a n
+  unchanged f xs ys s a zero same away = refl
+  unchanged f xs ys s a (suc n) same away =
+      ap₂ ◌+◌ (unchanged f xs ys s a n same (λ h. omega only (away h)))
+        (ap f (same _ (outside s a (suc n) n away omega)))
+
+  still-valid : (xs ys : G.Buffer) (s a n : ℕ) → I.Outside xs ys s → A.Away s a n →
+      Valid xs a n → Valid ys a n
+  still-valid xs ys s a n same away valid i lt =
+      subst (λ t. G.valid t.0) (sym (same _ (outside s a n i away lt))) (valid i lt)
+
+  pub insert : (f : G.Term → R) → Laws f → (z : G.Terms) (s : ℕ) (t : G.Term) →
+      s +ₙ 128 ≤ₙ length z.0 → z.1 ≤ₙ 128 → (G.insert z.0 s z.1 t).1 ≤ₙ 128 →
+      Valid z.0 s z.1 → G.valid t.0 → Change f s z (G.insert z.0 s z.1 t) (f t)
+  insert f law z s t room cap ok valid key =
+      let h = inserted z.0 s z.1 t room cap ok in
+      (h.0,ok,h.1,h.3 valid key,h.2 f law)
+
+  pub inner : (f : G.Term → R) → Laws f → (z : G.Terms) (s : ℕ)
+      (a : G.Term) (b : ℕ) (sub : Bool) (n : ℕ) → s +ₙ 128 ≤ₙ length z.0 →
+      Valid z.0 s z.1 → G.valid a.0 → Valid z.0 b n → A.Away s b n →
+      G.Inner z s a b sub n →
+      Change f s z (G.inner z s a b sub n) (signed sub (f a * eval f z.0 b n))
+  inner f w z s a b sub zero room vz va vb away h =
+      (refl,h,(λ j lt. refl),vz,sym (ap (eval f z.0 s z.1 +◌)
+          (ap (signed sub) (D.mul-zero K _) ∙ signed-zero sub) ∙ add-zero _))
+  inner f w z s a b sub (suc n) room vz va vb away h =
+      let y = G.inner z s a b sub n in
+      let prev = inner f w z s a b sub n room vz va (λ i lt. vb i (omega only lt))
+            (λ lt. omega only (away lt)) h.0 in
+      let term = G.at y.0 (b +ₙ n) in
+      let t = G.product a term sub in
+      let step = insert f w y s t (omega only (room,prev.0)) prev.1 h.2 prev.3 h.1 in
+      let same = prev.2 _ (outside s b (suc n) n away omega) in
+      let mul = ap (λ r. f (G.product a r sub)) same
+            ∙ w.3 a _ sub va (vb n omega) in
+      (step.0 ∙ prev.0, step.1, (λ j e. step.2 j e ∙ prev.2 j e), step.3,
+       step.4 ∙ ap₂ ◌+◌ prev.4 mul ∙ inner-step sub _ _ _ _)
+
+  pub outer : (f : G.Term → R) → Laws f → (z : G.Terms) (s a : ℕ)
+      (b : G.Row) (sub : Bool) (n : ℕ) → s +ₙ 128 ≤ₙ length z.0 →
+      Valid z.0 s z.1 → Valid z.0 a n → Valid z.0 b.0 b.1 →
+      A.Away s a n → A.Away s b.0 b.1 → G.Outer z s a b sub n →
+      Change f s z (G.outer z s a b sub n)
+        (signed sub (eval f z.0 a n * eval f z.0 b.0 b.1))
+  outer f w z s a b sub zero room vz va vb left right h =
+      (refl,h,(λ j lt. refl),vz,sym (ap (eval f z.0 s z.1 +◌)
+          (ap (signed sub) (zero-mul _) ∙ signed-zero sub) ∙ add-zero _))
+  outer f w z s a b sub (suc n) room vz va vb left right h =
+      let y = G.outer z s a b sub n in
+      let prev = outer f w z s a b sub n room vz (λ i lt. va i (omega only lt)) vb
+            (λ lt. omega only (left lt)) right h.0 in
+      let term = G.at y.0 (a +ₙ n) in
+      let same = prev.2 _ (outside s a (suc n) n left omega) in
+      let v = subst (λ t. G.valid t.0) (sym same) (va n omega) in
+      let step = inner f w y s term b.0 sub b.1 (omega only (room,prev.0))
+            prev.3 v (still-valid _ _ s _ _ prev.2 right vb) right h.1 in
+      let mul = ap (signed sub) (ap₂ ◌*◌ (ap f same)
+            (unchanged f _ _ s _ _ prev.2 right)) in
+      (step.0 ∙ prev.0, step.1, (λ j e. step.2 j e ∙ prev.2 j e), step.3,
+       step.4 ∙ ap₂ ◌+◌ prev.4 mul ∙ outer-step sub _ _ _ _)
+
+  -- Appending a quotient term never touches the private numerator,
+  -- the denominator, or any previously written quotient coefficient.
+  append : (f : G.Term → R) (xs : G.Buffer) (s n : ℕ) (q : G.Term) →
+      s +ₙ n <ₙ length xs → Valid xs s n → G.valid q.0 →
+      let ys = set xs (s +ₙ n) q in
+      (length ys ≡ length xs)
+      × ((i : ℕ) → i <ₙ s +ₙ n → G.at ys i ≡ G.at xs i)
+      × Valid ys s (suc n)
+      × (eval f ys s (suc n) ≡ eval f xs s n + f q)
+  append f xs s n q fit valid key =
+      let ys = set xs (s +ₙ n) q in
+      let keep = λ (i : ℕ) (lt : i <ₙ s +ₙ n).
+            get_or-set-ne xs (s +ₙ n) i q (0,pos 0) (λ e. omega only (lt,e)) in
+      let last = get_or-set_same xs (s +ₙ n) q (0,pos 0) fit in
+      (length-set xs (s +ₙ n) q,keep,
+       (λ i lt. elim (dec_lt i n) [
+          yes h ↦ subst (λ t. G.valid t.0) (sym (keep _ (omega only h))) (valid i h)
+        | no h ↦ subst (λ t. G.valid t.0) (sym last ∙ ap (G.at ys) (omega only (lt,h))) key ]),
+       ap₂ ◌+◌ (eval-cong f ys xs s n (λ i lt. keep _ (omega only lt))) (ap f last))
+
+  -- Exact checks both independent parts of a leading term. No division
+  -- in R is needed, even if the specialized denominator is zero in R.
+  pub quotient : (f : G.Term → R) → Laws f → (x y : G.Term) → G.valid y.0 →
+      G.Exact x y → f x ≡ f y * f (G.quotient x y)
+  quotient f law x y valid h =
+      let q = G.quotient x y in
+      let key : q.0 +ₙ y.0 ≡ x.0 = omega only h.0 in
+      let pair : G.product q y false ≡ x = λ i. (key i,h.2 i) in
+      ap f (sym pair) ∙ law.3 q y false h.1 valid ∙ mul_comm _ _
+
+  pub mono : (f : G.Term → R) → Laws f → (xs : G.Buffer) (s : ℕ) (y : G.Term) (n : ℕ) →
+      2176 ≤ₙ s → s +ₙ n ≤ₙ length xs → n ≤ₙ 128 → G.valid y.0 → G.Mono xs s y n →
+      let ys = G.mono xs s y n in
+      (length ys ≡ length xs) × ((i : ℕ) → i <ₙ s → G.at ys i ≡ G.at xs i)
+      × Valid ys s n × (eval f xs 2048 n ≡ f y * eval f ys s n)
+  mono f law xs s y zero low room cap vy ok =
+      (refl,(λ _ _. refl),(λ i h. absurd omega),sym (D.mul-zero K _))
+  mono f law xs s y (suc n) low room cap vy ok =
+      let h = mono f law xs s y n low (omega only room) (omega only cap) vy ok.0 in
+      let ys = G.mono xs s y n in
+      let x = G.at ys (2048 +ₙ n) in
+      let q = G.quotient x y in
+      let a = append f ys s n q (omega only (room,h.0)) h.2 ok.1.1 in
+      let same = h.1 (2048 +ₙ n) (omega only (low,cap)) in
+      let eq = ap f (sym same) ∙ quotient f law x y vy ok.1 in
+      (a.0 ∙ h.0,(λ i lt. a.1 i (omega only lt) ∙ h.1 i lt),a.2,
+        ap₂ ◌+◌ h.3 eq ∙ sym (mul-add _ _ _) ∙ ap (f y *◌) (sym a.3))
+
+  -- Every long division prefix satisfies n = remainder + d * quotient.
+  -- A step that sees a zero remainder is a stutter. This invariant is
+  -- independent of whether the fixed iteration cap suffices.
+  abbrev pub Progress : (G.Term → R) → G.Buffer → ℕ → ℕ → G.Row → ℕ → G.Long → Type ℓ
+  Progress f xs s n d i z =
+      (length z.0 ≡ length xs) × Kept xs z.0 s × (z.2 ≤ₙ i)
+      × Valid z.0 s z.2 × Valid z.0 2048 z.1
+      × (eval f xs 2048 n ≡ eval f z.0 2048 z.1 + read f xs d * eval f z.0 s z.2)
+
+  balance : (r d q x : R) →
+      r + d * q ≡ r + neg (x * d) + d * (q + x)
+  balance r d q x =
+      sym (ap (λ b. r + neg (x * d) + b) (mul-add d q x)
+        ∙ swap _ _ _ ∙ ap (◌+ neg (x * d)) (sym (add_assoc _ _ _)) ∙ add_assoc _ _ _
+        ∙ ap (r + d * q +◌) (ap (◌+ neg (x * d)) (mul_comm d x) ∙ add-neg _)
+        ∙ add-zero _)
+
+
+  pub digit : (f : G.Term → R) → Laws f → (xs : G.Buffer) (s n : ℕ)
+      (d : G.Row) (i : ℕ) (z : G.Long) →
+      2176 ≤ₙ s → s +ₙ 128 ≤ₙ length xs → i <ₙ 128 → G.Source s d → Row xs d →
+      Progress f xs s n d i z → G.Digit d z → Progress f xs s n d (suc i) (G.digit s d z)
+  digit f law xs s n d i z low room cap src vd prev ok = elim (ℕ_discrete z.1 0) [
+      yes done ↦ rw ((eqb-eq-true_iff z.1 0).1 done)
+          (prev.0,prev.1,omega only prev.2,prev.3,prev.4,prev.5)
+    | no run ↦
+        let op = ok (omega only run) in
+        let q = G.quotient (G.lead z.0 2048 z.1) (G.lead z.0 d.0 d.1) in
+        let r = G.inner (z.0,z.1) 2048 q d.0 true d.1 in
+        let a = inner f law (z.0,z.1) 2048 q d.0 true d.1
+            (omega only (low,room,prev.0)) prev.4 op.0.1
+            (still xs z.0 s d prev.1 src vd) src.2 op.1 in
+        let safe : A.Away 2048 s z.2 = λ bad. absurd (omega only (low,bad)) in
+        let b = append f r.0 s z.2 q (omega only (room,cap,prev.2,prev.0,a.0))
+            (still-valid z.0 r.0 2048 s z.2 a.2 safe prev.3) op.0.1 in
+        let ys = set r.0 (s +ₙ z.2) q in
+        let same = λ (j : ℕ) (lt : j <ₙ r.1). b.1 (2048 +ₙ j) (omega only (a.1,low,lt)) in
+        let rem = eval-cong f ys r.0 2048 r.1 same ∙ a.4 ∙
+              ap (λ v. eval f z.0 2048 z.1 + neg (f q * v)) (kept f xs z.0 s d prev.1 src) in
+        let sum = b.3 ∙ ap (◌+ f q) (unchanged f z.0 r.0 2048 s z.2 a.2 safe) in
+        let eq = prev.5 ∙ balance _ _ _ (f q)
+              ∙ sym (ap₂ ◌+◌ rem (ap (read f xs d *◌) sum)) in
+        rw ((eqb-eq-false_iff z.1 0).1 run)
+          (b.0 ∙ a.0 ∙ prev.0,
+            (λ j lt away. b.1 j (omega only lt) ∙ a.2 j away ∙ prev.1 j lt away),
+            omega only prev.2,b.2,
+            (λ j lt. subst (λ t. G.valid t.0) (sym (same j lt)) (a.3 j lt)),eq) ]
+
+  pub long : (f : G.Term → R) → Laws f → (xs : G.Buffer) (s n : ℕ)
+      (d : G.Row) (w i : ℕ) →
+      2176 ≤ₙ s → s +ₙ 128 ≤ₙ length xs → i ≤ₙ 128 → G.Source s d → Row xs d →
+      Valid xs 2048 n → G.Digits s d (xs,n,0,w) i →
+      Progress f xs s n d i (G.long s d (xs,n,0,w) i)
+  long f law xs s n d w zero low room cap src vd valid ok =
+      (refl,(λ _ _ _. refl),omega,(λ j lt. absurd omega),valid,
+        sym (ap (eval f xs 2048 n +◌) (D.mul-zero K _) ∙ add-zero _))
+  long f law xs s n d w (suc i) low room cap src vd valid ok =
+      digit f law xs s n d i (G.long s d (xs,n,0,w) i) low room (omega only cap)
+         src vd (long f law xs s n d w i low room (omega only cap) src vd valid ok.0) ok.1
+
+  abbrev pub Result : (G.Term → R) → G.Buffer → ℕ → G.Row → R → G.Result → Type ℓ
+  Result f xs s d num z = (length z.0 ≡ length xs) × (z.1 ≤ₙ 128)
+      × Kept xs z.0 s × Valid z.0 s z.1 × (num ≡ read f xs d * eval f z.0 s z.1)
+
+  pub divide : (f : G.Term → R) → Laws f → (xs : G.Buffer) (s n : ℕ)
+      (d : G.Row) (w : ℕ) → 2176 ≤ₙ s → s +ₙ 128 ≤ₙ length xs → n ≤ₙ 128 →
+      G.Source s d → 0 <ₙ d.1 → Row xs d → Valid xs 2048 n → G.Divide xs s n d w →
+      Result f xs s d (eval f xs 2048 n) (G.divide xs s n d w)
+  divide f law xs s n d w low room cap src nz vd valid ok = elim (ℕ_discrete d.1 1) [
+      yes one ↦
+        let j : d.0 +ₙ 0 ≡ d.0 = omega in
+        let v = subst (λ i. G.valid (G.at xs i).0) j (vd 0 nz) in
+        let eq : read f xs d ≡ f (G.at xs d.0) =
+             ap (eval f xs d.0) one ∙ zero-add _ ∙ ap (λ i. f (G.at xs i)) j in
+        let h = mono f law xs s (G.at xs d.0) n low (omega only (room,cap)) cap v (ok.0 one) in
+        rw ((eqb-eq-true_iff d.1 1).1 one)
+          (h.0,cap,(λ i lt _. h.1 i lt),h.2,h.3 ∙ ap (◌* eval f (G.mono xs s (G.at xs d.0) n) s n) (sym eq))
+    | no many ↦
+        let trace = ok.1 (omega only (nz,many)) in
+        let z = G.long s d (xs,n,0,w) 128 in
+        let h = long f law xs s n d w 128 low room omega src vd valid trace.0 in
+        let eq = h.5 ∙ ap (◌+ read f xs d * eval f z.0 s z.2) (ap (eval f z.0 2048) trace.1)
+                 ∙ zero-add _ in
+        rw ((eqb-eq-false_iff d.1 1).1 many) (h.0,h.2,h.1,h.3,eq) ]
+
+
+  -- This is the production non-skipped cell, including both product
+  -- loops and the entire long division. Inputs below the fresh output
+  -- address are preserved except in the reserved scratch interval.
+  pub update : (f : G.Term → R) → Laws f → (xs : G.Buffer) (s : ℕ)
+      (a b c e d : G.Row) (w : ℕ) → length xs ≡ 67712 →
+      Row xs a → Row xs b → Row xs c → Row xs e → Row xs d →
+      G.Update xs s a b c e d w →
+      Result f xs s d (D.◌-◌ K (read f xs a * read f xs b) (read f xs c * read f xs e))
+         (G.update xs s a b c e d w)
+  update f law xs s a b c e d w len va vb vc ve vd ok =
+      let p = G.outer (xs,0) 2048 a.0 b false a.1 in
+      let q = G.outer p 2048 c.0 e true c.1 in
+      let w' = w +ₙ a.1 *ₙ b.1 +ₙ c.1 *ₙ e.1 in
+      let r = G.divide q.0 s q.1 d w' in
+      let h = outer f law (xs,0) 2048 a.0 b false a.1 (omega only len)
+            (λ i lt. absurd omega) va vb ok.2.2 ok.3.2 ok.8 in
+      let j = outer f law p 2048 c.0 e true c.1 (omega only (len,h.0)) h.3
+            (still-valid xs p.0 2048 c.0 c.1 h.2 ok.4.2 vc)
+            (still-valid xs p.0 2048 e.0 e.1 h.2 ok.5.2 ve) ok.4.2 ok.5.2 ok.9 in
+      let before : Kept xs q.0 s = λ i lt safe. j.2 i safe ∙ h.2 i safe in
+      let sub = ap₂ ◌*◌ (unchanged f xs p.0 2048 c.0 c.1 h.2 ok.4.2)
+            (unchanged f xs p.0 2048 e.0 e.1 h.2 ok.5.2) in
+      let num = j.4 ∙ ap₂ ◌+◌ (h.4 ∙ zero-add _) (ap neg sub) in
+      let z = divide f law q.0 s q.1 d w' ok.0 (omega only (ok.1,j.0,h.0,len)) j.1
+            ok.6 ok.7 (still xs q.0 s d before ok.6 vd) j.3 ok.10 in
+      (z.0 ∙ j.0 ∙ h.0,z.1,(λ i lt safe. z.2 i lt safe ∙ before i lt safe),z.3,
+         sym num ∙ z.4 ∙ ap (◌* eval f r.0 s r.1) (kept f xs q.0 s d before ok.6))
+
+
+-- The top bit of every 16-bit field is reserved. In particular the
+-- fourth variable is not combined with its neighbour into one power.
+abbrev pub fields : ℕ → List ℕ
+fields k = [ k / 65536 / 65536 / 65536, (k / 65536 / 65536) % 65536,
+             (k / 65536) % 65536, k % 65536 ]
+
+pub unpack : (a b : ℕ) → G.valid a → G.valid b →
+    fields (a +ₙ b) ≡ C.zip (fields a) (fields b)
+unpack a b va vb =
+    let lo : (a +ₙ b) % 65536 ≡ a % 65536 +ₙ b % 65536 =
+         omega only (va.1,vb.1) in
+    let rest : (a +ₙ b) / 65536 ≡ a / 65536 +ₙ b / 65536 =
+         omega only (va.1,vb.1) in
+    let mid : ((a +ₙ b) / 65536) % 65536 ≡
+         (a / 65536) % 65536 +ₙ (b / 65536) % 65536 =
+         omega only (rest,va.2,vb.2) in
+    let tail : (a +ₙ b) / 65536 / 65536 ≡ a / 65536 / 65536 +ₙ b / 65536 / 65536 =
+         omega only (rest,va.2,vb.2) in
+    let top : ((a +ₙ b) / 65536 / 65536) % 65536 ≡
+         (a / 65536 / 65536) % 65536 +ₙ (b / 65536 / 65536) % 65536 =
+         omega only (tail,va.3,vb.3) in
+    let hi : (a +ₙ b) / 65536 / 65536 / 65536 ≡
+         a / 65536 / 65536 / 65536 +ₙ b / 65536 / 65536 / 65536 =
+         omega only (tail,va.3,vb.3) in
+    λ t. [ hi t, top t, mid t, lo t ]
+
+pub borrow : (x y : G.Term) → G.valid y.0 → G.Exact x y →
+    fields x.0 ≡ C.zip (fields (G.quotient x y).0) (fields y.0)
+borrow x y vy exact =
+    let q = G.quotient x y in
+    let h : x.0 ≡ q.0 +ₙ y.0 = omega only exact.0 in
+    ap fields h ∙ unpack _ _ exact.1 vy
+
+abbrev pub weight : List ℝ → ℕ → ℝ
+weight xs k = S.monomial (fields k) xs
+
+abbrev pub term : List ℝ → G.Term → ℝ
+term xs t = S.embed (M.value t.1) *ʳ weight xs t.0
+
+pub weights : (xs : List ℝ) (a b : ℕ) → G.valid a → G.valid b →
+    weight xs (a +ₙ b) ≡ weight xs a *ʳ weight xs b
+weights xs a b va vb =
+    ap (λ es. S.monomial es xs) (unpack a b va vb)
+      ∙ C.monomial-product (fields a) (fields b) xs
+
+cross : (a b x y : ℝ) → (a *ʳ b) *ʳ (x *ʳ y) ≡ (a *ʳ x) *ʳ (b *ʳ y)
+cross a b x y = mul_assocʳ _ _ _
+    ∙ ap (a *ʳ◌) (sym (mul_assocʳ _ _ _) ∙ ap (◌*ʳ y) (mul_commʳ b x) ∙ mul_assocʳ _ _ _)
+    ∙ sym (mul_assocʳ _ _ _)
+
+positive : (xs : List ℝ) (a b : G.Term) → G.valid a.0 → G.valid b.0 →
+    term xs (G.product a b false) ≡ term xs a *ʳ term xs b
+positive xs a b va vb =
+    ap₂ ◌*ʳ◌ (ap S.embed (M.mul a.1 b.1) ∙ ap rat (of_int-mul _ _) ∙ rat-mul _ _)
+       (weights xs _ _ va vb) ∙ cross _ _ _ _
+
+pub product : (xs : List ℝ) (a b : G.Term) (sub : Bool) →
+    G.valid a.0 → G.valid b.0 →
+    term xs (G.product a b sub) ≡ signed K₀.real sub (term xs a *ʳ term xs b)
+product xs a b false va vb = positive xs a b va vb
+product xs a b true va vb =
+    let p = a.1 *ℤ b.1 in
+    let e = ap S.embed (M.sub (pos 0) p ∙ Z.zero-add _)
+          ∙ ap rat (of_int-neg _) ∙ rat-neg (algebra ℝ) _ in
+    ap (◌*ʳ weight xs (a.0 +ₙ b.0)) e ∙ mul_commʳ _ _
+       ∙ D.mul-neg K₀.real _ _ ∙ ap negʳ (mul_commʳ _ _ ∙ positive xs a b va vb)
+
+pub single : (x y z t : ℝ) (k : ℕ) → k <ₙ 32768 →
+    weight [ x,y,z,t ] k ≡ S.power t k
+single x y z t k low =
+    let e : fields k ≡ [ 0,0,0,k ] = cells k low in
+    ap (λ es. S.monomial es [ x,y,z,t ]) e
+       ∙ one-mulʳ _ ∙ one-mulʳ _ ∙ one-mulʳ _ ∙ mul-oneʳ _
+  where
+    cells : (i : ℕ) → i <ₙ 32768 → fields i ≡ [ 0,0,0,i ]
+    cells i lt =
+        let hi : i / 65536 ≡ 0 = omega in
+        let lo : i % 65536 ≡ i = omega in
+        rw (hi,lo) refl
+
+pub real : (xs : List ℝ) → length xs ≡ 4 → Laws K₀.real (term xs)
+real xs len =
+    (ap (◌*ʳ weight xs 0) (ap rat (of_int-of_nat 1)) ∙ one-mulʳ _ ∙ unit xs len,
+      I.zero-term (weight xs),I.merge-term (weight xs),product xs)
+  where
+    unit : (xs : List ℝ) → length xs ≡ 4 → weight xs 0 ≡ 𝟙ʳ
+    unit [] h = absurd omega
+    unit [ x ] h = absurd omega
+    unit [ x,y ] h = absurd omega
+    unit [ x,y,z ] h = absurd omega
+    unit (x ∷ y ∷ z ∷ t ∷ rest) h = one-mulʳ _ ∙ one-mulʳ _ ∙ one-mulʳ _ ∙ one-mulʳ _
+
+
+-- A packed comparison is the actual lead choice, including the
+-- all-constant case in which the initial dummy key is also zero.
+abbrev pub Maximum : G.Buffer → ℕ → ℕ → G.Term → Type 0
+Maximum xs s n t =
+    ((i : ℕ) → i <ₙ n → (G.at xs (s +ₙ i)).0 ≤ₙ t.0)
+    × (0 <ₙ n → (i : ℕ) × (i <ₙ n) × (t ≡ G.at xs (s +ₙ i)))
+
+pub leading : (xs : G.Buffer) (s n : ℕ) → Maximum xs s n (G.lead xs s n)
+leading xs s zero = ((λ i lt. absurd omega),λ h. absurd omega)
+leading xs s (suc n) =
+    let x = G.at xs (s +ₙ n) in let t = G.lead xs s n in
+    let h = leading xs s n in
+    elim (dec_le t.0 x.0) [
+      yes e ↦
+        let b : leb t.0 x.0 ≡ true = grind_qf in
+        rw b ((λ i lt. elim (dec_lt i n) [
+            yes k ↦ omega only (h.0 i k,e)
+          | no k ↦ let eq : i ≡ n = omega in rw eq omega ]),
+            λ _. (n,omega,refl))
+    | no e ↦
+        let b : leb t.0 x.0 ≡ false = grind_qf in
+        let nz : 0 <ₙ n = nonempty n e in
+        let a = h.1 nz in
+        rw b ((λ i lt. elim (dec_lt i n) [
+            yes k ↦ h.0 i k
+          | no k ↦ let eq : i ≡ n = omega in rw eq (omega only e) ]),
+            λ _. (a.0,omega only a.1,a.2)) ]
+  where
+    nonempty : (i : ℕ) → ¬ (G.lead xs s i).0 ≤ₙ (G.at xs (s +ₙ i)).0 → 0 <ₙ i
+    nonempty zero bad = absurd (bad omega)
+    nonempty (suc i) bad = omega
+
+-- The exact coefficient guard and the valid key difference reconstruct
+-- the original leading term, not merely its value at the sample point.
+pub cancel-leading : (d : G.Row) (z : G.Long) → 0 <ₙ d.1 → 0 <ₙ z.1 →
+    Row z.0 d → G.Digit d z →
+    let x = G.lead z.0 2048 z.1 in let y = G.lead z.0 d.0 d.1 in
+    let q = G.quotient x y in
+    (G.product q y false ≡ x) × (fields x.0 ≡ C.zip (fields q.0) (fields y.0))
+    × ((i : ℕ) → i <ₙ d.1 → let t = G.at z.0 (d.0 +ₙ i) in
+       ((G.product q t false).0 ≤ₙ x.0) × (t.0 ≢ y.0 → (G.product q t false).0 <ₙ x.0))
+cancel-leading d z nz live vd step =
+    let x = G.lead z.0 2048 z.1 in let y = G.lead z.0 d.0 d.1 in
+    let exact = (step live).0 in
+    let eq : (G.quotient x y).0 +ₙ y.0 ≡ x.0 = omega only exact.0 in
+    let lead = leading z.0 d.0 d.1 in let a = lead.1 nz in
+    let vy = subst (λ t. G.valid t.0) (sym a.2) (vd a.0 a.1) in
+    ((λ i. (eq i,exact.2 i)),borrow x y vy exact,
+      λ i lt. (omega only (lead.0 i lt,eq),λ neq. omega only (lead.0 i lt,eq,neq)))
+
+abbrev pub Fits : List ℕ → Type 0
+Fits [] = Unit
+Fits (x ∷ xs) = (x <ₙ 32768) × Fits xs
+
+pub guard : (k : ℕ) → G.valid k ↔ Fits (fields k)
+guard k = ((λ h. (omega only h.0,(omega only h.3,(h.2,(h.1,tt))))),
+    λ h. (omega only h.0,h.1.1.1.0,h.1.1.0,omega only h.1.0))
+
+pub overflow : (a b : ℕ) → G.valid a → G.valid b →
+    G.valid (a +ₙ b) ↔ Fits (C.zip (fields a) (fields b))
+overflow a b va vb = subst (λ es. G.valid (a +ₙ b) ↔ Fits es)
+    (unpack a b va vb) (guard (a +ₙ b))
+
+
+-- Comparison of the packed words alone would allow a borrow between
+-- variables. Testing the guard bits on the difference makes the two
+-- checks equivalent to genuine componentwise monomial divisibility.
+abbrev pub Divides : List ℕ → List ℕ → Type 0
+Divides [] [] = Unit
+Divides [] (x ∷ xs) = ⊥
+Divides (x ∷ xs) [] = ⊥
+Divides (x ∷ xs) (y ∷ ys) = (x ≤ₙ y) × Divides xs ys
+
+pub division-guard : (x y : ℕ) → G.valid x → G.valid y →
+    ((y ≤ₙ x) × G.valid (x -ₙ y)) ↔ Divides (fields y) (fields x)
+division-guard x y vx vy =
+    ((λ h. subst (Divides (fields y)) (sym (sum h.0 h.1))
+       (omega,(omega,(omega,(omega,tt))))),
+      λ h. (omega only (h.0,h.1.0,h.1.1.0,h.1.1.1.0),
+       (omega only vx.0,
+        omega only (h.0,h.1.0,h.1.1.0,h.1.1.1.0,vx.1),
+        omega only (h.0,h.1.0,h.1.1.0,h.1.1.1.0,vx.2),
+        omega only (h.0,h.1.0,h.1.1.0,h.1.1.1.0,vx.3))))
+  where
+    sum : y ≤ₙ x → G.valid (x -ₙ y) →
+        fields x ≡ C.zip (fields (x -ₙ y)) (fields y)
+    sum h v =
+        let e : x ≡ x -ₙ y +ₙ y = omega in
+        ap fields e ∙ unpack _ _ v vy

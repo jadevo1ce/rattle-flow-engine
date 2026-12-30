@@ -1,0 +1,246 @@
+ghost { from native.List use get_or };
+
+ghost { from Rattle.rowunits.specs.Encoding use Reduced, Entry, Zero };
+
+// A binary64 significand contains at most 53 bits. Powers of two
+// are common in a basis matrix, in particular 1 and -1.
+fn reduce(x: u64) -> (u64, u32)
+    requires { x < 9007199254740992 }
+    ensures reduced { Reduced x result.0 result.1 }
+    ensures zero { x ≡ 0 → result.1 ≡ 0 }
+{
+    if x == 0 { return (0, 0); }
+    if x == 4503599627370496 { return (1, 52); }
+    let mut y = x;
+    let mut k = 0u32;
+    while k < 52 {
+        if y % 2 == 1 { break; }
+        y /= 2;
+        k += 1;
+    }
+    (y, k)
+}
+
+// Unsigned magnitude and a sign/exponent tag. 8192 records a NaN or
+// infinity. For a finite word, use exponent (tag % 4096) - 1074.
+pub fn source_binary(x: u64) -> (u64, u32)
+    ensures entry { Entry x result.0 result.1 }
+    ensures zero { Zero x result.1 }
+{
+    let head = x / 4503599627370496;
+    let sign = (head / 2048) as u32;
+    let field = (head % 2048) as u32;
+    if field == 2047 { return (0, 8192); }
+    let frac = x % 4503599627370496;
+    if field == 0 {
+        let (m, k) = reduce(frac);
+        return (m, 4096 * sign + k);
+    }
+    let (a, b) = reduce(frac + 4503599627370496);
+    (a, 4096 * sign + (field - 1) + b)
+}
+
+fn power(k: u32) -> u64
+    requires { k ≤ 52 }
+    ensures { result ≡ 2 ^ k }
+    ensures positive { 0 < result }
+{
+    1u64 << k
+}
+
+fn restores(raw: u64, m: u64, shift: u32) -> bool
+    ensures { result ≡ true → Reduced raw m shift }
+{
+    if shift > 52 || m > raw || m % 2 != 1 { return false; }
+    let Some(x) = m.checked_mul(power(shift)) else { return false; };
+    x == raw
+}
+
+// Independent read-back reconstructs the *unreduced* significand.
+pub fn review_source_binary(word: u64, m: u64, tag: u32) -> bool
+    ensures entry { result ≡ true → Entry word m tag }
+    ensures zero { result ≡ true → Zero word tag }
+{
+    let head = word / 4503599627370496;
+    let e = (head % 2048) as u32;
+    if e == 2047 { return m == 0 && tag == 8192; }
+    let start = (head / 2048) as u32 * 4096;
+    let base = if e == 0 { start } else { start + e - 1 };
+    if tag < base || tag > base + 52 || tag >= 8192 { return false; }
+    let frac = word % 4503599627370496;
+    let raw = if e == 0 { frac } else { frac + 4503599627370496 };
+    if raw == 0 { return tag == base && m == 0; }
+    restores(raw, m, tag - base)
+}
+
+
+ghost { from Rattle.rowunits.specs.Encoding use pair as joined, window as digit, prefix, strip as stripped, denominator as factor, normalize as normal, encode as encoded };
+
+fn limb(xs: &[u64], j: usize) -> u64
+    ensures { result ≡ get_or xs.now j 0 }
+{
+    if j < xs.len() { xs[j] } else { 0 }
+}
+
+fn pair(xs: &[u64], j: usize) -> u128
+    requires { j ≤ 64 }
+    ensures { result ≡ joined xs.now j }
+{
+    let high = limb(xs, j + 1) as u128;
+    high * 18446744073709551616 + limb(xs, j) as u128
+}
+
+fn window(xs: &[u64], offset: usize) -> u64
+    requires { offset ≤ 4096 }
+    ensures { result ≡ digit xs.now offset }
+    ensures bound { result < 9007199254740992 }
+{
+    let joined = pair(xs, offset / 64);
+    ((joined >> (offset % 64)) % 9007199254740992) as u64
+}
+
+fn blank(xs: &[u64], end: usize) -> bool
+    requires { end ≤ length xs.now }
+    ensures { result ≡ prefix xs.now end }
+{
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < end {
+        ok = ok & (xs[i] == 0);
+        i += 1;
+    }
+    ok
+}
+
+// Any nonzero 128-bit pair has at most 127 factors of two.
+fn strip(x: u128) -> (u128, u32)
+    ensures value { result ≡ stripped x 127 }
+    ensures bound { result.1 ≤ 127 }
+{
+    let mut p = (x, 0u32);
+    let mut i = 0u32;
+    while i < 127 {
+        if p.0 % 2 == 0 { p = (p.0 / 2, p.1 + 1); }
+        i += 1;
+    }
+    p
+}
+
+// An odd part <= 10000 spans at most two adjacent words. Lower words
+// outside this pair must all be zero, including in very wide inputs.
+fn denominator(xs: &[u64]) -> (u32, u32)
+    requires { length xs.now ≤ 64 }
+    ensures value { result ≡ factor xs.now }
+    ensures bound { result.1 ≤ 4095 }
+{
+    let j = if xs.len() <= 2 { 0usize } else { xs.len() - 2 };
+    if !blank(xs, j) { return (0, 0); }
+    let p = strip(pair(xs, j));
+    if p.0 == 0 || p.0 > 10000 { return (0, 0); }
+    (p.0 as u32, 64 * j as u32 + p.1)
+}
+
+// Stop at the hidden bit or at the least subnormal unit. The returned
+// significand therefore never needs a rounding operation.
+fn normalize(c: u64, k: u32) -> (u64, u32)
+    requires { c < 9007199254740992 }
+    ensures value { result ≡ normal (c, k) 52 }
+    ensures bound { result.0 < 9007199254740992 }
+{
+    let mut p = (c, k);
+    let mut i = 0u32;
+    while i < 52 {
+        if p.0 < 4503599627370496 && p.1 > 0 { p = (2 * p.0, p.1 - 1); }
+        i += 1;
+    }
+    p
+}
+
+fn encode(c: u64, off: u32, d: u32) -> u64
+    requires { c < 9007199254740992 × off ≤ 4096 }
+    ensures { result ≡ encoded c off d }
+{
+    let k = off + 1074;
+    if k < d {
+        if d - k > 52 { return 0; }
+        let scale = power(d - k);
+        if c % scale != 0 { return 0; }
+        return c / scale;
+    }
+    let p = normalize(c, k - d);
+    if p.1 > 2045 { return 0; }
+    (p.1 as u64) * 4503599627370496 + p.0
+}
+
+pub fn encoding_examples() -> bool {
+    denominator(&[0, 6]) == (3u32, 65u32)
+        && window(&[0, 1], 53) == 2048
+        && encode(1, 0, 0) == 4607182418800017408
+        && encode(6, 0, 1075) == 3
+        && encode(7, 0, 1075) == 0
+}
+
+
+type Plan = (u32, u64, u64, u64, u64);
+ghost { from Rattle.rowunits.specs.Encoding use put, include, walked, count, valid, schedule };
+
+fn put_word(s: Plan, r: u64) -> Plan
+    ensures { result ≡ put s r }
+{
+    if r == 0 || s.4 > 0 { return (0, 0, 0, 0, 0); }
+    if s.1 == 0 { return (s.0, r, 0, 0, 0); }
+    if s.2 == 0 { return (s.0, s.1, r, 0, 0); }
+    if s.3 == 0 { return (s.0, s.1, s.2, r, 0); }
+    (s.0, s.1, s.2, s.3, r)
+}
+
+fn advance(s: Plan, c: u64, off: u32, d: u32) -> Plan
+    requires { c < 9007199254740992 × off ≤ 4096 }
+    ensures { result ≡ include s c off d }
+{
+    if s.0 == 0 || c == 0 { return s; }
+    put_word(s, encode(c, off, d))
+}
+
+fn collect(xs: &[u64], k: (u32, u32)) -> Plan
+    requires { length xs.now ≤ 64 }
+    ensures { result ≡ walked xs.now k (count xs.now) }
+{
+    let n = (xs.len() * 64 + 52) / 53;
+    let mut s: Plan = (k.0, 0, 0, 0, 0);
+    let mut i = 0usize;
+    while i < n {
+        let off = 53 * i;
+        s = advance(s, window(xs, off), off as u32, k.1);
+        i += 1;
+    }
+    s
+}
+
+fn canonical(xs: &[u64]) -> bool
+    ensures { result ≡ valid xs.now }
+{
+    xs.len() > 0 && xs.len() <= 64 && xs[xs.len() - 1] > 0
+}
+
+// The adapter only serializes whole limbs. All changes of base, dropping
+// empty chunks, alignment and range decisions belong to the kernel.
+pub fn source_plan(xs: &[u64], ds: &[u64]) -> Plan
+    ensures { result ≡ schedule xs.now ds.now }
+{
+    if !canonical(xs) || !canonical(ds) { return (0, 0, 0, 0, 0); }
+    collect(xs, denominator(ds))
+}
+
+// Read the complete operands again, never the producer's intermediate
+// fields. Exact signed fraction arithmetic also checks the sum of the
+// represented parts independently, before a boundary can be published.
+pub fn review_source_plan(xs: &[u64], ds: &[u64], f: u32, a: u64, b: u64, c: u64, d: u64) -> bool
+    ensures { result ≡ true ↔ (f, a, b, c, d) ≡ schedule xs.now ds.now }
+{
+    let claimed = (f, a, b, c, d);
+    if !canonical(ds) || !canonical(xs) { return claimed == (0, 0, 0, 0, 0); }
+    let k = denominator(ds);
+    let s = collect(xs, k);
+    f == s.0 && a == s.1 && b == s.2 && c == s.3 && d == s.4
+}

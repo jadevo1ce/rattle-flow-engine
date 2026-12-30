@@ -1,0 +1,399 @@
+-- Bucket elimination writes one decision table per eliminated variable.
+-- Replay unwinds the list, so all surviving labels have already been
+-- restored when a table is read. A missing decision is a separate error,
+-- never evidence that the model was infeasible.
+use Flow.IntegerTree as T
+use Flow.IntegerTreeTables as U
+use Flow.FixedCoordinates as F
+use Flow.BagElimination as E
+use Flow.BagIndex as I
+use Flow.BagPlan as B
+use Flow.BagFactors as A
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from native.Decide use dec_le
+from std.Option use Option, none, some, some_inj, none-ne-some
+from std.Path use ◌≡◌, ap, sym, subst, refl, ◌∙◌
+
+abbrev pub Row : Type 0
+Row = T.Labels → Option ℕ
+
+abbrev pub Book : Type 0
+Book = List Row
+
+pub data Result : Type 0 where
+  infeasible : Result
+  missing : Result
+  solution : T.Labels → T.Score → Result
+
+abbrev initial : Option T.Score → Result
+initial none = infeasible
+initial (some s) = solution (λ _. 0) s
+
+abbrev choose : ℕ → T.Labels → T.Score → Option ℕ → Result
+choose v x s none = missing
+choose v x s (some a) = solution (E.write x v a) s
+
+abbrev restore : ℕ → Row → Result → Result
+restore v row infeasible = infeasible
+restore v row missing = missing
+restore v row (solution x s) = choose v x s (row x)
+
+abbrev pub replay : List ℕ → Book → Result → Result
+replay [] [] root = root
+replay [] (row ∷ rows) root = missing
+replay (v ∷ vs) [] root = missing
+replay (v ∷ vs) (row ∷ rows) root = restore v row (replay vs rows root)
+
+abbrev label : Option (ℕ × T.Score) → Option ℕ
+label none = none
+label (some a) = some a.0
+
+-- The newly written coordinate is distinct from all survivors.
+protect : (dom : ℕ → List ℕ) (v : ℕ) (vs : List ℕ) (x : T.Labels) (a : ℕ) →
+    ¬ T.Member v vs → T.flatDomain dom vs x → T.flatDomain dom vs (E.write x v a)
+protect dom v [] x a h valid = tt
+protect dom v (i ∷ vs) x a h valid =
+    (subst (λ z. T.Member z (dom i)) (sym (E.other-write x v a i (λ e. h (inl (sym e))))) valid.0,
+     protect dom v vs x a (λ p. h (inr p)) valid.1)
+
+mod _ (is : List ℕ) (dom : ℕ → List ℕ) where
+  abbrev pub end-bag : List ℕ → E.Bag → E.Bag
+  end-bag [] fs = fs
+  end-bag (v ∷ vs) fs = end-bag vs (E.step is (dom v) v fs)
+
+  abbrev pub solve : List ℕ → E.Bag → Book → Result
+  solve vs fs rows = replay vs rows (initial (E.eval (end-bag vs fs) (λ _. 0)))
+
+  -- A row is required to have a correct decision only on legal parent
+  -- states for which an admissible local label exists. No default value
+  -- is read from a forbidden parent row.
+  abbrev pub Saved : List ℕ → E.Bag → Book → Type 0
+  Saved [] fs [] = Unit
+  Saved [] fs (row ∷ rows) = ⊥
+  Saved (v ∷ vs) fs [] = ⊥
+  Saved (v ∷ vs) fs (row ∷ rows) =
+      ((x : T.Labels) → T.flatDomain dom vs x → (a : ℕ) (b : T.Score) →
+       E.best is (dom v) v fs x ≡ some (a, b) → row x ≡ some a) ×
+      Saved vs (E.step is (dom v) v fs) rows
+
+  abbrev pub Correct : List ℕ → E.Bag → Result → Type 0
+  Correct vs fs missing = ⊥
+  Correct vs fs infeasible = (y : T.Labels) → T.flatDomain dom vs y →
+      (b : T.Score) → E.eval fs y ≡ some b → ⊥
+  Correct vs fs (solution x s) =
+      T.flatDomain dom vs x × (E.eval fs x ≡ some s) ×
+      ((y : T.Labels) → T.flatDomain dom vs y →
+          (b : T.Score) → E.eval fs y ≡ some b → T.Lex is s b)
+
+  -- Once all support is gone a single evaluation suffices. The seed
+  -- labelling need not be in any domain.
+  terminal : (fs : E.Bag) → E.Sound fs → E.Contained fs [] →
+      (r : Option T.Score) → E.eval fs (λ _. 0) ≡ r → Correct [] fs (initial r)
+  terminal fs h closed none eq = λ y ok b hit.
+      none-ne-some b (sym eq ∙ E.terminal fs (λ _. 0) y h closed ∙ hit)
+  terminal fs h closed (some s) eq =
+      (tt, eq, λ y ok b hit.
+        let same = some_inj.0 (sym eq ∙ E.terminal fs (λ _. 0) y h closed ∙ hit) in
+        subst (T.Lex is s) same (T.reflexive is s))
+
+  -- The lower bound is relative to *every* competing assignment before
+  -- the current elimination, even those with a different separator row.
+  unwind : (v : ℕ) (vs : List ℕ) (fs : E.Bag) (row : Row) →
+      ¬ T.Member v vs → E.Sound fs →
+      ((x : T.Labels) → T.flatDomain dom vs x → (a : ℕ) (b : T.Score) →
+       E.best is (dom v) v fs x ≡ some (a, b) → row x ≡ some a) →
+      (r : Result) → Correct vs (E.step is (dom v) v fs) r →
+      Correct (v ∷ vs) fs (restore v row r)
+  unwind v vs fs row fresh h saved missing k = absurd k
+  unwind v vs fs row fresh h saved infeasible k = λ y ok b hit.
+      let l = E.lower is (dom v) v fs y b h hit ok.0 in k y ok.1 l.0 l.1
+  unwind v vs fs row fresh h saved (solution x s) k =
+      let w = E.lift is (dom v) v fs x s h k.1 in
+      let read = saved x k.0 w.0 w.1 w.2 in
+      let member = subst (λ z. T.Member z (dom v)) (sym (E.same-write x v w.0)) w.3 in
+      subst (λ a. Correct (v ∷ vs) fs (choose v x s a)) (sym read)
+        ((member, protect dom v vs x w.0 fresh k.0), w.4, λ y ok b hit.
+          let l = E.lower is (dom v) v fs y b h hit ok.0 in
+          T.transitive is s l.0 b (k.2 y ok.1 l.0 l.1) l.2)
+
+  pub correct : (vs : List ℕ) (fs : E.Bag) (rows : Book) →
+      T.Distinct vs → E.Sound fs → E.Contained fs vs → Saved vs fs rows →
+      Correct vs fs (solve vs fs rows)
+  correct [] fs [] distinct h closed saved = terminal fs h closed _ refl
+  correct [] fs (row ∷ rows) distinct h closed saved = absurd saved
+  correct (v ∷ vs) fs [] distinct h closed saved = absurd saved
+  correct (v ∷ vs) fs (row ∷ rows) distinct h closed saved =
+      unwind v vs fs row distinct.0 h saved.0 _ (correct vs (E.step is (dom v) v fs) rows
+        distinct.1 (E.sound-step is (dom v) v fs h)
+        (E.shrink is (dom v) v vs fs closed) saved.1)
+
+  -- An extensional version of the emitted tables. The mixed-radix
+  -- implementation below stores only the separator row index.
+  abbrev pub tables : List ℕ → E.Bag → Book
+  tables [] fs = []
+  tables (v ∷ vs) fs =
+      (λ x. label (E.best is (dom v) v fs x)) ∷ tables vs (E.step is (dom v) v fs)
+
+  pub saved : (vs : List ℕ) (fs : E.Bag) → Saved vs fs (tables vs fs)
+  saved [] fs = tt
+  saved (v ∷ vs) fs =
+      ((λ x ok a b e. ap label e), saved vs (E.step is (dom v) v fs))
+
+  pub global : (vs : List ℕ) (fs : E.Bag) → T.Distinct vs → E.Sound fs →
+      E.Contained fs vs → Correct vs fs (solve vs fs (tables vs fs))
+  global vs fs distinct h closed = correct vs fs (tables vs fs) distinct h closed (saved vs fs)
+
+-- Only the least-significant-first parent index is needed to identify
+-- an entry. Decoding may overwrite variables outside the separator. The
+-- local minimum, including which tied label wins, cannot depend on them.
+mod _ (is : List ℕ) (w : T.Labels) where
+  -- The local scan works on the packed assignment table. The saved
+  -- choice contains only the label, keyed by the parent row.
+  abbrev pub indexed : B.Graph → ℕ → List ℕ → E.Bag → Row
+  indexed g v vs fs = I.lookup w (B.parents g v vs)
+      (λ k. label (I.choose w g v vs fs is k))
+
+  pub read-row : (g : B.Graph) (v : ℕ) (vs : List ℕ) (fs : E.Bag) →
+      T.Distinct (v ∷ vs) → E.Sound fs → B.Ready g (v ∷ vs) fs →
+      (x : T.Labels) → T.flatDomain (U.domains w) vs x →
+      (I.index w (B.parents g v vs) x < I.cells w (B.parents g v vs)) ×
+      (indexed g v vs fs x ≡ label (E.best is (U.domains w v) v fs x))
+  read-row g v vs fs distinct sound ready x valid =
+      let ps = B.parents g v vs in
+      let k = I.index w ps x in
+      let legal : I.Legal w ps x = λ i h.
+            (I.domains w vs x).0 valid i (B.parent-subset g v vs i h) in
+      let eq = I.decode-index w ps x legal in
+      let inside = I.bound w ps x legal in
+      (inside, ap label (I.decision w g v vs fs is k distinct ready sound inside ∙
+          B.local g is (U.domains w v) v vs fs (I.decode w ps k) x ready sound eq))
+
+  abbrev pub packed : B.Graph → List ℕ → E.Bag → Book
+  packed g [] fs = []
+  packed g (v ∷ vs) fs = indexed g v vs fs ∷
+      packed (B.fill g v) vs (E.step is (U.domains w v) v fs)
+
+  pub faithful : (g : B.Graph) (vs : List ℕ) (fs : E.Bag) →
+      T.Distinct vs → E.Sound fs → B.Ready g vs fs → Saved is (U.domains w) vs fs (packed g vs fs)
+  faithful g [] fs distinct sound ready = tt
+  faithful g (v ∷ vs) fs distinct sound ready =
+      ((λ x ok a b e. (read-row g v vs fs distinct sound ready x ok).1 ∙ ap label e),
+       faithful (B.fill g v) vs (E.step is (U.domains w v) v fs) distinct.1
+          (E.sound-step is (U.domains w v) v fs sound)
+          (B.advance g is (U.domains w v) v vs fs ready))
+
+  abbrev pub run : List ℕ → E.Bag → Result
+  run vs fs = solve is (U.domains w) vs fs (packed (B.clique fs) vs fs)
+
+  pub replayed : (vs : List ℕ) (fs : E.Bag) → T.Distinct vs → E.Sound fs →
+      E.Contained fs vs → Correct is (U.domains w) vs fs (run vs fs)
+  replayed vs fs distinct sound covered =
+      correct is (U.domains w) vs fs (packed (B.clique fs) vs fs) distinct sound covered
+        (faithful (B.clique fs) vs fs distinct sound (B.initial vs fs covered))
+
+-- Constants participate in the first bucket once. An entirely pinned
+-- input has no bucket, and is evaluated directly at the terminal step.
+abbrev pub owned : List ℕ → E.Bag → E.Bag
+owned [] fs = fs
+owned (v ∷ vs) fs = A.assign v fs
+
+owner-law : (order : List ℕ) (fs : E.Bag) (x : T.Labels) →
+    E.eval (owned order fs) x ≡ E.eval fs x
+owner-law [] fs x = refl
+owner-law (v ∷ vs) fs x = A.assigned v fs x
+
+ownership : (order : List ℕ) (fs : E.Bag) → E.Sound fs → E.Contained fs order →
+    E.Sound (owned order fs) × E.Contained (owned order fs) order
+ownership [] fs sound covered = (sound, covered)
+ownership (v ∷ vs) fs sound covered =
+    (A.assign-sound v fs sound, A.assign-covered v vs fs covered)
+
+-- A missing label never becomes an infeasibility report.
+abbrev pub output : U.Point → T.Labels → Result → Option (Option (U.Point × T.Score))
+output lo w missing = none
+output lo w infeasible = some none
+output lo w (solution x s) = some (some (A.restore lo w x, s))
+
+-- Return to the source signed-integer coordinates, including singleton
+-- axes that never occurred in the elimination order. Ordered objectives
+-- are compared at every feasible source point, not just at its labels.
+mod _ (is vs order : List ℕ) (lo hi : U.Point) (w : T.Labels)
+    (rs : F.Constraints) (gs : F.Goals)
+    (widths : U.Widths vs lo hi w) (rows : U.RowScope vs rs) (costs : U.GoalScope vs gs)
+    (active : A.Active vs order w) where
+  abbrev factors : E.Bag
+  factors = owned order (A.compile lo w rs gs)
+
+  layout : E.Sound factors × E.Contained factors order
+  layout = ownership order _ (A.sound lo w rs gs)
+      (A.covered vs order lo w rs gs rows costs active)
+
+  abbrev ok : U.Point → Type 0
+  ok = U.Feasible vs lo hi rs
+
+  abbrev price : U.Point → T.Score
+  price y = U.scores y gs
+
+  encode : (y : U.Point) → ok y →
+      (x : T.Labels) × T.flatDomain (U.domains w) order x × (E.eval factors x ≡ some (price y))
+  encode y h =
+      let c = A.encode-plan vs order lo hi w rs gs widths rows costs active y h in
+      (c.0, c.1, owner-law order _ c.0 ∙ c.2)
+
+  decode : (x : T.Labels) (s : T.Score) → T.flatDomain (U.domains w) order x →
+      E.eval factors x ≡ some s → ok (A.restore lo w x) × (price (A.restore lo w x) ≡ s)
+  decode x s domain eq = A.decode-plan vs order lo hi w rs gs widths active x s domain
+      (sym (owner-law order _ x) ∙ eq)
+
+  transport : (r : Result) → Correct is (U.domains w) order factors r →
+      T.Answer is U.Point ok price
+  transport missing impossible = absurd impossible
+  transport infeasible bad = T.absent (λ y h.
+      let c = encode y h in
+      bad c.0 c.1 (price y) c.2)
+  transport (solution x s) h =
+      let v = decode x s h.0 h.1 in
+      T.winner (A.restore lo w x) s v.0 v.1 (λ y ok.
+        let c = encode y ok in
+        h.2 c.0 c.1 (price y) c.2)
+
+  witness : (r : Result) (h : Correct is (U.domains w) order factors r) →
+      output lo w r ≡ some (T.report (transport r h))
+  unfolding transport
+  witness missing h = absurd h
+  witness infeasible h = refl
+  witness (solution x s) h = refl
+
+  -- This also accepts an independently supplied array of saved choices,
+  -- provided its successful entries agree with the checked local minima.
+  pub from-book : (book : Book) → T.Distinct order →
+      Saved is (U.domains w) order factors book → T.Answer is U.Point ok price
+  from-book book distinct saved =
+      transport _ (correct is (U.domains w) order factors book distinct layout.0 layout.1 saved)
+
+  mod _ (distinct : T.Distinct order) where
+    pub schedule : B.Valid is (U.domains w) (B.clique factors) order factors
+    schedule = B.plan is (U.domains w) order factors distinct layout.1
+
+    pub valid : Correct is (U.domains w) order factors (run is w order factors)
+    valid = replayed is w order factors distinct layout.0 layout.1
+
+    pub classify : T.Answer is U.Point ok price
+    classify = transport _ valid
+
+    pub report : output lo w (run is w order factors) ≡ some (T.report classify)
+    unfolding classify
+    report = witness _ valid
+
+    pub empty : (T.report classify ≡ none) ↔ ¬ ((y : U.Point) × ok y)
+    empty = T.infeasible classify
+
+    pub optimal : (y : U.Point) (s : T.Score) → T.report classify ≡ some (y, s) →
+        U.Feasible vs lo hi rs y × (U.scores y gs ≡ s) ×
+        ((z : U.Point) → U.Feasible vs lo hi rs z → T.Lex is s (U.scores z gs))
+    optimal = T.optimal classify
+
+    -- Specifications on the raw reverse loop, prior to wrapping in Answer.
+    pub no-missing : ¬ (run is w order factors ≡ missing)
+    no-missing e = subst (Correct is (U.domains w) order factors) e valid
+
+    pub raw-optimal : (x : T.Labels) (s : T.Score) →
+        run is w order factors ≡ solution x s →
+        T.flatDomain (U.domains w) order x × U.Feasible vs lo hi rs (A.restore lo w x) ×
+        (U.scores (A.restore lo w x) gs ≡ s) ×
+        ((y : U.Point) → U.Feasible vs lo hi rs y → T.Lex is s (U.scores y gs))
+    raw-optimal x s eq =
+        let h = subst (Correct is (U.domains w) order factors) eq valid in
+        let v = decode x s h.0 h.1 in
+        (h.0, v.0, v.1, λ y ok.
+          let c = encode y ok in
+          h.2 c.0 c.1 (price y) c.2)
+
+    refuted : (r : Result) → Correct is (U.domains w) order factors r →
+        ¬ ((y : U.Point) × ok y) → r ≡ infeasible
+    refuted infeasible h bad = refl
+    refuted missing h bad = absurd h
+    refuted (solution x s) h bad =
+        absurd (bad (A.restore lo w x,
+          (decode x s h.0 h.1).0))
+
+    pub raw-empty : (run is w order factors ≡ infeasible) ↔ ¬ ((y : U.Point) × ok y)
+    raw-empty =
+        ((λ eq z.
+          let bad = subst (Correct is (U.domains w) order factors) eq valid in
+          let c = encode z.0 z.1 in
+          bad c.0 c.1 (price z.0) c.2), refuted _ valid)
+
+    -- Only well-formed boxes are needed for positive widths. This is a
+    -- box check independent of the polynomial constraints and objectives.
+    pub positive : U.Inside vs lo hi lo → I.Positive w order
+    positive box =
+        let x = U.encode lo lo in
+        let full = U.in-domain vs lo hi w widths lo box in
+        let legal = (I.domains w order x).0 (A.restrict vs order w active x full) in
+        λ i h. omega only (legal i h)
+
+    abbrev bags : List (List ℕ)
+    bags = B.bags (B.clique factors) order
+
+    abbrev pub nodes : ℕ
+    nodes = I.cost w bags
+
+    -- Outer none is a decline with no charge. Only the inner none can
+    -- disprove feasibility. The count is the full bag volume even when
+    -- an infeasible component has been found earlier.
+    abbrev issue : Option ℕ → Option (ℕ × Option (U.Point × T.Score))
+    issue none = none
+    issue (some n) = some (n, T.report classify)
+
+    abbrev pub attempt : ℕ → Option (ℕ × Option (U.Point × T.Score))
+    attempt limit = issue (I.charge w bags limit 0)
+
+    pub accounting : (limit : ℕ) → U.Inside vs lo hi lo → limit ≤ 65536 →
+        ((nodes ≤ limit) × (attempt limit ≡ some (nodes, T.report classify))) ⊎
+        ((limit < nodes) × (attempt limit ≡ none))
+    accounting limit box cap =
+        let paid = I.budget w (B.clique factors) order limit (positive box) cap in
+        elim (dec_le nodes limit) [
+          yes h ↦ inl (h, ap issue (paid.0.1 h))
+        | no h ↦ let over : limit < nodes = omega only h in
+            inr (over, ap issue (paid.1.1 over)) ]
+
+    -- Exact limit is sufficient for a complete answer, independent of
+    -- which feasible solution is selected in a tie.
+    pub enough : (limit : ℕ) → U.Inside vs lo hi lo → limit ≤ 65536 →
+        nodes ≤ limit → attempt limit ≡ some (nodes, T.report classify)
+    enough limit box cap h =
+        ap issue ((I.budget w (B.clique factors) order limit (positive box) cap).0.1 h)
+
+    pub decline : (limit : ℕ) → U.Inside vs lo hi lo → limit ≤ 65536 →
+        limit < nodes → attempt limit ≡ none
+    decline limit box cap h =
+        ap issue ((I.budget w (B.clique factors) order limit (positive box) cap).1.1 h)
+
+    pub release : (limit n : ℕ) (answer : Option (U.Point × T.Score)) →
+        U.Inside vs lo hi lo → limit ≤ 65536 → attempt limit ≡ some (n, answer) →
+        (n ≡ nodes) × (n ≤ limit) × (T.report classify ≡ answer)
+    release limit n answer box cap published = elim (accounting limit box cap) [
+        inr bad ↦ absurd (none-ne-some _ (sym bad.1 ∙ published))
+      | inl paid ↦
+          let same = some_inj.0 (sym paid.1 ∙ published) in
+          let eq = ap (λ z. z.0) same in
+          (sym eq, subst (λ i. i ≤ limit) eq paid.0, ap (λ z. z.1) same)
+      ]
+
+    pub published-empty : (limit n : ℕ) → U.Inside vs lo hi lo → limit ≤ 65536 →
+        attempt limit ≡ some (n, none) → (n ≡ nodes) × (n ≤ limit) ×
+          (¬ ((y : U.Point) × U.Feasible vs lo hi rs y))
+    published-empty limit n box cap published =
+        let r = release limit n none box cap published in (r.0, r.1, empty.0 r.2)
+
+    pub published-optimal : (limit n : ℕ) (y : U.Point) (s : T.Score) →
+        U.Inside vs lo hi lo → limit ≤ 65536 → attempt limit ≡ some (n, some (y, s)) →
+        (n ≡ nodes) × (n ≤ limit) × U.Feasible vs lo hi rs y × (U.scores y gs ≡ s) ×
+        ((z : U.Point) → U.Feasible vs lo hi rs z → T.Lex is s (U.scores z gs))
+    published-optimal limit n y s box cap published =
+        let r = release limit n (some (y, s)) box cap published in
+        let h = optimal y s r.2 in (r.0, r.1, h.0, h.1, h.2)

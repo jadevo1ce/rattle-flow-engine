@@ -1,0 +1,354 @@
+-- The wide global solver uses a checked register sequence. This file
+-- interprets the actual packed fields over unbounded signed integers.
+-- In particular, a negative denominator would *not* pass by absolute
+-- value. Each result below proves the returned denominator is positive.
+use Flow.ReducedCompose as C
+use Flow.RecipeReplay as R
+use GlobalPlanSpec as P
+use Flow.GlobalPointReceipt as T
+use RattleIntegers.Integer as I
+from RattleIntegers.Integer use pos, negsuc
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ◌≢◌
+use native.Nat as N
+use native.Int as Z
+use native.Rat as Q
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌∣◌
+from native.Bool use eqb, ltb
+from native.Gcd use Coprime, gcd, gcd-dvd_left, gcd-dvd_right, Coprime-div-gcd, dvd_of_Coprime
+from std.Bool use Bool, false, true, cond
+from native.Int use ℤ, 𝟘, 𝟙, linear, ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌, nat_abs, of_nat,
+    ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌/◌ as ◌/ᶻ◌
+from native.Rat use ℚ, ◌+◌ as ◌+ᵣ◌, ◌*◌ as ◌*ᵣ◌
+from std.Path use ap, ap₂, sym, subst, refl, ◌∙◌, ◌≡◌
+
+abbrev Bank : Type 0
+Bank = ℕ → ℤ
+
+abbrev Signed : Type 0
+Signed = ℤ × ℤ
+
+abbrev left : Bank → ℕ → ℤ
+left s w = s (w / 16 % 16)
+
+abbrev right : Bank → ℕ → ℤ
+right s w = s (w % 16)
+
+abbrev emit : Bank → ℕ → Signed
+emit s w = cond (eqb (w / 256) 5) (left s w,right s w) (of_nat 0,of_nat 0)
+
+abbrev step : Bank → ℕ → ℕ → Bank
+step s i w k =
+    let a = left s w in let b = right s w in
+    cond (eqb i k)
+      (cond (eqb (w / 256) 1) (of_nat (gcd (nat_abs a) (nat_abs b)))
+       (cond (eqb (w / 256) 2) (a /ᶻ b)
+        (cond (eqb (w / 256) 3) (a *ᶻ b)
+         (cond (eqb (w / 256) 4) (a +ᶻ b)
+          (cond (eqb (w / 256) 6) (s 0 *ᶻ a +ᶻ s 2 *ᶻ b) (of_nat 0))))))
+      (s k)
+
+abbrev pub run : ℕ → C.Pair → C.Pair → Signed
+run kind a b =
+    let s : Bank = λ i. cond (eqb i 0) a.0 (cond (eqb i 1) (of_nat a.1)
+                         (cond (eqb i 2) b.0 (of_nat b.1))) in
+    let x = P.packet kind 0 in let y = P.packet kind 1 in let z = P.packet kind 2 in
+    let u = step (step s 4 x.0) 5 x.1 in
+    let v = step u 6 x.2 in
+    let t = step v 7 y.0 in
+    let r = step (step (step t 8 y.1) 9 y.2) 10 z.0 in
+    cond (eqb (x.2 / 256) 5) (emit u x.2)
+     (cond (eqb (y.0 / 256) 5) (emit v y.0)
+      (cond (eqb (y.1 / 256) 5) (emit t y.1) (emit (step r 11 z.1) z.2)))
+
+abbrev pub encode : C.Pair → Signed
+encode a = (a.0,of_nat a.1)
+
+abbrev pub Exact : Signed → ℚ → Type 0
+Exact r x = (q : C.Pair) × (r ≡ encode q) × C.Reduced q × (C.value q ≡ x)
+
+abbrev unit : C.Pair
+unit = (of_nat 0,1)
+
+abbrev norm : C.Pair → C.Pair
+norm a = C.cancel a (C.divisor a)
+
+normalize-code : (a : C.Pair) → run 0 a unit ≡ encode (norm a)
+normalize-code a =
+    let raw : ℕ → Signed = λ g. (a.0 /ᶻ of_nat g,of_nat a.1 /ᶻ of_nat g) in
+    ap raw (ap (gcd (nat_abs a.0)) (Z.nat_abs-of_nat a.1)) ∙
+      ap (λ v. ((norm a).0,v)) (sym (Z.of_nat-div a.1 (C.divisor a)))
+
+pub normalize : (a : C.Pair) → 0 < a.1 → Exact (run 0 a unit) (C.value a)
+normalize a pa =
+    let ok = C.normalize a pa in
+    (norm a,normalize-code a,ok.0,ok.1)
+
+-- An equal-denominator sum performs one signed add, then exactly the
+-- same cancellation. The proof does not assume the inputs are coprime.
+pub common : (n m : ℤ) (d : ℕ) → 0 < d →
+    Exact (run 4 (n,d) (m,d)) (C.value (n,d) +ᵣ C.value (m,d))
+common n m d hd =
+    let a : C.Pair = (n +ᶻ m,d) in
+    let ok = C.normalize a hd in
+    let scale = C.scaled a (C.term n d +ᶻ C.term m d,d * d) d hd (N.mul-pos hd hd)
+        (Z.add-mul n m (of_nat d)) refl in
+    (norm a,normalize-code a,ok.0,ok.1 ∙ scale ∙ sym (Q.add-fraction n m hd hd))
+
+-- Cross cancellation in a non-integral cut uses the exact product
+-- sequence shared with replay. It needs no second normalization.
+pub cross : (a b : C.Pair) → C.Reduced a → C.Reduced b →
+    C.Reduced (R.run true a b) × (C.value (R.run true a b) ≡ C.value a *ᵣ C.value b)
+cross a b ha hb =
+    subst (λ q. C.Reduced q × (C.value q ≡ C.value a *ᵣ C.value b))
+      (sym (R.multiplication a b)) (C.product-law a b ha hb)
+
+-- Cancel just gcd(S,g), with g = gcd(b,d). It divides d, so dividing
+-- the second denominator before multiplying is exact. No intermediate
+-- b*d is needed, including when that product exceeds the result limit.
+distribute : (x d h : ℕ) → h ∣ d → 0 < d → x * (d / h) ≡ (x * d) / h
+distribute x d h divides hd =
+    let ph = N.pos_of_dvd_of_pos divides hd in
+    let eq = N.mul_assoc x (d / h) h ∙ ap (x *◌) (N.div-mul_cancel h divides) in
+    sym (N.div-eq_of_eq-mul_left ph (sym eq))
+
+abbrev residual : C.Pair → C.Pair → ℕ
+residual a b = gcd (nat_abs (C.sum a b).0) (gcd a.1 b.1)
+
+-- Decode every register of the fused sum before using the coprimality
+-- hypothesis. This equality holds even for unreduced input pairs.
+pub combine-code : (a b : C.Pair) → 0 < b.1 →
+    run 1 a b ≡ encode (C.cancel (C.sum a b) (residual a b))
+combine-code a b pb =
+    let g = gcd a.1 b.1 in
+    let x = a.1 / g in let y = b.1 / g in let n = (C.sum a b).0 in
+    let h = residual a b in
+    let finish : ℤ → ℤ → ℕ → Signed = λ u v t.
+        let s = a.0 *ᶻ v +ᶻ b.0 *ᶻ u in
+        let k = gcd (nat_abs s) t in
+        (s /ᶻ of_nat k,u *ᶻ (of_nat b.1 /ᶻ of_nat k)) in
+    let raw : ℕ → Signed = λ k.
+        finish (of_nat a.1 /ᶻ of_nat k) (of_nat b.1 /ᶻ of_nat k) (nat_abs (of_nat k)) in
+    let hd = N.dvd_trans h (gcd-dvd_right (nat_abs n) g) (gcd-dvd_right a.1 b.1) in
+    let den = ap (of_nat x *ᶻ◌) (sym (Z.of_nat-div b.1 h)) ∙
+        sym (Z.of_nat-mul x (b.1 / h)) ∙ ap of_nat (distribute x b.1 h hd pb) in
+    ap raw (ap₂ gcd (Z.nat_abs-of_nat a.1) (Z.nat_abs-of_nat b.1)) ∙
+      ap₂ (λ u v. finish u v (nat_abs (of_nat g)))
+          (sym (Z.of_nat-div a.1 g)) (sym (Z.of_nat-div b.1 g)) ∙
+      ap (finish (of_nat x) (of_nat y)) (Z.nat_abs-of_nat g) ∙
+      ap (λ v. (n /ᶻ of_nat h,v)) den
+
+pub combine : (a b : C.Pair) → C.Reduced a → C.Reduced b →
+    Exact (run 1 a b) (C.value a +ᵣ C.value b)
+combine a b ha hb =
+    let s = C.sum a b in
+    let value = C.sum-law a b ha.0 hb.0 in
+    let q = C.normalize s value.0 in
+    let encoded = combine-code a b hb.0 ∙
+        ap (λ h. encode (C.cancel s h)) (sym (C.sum-gcd a b ha hb)) in
+    (norm s,encoded,q.0,q.1 ∙ value.1)
+
+-- The program folding the denominators in a row computes their least
+-- common multiple, not just a sufficiently large common denominator.
+abbrev pub mesh : ℕ → ℕ → ℕ
+mesh a b = (a / gcd a b) * b
+
+pub grid-code : (a b : ℕ) →
+    run 2 (of_nat a,b) unit ≡ (of_nat (mesh a b),of_nat (mesh a b))
+grid-code a b =
+    let g = gcd a b in
+    let raw : ℕ → ℤ = λ k. (of_nat a /ᶻ of_nat k) *ᶻ of_nat b in
+    let eq = ap raw (ap₂ gcd (Z.nat_abs-of_nat a) (Z.nat_abs-of_nat b)) ∙
+        ap (◌*ᶻ of_nat b) (sym (Z.of_nat-div a g)) ∙ sym (Z.of_nat-mul _ _) in
+    ap (λ k. (k,k)) eq
+
+pub grid : (a b : ℕ) → 0 < a → 0 < b →
+    let m = mesh a b in (0 < m) × (a ∣ m) × (b ∣ m) ×
+        ((z : ℕ) → a ∣ z → b ∣ z → m ∣ z)
+grid a b pa pb =
+    let g = gcd a b in let x = a / g in let y = b / g in
+    let pg = N.pos_of_dvd_of_pos (gcd-dvd_left a b) pa in
+    let qa = N.div-mul_cancel g (gcd-dvd_left a b) in
+    let qb = N.div-mul_cancel g (gcd-dvd_right a b) in
+    let px = N.pos_of_dvd_of_pos (subst (x ∣◌) qa (N.dvd-mul_right x g)) pa in
+    let eq = ap (x *◌) (sym qb) ∙ sym (N.mul_assoc x y g) ∙
+        N.mul_right_comm x y g ∙ ap (◌* y) qa in
+    let co = Coprime-div-gcd a b pb in
+    (N.mul-pos px pb,subst (a ∣◌) (sym eq) (N.dvd-mul_right a y),N.dvd-mul_left b x,
+      λ z ha hb.
+       let u = z / a in
+       let e = N.mul-div_cancel' a ha in
+       let f = N.mul_right_comm x u g ∙ ap (◌* u) qa ∙ e in
+       let div = subst (y * g ∣◌) (sym f) (subst (◌∣ z) (sym qb) hb) in
+       let yu = dvd_of_Coprime x y u co (N.dvd_of_mul-dvd-mul_right y pg div) in
+       subst (◌∣ z) (sym eq) (subst (a * y ∣◌) e (N.mul-dvd-mul_left y a yu)))
+
+pub coordinate : (a : C.Pair) (d : ℕ) → 0 < a.1 → 0 < d → a.1 ∣ d →
+    let n = C.term a.0 (d / a.1) in
+    (run 3 a (of_nat d,1) ≡ (n,n)) × (C.value (n,d) ≡ C.value a)
+coordinate a d pa pd h =
+    let k = d / a.1 in let n = C.term a.0 k in
+    let eq = ap (a.0 *ᶻ◌) (sym (Z.of_nat-div d a.1)) in
+    (ap (λ v. (v,v)) eq,sym (C.scaled a (n,d) k pa pd refl (N.mul-div_cancel' a.1 h)))
+
+-- A signed comparison is an observation, not an endpoint decision.
+-- Interpret the endpoint commands using the signs emitted by the
+-- integer engine. Mode 1 compares l*d and h*d directly to the numerator.
+abbrev pub Measured : ℤ → ℤ → I.ℤ → Type 0
+Measured a b tag =
+    ((tag ≡ negsuc 0) × (a <ᶻ b)) ⊎ ((tag ≡ pos 0) × (a ≡ b)) ⊎
+    ((tag ≡ pos 1) × (b <ᶻ a))
+
+abbrev pub Both : ℕ → I.ℤ → I.ℤ → Type 0
+Both mode s t = (P.point_bound mode false s ≡ true) × (P.point_bound mode true t ≡ true)
+
+plain : (a b : ℤ) (s : I.ℤ) → Measured a b s →
+    ((P.point_bound 1 false s ≡ true) ↔ (a ≤ᶻ b)) ×
+    ((P.point_bound 1 true s ≡ true) ↔ (b ≤ᶻ a))
+plain a b s observed =
+    elim observed [
+      inl lt ↦ rw lt.0 (grind only (linear,lt.1))
+    | inr rest ↦ elim rest [
+        inl eq ↦ rw eq.0 (grind only (linear,eq.1))
+      | inr gt ↦ rw gt.0 (grind only (linear,gt.1)) ] ]
+
+pub ordinary : (l h n : ℤ) (d : ℕ) (s t : I.ℤ) →
+    Measured (l *ᶻ of_nat d) n s → Measured (h *ᶻ of_nat d) n t →
+    Both 1 s t ↔ T.Inside l h n d
+ordinary l h n d s t low high =
+    let a = (plain _ _ s low).0 in let b = (plain _ _ t high).1 in
+    ((λ pair. (a.0 pair.0,b.0 pair.1)),λ pair. (a.1 pair.0,b.1 pair.1))
+
+-- Modes 2 and 3 compare just the integer endpoint with zero, even
+-- when the denominator of an unused axis exceeds all limb workspaces.
+adjacent : (a : ℤ) (s : I.ℤ) → Measured a 𝟘 s →
+    ((P.point_bound 2 false s ≡ true) ↔ (a ≤ᶻ 𝟘)) ×
+    ((P.point_bound 2 true s ≡ true) ↔ (𝟙 ≤ᶻ a)) ×
+    ((P.point_bound 3 false s ≡ true) ↔ (a ≤ᶻ Z.neg 𝟙)) ×
+    ((P.point_bound 3 true s ≡ true) ↔ (𝟘 ≤ᶻ a))
+adjacent a s observed =
+    elim observed [
+      inl lt ↦ rw lt.0 (grind only (linear,lt.1))
+    | inr rest ↦ elim rest [
+        inl eq ↦ rw eq.0 (grind only (linear,eq.1))
+      | inr gt ↦ rw gt.0 (grind only (linear,gt.1)) ] ]
+
+pub adjacent-unit : (l h : ℤ) (d : ℕ) (s t : I.ℤ) → 1 < d →
+    Measured l 𝟘 s → Measured h 𝟘 t →
+    (Both 2 s t ↔ T.Inside l h 𝟙 d) × (Both 3 s t ↔ T.Inside l h (Z.neg 𝟙) d)
+adjacent-unit l h d s t hd low high =
+    let a = adjacent l s low in let b = adjacent h t high in let inner = T.unit l h d hd in
+    ((λ pair. inner.0.0 (a.0.0 pair.0,b.1.0 pair.1),
+      λ inside. (a.0.1 (inner.0.1 inside).0,b.1.1 (inner.0.1 inside).1)),
+     (λ pair. inner.1.0 (a.2.0 pair.0,b.3.0 pair.1),
+      λ inside. (a.2.1 (inner.1.1 inside).0,b.3.1 (inner.1.1 inside).1)))
+
+-- Both signs of a nonzero coefficient are handled by the same native
+-- cross-cancellation sequence. It always represents the cut -c/a.
+abbrev factor : Bool → ℕ → ℤ
+factor neg k = cond neg (Z.neg (of_nat k)) (of_nat k)
+
+abbrev orient : Bool → ℤ → ℤ
+orient neg c = cond (eqb (P.work 8 false neg false false) 4) c (Z.neg c)
+
+magnitude : (neg : Bool) (k : ℕ) → nat_abs (factor neg k) ≡ k
+magnitude false k = Z.nat_abs-of_nat k
+magnitude true k = Z.nat_abs-neg _ ∙ Z.nat_abs-of_nat k
+
+sign : (neg : Bool) (k e : ℕ) (c : ℤ) → 0 < k →
+    Z.neg c *ᶻ (Z.sign (factor neg k) *ᶻ of_nat e) ≡ orient neg c *ᶻ of_nat e
+sign false k e c hk =
+    let pos : 𝟘 <ᶻ of_nat k = Z.of_nat-<.1 hk in
+    ap (Z.neg c *ᶻ◌) (ap (◌*ᶻ of_nat e) (Z.sign_of_pos pos) ∙ Z.one-mul _)
+sign true k e c hk =
+    let ps : 𝟘 <ᶻ of_nat k = Z.of_nat-<.1 hk in
+    let ng : Z.neg (of_nat k) <ᶻ 𝟘 = omega only (linear,ps) in
+    let rhs = ap (◌*ᶻ of_nat e) (Z.sign_of_neg ng) ∙
+          Z.neg-mul 𝟙 (of_nat e) ∙ ap Z.neg (Z.one-mul _) in
+    ap (Z.neg c *ᶻ◌) rhs ∙ Z.mul-neg _ _ ∙ ap Z.neg (Z.neg-mul _ _) ∙ Z.neg-neg _
+
+oriented : (neg : Bool) (c : ℤ) → nat_abs (orient neg c) ≡ nat_abs c
+oriented false c = Z.nat_abs-neg c
+oriented true c = refl
+
+pub cut : (c : C.Pair) (k e : ℕ) (neg : Bool) → 0 < k →
+    C.Reduced c → C.Reduced (factor neg k,e) →
+    let answer = R.run true (orient neg c.0,c.1) (of_nat e,k) in
+    C.Reduced answer × (C.value answer ≡ Q.neg (C.value c) *ᵣ Q.inv (C.value (factor neg k,e)))
+cut c k e neg hk hc ha =
+    let h : Coprime k e = subst (λ x. Coprime x e) (magnitude neg k) ha.1 in
+    let rev : Coprime e k = λ d a b. h d b a in
+    let left : C.Reduced (orient neg c.0,c.1) =
+        (hc.0,subst (λ x. Coprime x c.1) (sym (oriented neg c.0)) hc.1) in
+    let right : C.Reduced (of_nat e,k) =
+        (hk,subst (λ x. Coprime x k) (sym (Z.nat_abs-of_nat e)) rev) in
+    let correct = cross (orient neg c.0,c.1) (of_nat e,k) left right in
+    let f = ap₂ ◌*ᵣ◌ (Q.neg-fraction c.0 c.1) (Q.inv-fraction (factor neg k) e) ∙
+        Q.mul-fraction (Z.neg c.0) (Z.sign (factor neg k) *ᶻ of_nat e) c.1 (nat_abs (factor neg k)) ∙
+        ap₂ Q.fraction (sign neg k e c.0 hk) (ap (c.1 *◌) (magnitude neg k)) in
+    (correct.0,correct.1 ∙ Q.mul-fraction (orient neg c.0) (of_nat e) c.1 k ∙ sym f)
+
+-- A finite arithmetic gate must test the *reduced* pair, never the
+-- potentially larger operands. The source exception is for replay.
+pub capacity : (a : C.Pair) (limit : ℕ) (source : Bool) →
+    let n = nat_abs a.0 in let d = a.1 in
+    (P.work 1 source (ltb n limit) (ltb d limit) (ltb 0 d) ≡ 1) ↔
+      (0 < d) × ((source ≡ true) ⊎ ((n < limit) × (d < limit)))
+capacity a limit source = grind_qf
+
+pub sides : (op : ℕ) (positive negative : Bool) → op ≤ 2 →
+    (positive ≡ true → negative ≡ false) →
+    let k = P.cuts op positive negative in
+      ((P.side k 1 ≡ 2) ↔ (positive ≡ true) × (op ≢ 1)) ×
+      ((P.side k 2 ≡ 3) ↔ (positive ≡ true) × (op ≢ 2)) ×
+      ((P.side k 1 ≡ 4) ↔ (negative ≡ true) × (op ≢ 2)) ×
+      ((P.side k 2 ≡ 5) ↔ (negative ≡ true) × (op ≢ 1))
+sides op positive negative valid apart = grind_qf
+
+pub depth : (d limit : ℕ) (integer : Bool) → d < 65536 → limit ≤ 40 →
+    let step = P.split_state d limit integer in
+    ((step ≡ (0,0)) ↔ (integer ≡ false) × (limit ≤ d)) ×
+    ((step ≡ (d + 1,1)) ↔ (integer ≡ true)) ×
+    ((step ≡ (d + 1,2)) ↔ (integer ≡ false) × (d < limit))
+depth d limit integer valid bound = grind_qf
+
+-- Compare an unpriced trial with any feasible coordinate after putting
+-- both on a common positive grid. It lies between that coordinate and
+-- zero. No absolute-value minimization by the host is required.
+abbrev selected : ℤ → ℤ → ℕ → ℤ
+selected l h n = cond (eqb n 1) l (cond (eqb n 2) h 𝟘)
+
+pub clamp : (l h : ℤ) (pos neg : Bool) → l ≤ᶻ h →
+    ((pos ≡ true) ↔ (𝟘 <ᶻ l)) → ((neg ≡ true) ↔ (h <ᶻ 𝟘)) →
+    let n = P.probe 3 0 false pos neg in
+    let p = selected l h n in
+    (1 ≤ n) × (n ≤ 3) × (l ≤ᶻ p) × (p ≤ᶻ h) ×
+      ((x : ℤ) → l ≤ᶻ x → x ≤ᶻ h →
+        ((𝟘 ≤ᶻ p) × (p ≤ᶻ x)) ⊎ ((x ≤ᶻ p) × (p ≤ᶻ 𝟘)))
+clamp l h false false ordered lo hi =
+    let lower : l ≤ᶻ 𝟘 = grind only (linear,lo) in
+    let upper : 𝟘 ≤ᶻ h = grind only (linear,hi) in
+    (omega,omega,lower,upper,λ x left right. elim (Z.≤_total 𝟘 x) [
+       inl positive ↦ inl (omega linear,positive)
+     | inr negative ↦ inr (negative,omega linear) ])
+clamp l h true false ordered lo hi =
+    (omega,omega,omega linear,ordered,λ x left right. inl (omega only (linear,lo.0 refl),left))
+clamp l h false true ordered lo hi =
+    (omega,omega,ordered,omega linear,λ x left right. inr (right,omega only (linear,hi.0 refl)))
+clamp l h true true ordered lo hi = absurd (omega only (linear,lo.0 refl,ordered,hi.0 refl))
+
+-- The only exact division shortcuts in the register interpreter are
+-- equality and opposite equality. The divisor may exceed the workspace.
+abbrev shortcut : ℤ → ℤ → Bool → Bool → ℤ
+shortcut n d same opposite =
+    let k = P.work 9 false same opposite false in
+    cond (eqb k 1) 𝟙 (cond (eqb k 2) (Z.neg 𝟙) (n /ᶻ d))
+
+pub quotient : (n d : ℤ) (same opposite : Bool) → d ≢ 𝟘 →
+    (same ≡ true → n ≡ d) → (opposite ≡ true → n ≡ Z.neg d) →
+    shortcut n d same opposite ≡ n /ᶻ d
+quotient n d true opposite nonzero eq neg =
+    sym (ap (◌/ᶻ d) (eq refl ∙ sym (Z.one-mul d)) ∙ Z.mul-div_cancel 𝟙 nonzero)
+quotient n d false true nonzero eq neg =
+    let reverse = Z.neg-mul 𝟙 d ∙ ap Z.neg (Z.one-mul d) in
+    sym (ap (◌/ᶻ d) (neg refl ∙ sym reverse) ∙ Z.mul-div_cancel (Z.neg 𝟙) nonzero)
+quotient n d false false nonzero eq neg = refl

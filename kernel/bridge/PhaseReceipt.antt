@@ -1,0 +1,917 @@
+-- Strict execution of the lexicographic LP stage protocol. The reference
+-- run is used only as a proof target. No missing command is executed.
+use PhasePlanSpec as P
+use Rattle.locks.specs as K
+use Rattle.locks.specs.Final as F
+use Rattle.locks.specs.Dependencies as H
+use Rattle.StageCommit as A
+use Rattle.FinalPlan as G
+use Flow.StageDispatch as D
+use Flow.LexStages as L
+use Flow.StageCommitReplay as C
+from Flow.MixedSearch use Best
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌%◌, ◌≤◌, ◌<◌
+from native.Rat use ℚ
+from native.List use length
+from native.Bool use eqb, leb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, false≢true, Bool-discrete, and-eq-true_iff
+from std.HLevel use Discrete
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Option use Option, none, some, some-injective, none-ne-some
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+-- The ten preliminary slots are in increasing priority order. The
+-- separate reporting lock K.active 10 is queried after the main solve.
+abbrev pub flags : L.Features → List Bool
+flags g =
+    [ K.active 0 g.importCost false false false,
+      K.active 1 g.demandCost g.held false false,
+      K.active 2 false false g.residual false,
+      K.active 3 false false g.utilization false,
+      K.active 4 false false g.imports g.breakpoints,
+      K.active 5 g.sourceCost false false false,
+      K.active 6 false g.held g.discrete false,
+      K.active 7 g.activityCost g.held false false,
+      K.active 8 g.referenceCost false g.referenceRequested false,
+      K.active 9 g.sinkCost false false false ]
+
+pub mask : (g : L.Features) → L.pack (flags g) ≡ L.mask-of g
+mask g = refl
+
+pub action : (g : C.Goal) (a : C.Answer) →
+    K.action a.optimal (C.present a.solution) (C.complete a.complete) (C.present g.utilization)
+      ≡ C.act g a
+action g a = refl
+
+-- The expected value is used only to validate a returned word.
+abbrev pub command : ℕ → ℕ → Bool → Bool → Bool → Bool → Option ℕ → Option ℕ
+command m c f p s v = C.check ℕ_discrete (D.host m c f p s v)
+
+pub dispatch : (m c : ℕ) (f p s v : Bool) (raw : Option ℕ) (r : ℕ) →
+    command m c f p s v raw ≡ some r ↔ ((raw ≡ some r) × (r ≡ P.command m c f p s v))
+dispatch m c f p s v none r =
+    ((λ h. absurd (none-ne-some _ h)),λ h. absurd (none-ne-some _ h.0))
+dispatch m c f p s v (some x) r =
+    let want = D.host m c f p s v in
+    let e = D.agrees m c f p s v in
+    ((λ h.
+        let eq = C.accepted ℕ_discrete want (some x) r h in
+        let same : x ≡ want = elim (ℕ_discrete x want) [
+            yes a ↦ a
+          | no bad ↦ absurd (none-ne-some _ (sym (C.reject ℕ_discrete want x bad) ∙ h)) ] in
+        (ap some (same ∙ sym eq),eq ∙ e)),
+      λ h. let hit = h.1 ∙ sym e in
+        ap (C.check ℕ_discrete want) (h.0 ∙ ap some hit) ∙ C.honest ℕ_discrete want ∙ ap some (sym hit))
+
+
+-- The ledger records actual callback charges, including a paid solve
+-- whose lock operation subsequently stops. Dispatch itself is unpaid.
+abbrev pub Ledger : Type 0
+Ledger = List (ℕ × ℕ)
+
+abbrev pub Audit : Type 0 → Type 0
+Audit Y = Ledger × Option (D.Result Y)
+
+abbrev pub Check : Type 0 → Type 0
+Check X = ℕ → X → ℕ × Bool
+
+abbrev pub total : Ledger → ℕ
+total [] = 0
+total (a ∷ xs) = a.1 + total xs
+
+abbrev pub tags : Ledger → List ℕ
+tags [] = []
+tags (a ∷ xs) = a.0 ∷ tags xs
+
+mod _ {X Y : Type 0} where
+  abbrev pub stop : Audit Y
+  stop = ([],none)
+
+  abbrev push : ℕ → ℕ → Bool → (D.Result Y → D.Result Y) → Audit Y → Audit Y
+  push i fee false fn _ = ([ (i,fee) ],none)
+  push i fee true fn (log,none) = ((i,fee) ∷ log,none)
+  push i fee true fn (log,some r) = ((i,fee) ∷ log,some (fn r))
+
+  abbrev req : ℕ → Bool → D.Result Y → D.Result Y
+  req i p r = ((i,p) ∷ r.0,r.1,r.2,r.3)
+  abbrev serial : D.Result Y → D.Result Y
+  serial r = (r.0,true,r.2,r.3)
+
+  abbrev turn : D.Ops X Y → Check X → X → (ℕ → Bool → Bool → X → Audit Y) →
+      ℕ → Bool → Audit Y
+  turn op check x more i bad =
+      let paid = check i x in
+      cond (eqb i 11) ([ (i,paid.0) ],cond paid.1 (some ([],false,bad,op.main x)) none)
+        (cond (eqb i 10)
+           (push i paid.0 paid.1 serial (more 11 bad true (op.serial x)))
+           (let y = op.required i x in
+            push i paid.0 paid.1 (req i y.1) (more (i + 1) bad y.1 y.0)))
+
+  abbrev route : D.Ops X Y → Check X → X → (ℕ → Bool → Bool → X → Audit Y) →
+      Option ℕ → Audit Y
+  route op check x more none = stop
+  route op check x more (some code) = turn op check x more (code % 16) (leb 16 code)
+
+  abbrev pub run : ℕ → D.Ops X Y → D.Wire X → Check X → ℕ → ℕ → Bool → Bool → X → Audit Y
+  run m op w check zero c f p x = stop
+  run m op w check (suc k) c f p x =
+      let t = op.read x in
+      let raw = w m c f p t.0 t.1 t.2 in
+      route op check t.2 (run m op w check k) (command m c f p t.0 t.1 raw)
+
+  pub missing : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X)
+      (k c : ℕ) (f p : Bool) (x : X) →
+      let t = op.read x in
+      command m c f p t.0 t.1 (w m c f p t.0 t.1 t.2) ≡ none →
+      run m op w check (suc k) c f p x ≡ stop
+  missing m op w check k c f p x h =
+      ap (route op check (op.read x).2 (run m op w check k)) h
+
+  abbrev pub Consistent : Audit Y → D.Result Y → Type 0
+  Consistent a r =
+      (rest : List ℕ) × (tags a.0 ++ rest ≡ D.commands r) ×
+      (a.1 ≡ none ⊎ ((a.1 ≡ some r) × (rest ≡ [])))
+
+  short : (r : D.Result Y) → Consistent stop r
+  short r = (D.commands r,refl,inl refl)
+
+  extend : (i fee : ℕ) (ok : Bool) (fn : D.Result Y → D.Result Y)
+      (a : Audit Y) (r : D.Result Y) → Consistent a r →
+      D.commands (fn r) ≡ i ∷ D.commands r → Consistent (push i fee ok fn a) (fn r)
+  extend i fee false fn a r ih eq = (D.commands r,sym eq,inl refl)
+  extend i fee true fn (xs,none) r ih eq =
+      (ih.0,ap (i ∷◌) ih.1 ∙ sym eq,inl refl)
+  extend i fee true fn (xs,some y) r ih eq =
+      (ih.0,ap (i ∷◌) ih.1 ∙ sym eq,elim ih.2 [
+          inl fail ↦ absurd (none-ne-some _ (sym fail))
+        | inr full ↦ inr (ap (λ t. some (fn t)) (some-injective _ _ full.0),full.1) ])
+
+  last : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (k : ℕ) (bad : Bool) (x : X) (r : D.Result Y) →
+      D.loop m op w k 11 bad true x ≡ some r → D.commands (serial r) ≡ 10 ∷ D.commands r
+  last m op w zero bad x r hit = absurd (none-ne-some _ hit)
+  last m op w (suc k) false x r hit =
+      let t = op.read x in
+      let fix = D.unique (D.host m 11 false true t.0 t.1) (w m 11 false true t.0 t.1 t.2) in
+      let e : D.loop m op w (suc k) 11 false true x ≡ some ([],false,false,op.main t.2) = rw (fix) refl in
+      rw (some-injective _ _ (sym hit ∙ e)) refl
+  last m op w (suc k) true x r hit =
+      let t = op.read x in
+      let fix = D.unique (D.host m 11 true true t.0 t.1) (w m 11 true true t.0 t.1 t.2) in
+      let e : D.loop m op w (suc k) 11 true true x ≡ some ([],false,true,op.main t.2) = rw (fix) refl in
+      rw (some-injective _ _ (sym hit ∙ e)) refl
+
+
+  abbrev Matches : Audit Y → Option (D.Result Y) → Type 0
+  Matches a none = Unit
+  Matches a (some r) = Consistent a r
+
+  lift-empty : (r : Option (D.Result Y)) → Matches stop r
+  lift-empty none = tt
+  lift-empty (some r) = short r
+
+  -- Compare the rejecting protocol to the existing total semantics at
+  -- the SAME program counter. At the serial step the only possible
+  -- suffix is main, including when verification remains enabled.
+  advance : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X)
+      (k : ℕ) → ((c : ℕ) (f p : Bool) (x : X) →
+          Matches (run m op w check k c f p x) (D.loop m op w k c f p x)) →
+      (c : ℕ) (f p : Bool) (x : X) →
+      Matches (run m op w check (suc k) c f p x) (D.loop m op w (suc k) c f p x)
+  advance m op w check k ih c f p x =
+      let t = op.read x in let raw = w m c f p t.0 t.1 t.2 in
+      decide (command m c f p t.0 t.1 raw) refl
+    where
+      split : (o : Option (D.Result Y)) → (o ≡ none) ⊎ ((r : D.Result Y) × (o ≡ some r))
+      split none = inl refl
+      split (some r) = inr (r,refl)
+      terminal : (i : ℕ) (bill : ℕ × Bool) (b : Bool) (result : Y) → i ≡ 11 →
+          Matches ([ (i,bill.0) ],cond bill.1 (some ([],false,b,result)) none)
+            (some ([],false,b,result))
+      terminal i (fee,false) b result e = ([],ap (◌∷ []) e,inl refl)
+      terminal i (fee,true) b result e = ([],ap (◌∷ []) e,inr (refl,refl))
+
+      branch : (i : ℕ) (bad : Bool) →
+          let t = op.read x in
+          let expected = D.step m c f p t.0 t.1 (w m c f p t.0 t.1 t.2) in
+          expected % 16 ≡ i → leb 16 expected ≡ bad →
+          Matches (turn op check t.2 (run m op w check k) i bad) (D.loop m op w (suc k) c f p x)
+      branch i bad slot flag =
+          let t = op.read x in let st = t.2 in
+          let y = op.required i st in
+          let h = ih 11 bad true (op.serial st) in
+          let u = ih (i + 1) bad y.1 y.0 in
+          elim (ℕ_discrete i 11) [
+              yes main ↦
+                rw (slot,flag,(eqb-eq-true_iff _ _).1 main) (terminal i (check i st) bad (op.main st) main)
+            | no smaller ↦ elim (ℕ_discrete i 10) [
+                yes ser ↦
+                    elim (split (D.loop m op w k 11 bad true (op.serial st))) [
+                      inl denied ↦ rw (slot,flag,(eqb-eq-false_iff _ _).1 smaller,
+                          (eqb-eq-true_iff _ _).1 ser,denied) tt
+                    | inr done ↦
+                        rw (slot,flag,(eqb-eq-false_iff _ _).1 smaller,
+                            (eqb-eq-true_iff _ _).1 ser,done.1)
+                            (extend i _ _ serial _ done.0
+                             (subst (Matches _) done.1 h)
+                             (last m op w k bad (op.serial st) _ done.1 ∙
+                                ap (◌∷ D.commands done.0) (sym ser))) ]
+              | no earlier ↦
+                    elim (split (D.loop m op w k (i + 1) bad y.1 y.0)) [
+                      inl denied ↦ rw (slot,flag,(eqb-eq-false_iff _ _).1 smaller,
+                          (eqb-eq-false_iff _ _).1 earlier,denied) tt
+                    | inr done ↦ rw (slot,flag,(eqb-eq-false_iff _ _).1 smaller,
+                          (eqb-eq-false_iff _ _).1 earlier,done.1)
+                          (extend i _ _ (req i y.1) _ done.0 (subst (Matches _) done.1 u) refl) ] ] ]
+      decide : (rc : Option ℕ) → command m c f p (op.read x).0 (op.read x).1
+          (w m c f p (op.read x).0 (op.read x).1 (op.read x).2) ≡ rc →
+          Matches (route op check (op.read x).2 (run m op w check k) rc)
+                  (D.loop m op w (suc k) c f p x)
+      decide none eq = lift-empty _
+      decide (some r) eq =
+          let t = op.read x in let raw = w m c f p t.0 t.1 t.2 in
+          let code = (dispatch m c f p t.0 t.1 raw r).0 eq in
+          let expected = D.step m c f p t.0 t.1 raw in
+          let e : r ≡ expected = code.1 ∙ sym (D.replay m c f p t.0 t.1 raw) in
+          rw (e) (branch (expected % 16) (leb 16 expected) refl refl)
+
+  compare : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X)
+      (k c : ℕ) (f p : Bool) (x : X) →
+      Matches (run m op w check k c f p x) (D.loop m op w k c f p x)
+  compare m op w check zero c f p x = tt
+  compare m op w check (suc k) c f p x =
+      advance m op w check k (compare m op w check k) c f p x
+
+  abbrev pub execute : ℕ → D.Ops X Y → D.Wire X → Check X → X → Audit Y
+  execute m op w check x = run m op w check 12 0 false true x
+
+  pub prefix : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X) (x : X) →
+      Consistent (execute m op w check x) (D.reference (L.schedule m) op x false)
+  prefix m op w check x =
+      subst (Matches (execute m op w check x)) (D.run m op w x) (compare m op w check 12 0 false true x)
+
+  pub accepted : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X)
+      (x : X) (r : D.Result Y) → (execute m op w check x).1 ≡ some r →
+      D.loop m op w 12 0 false true x ≡ some r
+  accepted m op w check x r hit = elim (prefix m op w check x).2 [
+      inl denied ↦ absurd (none-ne-some _ (sym denied ∙ hit))
+    | inr done ↦ D.run m op w x ∙ sym done.0 ∙ hit ]
+
+  -- Each paid callback, including the last interrupted one, has a
+  -- distinct slot. The same property therefore holds on all exits.
+  pub once : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X)
+      (x : X) (i : ℕ) → D.times i (tags (execute m op w check x).0) ≤ 1
+  once m op w check x i =
+      let h = prefix m op w check x in
+      let a = tags (execute m op w check x).0 in
+      let complete = D.once m op w x _ (D.run m op w x) i in
+      let bound = limit m ((op.read (D.prefix (L.schedule m) op x)).0 &&
+                            (op.read (D.prefix (L.schedule m) op x)).1) in
+      let le = before a h.0 in
+      omega only (le,ap (D.times i) h.1,complete,bound)
+    where
+      limit : (bits : ℕ) (serial : Bool) → D.indicator bits serial i ≤ 1
+      limit bits serial = grind
+      before : (xs ys : List ℕ) → D.times i xs ≤ D.times i (xs ++ ys)
+      before [] ys = omega
+      before (j ∷ xs) ys = omega only (before xs ys)
+
+  abbrev pub Complete : ℕ → D.Result Y → Type 0
+  Complete m r = (L.labels r.0 ≡ L.schedule m) × ((r.2 ≡ true) ↔ D.Missed r.0)
+
+  pub completed : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X)
+      (x : X) (r : D.Result Y) → (execute m op w check x).1 ≡ some r → Complete m r
+  completed m op w check x r hit =
+      let h = accepted m op w check x r hit in
+      ((D.order m op w x r h).0,D.failure m op w x r h)
+
+  pub refused : (m : ℕ) (op : D.Ops X Y) (w : D.Wire X) (check : Check X)
+      (k c : ℕ) (f p : Bool) (x : X) (code : ℕ) →
+      let t = op.read x in let i = code % 16 in
+      command m c f p t.0 t.1 (w m c f p t.0 t.1 t.2) ≡ some code →
+      (check i t.2).1 ≡ false →
+      run m op w check (suc k) c f p x ≡ ([ (i,(check i t.2).0) ],none)
+  refused m op w check k c f p x code h fail =
+      let y = (op.read x).2 in let i = code % 16 in
+      ap (route op check y (run m op w check k)) h ∙
+      rw (fail) (only i (check i y).0 (eqb i 11) (eqb i 10))
+    where
+      only : (i fee : ℕ) (main serial : Bool) →
+          let cancel : Audit Y = ([ (i,fee) ],none) in
+          cond main cancel (cond serial cancel cancel) ≡ cancel
+      only i fee true s = refl
+      only i fee false true = refl
+      only i fee false false = refl
+
+
+-- Required helpers. An empty pin list may already have been returned by
+-- the host's empty-input arm. A batch refusal is never enough by itself:
+-- the other arm verifies each needed result on the very same Answer.
+abbrev pub supplied : {X : Type 0} → Discrete X → X → Option X → Bool
+supplied d want raw = C.present (C.check d want raw)
+
+pub receipt : {X : Type 0} (d : Discrete X) (want : X) (raw : Option X) →
+    (supplied d want raw ≡ true) ↔ (raw ≡ some want)
+receipt d want none = ((λ h. absurd (false≢true h)),λ h. absurd (none-ne-some _ h))
+receipt d want (some x) =
+    ((λ h. elim (d x want) [
+        yes e ↦ ap some e
+      | no ne ↦ absurd (false≢true (sym (ap C.present (C.reject d want x ne)) ∙ h)) ]),
+      λ h. ap (supplied d want) h ∙ ap C.present (C.honest d want))
+
+abbrev pub prepared : List Bool → ℕ → (ℕ → Option Bool) → Bool
+prepared [] i reply = true
+prepared (b ∷ bs) i reply = supplied Bool-discrete b (reply i) && prepared bs (suc i) reply
+
+abbrev pub Bits : List Bool → ℕ → (ℕ → Option Bool) → Type 0
+Bits [] i reply = Unit
+Bits (b ∷ bs) i reply = (reply i ≡ some b) × Bits bs (suc i) reply
+
+pub activated : (bs : List Bool) (i : ℕ) (reply : ℕ → Option Bool) →
+    (prepared bs i reply ≡ true) ↔ Bits bs i reply
+activated [] i reply = ((λ _. tt),λ _. refl)
+activated (b ∷ bs) i reply =
+    let left = receipt Bool-discrete b (reply i) in
+    let right = activated bs (suc i) reply in
+    ((λ h. let p = (and-eq-true_iff _ _).0 h in (left.0 p.0,right.0 p.1)),
+      λ h. (and-eq-true_iff _ _).1 (left.1 h.0,right.1 h.1))
+
+pub verification : (a : C.Answer) →
+    H.plan (C.incomplete a.complete) (C.present a.suspect) (not (eqb (length a.issues) 0))
+      ≡ C.verification a
+verification a = eq (C.incomplete a.complete) (C.present a.suspect) (eqb (length a.issues) 0)
+  where
+    eq : (failed listed empty : Bool) → H.plan failed listed (not empty) ≡
+        cond failed (cond listed (cond empty 2 1) (cond empty 4 3)) 0
+    eq a b true = refl
+    eq a b false = refl
+
+-- A mixed lock has precedence over both an ordinary objective lock
+-- and a utilization coordinate. The pin-only action has no tail reply.
+abbrev pub tail-ready : C.FP → C.Goal → C.Answer → C.Replies → Bool
+tail-ready f g a raw =
+    cond (C.present a.mixed || C.complete a.complete) true
+       (elim g.utilization [
+          none ↦ supplied C.endings (C.expected f g.target g.cost (C.primal a)) raw.lock
+        | some j ↦ supplied C.words (C.unit g.n j) (raw.units j) ])
+
+abbrev pub helpers : C.FP → C.Goal → C.Answer → C.Vec → C.Replies → Bool
+helpers f g a prior raw =
+    supplied ℕ_discrete (C.act g a) raw.code &&
+    cond (C.success a)
+        (supplied ℕ_discrete (C.verification a) raw.report &&
+          (supplied C.queues (C.issue g.n prior a.positive) raw.bulk && tail-ready f g a raw)) true
+
+abbrev pub admit : C.FP → C.Goal → C.Answer → C.Vec → C.Replies → Bool
+admit f g a prior raw =
+    C.present (C.offer f g a prior raw.combined) || helpers f g a prior raw
+
+pub required : (f : C.FP) (g : C.Goal) (a : C.Answer) (prior : C.Vec) (raw : C.Replies) →
+    C.offer f g a prior raw.combined ≡ none → admit f g a prior raw ≡ true →
+    (raw.code ≡ some (K.action a.optimal (C.present a.solution) (C.complete a.complete)
+      (C.present g.utilization))) ×
+    ((C.success a ≡ false) ↔ (raw.code ≡ some 0)) ×
+    (C.success a ≡ true →
+      (raw.report ≡ some (H.plan (C.incomplete a.complete) (C.present a.suspect)
+                                     (not (eqb (length a.issues) 0)))) ×
+      (raw.bulk ≡ some (C.issue g.n prior a.positive)) × (tail-ready f g a raw ≡ true))
+required f g a prior raw miss ok =
+    let good : helpers f g a prior raw ≡ true =
+          sym (ap (λ z. C.present z || helpers f g a prior raw) miss) ∙ ok in
+    let split = (and-eq-true_iff _ _).0 good in
+    let act = (receipt ℕ_discrete (C.act g a) raw.code).0 split.0 in
+    let bad = (A.actions a.optimal (C.present a.solution) (C.complete a.complete)
+                                       (C.present g.utilization)).0 in
+    (act,((λ fail. act ∙ ap some (bad.1 fail)),λ denied. bad.0 (some-injective _ _ (sym act ∙ denied))),
+       λ pass.
+          let left = supplied ℕ_discrete (C.verification a) raw.report in
+          let right = supplied C.queues (C.issue g.n prior a.positive) raw.bulk && tail-ready f g a raw in
+          let both : left && right ≡ true =
+              sym (ap (λ b. cond b (left && right) true) pass) ∙ split.1 in
+          let result = (and-eq-true_iff _ _).0 both in
+          let rest = (and-eq-true_iff _ _).0 result.1 in
+          ((receipt ℕ_discrete _ raw.report).0 result.0 ∙ ap some (sym (verification a)),
+           (receipt C.queues _ raw.bulk).0 rest.0,rest.1))
+
+
+-- The state read by the next dispatch is the state committed by the
+-- last successful operation. No read itself runs an LP. For serial the
+-- empty option means no targets. A coordinate failure before its solve
+-- or an interrupted main solve is represented by the external guard.
+pub record Context : Type 0 where
+    pub fp : C.FP
+    pub solve : C.Solver
+    pub raw : C.Source
+    pub goal : ℕ → C.Goal
+    pub settled : Bool
+    pub verified : C.Session → Bool
+    pub trial : C.Session → Option C.Trial
+    pub response : C.Trial → Option Bool
+    pub coordinates : C.Session → Bool
+    pub main : C.Session → ℕ × Option C.Session
+
+abbrev pub hooks : Context → C.Hooks
+hooks t = record {
+    goal = t.goal;
+    read = λ s. (t.settled,t.verified s,s);
+    serial = C.serial-call t.trial t.response;
+    main = λ s. elim (t.main s).1 [ none ↦ s | some r ↦ r ]
+  }
+
+abbrev pub ops : Context → D.Ops C.Session C.Session
+ops t = C.operations t.fp t.solve (C.guarded t.fp t.raw) (hooks t)
+
+abbrev pub serial-bill : Context → Option C.Trial → ℕ × Bool
+serial-bill t none = (0,true)
+serial-bill t (some r) = (r.answer.charge,
+    supplied Bool-discrete (C.serial r.certify r.answer) (t.response r))
+
+abbrev pub payment : Context → Check C.Session
+payment t i s =
+    cond (C.running s)
+      (cond (eqb i 11) ((t.main s).0,C.present (t.main s).1)
+       (cond (eqb i 10) (cond (t.coordinates s) (serial-bill t (t.trial s)) (0,false))
+         (let g = t.goal i in let a = t.solve s (C.request g s.state) in
+          (a.charge,admit t.fp g a s.state.prior (t.raw s g a) &&
+                    C.running (C.step t.fp t.solve (C.guarded t.fp t.raw) s g)))))
+      (0,false)
+
+-- A missing combined export can switch to the individual Rattle
+-- operations, without a second solve. In both paths, pins retain first
+-- occurrence order and precede the mixed or ordinary objective lock.
+pub charged : (t : Context) → C.NoRecovery t.fp → (s : C.Session) (i : ℕ) → i < 10 →
+    (payment t i s).1 ≡ true →
+    let g = t.goal i in let req = C.request g s.state in let a = t.solve s req in
+    let ids = C.fifo s.state.prior a.positive in
+    let step = (ops t).required i s in let next = step.0 in
+    (admit t.fp g a s.state.prior (t.raw s g a) ≡ true) ×
+    (step.1 ≡ C.success a) × (next.history ≡ (req,a) ∷ s.history) ×
+    (next.spent ≡ s.spent + (payment t i s).0) ×
+    (step.1 ≡ false → next.state ≡ C.unchanged s.state) ×
+    (step.1 ≡ true →
+      (next.state.prior ≡ s.state.prior ++ ids) × C.Fresh s.state.prior ids ×
+      (next.state.equations ≡
+        (s.state.equations ++ map C.mechanical (map (C.unit g.n) ids)) ++
+          (C.close t.fp g a (C.lock t.fp g a)).1))
+charged t safe s i lt ready =
+    let g = t.goal i in let a = t.solve s (C.request g s.state) in
+    let u = C.guarded t.fp t.raw in
+    let h = admit t.fp g a s.state.prior (t.raw s g a) in
+    let body = h && C.running (C.step t.fp t.solve u s g) in
+    let active : C.running s ≡ true = force (C.running s) _ ready in
+    let r = (eqb-eq-false_iff i 11).1 (λ e. absurd (omega only (e,lt))) in
+    let q = (eqb-eq-false_iff i 10).1 (λ e. absurd (omega only (e,lt))) in
+    let bill : payment t i s ≡ (a.charge,body) = rw (active,r,q) refl in
+    let passed = C.passed t.fp safe t.solve t.raw s g in
+    let yes = (and-eq-true_iff h _).0 (ap (λ (v : ℕ × Bool). v.1) (sym bill) ∙ ready) in
+    rw (bill,active)
+      (yes.0,passed,(C.charge t.fp t.solve u s g).0,(C.charge t.fp t.solve u s g).2,
+       (λ bad. (C.charged-failure t.fp safe t.solve t.raw s g (sym passed ∙ bad)).0),
+       λ ok. let pins = C.support t.fp safe g a s.state (t.raw s g a) (sym passed ∙ ok) in
+         (pins.0,pins.1,pins.3))
+  where
+    force : (b : Bool) (x : ℕ × Bool) → (cond b x (0,false)).1 ≡ true → b ≡ true
+    force true x h = refl
+    force false x h = absurd (false≢true h)
+
+-- Slots 1, 7 and 8 may be absent by construction without consulting
+-- a kernel. Normalize those disabled slots to false, never a true bit.
+abbrev pub switches : L.Features → (ℕ → Option Bool) → ℕ → Option Bool
+switches g raw i = cond (((eqb i 1 || eqb i 7) && not g.held) ||
+                         (eqb i 8 && not g.referenceRequested)) (some false) (raw i)
+
+abbrev pub pipeline : Context → L.Features → (ℕ → Option Bool) →
+    D.Wire C.Session → C.Session → Audit C.Session
+pipeline t g bits wire s =
+    cond (prepared (flags g) 0 (switches g bits))
+      (execute (L.pack (flags g)) (ops t) wire (payment t) s) (stop {X = C.Session})
+
+pub stages : (t : Context) → C.NoRecovery t.fp → (g : L.Features)
+    (bits : ℕ → Option Bool) (w : D.Wire C.Session) (s : C.Session)
+    (r : D.Result C.Session) → (pipeline t g bits w s).1 ≡ some r →
+    Bits (flags g) 0 (switches g bits) × Complete {X = C.Session} (L.mask-of g) r ×
+    (r ≡ D.reference (L.schedule (L.mask-of g))
+          (C.operations t.fp t.solve (C.direct t.fp) (hooks t)) s false) ×
+    ((i : ℕ) → D.times i (tags (pipeline t g bits w s).0) ≤ 1)
+stages t safe g bits w s r hit =
+    let m = L.mask-of g in
+    let ready = prepared (flags g) 0 (switches g bits) in
+    let issued = execute m (ops t) w (payment t) s in
+    let valid : ready ≡ true = force ready issued hit in
+    let eq : pipeline t g bits w s ≡ issued = rw valid refl in
+    let ok = ap (λ (a : Audit C.Session). a.1) (sym eq) ∙ hit in
+    ((activated (flags g) 0 (switches g bits)).0 valid,
+     completed m (ops t) w (payment t) s r ok,
+     some-injective _ _ (sym (accepted m (ops t) w (payment t) s r ok) ∙
+                          C.scheduled t.fp safe t.solve t.raw (hooks t) m w s),
+     λ i. rw eq (once m (ops t) w (payment t) s i))
+  where
+    force : (b : Bool) (a : Audit C.Session) → (cond b a (stop {X = C.Session})).1 ≡ some r → b ≡ true
+    force true x h = refl
+    force false x h = absurd (none-ne-some _ h)
+
+
+-- Final observation of the main solve. This gate is reached only after
+-- the separate unsafe-floating restart check. "direct" requires a proof
+-- on the original rows, never a proof using a temporary lock.
+pub record Summary : Type 0 where
+    pub main : C.Answer
+    pub exact : Bool
+    pub fast : Bool
+    pub verify : Bool
+    pub outstanding : Bool
+    pub unsupported : Bool
+    pub breakpoint : Bool
+    pub original : Bool
+    pub certificate : Bool
+    pub equation : Bool
+    pub balance : Bool
+
+abbrev pub incomplete : Summary → Bool
+incomplete s = not (C.complete s.main.complete) || s.outstanding
+abbrev pub direct : Summary → Bool
+direct s = s.original && (s.certificate || s.equation)
+
+abbrev pub wanted : Summary → Bool → G.Plan
+wanted s bad =
+    G.expected s.exact s.fast bad (C.success s.main) s.verify (incomplete s)
+       s.unsupported s.breakpoint (direct s) s.balance
+
+abbrev pub disposition : Summary → Bool → G.Plan
+disposition s bad =
+    F.plan s.exact s.fast bad (C.success s.main) s.verify (incomplete s)
+       s.unsupported s.breakpoint (direct s) s.balance
+
+agrees : (s : Summary) (bad : Bool) → wanted s bad ≡ disposition s bad
+agrees s bad =
+    G.host s.exact s.fast bad (C.success s.main) s.verify (incomplete s)
+       s.unsupported s.breakpoint (direct s) s.balance
+
+pub record Final : Type 0 where
+    pub report : Option ℕ
+    pub read : Bool
+    pub actual : G.Plan
+
+-- The number of calls to checkOriginal and the optional action.
+-- Malformed, unavailable and mismatching packets return before the
+-- original-system probe. A valid ask=2 runs that probe outside the
+-- transaction, with no second attempt, even if the probe aborts.
+abbrev pub Decision : Type 0
+Decision = ℕ × Option ℕ
+
+abbrev pub ready : Summary → Bool → Final → Bool
+ready s bad a =
+    supplied ℕ_discrete (C.verification s.main) a.report && G.accept a.read a.actual (wanted s bad)
+
+abbrev pub decide : G.Plan → Option Bool → Decision
+decide p raw =
+    cond (eqb p.0 2)
+      (1,elim raw [ none ↦ none | some b ↦ some (G.pick p b) ])
+      (0,some (G.pick p false))
+
+abbrev pub finish : Summary → Bool → Final → Option Bool → Decision
+finish s bad a raw = cond (ready s bad a) (decide a.actual raw) (0,none)
+
+pub no-query : (s : Summary) (bad : Bool) (a : Final) (raw : Option Bool) →
+    (finish s bad a raw ≡ (0,none)) ↔ (ready s bad a ≡ false)
+no-query s bad a raw =
+    ((λ h. off (ready s bad a) a.actual h),λ h. rw h refl)
+  where
+    off : (b : Bool) (p : G.Plan) →
+        cond b (decide p raw) (0,none) ≡ (0,none) → b ≡ false
+    off false p h = refl
+    off true p h = elim (ℕ_discrete p.0 2) [
+        yes ask ↦
+        let fee : (decide p raw).0 ≡ 1 = rw ((eqb-eq-true_iff _ _).1 ask) refl in
+        absurd (omega only (ap (λ (d : Decision). d.0) h,fee))
+      | no skip ↦
+        let no : decide p raw ≡ (0,some (G.pick p false)) =
+            rw ((eqb-eq-false_iff _ _).1 skip) refl in
+        absurd (none-ne-some _ (ap (λ (d : Decision). d.1) (sym h ∙ no))) ]
+
+pub final-receipt : (s : Summary) (bad : Bool) (a : Final) →
+    (ready s bad a ≡ true) ↔
+      ((a.report ≡ some (C.verification s.main)) × (a.read ≡ true) × (a.actual ≡ disposition s bad))
+final-receipt s bad a =
+    let left = receipt ℕ_discrete (C.verification s.main) a.report in
+    let right = G.selected a.read a.actual (wanted s bad) in
+    ((λ h. let both = (and-eq-true_iff _ _).0 h in let packet = right.0 both.1 in
+           (left.0 both.0,packet.0,packet.1 ∙ agrees s bad)),
+     λ h. (and-eq-true_iff _ _).1 (left.1 h.0,right.1 (h.1,h.2 ∙ sym (agrees s bad))))
+
+pub original-query : (s : Summary) (bad : Bool) (a : Final) (raw : Option Bool) →
+    ready s bad a ≡ true →
+    (finish s bad a raw).0 ≡ cond
+        (G.demand s.exact s.fast bad (C.success s.main) s.verify (incomplete s)
+            s.unsupported s.breakpoint && not (direct s)) 1 0
+original-query s bad a raw issued =
+    let p = (final-receipt s bad a).0 issued in
+    let bill = (G.query s.exact s.fast bad (C.success s.main) s.verify (incomplete s)
+                 s.unsupported s.breakpoint (direct s) s.balance a.actual p.2).1 in
+    rw issued (usage a.actual (eqb a.actual.0 2) ∙ bill)
+  where
+    usage : (p : G.Plan) (test : Bool) →
+       (cond {A = Decision} test (1,elim raw [ none ↦ none | some b ↦ some (G.pick p b) ])
+                  (0,some (G.pick p false))).0 ≡ cond test 1 0
+    usage p true = refl
+    usage p false = refl
+
+-- The actual answer is relevant only when requested.
+abbrev pub answer : G.Plan → Option Bool → Bool
+answer p raw = eqb p.0 2 && elim raw [ none ↦ false | some b ↦ b ]
+
+pub decision : (s : Summary) (bad : Bool) (a : Final) (raw : Option Bool) (code : ℕ) →
+    ((finish s bad a raw).1 ≡ some code) ↔
+     ((ready s bad a ≡ true) × (a.actual.0 ≡ 2 → C.present raw ≡ true) ×
+      (G.pick a.actual (answer a.actual raw) ≡ code))
+decision s bad a raw code = solve (ready s bad a) a.actual raw
+  where
+    solve : (ok : Bool) (p : G.Plan) (r : Option Bool) →
+        ((cond ok (decide p r) (0,none)).1 ≡ some code) ↔
+        ((ok ≡ true) × (p.0 ≡ 2 → C.present r ≡ true) × (G.pick p (answer p r) ≡ code))
+    solve false p r = ((λ h. absurd (none-ne-some _ h)),λ h. absurd (false≢true h.0))
+    solve true p none = elim (ℕ_discrete p.0 2) [
+       yes eq ↦ rw ((eqb-eq-true_iff _ _).1 eq)
+          ((λ h. absurd (none-ne-some _ h)),λ h. absurd (false≢true (h.1 eq)))
+     | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne)
+          ((λ h. (refl,(λ e. absurd (ne e)),some-injective _ _ h)),λ h. ap some h.2) ]
+    solve true p (some b) = elim (ℕ_discrete p.0 2) [
+       yes eq ↦ rw ((eqb-eq-true_iff _ _).1 eq)
+          ((λ h. (refl,(λ _. refl),some-injective _ _ h)),λ h. ap some h.2)
+     | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne)
+          ((λ h. (refl,(λ _. refl),some-injective _ _ h)),λ h. ap some h.2) ]
+
+
+-- Only an accepted final packet may yield action zero. This is release
+-- to the subsequent reporting checks, not a proof of the LP answer.
+pub release : (s : Summary) (bad : Bool) (a : Final) (raw : Option Bool) →
+    ((finish s bad a raw).1 ≡ some 0) ↔
+      ((ready s bad a ≡ true) × (bad ≡ false) × (s.main.optimal ≡ true) ×
+       (C.present s.main.solution ≡ true) × (s.verify && incomplete s ≡ false))
+release s bad a raw =
+    let test = decision s bad a raw 0 in
+    ((λ ok.
+       let e = test.0 ok in
+       let post = (final-receipt s bad a).0 e.0 in
+       let q = (success post.2).0 e.2 in (e.0,q.0,q.1,q.2,q.3)),
+     λ ok.
+       let post = (final-receipt s bad a).0 ok.0 in
+       let tag = (success post.2).1 (ok.1,ok.2,ok.3,ok.4) in
+       test.1 (ok.0,(λ ask. absurd (skip post.2 ok.1 ok.2 ok.3 ok.4 ask)),tag))
+  where
+    success : a.actual ≡ disposition s bad →
+      (G.pick a.actual (answer a.actual raw) ≡ 0) ↔
+      ((bad ≡ false) × (s.main.optimal ≡ true) × (C.present s.main.solution ≡ true) ×
+       (s.verify && incomplete s ≡ false))
+    success = G.success s.exact s.fast bad s.main.optimal (C.present s.main.solution) s.verify
+        (incomplete s) s.unsupported s.breakpoint (direct s) s.balance (answer a.actual raw) a.actual
+    skip : a.actual ≡ disposition s bad → bad ≡ false → s.main.optimal ≡ true →
+        C.present s.main.solution ≡ true → s.verify && incomplete s ≡ false → a.actual.0 ≢ 2
+    skip post fine opt has clear =
+        let p = post ∙ sym (agrees s bad) in
+        rw (p,fine,opt,has,clear) (λ h. absurd (omega only h))
+
+pub conflicting : (s : Summary) (bad : Bool) (a : Final) (raw : Option Bool) →
+    (finish s bad a raw).1 ≡ some 6 →
+    (s.verify ≡ true) × (s.unsupported ≡ false) × (s.breakpoint ≡ false) ×
+      (((a.actual.0 ≡ 1) × (s.original ≡ true) × (s.certificate || s.equation ≡ true)) ⊎
+       ((a.actual.0 ≡ 2) × (direct s ≡ false) × (raw ≡ some true)))
+conflicting s bad a raw ok =
+    let h = (decision s bad a raw 6).0 ok in
+    let post = (final-receipt s bad a).0 h.0 in
+    let e = G.conflict s.exact s.fast bad (C.success s.main) s.verify (incomplete s)
+                s.unsupported s.breakpoint (direct s) s.balance (answer a.actual raw)
+                a.actual post.2 h.2 in
+    (e.0,e.1,e.2,elim e.3 [
+        inl proof ↦ let q = (and-eq-true_iff _ _).0 proof.1 in inl (proof.0,q.0,q.1)
+      | inr query ↦ inr (query.0,query.1,yes-proof raw query.2) ])
+  where
+    yes-proof : (r : Option Bool) → answer a.actual r ≡ true → r ≡ some true
+    yes-proof none e = absurd (false≢true ((and-eq-true_iff _ _).0 e).1)
+    yes-proof (some v) e = ap some ((and-eq-true_iff _ _).0 e).1
+
+abbrev pub Passed : List (ℕ × Bool) → Type 0
+Passed [] = Unit
+Passed (j ∷ js) = (j.1 ≡ true) × Passed js
+
+passed : (log : List (ℕ × Bool)) → (D.Missed log → ⊥) → Passed log
+passed [] clean = tt
+passed ((i,false) ∷ js) clean = absurd (clean (inl refl))
+passed ((i,true) ∷ js) clean = (refl,passed js (λ h. clean (inr h)))
+
+-- Neither a failed dispatch nor an interrupted solver reaches finalPlan.
+abbrev pub close : (C.Session → Summary) → (C.Session → Final) → (C.Session → Option Bool) →
+    Option (D.Result C.Session) → Decision
+close read packet original none = (0,none)
+close read packet original (some r) = finish (read r.3) r.2 (packet r.3) (original r.3)
+
+pub publish : (t : Context) → C.NoRecovery t.fp → (g : L.Features)
+    (bits : ℕ → Option Bool) (w : D.Wire C.Session) (s : C.Session)
+    (read : C.Session → Summary) (packet : C.Session → Final) (original : C.Session → Option Bool) →
+    let audit = pipeline t g bits w s in
+    (close read packet original audit.1).1 ≡ some 0 →
+    (r : D.Result C.Session) × (audit.1 ≡ some r) ×
+    (L.labels r.0 ≡ L.schedule (L.mask-of g)) × Passed r.0 × (r.2 ≡ false) ×
+    ((read r.3).main.optimal ≡ true) × (C.present (read r.3).main.solution ≡ true) ×
+    ((read r.3).verify && incomplete (read r.3) ≡ false) ×
+    ((packet r.3).actual ≡ disposition (read r.3) r.2) ×
+    (r ≡ D.reference (L.schedule (L.mask-of g))
+          (C.operations t.fp t.solve (C.direct t.fp) (hooks t)) s false)
+publish t safe g bits w s read packet original =
+    extract (pipeline t g bits w s).1 refl
+  where
+    extract : (o : Option (D.Result C.Session)) → (pipeline t g bits w s).1 ≡ o →
+        (close read packet original o).1 ≡ some 0 →
+        (r : D.Result C.Session) × ((pipeline t g bits w s).1 ≡ some r) ×
+        (L.labels r.0 ≡ L.schedule (L.mask-of g)) × Passed r.0 × (r.2 ≡ false) ×
+        ((read r.3).main.optimal ≡ true) × (C.present (read r.3).main.solution ≡ true) ×
+        ((read r.3).verify && incomplete (read r.3) ≡ false) ×
+        ((packet r.3).actual ≡ disposition (read r.3) r.2) ×
+        (r ≡ D.reference (L.schedule (L.mask-of g))
+          (C.operations t.fp t.solve (C.direct t.fp) (hooks t)) s false)
+    extract none eq ok = absurd (none-ne-some _ ok)
+    extract (some r) eq ok =
+        let st = stages t safe g bits w s r eq in
+        let out = (release (read r.3) r.2 (packet r.3) (original r.3)).0 ok in
+        let ready = (final-receipt (read r.3) r.2 (packet r.3)).0 out.0 in
+        (r,eq,st.1.0,passed r.0 (λ h. false≢true (sym out.1 ∙ st.1.1.1 h)),
+         out.1,out.2,out.3,out.4,ready.2,st.2)
+
+
+-- Required stages have their own intrinsic charge theorem. The only
+-- accounting assumptions concern the two foreign callbacks. In
+-- particular there is no charge hypothesis on a failed receipt.
+abbrev pub Bills : Context → Type 0
+Bills t =
+    ((s : C.Session) (r : C.Trial) → t.trial s ≡ some r →
+       r.paid.spent ≡ s.spent + r.answer.charge) ×
+    ((s r : C.Session) → (t.main s).1 ≡ some r →
+       r.spent ≡ s.spent + (t.main s).0)
+
+abbrev Exact : ℕ → Audit C.Session → Type 0
+Exact n a = (r : D.Result C.Session) → a.1 ≡ some r → r.3.spent ≡ n + total a.0
+
+prepend : (n j fee : ℕ) (ok : Bool) (fn : D.Result C.Session → D.Result C.Session)
+    (a : Audit C.Session) → ((r : D.Result C.Session) → (fn r).3 ≡ r.3) →
+    Exact (n + fee) a → Exact n (push {X = C.Session} j fee ok fn a)
+prepend n j fee false fn a h old r hit = absurd (none-ne-some _ hit)
+prepend n j fee true fn (log,none) h old r hit = absurd (none-ne-some _ hit)
+prepend n j fee true fn (log,some y) h old r hit =
+    ap (λ (z : D.Result C.Session). z.3.spent) (sym (some-injective _ _ hit)) ∙
+    ap (λ (s : C.Session). s.spent) (h y) ∙ old y refl ∙
+      (assoc n fee (total log))
+  where
+    assoc : (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+    assoc a b c = omega
+
+serial-paid : (t : Context) → Bills t → (s : C.Session) →
+    (C.serial-call t.trial t.response s).spent ≡ s.spent + (serial-bill t (t.trial s)).0
+serial-paid t bills s = go (t.trial s) refl
+  where
+    keep : (r : C.Trial) (b : Bool) → (C.serial-finish r b).spent ≡ r.paid.spent
+    keep r true = refl
+    keep r false = refl
+    go : (o : Option C.Trial) → t.trial s ≡ o →
+       (elim o as (λ _. C.Session) [
+         none ↦ s
+       | some r ↦ C.serial-finish r (C.restore Bool-discrete
+                      (C.serial r.certify r.answer) (t.response r)) ]).spent ≡ s.spent + (serial-bill t o).0
+    go none eq = omega
+    go (some r) eq = keep r _ ∙ bills.0 s r eq
+
+terminal-paid : (t : Context) → Bills t → (s : C.Session) (i : ℕ) (bad : Bool) →
+    Exact s.spent ([ (i,(t.main s).0) ],cond (C.present (t.main s).1)
+      (some ([],false,bad,(hooks t).main s)) none)
+terminal-paid t bills s i bad = go (t.main s).1 refl
+  where
+    go : (o : Option C.Session) → (t.main s).1 ≡ o →
+        Exact s.spent ([ (i,(t.main s).0) ],cond (C.present o)
+          (some ([],false,bad,elim o [ none ↦ s | some r ↦ r ])) none)
+    go none eq r hit = absurd (none-ne-some _ hit)
+    go (some z) eq r hit =
+        ap (λ (v : D.Result C.Session). v.3.spent) (sym (some-injective _ _ hit)) ∙
+          bills.1 s z eq ∙ plus s.spent (t.main s).0
+      where
+        plus : (n c : ℕ) → n + c ≡ n + (c + 0)
+        plus n c = omega
+
+
+increment : (t : Context) → Bills t → (s : C.Session)
+    (more : ℕ → Bool → Bool → C.Session → Audit C.Session) →
+    ((c : ℕ) (f p : Bool) (x : C.Session) → Exact x.spent (more c f p x)) →
+    (i : ℕ) (bad : Bool) → Exact s.spent (turn (ops t) (payment t) s more i bad)
+increment t bills s more charged i bad =
+    let g = t.goal i in
+    let x = C.call t.fp t.solve (C.guarded t.fp t.raw) s g in
+    let a = t.solve s (C.request g s.state) in
+    let main : (eqb i 11 ≡ true) ⊎ (eqb i 11 ≡ false) = grind_qf in
+    let ser : (eqb i 10 ≡ true) ⊎ (eqb i 10 ≡ false) = grind_qf in
+    let rows : (t.coordinates s ≡ true) ⊎ (t.coordinates s ≡ false) = grind_qf in
+    let live : (C.running s ≡ true) ⊎ (C.running s ≡ false) = grind_qf in
+    elim live [
+       inr stopped ↦ λ r hit. absurd (none-ne-some _ (sym (off stopped) ∙ hit))
+     | inl on ↦ elim main [
+        inl end ↦ rw (on,end) (terminal-paid t bills s i bad)
+      | inr before ↦ elim ser [
+          inl is-ser ↦ elim rows [
+              inr refused ↦ rw (on,before,is-ser,refused)
+                  (λ r hit. absurd (none-ne-some _ hit))
+            | inl ready ↦
+                let y = C.serial-call t.trial t.response s in
+                let p = serial-bill t (t.trial s) in
+                let rest = more 11 bad true y in
+                let h = subst (λ v. Exact v rest) (serial-paid t bills s) (charged 11 bad true y) in
+                rw (on,before,is-ser,ready)
+                    (prepend s.spent i p.0 p.1 (serial {X = C.Session}) rest (λ r. refl) h) ]
+        | inr is-req ↦
+            let step = more (i + 1) bad x.1 x.0 in
+            let rest = charged (i + 1) bad x.1 x.0 in
+            let done = admit t.fp g a s.state.prior (t.raw s g a) && C.running x.0 in
+            rw (on,before,is-req)
+                (prepend s.spent i a.charge done (req {X = C.Session} i x.1) step (λ r. refl) rest) ] ] ]
+  where
+    off : C.running s ≡ false → (turn (ops t) (payment t) s more i bad).1 ≡ none
+    off stopped = rw stopped (only (eqb i 11) (eqb i 10))
+      where
+        only : (main ser : Bool) →
+           (cond {A = Audit C.Session} main ([ (i,0) ],none)
+               (cond ser ([ (i,0) ],none) ([ (i,0) ],none))).1 ≡ none
+        only true b = refl
+        only false true = refl
+        only false false = refl
+
+costs : (t : Context) → Bills t → (m : ℕ) (w : D.Wire C.Session)
+    (k c : ℕ) (f p : Bool) (s : C.Session) →
+    Exact s.spent (run m (ops t) w (payment t) k c f p s)
+costs t bills m w zero c f p s = λ r hit. absurd (none-ne-some _ hit)
+costs t bills m w (suc k) c f p s =
+    let q = (ops t).read s in
+    let h = command m c f p q.0 q.1 (w m c f p q.0 q.1 q.2) in
+    subst (λ z. Exact z (run m (ops t) w (payment t) (suc k) c f p s))
+          (ap (λ (v : C.Session). v.spent) unchanged)
+          (go (costs t bills m w k) h)
+  where
+    unchanged : ((ops t).read s).2 ≡ s
+    unchanged = split (C.running s)
+      where
+        split : (b : Bool) →
+           (cond b ((hooks t).read s) (false,false,s)).2 ≡ s
+        split true = refl
+        split false = refl
+    go : ((c : ℕ) (f p : Bool) (v : C.Session) →
+          Exact v.spent (run m (ops t) w (payment t) k c f p v)) → (rc : Option ℕ) →
+        let y = ((ops t).read s).2 in
+        Exact y.spent (route (ops t) (payment t) y (run m (ops t) w (payment t) k) rc)
+    go h none = λ r hit. absurd (none-ne-some _ hit)
+    go h (some code) = increment t bills ((ops t).read s).2
+        (run m (ops t) w (payment t) k) h (code % 16) (leb 16 code)
+
+pub charged-once : (t : Context) → Bills t → (g : L.Features) (bits : ℕ → Option Bool)
+    (w : D.Wire C.Session) (s : C.Session) (r : D.Result C.Session) →
+    let a = pipeline t g bits w s in
+    a.1 ≡ some r → (r.3.spent ≡ s.spent + total a.0) × ((i : ℕ) → D.times i (tags a.0) ≤ 1)
+charged-once t bills g bits w s r =
+    go (prepared (flags g) 0 (switches g bits))
+  where
+    go : (enabled : Bool) →
+        let a = cond enabled (execute (L.mask-of g) (ops t) w (payment t) s) (stop {X = C.Session}) in
+        a.1 ≡ some r → (r.3.spent ≡ s.spent + total a.0) × ((i : ℕ) → D.times i (tags a.0) ≤ 1)
+    go false hit = absurd (none-ne-some _ hit)
+    go true hit = (costs t bills (L.mask-of g) w 12 0 false true s r hit,
+                    once (L.mask-of g) (ops t) w (payment t) s)
+
+
+-- Read witnesses in exactly the order of the completed required slots.
+-- A successful status cannot stand in for the per-stage Exact proofs.
+-- With a serial preference Z, preservation of *all* eleven-stage
+-- minimizers is necessary as well as sufficient for the same face.
+mod _ {X : Type 0} where
+  abbrev pub witnesses : (ℕ → X) → List (ℕ × Bool) → List (ℕ × X)
+  witnesses pick [] = []
+  witnesses pick (j ∷ js) = (j.0,pick j.0) ∷ witnesses pick js
+
+  order : (pick : ℕ → X) (log : List (ℕ × Bool)) →
+      L.labels (witnesses pick log) ≡ L.labels log
+  order pick [] = refl
+  order pick (j ∷ js) = ap (j.0 ∷◌) (order pick js)
+
+  pub optimal : (t : Context) → C.NoRecovery t.fp → (g : L.Features)
+      (bits : ℕ → Option Bool) (w : D.Wire C.Session) (s : C.Session)
+      (r : D.Result C.Session) (summary : Summary) (packet : Final) (original : Option Bool) →
+      (pipeline t g bits w s).1 ≡ some r → (finish summary r.2 packet original).1 ≡ some 0 →
+      (pick : ℕ → X) (f : ℕ → X → ℚ) (keep : ℕ → X → X → Type 0) (base : X → Type 0) →
+      let log = witnesses pick r.0 in
+      L.Verified f keep log base → Passed r.0 ×
+      ((x : X) → L.Optimal (L.eleven g f) base x ↔ Best (f 10) (L.Locked keep log base) x) ×
+      ((Z : X → Type 0) (z : X) → L.Optimal (L.eleven g f) base z →
+          ((x : X) → L.Optimal (L.eleven g f) base x → Z x)
+          ↔ ((x : X) → L.Optimal (L.eleven g f) base x ↔
+                         Best (f 10) (λ y. L.Locked keep log base y × Z y) x))
+  optimal t safe g bits w s r summary packet original hit go pick f keep base cert =
+      let path = (stages t safe g bits w s r hit).1 in
+      let eq = order pick r.0 ∙ path.0 in
+      let ok = (release summary r.2 packet original).0 go in
+      (passed r.0 (λ h. false≢true (sym ok.1 ∙ path.1.1 h)),
+       L.eleven-stages g f keep (witnesses pick r.0) base eq cert,
+       λ Z z. L.eleven-preserved g f keep (witnesses pick r.0) base Z eq cert z)

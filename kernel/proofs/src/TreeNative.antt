@@ -1,0 +1,315 @@
+-- Agreement of the tree and stage commands with their mathematical
+-- specifications. No theorem assumes that every transport packet is valid.
+use IntegerTreeSpec as I
+use TreeControlSpec as T
+use StageControlSpec.Vectors as V
+use StageControlSpec.Audit as A
+use Flow.StageControlReceipt as S
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌+◌, ◌*◌
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_or, set, set-get_or, get_or-set_same, get_or-set-ne, length, length-set
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, false≢true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Float use Float, canonicalize, neg
+
+abbrev next : I.Cell → I.State → List I.State → List I.State
+next c q dp = set dp c.1 (I.join (get_or dp c.1 I.dead) q)
+
+-- Read-only validation yields the same DP table as the writing fold.
+-- This includes every conditioned row, even if traceback never reads it.
+pub fixed-links : (cs : List I.Cell) (best : I.State) (dp : List I.State)
+    (links : List ℕ) (out : List I.State) → I.Checked cs best dp links out →
+    I.walk cs best dp links ≡ (out,links)
+fixed-links [] best dp links out h = ap (λ v. (v,links)) h
+fixed-links (c ∷ cs) best dp links out evidence = go (eqb c.4 1) (I.visit c best dp) (fixed-links cs) evidence
+  where
+    go : (done : Bool) (q : I.State) →
+        ((v : I.State) (d : List I.State) (ls : List ℕ) (w : List I.State) →
+          I.Checked cs v d ls w → I.walk cs v d ls ≡ (w,ls)) →
+        cond done ((c.2 < length links) × (get_or links c.2 0 ≡ q.2) ×
+          I.Checked cs I.dead (next c q dp) links out) (I.Checked cs q dp links out) →
+        cond done (I.walk cs I.dead (next c q dp) (set links c.2 q.2))
+          (I.walk cs q dp links) ≡ (out,links)
+    go false q ih h = ih q dp links out h
+    go true q ih h =
+        let same = ap (set links c.2) (sym h.1) ∙ set-get_or links c.2 0 in
+        ap (I.walk cs I.dead (next c q dp)) same ∙ ih I.dead (next c q dp) links out h.2
+
+-- Backpointers are outputs only. They cannot change a score or turn an
+-- overflow or an infeasible result into a candidate.
+pub table : (cs : List I.Cell) (best : I.State) (dp : List I.State) (a b : List ℕ) →
+    (I.walk cs best dp a).0 ≡ (I.walk cs best dp b).0
+table [] best dp a b = refl
+table (c ∷ cs) best dp a b = go (eqb c.4 1) (I.visit c best dp) (table cs)
+  where
+    go : (done : Bool) (q : I.State) →
+        ((v : I.State) (d : List I.State) (l r : List ℕ) →
+          (I.walk cs v d l).0 ≡ (I.walk cs v d r).0) →
+        (cond done (I.walk cs I.dead (next c q dp) (set a c.2 q.2)) (I.walk cs q dp a)).0 ≡
+        (cond done (I.walk cs I.dead (next c q dp) (set b c.2 q.2)) (I.walk cs q dp b)).0
+    go false q ih = ih q dp a b
+    go true q ih = ih I.dead (next c q dp) (set a c.2 q.2) (set b c.2 q.2)
+
+pub checked-root : (cs : List I.Cell) (best : I.State) (dp : List I.State)
+    (seed links : List ℕ) (out : List I.State) → I.Checked cs best dp links out →
+    I.root (I.walk cs best dp seed).0 ≡ I.root out
+checked-root cs best dp seed links out h = ap I.root
+    (table cs best dp seed links ∙ ap (λ p. p.0) (fixed-links cs best dp links out h))
+
+-- Eight labels occupy one block. Different (node,parent label) pairs
+-- cannot alias, including the final slot of a full 64-node forest.
+pub slot : (i j p q : ℕ) → i < 64 → p < 8 → q < 8 →
+    (8 * i + p < 512) × ((8 * i + p ≡ 8 * j + q) ↔ ((i ≡ j) × (p ≡ q)))
+slot i j p q node left right = (omega, ((λ same. (omega,omega)), (λ pair. rw (pair.0,pair.1) refl)))
+
+-- A slot is written once, when its row closes. The cells inside a row
+-- may share the same slot, because none of the earlier cells closes it.
+abbrev pub Fresh : ℕ → List I.Cell → Type 0
+Fresh i [] = Unit
+Fresh i (c ∷ cs) = (eqb c.4 1 ≡ true → c.2 ≢ i) × Fresh i cs
+
+abbrev pub Layout : ℕ → List I.Cell → Type 0
+Layout n [] = Unit
+Layout n (c ∷ cs) = (eqb c.4 1 ≡ true → (c.2 < n) × Fresh c.2 cs) × Layout n cs
+
+abbrev Packet : Type 0
+Packet = List I.State × List ℕ
+
+choose : (yes-case no-case : Packet → Type 0) (flag : Bool) (a b : Packet) →
+    (flag ≡ true → yes-case a) → (flag ≡ false → no-case b) →
+    cond flag (yes-case (cond flag a b)) (no-case (cond flag a b))
+choose y n true a b left right = left refl
+choose y n false a b left right = right refl
+
+size-or-keep : (p : Packet → Type 0) (flag : Bool) (a b : Packet) →
+    (flag ≡ true → p a) → (flag ≡ false → p b) → p (cond flag a b)
+size-or-keep p true a b left right = left refl
+size-or-keep p false a b left right = right refl
+
+size : (cs : List I.Cell) (best : I.State) (dp : List I.State) (links : List ℕ) →
+    length (I.walk cs best dp links).1 ≡ length links
+size [] best dp links = refl
+size (c ∷ cs) best dp links =
+    let q = I.visit c best dp in
+    let d = next c q dp in
+    let l = set links c.2 q.2 in
+    size-or-keep (λ p. length p.1 ≡ length links) (eqb c.4 1)
+       (I.walk cs I.dead d l) (I.walk cs q dp links)
+       (λ _. size cs I.dead d l ∙ length-set links c.2 q.2)
+       (λ _. size cs q dp links)
+
+pub keep : (cs : List I.Cell) (best : I.State) (dp : List I.State) (links : List ℕ)
+    (i : ℕ) → Fresh i cs → get_or (I.walk cs best dp links).1 i 0 ≡ get_or links i 0
+keep [] best dp links i f = refl
+keep (c ∷ cs) best dp links i f =
+    let q = I.visit c best dp in
+    let d = next c q dp in
+    let l = set links c.2 q.2 in
+    size-or-keep (λ p. get_or p.1 i 0 ≡ get_or links i 0) (eqb c.4 1)
+       (I.walk cs I.dead d l) (I.walk cs q dp links)
+       (λ done. keep cs I.dead d l i f.1 ∙ get_or-set-ne links c.2 i q.2 0 (f.0 done))
+       (λ _. keep cs q dp links i f.1)
+
+-- Completeness is conditional on distinct, in-range destinations.
+-- Soundness of an accepted witness above does not need that premise.
+pub complete : (cs : List I.Cell) (best : I.State) (dp : List I.State) (links : List ℕ)
+    (n : ℕ) → length links ≡ n → Layout n cs →
+    I.Checked cs best dp (I.walk cs best dp links).1 (I.walk cs best dp links).0
+complete [] best dp links n len shape = refl
+complete (c ∷ cs) best dp links n len shape =
+    let q = I.visit c best dp in
+    let d = next c q dp in
+    let l = set links c.2 q.2 in
+    let len-l = length-set links c.2 q.2 ∙ len in
+    choose (λ p. (c.2 < length p.1) × (get_or p.1 c.2 0 ≡ q.2) × I.Checked cs I.dead d p.1 p.0)
+       (λ p. I.Checked cs q dp p.1 p.0) (eqb c.4 1)
+       (I.walk cs I.dead d l) (I.walk cs q dp links)
+       (λ done.
+          let ok = shape.0 done in
+          (subst (λ k. c.2 < k) (sym (size cs I.dead d l ∙ len-l)) ok.0,
+           keep cs I.dead d l c.2 ok.1 ∙ get_or-set_same links c.2 q.2 0 (subst (λ k. c.2 < k) (sym len) ok.0),
+           complete cs I.dead d l n len-l shape.1))
+       (λ _. complete cs q dp links n len shape.1)
+
+-- Two different accepted witnesses can disagree only on slots that
+-- were never written. All equal-score decisions keep the same first label.
+pub untouched : (cs : List I.Cell) (best : I.State) (dp : List I.State)
+    (a b : List ℕ) (x y : List I.State) (i : ℕ) → I.Checked cs best dp a x →
+    I.Checked cs best dp b y → get_or a i 0 ≢ get_or b i 0 → Fresh i cs
+untouched [] best dp a b x y i left right bad = tt
+untouched (c ∷ cs) best dp a b x y i left right bad =
+    go (eqb c.4 1) (I.visit c best dp) (untouched cs) left right
+  where
+    go : (done : Bool) (q : I.State) →
+        ((v : I.State) (d : List I.State) (l r : List ℕ) (s t : List I.State)
+          (j : ℕ) → I.Checked cs v d l s → I.Checked cs v d r t →
+          get_or l j 0 ≢ get_or r j 0 → Fresh j cs) →
+        cond done ((c.2 < length a) × (get_or a c.2 0 ≡ q.2) ×
+          I.Checked cs I.dead (next c q dp) a x) (I.Checked cs q dp a x) →
+        cond done ((c.2 < length b) × (get_or b c.2 0 ≡ q.2) ×
+          I.Checked cs I.dead (next c q dp) b y) (I.Checked cs q dp b y) →
+        (done ≡ true → c.2 ≢ i) × Fresh i cs
+    go false q ih s t = ((λ e. absurd (false≢true e)), ih q dp a b x y i s t bad)
+    go true q ih s t =
+        ((λ _ same. bad (rw (sym same) (s.1 ∙ sym t.1))),
+         ih I.dead (next c q dp) a b x y i s.2 t.2 bad)
+
+abbrev at : ℕ → List ℕ → ℕ → ℕ
+at p labels i = 8 * i + cond (eqb p 64) 0 (get_or labels p 0)
+
+-- Coverage follows the actual parent labels, not an assumed unique
+-- optimizer. A minimizer of every read conditional row was recorded.
+abbrev pub Covered : List I.Cell → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+Covered cs [] links labels i = Unit
+Covered cs (p ∷ ps) links labels i =
+    let j = at p labels i in
+    (Fresh j cs → ⊥) × Covered cs ps links (set labels i (get_or links j 0)) (i + 1)
+
+pub traceback : (cs : List I.Cell) (best : I.State) (dp : List I.State)
+    (a b : List ℕ) (x y : List I.State) → I.Checked cs best dp a x →
+    I.Checked cs best dp b y → (ps labels : List ℕ) (i : ℕ) →
+    Covered cs ps a labels i → I.back ps a labels i ≡ I.back ps b labels i
+traceback cs best dp a b x y left right [] labels i cover = refl
+traceback cs best dp a b x y left right (p ∷ ps) labels i cover =
+    let j = at p labels i in
+    let same : get_or a j 0 ≡ get_or b j 0 = elim (ℕ_discrete (get_or a j 0) (get_or b j 0))
+          [ yes e ↦ e
+          | no bad ↦ absurd (cover.0 (untouched cs best dp a b x y j left right bad)) ] in
+    traceback cs best dp a b x y left right ps (set labels i (get_or a j 0)) (i + 1) cover.1 ∙
+        ap (λ k. I.back ps b (set labels i k) (i + 1)) same
+
+-- The producer is run on an arbitrary seed. An accepted witness for a
+-- covered trace has its status, full objective and reconstructed labels.
+pub accepted : (cs : List I.Cell) (dp : List I.State) (seed links : List ℕ)
+    (out : List I.State) (ps labels : List ℕ) → Layout (length seed) cs →
+    I.Checked cs I.dead dp links out → Covered cs ps links labels 0 →
+    let actual = I.walk cs I.dead dp seed in
+    (I.root out ≡ I.root actual.0) ×
+    (I.back ps links labels 0 ≡ I.back ps actual.1 labels 0)
+accepted cs dp seed links out ps labels layout h cover =
+    let actual = I.walk cs I.dead dp seed in
+    (sym (checked-root cs I.dead dp seed links out h),
+     traceback cs I.dead dp links actual.1 out actual.0 h
+       (complete cs I.dead dp seed (length seed) refl layout) ps labels 0 cover)
+
+-- At most one outer comparison is requested. Supplying false when no
+-- request is made preserves the entire permutation, even for cyclic ties.
+pub short-probe : (n : ℕ) (b c d : Bool) →
+    T.short_queue n b c (T.short_probe n b c && d) ≡ T.short_queue n b c d
+short-probe n b c d = grind_qf
+
+pub necessary : (n : ℕ) (b c d : Bool) →
+    (T.short_probe n b c ≡ true) ↔
+    (T.short_queue n b c (not d) ≢ T.short_queue n b c d)
+necessary n b c d = grind_qf
+
+abbrev Row : Type 0
+Row = Float × List V.Pair
+
+-- The host copies a row only for command 2. A skipped row cannot mask
+-- a later witness. A match ends the stream without fetching another row.
+abbrev pub stream : Bool → Float → List Row → Bool
+stream mixed u [] = eqb (V.scan mixed u false false V.z) 1
+stream mixed u (r ∷ rs) =
+    let cmd = V.scan mixed u false true r.0 in
+    let found = V.redundant u r.0 r.1 in
+    let stop = eqb (V.scan mixed u found false V.z) 1 in
+    cond (eqb cmd 3) (stream mixed u rs)
+        (cond (eqb cmd 2) (stop || stream mixed u rs) false)
+
+pub lock-scan : (mixed : Bool) (u : Float) (rows : List Row) →
+    stream mixed u rows ≡ (not mixed && lt V.z u && V.finite u && S.match-row u rows)
+lock-scan mixed u [] = grind_qf
+lock-scan mixed u (r ∷ rs) = rw (lock-scan mixed u rs,S.multiple u r.1,
+    S.multiple (canonicalize (neg u)) r.1) (grind_qf)
+
+pub lock-equivalent : (mixed : Bool) (u : Float) (rows : List Row) →
+    stream mixed u rows ≡ S.redundant mixed u rows
+lock-equivalent mixed u rows = lock-scan mixed u rows ∙ sym (S.main-lock mixed u rows)
+
+-- Each coordinate is transmitted as two cells with the same cost.
+-- One contains the proposed row entry and the other the unit-basis entry.
+-- The sign is chosen ONCE for the whole interleaved stream.
+abbrev pub Pin : Type 0
+Pin = Float × Float × Float
+
+abbrev pub interleave : List Pin → List V.Pair
+interleave [] = []
+interleave (p ∷ ps) = (p.0,p.1) ∷ (p.2,p.1) ∷ interleave ps
+
+abbrev pub proposed : List Pin → List V.Pair
+proposed [] = []
+proposed (p ∷ ps) = (p.0,p.1) ∷ proposed ps
+
+abbrev pub basis : List Pin → List V.Pair
+basis [] = []
+basis (p ∷ ps) = (p.2,p.1) ∷ basis ps
+
+pub same-scale : (u : Float) (ps : List Pin) →
+    V.multiple u (interleave ps) ≡ (V.multiple u (proposed ps) && V.multiple u (basis ps))
+same-scale u [] = refl
+same-scale u (p ∷ ps) = rw (same-scale u ps) (grind_qf)
+
+pub pin : (value rhs : Float) (ps : List Pin) →
+    let u = V.absolute value in
+    let v = canonicalize (neg u) in
+    V.redundant u rhs (interleave ps) ≡
+      (eq rhs V.z && lt V.z u && V.finite u &&
+        ((S.pattern u (proposed ps) && S.pattern u (basis ps)) ||
+         (S.pattern v (proposed ps) && S.pattern v (basis ps))))
+pin value rhs ps =
+    let u = V.absolute value in
+    let v = canonicalize (neg u) in
+    rw (same-scale u ps,same-scale v ps,
+        S.multiple u (proposed ps),S.multiple u (basis ps),
+        S.multiple v (proposed ps),S.multiple v (basis ps)) refl
+
+-- A row report, signed cap, constrained / export / import / last flags,
+-- then the three incoming history bits. A balance callback only returns a
+-- sign. It cannot reset the cursor or change the report under inspection.
+abbrev pub Job : Type 0
+Job = A.Report × Float × Bool × Bool × Bool × Bool × Bool × Bool × Bool
+
+abbrev pub command : Job → ℕ → ℕ → ℕ
+command j cursor sign =
+    (A.confirm j.0 j.1 j.2 j.3 j.4 j.5 j.6 j.7 j.8 cursor sign).0
+
+pub stop : (j : Job) (cursor sign : ℕ) → A.agrees cursor sign ≡ false →
+    command j cursor sign ≡ 5
+stop j cursor sign bad = grind_qf
+
+abbrev pub needed : Job → ℕ → Bool
+needed j i = (eqb i 1 && j.0.2) || (eqb i 2 && j.0.3 && j.2)
+    || (eqb i 3 && j.0.4 && j.3) || (eqb i 4 && j.0.4 && j.4)
+
+-- A fetched command is a strictly later required check.
+pub progress : (j : Job) (cursor sign k : ℕ) → command j cursor sign ≡ k →
+    0 < k → k < 5 → (cursor < k) × (needed j k ≡ true)
+progress j cursor sign k chosen lo hi = grind_qf
+
+-- No required sign check can be bypassed on the acceptance path. A
+-- failed check may instead end the local audit by requesting full replay.
+pub ordered : (j : Job) (cursor sign i k : ℕ) → command j cursor sign ≡ k →
+    cursor < i → needed j i ≡ true → k ≢ 5 → (0 < k) × (k ≤ i)
+ordered j cursor sign i k chosen later req ok = grind_qf
+
+abbrev pub Requests : Job → ℕ → ℕ → List ℕ → Type 0
+Requests j cursor sign [] = Unit
+Requests j cursor sign (reply ∷ rs) =
+    let k = command j cursor sign in
+    (0 < k) × (k < 5) × Requests j k reply rs
+
+-- This bound applies to every prefix, independently of what the host
+-- reports or how expensive the signed balance callbacks turn out to be.
+pub bounded : (j : Job) (cursor sign : ℕ) (rs : List ℕ) → cursor ≤ 4 →
+    Requests j cursor sign rs → length rs + cursor ≤ 4
+bounded j cursor sign [] cap requests = omega only cap
+bounded j cursor sign (reply ∷ rs) cap requests =
+    let k = command j cursor sign in
+    let later = (progress j cursor sign k refl requests.0 requests.1).0 in
+    let rest = bounded j k reply rs (omega only requests.1) requests.2 in
+    omega only (later,rest)

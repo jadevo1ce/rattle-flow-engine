@@ -1,0 +1,98 @@
+-- Compose the actual contracts of load_words, mul_sub and
+-- review_normalized. Truncation is justified twice: outside the two
+-- convolution supports, then above the last nonzero carry digit.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from native.Bool use ltb-eq-true_iff, ltb-eq-false_iff
+from native.Decide use dec_lt
+from std.Bool use Bool, true, false, cond
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌, ◌∙◌, refl, sym, ap
+from RattleIntegers.Integer use ℤ, pos, neg_ℤ, ◌+ℤ◌, ◌*ℤ◌, ◌-ℤ◌
+from Rattle.core.specs.Lemmas.Numbers.Integers.Ring use
+    +ℤ-zero, zero-+ℤ, zero-*ℤ, neg_ℤ-*ℤ, neg_ℤ-+ℤ, neg_ℤ-neg_ℤ
+from Rattle.wide.specs.Big use Digits, decode, weight, Poly, Value
+from Rattle.wide.specs.Convolution use Unused
+from Rattle.wide.specs.Normalize use
+    Final, Output, Loaded, Packed, Window, Source, word, triplet, signed, beyond
+
+agree : (n : ℕ) (f g : Digits) → ((i : ℕ) → i < n → f i ≡ g i) → decode n f ≡ decode n g
+agree zero _ _ _ = refl
+agree (suc n) f g same =
+    let lower = agree n f g (λ i lt. same i (omega only lt)) in
+    λ t. lower t +ℤ same n omega t *ℤ weight n
+
+trim : (n len : ℕ) (f : Digits) → len ≤ n →
+    ((i : ℕ) → i < n → len ≤ i → f i ≡ pos 0) → decode n f ≡ decode len f
+trim zero len _ bound _ = let eq : len ≡ 0 = omega only bound in rw eq refl
+trim (suc n) len f bound high =
+    elim (dec_lt n len) [
+      yes top ↦ let eq : len ≡ suc n = omega only (top,bound) in rw eq refl
+    | no lower ↦
+        let le : len ≤ n = omega only lower in
+        let last = ap (◌*ℤ weight n) (high n omega le) ∙ zero-*ℤ (weight n) in
+        ap (decode n f +ℤ◌) last ∙ +ℤ-zero (decode n f)
+          ∙ trim n len f le (λ i lt. high i (omega only lt)) ]
+
+-- Leading zero bytes in the last word can never alter the signed value.
+pub loaded-value : (bytes : List ℕ) (neg : Bool) (xs : List ℤ) (count len : ℕ) →
+    Loaded bytes neg xs count len → decode len (word xs) ≡ decode count (signed bytes neg)
+loaded-value bytes neg xs count len loaded =
+    sym (trim count len (word xs) loaded.1 loaded.3)
+    ∙ agree count (word xs) (signed bytes neg) loaded.2
+
+negative : (n : ℕ) (f : Digits) → decode n (λ i. pos 0 -ℤ f i) ≡ neg_ℤ (decode n f)
+negative zero _ = refl
+negative (suc n) f =
+    let low = negative n f in
+    let high = ap (◌*ℤ weight n) (zero-+ℤ (neg_ℤ (f n))) ∙ neg_ℤ-*ℤ (f n) (weight n) in
+    (λ t. low t +ℤ high t) ∙ sym (neg_ℤ-+ℤ (decode n f) (f n *ℤ weight n))
+
+restore : (xs : List ℤ) (n : ℕ) (neg : Bool) (x : ℤ) →
+    decode n (Source xs n neg) ≡ x → decode n (word xs) ≡ cond neg (neg_ℤ x) x
+restore xs n false x same =
+    sym (agree n (Source xs n false) (word xs)
+        (λ i lt. rw (Source,(ltb-eq-true_iff i n).1 lt) refl)) ∙ same
+restore xs n true x same =
+    let minus = agree n (Source xs n true) (λ i. pos 0 -ℤ word xs i)
+        (λ i lt. rw (Source,(ltb-eq-true_iff i n).1 lt) refl) ∙ negative n (word xs) in
+    sym (neg_ℤ-neg_ℤ (decode n (word xs))) ∙ ap neg_ℤ (sym minus ∙ same)
+
+payload : (xs words : List ℤ) (bytes : List ℕ) (n len : ℕ) (neg : Bool) →
+    Final xs n neg words len → Packed bytes words (n + 3) →
+    decode n (word xs) ≡ cond neg (neg_ℤ (decode len (triplet bytes))) (decode len (triplet bytes))
+payload xs words bytes n len neg final packed =
+    let input = Source xs n neg in
+    let source = trim (n + 3) n input omega
+        (λ i _ ge. rw (Source,(ltb-eq-false_iff i n).1 ge) refl) in
+    let flushed = final.4
+        ∙ ap (decode (n + 3) (word words) +ℤ◌) (zero-*ℤ (weight (n + 3)))
+        ∙ +ℤ-zero (decode (n + 3) (word words)) in
+    let read = trim (n + 3) len (word words) final.0 final.2
+        ∙ agree len (word words) (triplet bytes) (λ i lt. sym (packed i (omega only (lt,final.0)))) in
+    restore xs n neg (decode len (triplet bytes)) (sym source ∙ flushed ∙ read)
+
+-- The 1024-cell buffer never needs to be read through its unused tail.
+cut : (coeff : List ℤ) (n : ℕ) → n ≤ 1024 →
+    ((k : ℕ) → k < 1024 → n ≤ k → word coeff k ≡ pos 0) → Poly coeff ≡ decode n (word coeff)
+unfolding Poly
+cut coeff n bound high = trim 1024 n (word coeff) bound high
+
+abbrev pub Received : List ℕ → ℕ → ℤ → Type 0
+Received bytes code x =
+    ((code ≤ 1027) × (x ≡ decode code (triplet bytes)))
+    ⊎ ((len : ℕ) × (0 < len) × (code ≡ 1027 + len) × (x ≡ neg_ℤ (decode len (triplet bytes))))
+
+pub packet : (xs coeff words : List ℤ) (bytes : List ℕ) (a b c d n code : ℕ) →
+    (Poly coeff ≡ Value xs 0 a *ℤ Value xs 1 b -ℤ Value xs 2 c *ℤ Value xs 3 d) →
+    ((k : ℕ) → k < 1024 → Unused a b k → Unused c d k → word coeff k ≡ pos 0) →
+    Window a b c d n → code < 2055 → Output coeff n words code → Packed bytes words (n + 3) →
+    Received bytes code (Value xs 0 a *ℤ Value xs 1 b -ℤ Value xs 2 c *ℤ Value xs 3 d)
+packet xs coeff words bytes a b c d n code product zeros win ok output packed =
+    let prefix = sym product ∙ cut coeff n (omega only win.4)
+        (λ k lt ge. let off = beyond a b c d n win k ge in zeros k lt off.0 off.1) in
+    elim output [
+      inl bad ↦ absurd (omega only (ok,bad))
+    | inr valid ↦ elim valid.1 [
+        inl plain ↦ inl (omega only (plain.0,win.4),prefix ∙ payload coeff words bytes n code false plain packed)
+      | inr neg ↦ inr (neg.0,neg.1,neg.2,prefix ∙ payload coeff words bytes n neg.0 true neg.3 packed) ] ]

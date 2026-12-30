@@ -1,0 +1,467 @@
+-- Canvas settlement for store.ts. A cache entry carries the projected
+-- answer and its actual charges. Current visibility, ownership and heat
+-- links are applied at publication. The main key includes solver mode,
+-- proposal generation and all other non-budget inputs. As in
+-- DiagnosticReplay, the diagnostic keys encode the full visible context
+-- and the factory version must be valid throughout the sweep.
+use Flow.AllowanceReplay as L
+use Flow.AdaptiveReplay as D
+use Flow.BudgetReplay as B
+use Flow.DiagnosticReplay as G
+use Flow.ExecutionScope as E
+use Flow.PartialPublication as P
+from Flow.BudgetReplay use Answer, solved, pending, Budget, debit, Job, Publication, release, retry
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌
+from native.Decide use ℕ_discrete, dec_le
+from native.Bool use eqb
+from std.HLevel use Discrete, ×_discrete
+from std.List use List, [], ◌∷◌, map, ◌++◌, List-discrete
+from std.Logic use ◌≢◌, inl
+from std.Logic.Dec use and
+from std.Option use Option, some, none
+from std.Bool use Bool, true, false, cond
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, fun_ext, ◌∙◌
+
+-- The list retains the balance seen on entry to each component, also
+-- when a later interruption hides every earlier answer from the user.
+mod _ {A : Type 0} where
+  abbrev advance : Budget → Answer A → (Budget → D.Steps A) → D.Steps A
+  advance b (pending n) next = [ (b,pending n) ]
+  advance b (solved c x) next = (b,solved c x) ∷ next (debit b c)
+
+  abbrev pub Debited : Budget → D.Steps A → Type 0
+  Debited b [] = Unit
+  Debited b ((start,pending n) ∷ rest) = (start ≡ b) × (n ≤ b.0) × (rest ≡ [])
+  Debited b ((start,solved c x) ∷ rest) = (start ≡ b) × B.Fits c b × Debited (debit b c) rest
+
+  -- Rebuild the published answer from the trace, including the outer
+  -- retry limit and the correct local charge of its interrupted child.
+  -- A pending report contains integer usage only. No fallback charge
+  -- is inferred for that child beyond the already paid prefix.
+  unfoldable pub settle : Budget → D.Steps A → Publication A
+  settle b [] = release [] b
+  settle b ((start,pending n) ∷ rest) = retry n b.0
+  settle b ((start,solved c x) ∷ rest) = B.prepend b c x (settle (debit b c) rest)
+
+  step : (b : Budget) (r : Answer A) (next : Budget → D.Steps A) →
+      B.Valid b r → ((left : Budget) → Debited left (next left)) →
+      Debited b (advance b r next)
+  step b (pending n) next h tail = (refl,h,refl)
+  step b (solved c x) next h tail = (refl,h,tail (debit b c))
+
+  forward : (b : Budget) (r : Answer A) (next : Budget → D.Steps A) →
+      settle b (advance b r next) ≡ B.proceed b r (λ left. settle left (next left))
+  unfolding settle B.proceed
+  forward b (pending n) next = refl
+  forward b (solved c x) next = refl
+
+abbrev pub Coherent : {A : Type 0} → Budget → D.Batch A → Type 0
+Coherent b batch = Debited b batch.0 × (settle b batch.0 ≡ batch.1)
+
+mod _ {K A : Type 0} where
+  unfoldable pub coldSteps : List (Job K A) → Budget → D.Steps A
+  coldSteps [] b = []
+  coldSteps (j ∷ js) b = advance b (j.cold b) (coldSteps js)
+
+  pub coldDebits : (js : List (Job K A)) (b : Budget) → Debited b (coldSteps js b)
+  unfolding coldSteps
+  coldDebits [] b = tt
+  coldDebits (j ∷ js) b = step b (j.cold b) (coldSteps js) (j.valid b) (coldDebits js)
+
+mod _ {K A : Type 0} (eq : Discrete K) where
+  abbrev pub fresh : List (Job K A) → Budget → D.Batch A
+  fresh js b = (coldSteps js b,B.publish eq false js b)
+
+  coldOutput : (js : List (Job K A)) (b : Budget) →
+      settle b (coldSteps js b) ≡ B.publish eq false js b
+  unfolding settle coldSteps B.publish
+  coldOutput [] b = refl
+  coldOutput (j ∷ js) b =
+      forward b (j.cold b) (coldSteps js) ∙
+      ap (B.proceed b (j.cold b)) (fun_ext (coldOutput js))
+
+  pub baseline : (js : List (Job K A)) (b : Budget) → Coherent b (fresh js b)
+  baseline js b = (coldDebits js b,coldOutput js b)
+
+  -- The extra allowance for a reserve must be available on entry but
+  -- is never charged. A numerical or second search uses the pre-debit
+  -- balance of this component, even after one or more cache hits.
+  unfoldable pub trace : List (L.Component K A) → Budget → D.Steps A
+  trace [] b = []
+  trace (c ∷ cs) b =
+      advance b (B.probe eq c.job b (L.select c b c.job.cached)) (trace cs)
+
+  abbrev pub batch : List (L.Component K A) → Budget → D.Batch A
+  batch cs b = (trace cs b,L.publish eq cs b)
+
+  pub sameTrace : (cs : List (L.Component K A)) → L.Prepared cs → (b : Budget) →
+      trace cs b ≡ coldSteps (L.jobs cs) b
+  unfolding trace coldSteps
+  sameTrace [] h b = refl
+  sameTrace (c ∷ cs) h b =
+      ap₂ (advance b) (L.once eq c b c.job.cached h.0.0 h.0.1)
+        (fun_ext (sameTrace cs h.1))
+
+  pub sameBatch : (cs : List (L.Component K A)) → L.Prepared cs → (b : Budget) →
+      batch cs b ≡ fresh (L.jobs cs) b
+  sameBatch cs h b = λ i. (sameTrace cs h b i,L.identical eq cs h b i)
+
+  -- AdaptiveReplay additionally covers policies needing *both* balances.
+  -- Its cold execution has the same hidden prefix as the reference walk.
+  coldAdaptive : (cs : List (D.Component K A)) (b : Budget) →
+      (D.run eq false cs b).0 ≡ coldSteps (D.jobs cs) b
+  unfolding D.run coldSteps
+  coldAdaptive [] b = refl
+  coldAdaptive (c ∷ cs) b = compare (coldAdaptive cs) (c.job.cold b) refl
+    where
+      compare : ((z : Budget) → (D.run eq false cs z).0 ≡ coldSteps (D.jobs cs) z) →
+          (x : Answer A) → c.job.cold b ≡ x →
+          (D.run eq false (c ∷ cs) b).0 ≡ coldSteps (D.jobs (c ∷ cs)) b
+      compare ih (pending n) e = rw e refl
+      compare ih (solved k a) e = rw e (ap ((b,solved k a) ∷◌) (ih (debit b k)))
+
+  pub sameAdaptive : (cs : List (D.Component K A)) → D.Prepared cs → (b : Budget) →
+      D.run eq true cs b ≡ fresh (D.jobs cs) b
+  sameAdaptive cs h b =
+      let traceEq = ap (λ z. z.0) (D.identical eq cs h b) ∙ coldAdaptive cs b in
+      λ i. (traceEq i,D.samePublication eq cs h b i)
+
+-- Construct the two diagnostic queues separately. The cycle pass occurs
+-- *inside* the loop. Successful work on an interrupted prefix has already
+-- used its allowance. The conflict pass starts only after a full release.
+-- A layout reads current sorted IDs, checked result data, the effective
+-- diagnostic limit and heat context. A skipped check is represented by
+-- none. A requested check can itself return no evidence.
+pub record Layout (A : Type 0) : Type 0 where
+  pub zeroCase : B.Receipt A → Option G.Cycle
+  pub conflictCase : B.Receipt A → Option G.Conflict
+
+abbrev emit : {T : Type 0} → Option T → List T → List T
+emit none xs = xs
+emit (some x) xs = x ∷ xs
+
+mod _ {A : Type 0} (l : Layout A) where
+  abbrev pub cycles : D.Steps A → List G.Cycle
+  cycles [] = []
+  cycles ((b,pending n) ∷ tail) = []
+  cycles ((b,solved c a) ∷ tail) = emit (l.zeroCase (a,c,b.0)) (cycles tail)
+
+  abbrev pub conflicts : List (B.Receipt A) → List G.Conflict
+  conflicts [] = []
+  conflicts (r ∷ rs) = emit (l.conflictCase r) (conflicts rs)
+
+  abbrev pub issues : Publication A → List G.Conflict
+  issues (retry n limit) = []
+  issues (release rows left) = conflicts rows
+
+  abbrev pub schedule : D.Batch A → G.Tasks
+  schedule batch = (cycles batch.0,issues batch.1)
+
+abbrev pub Audit : Type 0 → Type 0
+Audit A = D.Batch A × (G.Tape × G.Tape)
+
+abbrev pub Four : {A : Type 0} → Budget → Audit A → Type 0
+Four b a = Coherent b a.0 × B.Accounted b a.0.1 × G.Paid 3 3 a.1.0 × G.Paid 12 12 a.1.1
+
+-- A retry keeps the internal accounting but suppresses both sets of
+-- diagnostics. On a release these tapes are available for group filtering.
+abbrev pub visible : {A : Type 0} → Audit A → Option (G.Events × G.Events)
+visible ((steps,retry n limit),tapes) = none
+visible ((steps,release rows left),tapes) = some (tapes.0.0,tapes.1.0)
+
+mod _ {A : Type 0} (r : G.Runtime) (l : Layout A) where
+  abbrev pub audit : Bool → D.Batch A → Audit A
+  audit reuse main = (main,G.diagnostics r reuse (schedule l main))
+
+  pub checked : (reuse : Bool) (b : Budget) (main : D.Batch A) →
+      Coherent b main → B.Accounted b main.1 → Four b (audit reuse main)
+  checked reuse b main valid account =
+      let h = G.budgets r reuse (schedule l main) in (valid,account,h.0,h.1)
+
+  pub sameAudit : (main cold : D.Batch A) → main ≡ cold → audit true main ≡ audit false cold
+  sameAudit main cold h = ap (audit true) h ∙
+      ap (λ x. (cold,x)) (G.sameDiagnostics r (schedule l cold))
+
+  pub interrupted : (reuse : Bool) (main : D.Batch A) (used limit : ℕ) →
+      main.1 ≡ retry used limit →
+      (visible (audit reuse main) ≡ none) × ((audit reuse main).1.1 ≡ ([],12))
+  unfolding G.sweep
+  interrupted reuse main used limit fail = rw fail reflPair
+    where
+      reflPair : (visible (audit reuse (main.0,retry used limit)) ≡ none) ×
+          ((audit reuse (main.0,retry used limit)).1.1 ≡ ([],12))
+      reflPair = (refl,refl)
+
+-- The two warm policies share one settlement and one cold reference.
+-- Neither theorem requires B.Consistent. L.Prepared supplies tagged
+-- provenance, base stability for a launch-only interval, and ByNodes for
+-- same-budget jobs. D.Prepared also admits explicit two-balance stamps.
+mod _ {K A : Type 0} (eq : Discrete K) (r : G.Runtime) (l : Layout A) where
+  abbrev pub reference : List (Job K A) → Budget → Audit A
+  reference js b = audit r l false (fresh eq js b)
+
+  abbrev pub replay : List (L.Component K A) → Budget → Audit A
+  replay cs b = audit r l true (batch eq cs b)
+
+  pub equivalent : (cs : List (L.Component K A)) → L.Prepared cs → (b : Budget) →
+      replay cs b ≡ reference (L.jobs cs) b
+  equivalent cs ready b =
+      sameAudit r l (batch eq cs b) (fresh eq (L.jobs cs) b) (sameBatch eq cs ready b)
+
+  pub accounted : (cs : List (L.Component K A)) → L.Prepared cs → (b : Budget) →
+      Four b (replay cs b)
+  accounted cs ready b =
+      checked r l true b (batch eq cs b)
+        (subst (Coherent b) (sym (sameBatch eq cs ready b)) (baseline eq (L.jobs cs) b))
+        (L.accounted eq cs ready b)
+
+  abbrev pub adaptive : List (D.Component K A) → Budget → Audit A
+  adaptive cs b = audit r l true (D.run eq true cs b)
+
+  pub adaptiveEquivalent : (cs : List (D.Component K A)) → D.Prepared cs → (b : Budget) →
+      adaptive cs b ≡ reference (D.jobs cs) b
+  adaptiveEquivalent cs ready b =
+      sameAudit r l (D.run eq true cs b) (fresh eq (D.jobs cs) b) (sameAdaptive eq cs ready b)
+
+  pub adaptiveAccounted : (cs : List (D.Component K A)) → D.Prepared cs → (b : Budget) →
+      Four b (adaptive cs b)
+  adaptiveAccounted cs ready b =
+      checked r l true b (D.run eq true cs b)
+        (subst (Coherent b) (sym (sameAdaptive eq cs ready b)) (baseline eq (D.jobs cs) b))
+        (D.accounted eq cs ready b)
+
+-- Publication groups are formed on the current graph, including ownership
+-- and heat links. Slot keys below are those current publication keys.
+-- Ordinary exceptions propagate outside this model. A solver denial is
+-- represented explicitly, never passed to either diagnostic analyzer.
+mod _ {A : Type 0} where
+  abbrev opened : {X : Type 0} → (B.Receipt A → Option X) → B.Receipt (P.Slot A) → Option X
+  opened f ((k,E.returned a),fee,limit) = f (a,fee,limit)
+  opened f ((k,E.denied route),fee,limit) = none
+  opened f ((k,E.raised error),fee,limit) = none
+
+  abbrev pub protected : Layout A → Layout (P.Slot A)
+  protected l = record { zeroCase = opened l.zeroCase; conflictCase = opened l.conflictCase; }
+
+  pub noRequest : (l : Layout A) (k route : ℕ) (b c : Budget)
+      (ss : D.Steps (P.Slot A)) (rows : List (B.Receipt (P.Slot A))) →
+      let bad : P.Slot A = (k,E.denied route) in
+      (cycles (protected l) ((b,solved c bad) ∷ ss) ≡ cycles (protected l) ss) ×
+      (conflicts (protected l) ((bad,c,b.0) ∷ rows) ≡ conflicts (protected l) rows)
+  noRequest l k route b c ss rows = (refl,refl)
+
+  abbrev pub Groups : (A → Bool) → ℕ → E.Entries A → E.Entries A → Type 0
+  Groups fails k all others =
+      ((candidate : Option A) → E.publish fails k all candidate ≡ none) ×
+      ((j : ℕ) → E.has (E.conflict fails) j all ≡ E.has (E.conflict fails) j others) ×
+      ((j : ℕ) → j ≢ k → (candidate : Option A) →
+        E.publish fails j all candidate ≡ E.publish fails j others candidate)
+
+  pub removed : (fails : A → Bool) (k route : ℕ) (prior later : E.Entries A) →
+      Groups fails k (P.inserted k route prior later) (prior ++ later)
+  removed fails k route prior later =
+      (E.suppress fails k prior later route,λ j. E.no-conflict fails j k prior later route,
+       λ j ne candidate. E.preserve fails j k prior later route candidate ne)
+
+  -- If a scoped callback crossed a forbidden boundary, even a fabricated
+  -- success cannot authorize its group. Compute the charge from the
+  -- actual trace, including the holdback of unreported integer work.
+  -- Both prefix and suffix are specified by cold observations. Their
+  -- transport to the warm pass uses the tagged allowance theorem.
+  pub guarded : (r : G.Runtime) (l : Layout A) (fails : A → Bool)
+      (cs : List (L.Component ℕ (P.Slot A))) (before after : List (P.Task (P.Slot A)))
+      (j : P.Task (P.Slot A)) (start left : Budget) (k route : ℕ) (integral charged : Bool)
+      (st : E.Stack) (p : E.Trace) (v : E.Exit A) (rs : E.Log)
+      (later : List (B.Receipt (P.Slot A))) (last : Budget) →
+      L.Prepared cs → L.jobs cs ≡ before ++ (j ∷ after) → P.Prefix false before start left →
+      E.requests p ≡ route ∷ rs →
+      let rest = P.residue left integral charged p in let fee = P.cost left rest in
+      j.cold left ≡ solved fee (k,(E.scope true st p v).0) →
+      B.publish ℕ_discrete false after rest ≡ release later last →
+      let out = replay ℕ_discrete r (protected l) cs start in
+      Four start out × (debit left fee ≡ rest) ×
+      (B.add (B.total (B.charges later)) last ≡ rest) ×
+      ((other : E.Entries A) × Groups fails k (P.entries out.0.1) other)
+  guarded r l fails cs before after j start left k route integral charged st p v rs later last
+      ready shape pre hit result tail =
+      let rest = P.residue left integral charged p in let fee = P.cost left rest in
+      let denied = P.marked false before j start left k route integral charged st p v rs
+          pre (inl refl) hit result in
+      let end = P.release false before after j start left k route fee last later denied.0
+          (ap (B.publish ℕ_discrete false after) denied.1 ∙ tail) in
+      let prefix = map (λ e. e.0) end.0 in let suffix = map (λ e. e.0) later in
+      let packed = ap P.entries (L.identical ℕ_discrete cs ready start ∙
+          ap (λ jobs. B.publish ℕ_discrete false jobs start) shape) ∙ end.1 in
+      (accounted ℕ_discrete r (protected l) cs ready start,denied.1,end.3 ∙ denied.1,
+       (prefix ++ suffix,subst (λ z. Groups fails k z (prefix ++ suffix)) (sym packed)
+          (removed fails k route prefix suffix)))
+
+-- The two entry formats may have different histories and different hit
+-- rates. They agree on the same sequence of cold jobs and current inputs.
+pub concordance : {K A : Type 0} (eq : Discrete K) (r : G.Runtime) (l : Layout A)
+    (cs : List (L.Component K A)) (ds : List (D.Component K A)) →
+    L.Prepared cs → D.Prepared ds → L.jobs cs ≡ D.jobs ds → (b : Budget) →
+    replay eq r l cs b ≡ adaptive eq r l ds b
+concordance eq r l cs ds ok good jobs b =
+    equivalent eq r l cs ok b ∙ ap (λ js. reference eq r l js b) jobs ∙
+    sym (adaptiveEquivalent eq r l ds good b)
+
+-- A genuine change of price. The first task used one node at balance
+-- one. It uses two at balance three. The second needs two nodes and one
+-- fallback probe. At balance three the price-only rule would publish
+-- both, whereas the protected replay interrupts after the first task.
+abbrev front : L.Component ℕ ℕ
+front = L.save D.adaptive.job L.compare (1,0) (1,0) 17
+
+abbrev second : Job ℕ ℕ
+second = record { task = 2; cached = none;
+    cold = B.fixed (2,1) 23; valid = B.fixedValid (2,1) 23; }
+
+abbrev back : L.Component ℕ ℕ
+back = L.save second (L.interval false) (8,4) (2,1) 23
+
+abbrev example : List (L.Component ℕ ℕ)
+example = [ front,back ]
+
+abbrev stable : D.Component ℕ ℕ
+stable = D.save second D.stable (8,4) (2,1) 23
+
+abbrev other : List (D.Component ℕ ℕ)
+other = [ D.adaptive,stable ]
+
+abbrev body : ℕ → G.Cycle
+body n = G.cycle [ n ] [ n ] [ n ] false 16
+
+abbrev model : Layout ℕ
+model = record {
+    zeroCase = λ row. some (body row.0);
+    conflictCase = λ row. cond (eqb row.0 23)
+        (some (G.conflict [ 23 ] [ 4 ] [] [ 5 ] [ 6 ] none)) none;
+  }
+
+-- The first analyzer asks twice. A conflict cannot also be an eligible
+-- zero-only cycle. Conflict diagnosis independently asks once. Generation
+-- zero was inconclusive, but those charges have already been paid.
+abbrev request : ℕ → ℕ → G.Script
+request n zero = G.ask (some []) (G.stop (some []))
+request n (suc _) = G.ask (some []) (G.stop (some [ n ]))
+
+abbrev proof : G.Analyze G.Cycle
+proof ([],rest) gen left = G.stop (some [])
+proof ((n ∷ ns),rest) gen left = G.ask (some []) (request n gen)
+
+abbrev engine : G.Runtime
+engine = record {
+    generation = 1;
+    zeros = λ k gen left. cond (eqbCode k.0) (G.stop (some [])) (proof k gen left);
+    issues = λ k gen left. request 23 gen;
+    embedded = λ k. [ (k.0,(0,3)) ];
+    separate = λ k. [ (k.0,(0,12)) ];
+  }
+  where
+    eqbCode : G.Code → Bool
+    eqbCode [] = false
+    eqbCode (n ∷ ns) = eqb n 23
+
+mod _ where
+  unfolding B.fixed B.fits dec_le and ℕ_discrete B.publish B.probe B.proceed B.prepend
+      G.run G.sweep coldSteps
+
+  pub prepared : L.Prepared example
+  prepared =
+      (L.stored D.adaptive.job L.compare (1,0) (1,0) 17 (D.work 3 1 2,λ b. refl) refl,
+       (L.stored second (L.interval false) (8,4) (2,1) 23
+         (L.fixed second.cold (B.repeatFixed (2,1) 23) (8,4) (2,1) 23 refl) refl,tt))
+
+  pub agreement : (b : Budget) →
+      replay ℕ_discrete engine model example b ≡ adaptive ℕ_discrete engine model other b
+  agreement = concordance ℕ_discrete engine model example other prepared
+      (D.source,(D.stored second D.stable (8,4) (2,1) 23 (B.repeatFixed (2,1) 23) refl,tt)) refl
+
+  pub priceOnly : (B.Repeatable front.job.cold → ⊥) ×
+      (B.publish ℕ_discrete true (L.jobs example) (3,1)
+        ≡ release [ (17,(1,0),3),(23,(2,1),2) ] (0,0)) ×
+      (L.select front (3,1) front.job.cached ≡ none)
+  priceOnly = (D.notRepeatable,refl,refl)
+
+  pub interruption :
+      replay ℕ_discrete engine model example (3,1) ≡
+         (([ ((3,1),solved (2,0) 17),((1,1),pending 1) ],retry 3 3),
+          (([ (some [ 17 ],2) ],1),([],12)))
+  interruption = equivalent ℕ_discrete engine model example prepared (3,1) ∙ refl
+
+  pub hidden :
+      visible (replay ℕ_discrete engine model example (3,1)) ≡ none
+  hidden = ap visible interruption
+
+  pub enough :
+      replay ℕ_discrete engine model example (4,1) ≡
+         (([ ((4,1),solved (2,0) 17),((2,1),solved (2,1) 23) ],
+           release [ (17,(2,0),4),(23,(2,1),2) ] (0,0)),
+          (([ (some [ 17 ],2),(some [],0) ],1),([ (some [ 23 ],1) ],11)))
+  enough = equivalent ℕ_discrete engine model example prepared (4,1) ∙ refl
+
+  -- Cache contents from generation zero cannot authorize either pass.
+  -- In particular an old zero-cycle reply has the correct price of two.
+  pub obsolete :
+      let k : G.Key G.Cycle = (body 17,(1,3)) in
+      let slot = G.update G.cycles (G.gated engine.zeros) 3 (engine.embedded k) in
+      let issue = G.conflict [ 23 ] [ 4 ] [] [ 5 ] [ 6 ] none in
+      let q : G.Key G.Conflict = (issue,(1,12)) in
+      (G.legacy (G.gated engine.zeros) k slot ≡ (some [],1)) ×
+      (G.probe G.cycles k slot ≡ none) ×
+      (G.probe G.conflicts q (G.update G.conflicts engine.issues 12 (engine.separate q)) ≡ none) ×
+      (G.select G.cycles (G.gated engine.zeros) 3 engine.embedded true k ≡ (some [ 17 ],1))
+  unfolding G.update ×_discrete List-discrete
+  obsolete = (refl,refl,refl,refl)
+
+  -- A second canvas. Both components are now eligible for cycle probes.
+  -- Each job can spend two of the three proof credits, in component order.
+  -- The older one-credit result fits the new balance but cannot be reused.
+  abbrev active : Layout ℕ
+  active = record { zeroCase = model.zeroCase; conflictCase = λ _. none; }
+
+  abbrev pool : G.Runtime
+  pool = record engine { zeros = proof; embedded = λ k. [ (k.0,(1,1)) ]; }
+
+  pub changedOrder :
+      let k : G.Key G.Cycle = (body 23,(1,3)) in
+      let slot = G.update G.cycles (G.gated proof) 3 (pool.embedded k) in
+      (slot ≡ some ((body 23,(1,1)),1,[])) × (G.probe G.cycles k slot ≡ none) ×
+      ((replay ℕ_discrete pool active example (5,1)).1.0
+        ≡ ([ (some [ 17 ],2),(some [],1) ],0)) ×
+      ((replay ℕ_discrete pool active [ back,front ] (5,1)).1.0
+        ≡ ([ (some [ 23 ],2),(some [],1) ],0))
+  unfolding G.update ×_discrete List-discrete
+  changedOrder =
+      (refl,refl,
+       ap (λ a. a.1.0) (equivalent ℕ_discrete pool active example prepared (5,1)) ∙ refl,
+       ap (λ a. a.1.0) (equivalent ℕ_discrete pool active [ back,front ]
+          (prepared.1.0,(prepared.0,tt)) (5,1)) ∙ refl)
+
+  -- A reserve constrains admission but is never deducted as a probe
+  -- or an integer node. At the excluded endpoint no diagnosis is started.
+  abbrev launchOnly : L.Stages ℕ
+  launchOnly = record {
+      base = B.fixed (2,0) 17; stable = B.repeatFixed (2,0) 17;
+      path = λ _. L.stop true; later = λ _ _ _. pending 0;
+    }
+
+  abbrev base : Job ℕ ℕ
+  base = record { task = 1; cached = none; cold = L.fresh launchOnly;
+      valid = λ b. L.validStop launchOnly true (λ _. refl) b (B.fixedValid (2,0) 17 b); }
+
+  abbrev hold : L.Component ℕ ℕ
+  hold = L.save base (L.interval true) (6,1) (2,0) 17
+
+  pub reserve :
+      let js = [ hold,back ] in
+      (L.select hold (2,1) hold.job.cached ≡ none) ×
+      (replay ℕ_discrete engine model js (2,1) ≡
+        (([ ((2,1),pending 2) ],retry 2 2),(([],3),([],12)))) ×
+      (L.select hold (4,1) hold.job.cached ≡ hold.job.cached) ×
+      (replay ℕ_discrete engine model js (4,1) ≡ replay ℕ_discrete engine model example (4,1))
+  reserve =
+      let valid = L.stored base (L.interval true) (6,1) (2,0) 17 (launchOnly,refl,refl,refl) refl in
+      let eq = equivalent ℕ_discrete engine model [ hold,back ] (valid,prepared.1) in
+      (refl,eq (2,1) ∙ refl,refl,eq (4,1) ∙ sym enough)

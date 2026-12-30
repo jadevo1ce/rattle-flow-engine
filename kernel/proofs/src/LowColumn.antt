@@ -1,0 +1,554 @@
+-- A low-word Bareiss proposal has no authority over any matrix cell.
+-- All signs and all product checks here refer to the frozen, unshortened
+-- numerators and previous pivot. The full-width batch and scalar paths
+-- remain available at their original budgets.
+use Flow.LowWidth as U
+use Flow.BareissBatch as B
+use Flow.BatchDivide as D
+use Flow.CertificateDivide as C
+use Flow.MultiDivision as M
+use Flow.LimbPacked as L
+use LimbDivSpec as P
+use native.Nat as N
+use native.Int as Z
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Int use ℤ, 𝟘, of_nat, nat_abs, ◌*◌ as ◌*ᶻ◌
+from native.Decide use ℕ_discrete
+from native.List use length, get_or, length-map, get_or-map_of_lt
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, map
+from std.Logic use ◌≢◌, ◌↔◌, inl, inr, if_pos, if_neg, ite, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+abbrev pub Values : Type 0
+Values = List ℤ
+abbrev pub Words : Type 0
+Words = List ℕ
+
+-- Low attempts are restricted to non-grouped columns. Passing none
+-- for full is permitted when the runtime is disabled or trapped.
+-- A miss, including the last mismatched sign or a stale snapshot,
+-- never contributes a quotient prefix to the next attempt.
+abbrev pub select : D.Raw → D.Raw → Option Values → D.Raw
+select low full none = full
+select low full (some _) = low
+
+abbrev pub prefer : Bool → ℤ → Values → D.Raw → D.Raw → D.Raw
+prefer false d ns low full = full
+prefer true d ns low full = select low full (D.verify d ns low)
+
+pub hit : (d : ℤ) (ns : Values) (low full : D.Raw) (qs : Values) →
+    D.verify d ns low ≡ some qs →
+    (prefer true d ns low full ≡ low) × (qs ≡ D.quotients d ns) ×
+    ((i : ℕ) → i < length ns → get_or qs i 𝟘 *ᶻ d ≡ get_or ns i 𝟘)
+hit d ns low full qs eq =
+    let h = D.correct ns qs d (low,eq) in
+    (rw eq refl,D.unique d ns qs h.0 h.2,h.3)
+
+pub miss : (d : ℤ) (ns : Values) (low full : D.Raw) →
+    D.verify d ns low ≡ none → prefer true d ns low full ≡ full
+miss d ns low full eq = rw eq refl
+
+pub mismatch : (d : ℤ) (ns actual qs : Values) (full : D.Raw)
+    (i : ℕ) → i < length ns → get_or qs i 𝟘 *ᶻ d ≢ get_or ns i 𝟘 →
+    prefer true d ns (some (1,actual,qs)) full ≡ full
+mismatch d ns actual qs full i lt bad = miss d ns (some (1,actual,qs)) full
+    (D.refused d ns 1 actual qs (inr (inr (inr (inr (i,lt,bad))))))
+
+pub stale : (d : ℤ) (ns actual qs : Values) (full : D.Raw) →
+    actual ≢ ns → prefer true d ns (some (1,actual,qs)) full ≡ full
+stale d ns actual qs full changed =
+    miss d ns (some (1,actual,qs)) full (D.refused d ns 1 actual qs (inr (inr (inl changed))))
+
+pub refused : (d : ℤ) (ns actual qs : Values) (full : D.Raw) (code : ℕ) →
+    code ≢ 1 → prefer true d ns (some (code,actual,qs)) full ≡ full
+refused d ns actual qs full code bad =
+    miss d ns (some (code,actual,qs)) full (D.refused d ns code actual qs (inr (inl bad)))
+
+-- Two independently untrusted receipts. A failing low call selects
+-- the *whole* old receipt. Selection never calls the scalar solver.
+abbrev pub first : Option Values → Option Values → Option Values
+first none second = second
+first (some qs) second = some qs
+
+pub two : (d : ℤ) (ns : Values) (low full : D.Raw) →
+    D.verify d ns (prefer true d ns low full) ≡
+      first (D.verify d ns low) (D.verify d ns full)
+two d ns low full = go (D.verify d ns low) refl
+  where
+    go : (q : Option Values) → D.verify d ns low ≡ q →
+        D.verify d ns (select low full q) ≡ first q (D.verify d ns full)
+    go none e = refl
+    go (some qs) e = e
+
+pub scalar : (d : ℤ) (ns : Values) (low full : D.Raw) →
+    D.retry d ns (first (D.verify d ns low) (D.verify d ns full)) ≡ D.scalar d ns
+scalar d ns low full =
+    ap (D.retry d ns) (sym (two d ns low full)) ∙
+      D.fallback d ns (prefer true d ns low full)
+
+-- The policy bit includes the original grouping, width and density
+-- tests. The result below is uniform in this bit and both receipts,
+-- hence covers old grouping retries in which no low attempt is made.
+abbrev pub amounts : B.Matrix → ℕ → ℕ → Values
+amounts X n c = B.amounts X c (B.sites n c)
+
+abbrev pub attempt : B.Matrix → ℕ → ℕ → ℤ → ℕ → ℕ → ℕ →
+    Bool → Bool → Bool → D.Raw → D.Raw → B.Change
+attempt X n c d used cap max exhausted enabled lowAllowed low full =
+    B.batch X n c d used cap max exhausted enabled
+      (prefer lowAllowed d (amounts X n c) low full)
+
+pub rollback : (X : B.Matrix) (n c : ℕ) (d : ℤ) (used cap max : ℕ)
+    (exhausted enabled lowAllowed : Bool) (low full : D.Raw) →
+    let out = attempt X n c d used cap max exhausted enabled lowAllowed low full in
+    out.0 ≡ false → out ≡ (false,X,used,exhausted)
+rollback X n c d used cap max exhausted enabled lowAllowed low full =
+    B.rollback X n c d used cap max exhausted enabled
+      (prefer lowAllowed d (amounts X n c) low full)
+
+pub column : (X : B.Matrix) (n c : ℕ) (d : ℤ) (used cap max : ℕ)
+    (exhausted enabled lowAllowed : Bool) (low full : D.Raw) →
+    let out = attempt X n c d used cap max exhausted enabled lowAllowed low full in
+    out.0 ≡ true →
+    (exhausted ≡ false) × (out.3 ≡ false) × (out.2 ≡ used + B.fee n c) × (out.2 ≤ cap) ×
+    ((i j : ℕ) → B.Outside n c i j → out.1 i j ≡ X i j) ×
+    ((s : B.Site) → B.Active n c s → B.Updated X out.1 n c d max s) ×
+    ((b : Bool) (calls : C.Samples) →
+      B.scalar X n c d (B.sites n c) used cap b calls ≡ (out.2,out.3,some out.1))
+column X n c d used cap max exhausted enabled lowAllowed low full =
+    B.released X n c d used cap max exhausted enabled
+      (prefer lowAllowed d (amounts X n c) low full)
+
+-- Every pivot may have a different routing decision, old fallback
+-- packet, or scalar status. No such decision changes the pivot swap,
+-- spent count, first exhausted cell or final tableau.
+abbrev pub Policy : Type 0
+Policy = B.Matrix → ℕ → ℕ → ℤ → ℕ → ℕ → Bool × Bool × D.Raw × D.Raw × Bool × C.Samples
+
+abbrev pub lift : Policy → B.Policy
+lift how X n c d used cap =
+    let p = how X n c d used cap in
+    (p.0,prefer p.1 d (amounts X n c) p.2 p.3,p.4,p.5)
+
+pub sequence : (how : Policy) (old : C.Samples) (n : ℕ) (X : B.Matrix) (used cap : ℕ) →
+    B.forward (B.fast (2 ^ 16384) (lift how)) n 0 (n - 1) X Z.𝟙 used cap ≡
+      B.forward (B.ordinary old) n 0 (n - 1) X Z.𝟙 used cap
+sequence how old n X used cap = B.elimination (lift how) old n X used cap
+-- asUintN(32*H,abs(x)) is the residue below. D.Written includes
+-- the canonical magnitude writer and every zero-padded limb.
+pub radix : (h : ℕ) → P.power h ≡ M.B ^ h
+radix h = (C.power h).0 ∙ L.power h
+
+pub positive : (h : ℕ) → 0 < P.power h
+positive h =
+    let small : 0 ≤ h = omega in
+    let le = N.pow-le-pow_right {n = M.B} omega small in
+    omega only (radix h,le)
+
+abbrev pub clip : ℕ → Values → Values
+clip h ns = map (λ n. of_nat (nat_abs n % P.power h)) ns
+
+pub size : (h : ℕ) (ns : Values) → length (clip h ns) ≡ length ns
+size h ns = length-map ns (λ n. of_nat (nat_abs n % P.power h))
+
+pub peak : (h : ℕ) (ns : Values) → D.peak (clip h ns) < M.B ^ h
+peak h [] = omega only (positive h,radix h)
+peak h (n ∷ ns) =
+    let r = nat_abs n % P.power h in
+    omega only (peak h ns,N.mod-lt (nat_abs n) (positive h),radix h,Z.nat_abs-of_nat r)
+
+pub placed : (h : ℕ) (ns : Values) (xs : Words) (i : ℕ) →
+    D.Written h (clip h ns) xs → i < length ns →
+    P.block xs h i ≡ nat_abs (get_or ns i 𝟘) % P.power h
+placed h ns xs i wr lt =
+    D.placed h (clip h ns) xs i wr (omega only (size h ns,lt)) ∙
+    ap nat_abs (get_or-map_of_lt ns 𝟘 𝟘 i (λ n. of_nat (nat_abs n % P.power h)) lt) ∙
+    Z.nat_abs-of_nat _
+
+-- Read all H returned digits, including the top digit. In particular
+-- these equations do not assume it is zero in a forged receipt.
+pub restored : (d : ℤ) (ns : Values) (q : Words) (typed : M.Words q)
+    (h i j : ℕ) → j < length ns →
+    get_or (D.results d ns q typed h i) j 𝟘 ≡
+      D.restore (get_or ns j 𝟘) d (P.block q h (i + j))
+restored d [] q typed h i j lt = absurd (omega only lt)
+restored d (x ∷ ns) q typed h i zero lt =
+    ap (D.restore x d) (D.readback q typed h i ∙ ap (P.block q h) (sym (N.add-zero i)))
+restored d (x ∷ ns) q typed h i (suc j) lt =
+    let next : suc i + j ≡ i + suc j = omega in
+    restored d ns q typed h (suc i) j (omega only lt) ∙
+      ap (λ k. D.restore (get_or ns j 𝟘) d (P.block q h k)) next
+
+pub product : (d : ℤ) (ns : Values) (q : Words) (typed : M.Words q)
+    (h i : ℕ) → d ≢ 𝟘 → i < length ns →
+    (get_or (D.results d ns q typed h 0) i 𝟘 *ᶻ d ≡ get_or ns i 𝟘) ↔
+    (P.block q h i * nat_abs d ≡ nat_abs (get_or ns i 𝟘))
+product d ns q typed h i nz lt =
+    let x = get_or ns i 𝟘 in
+    let mag = P.block q h i in
+    let step = ap (◌*ᶻ d) (restored d ns q typed h 0 i lt ∙
+        ap (λ k. D.restore x d (P.block q h k)) (N.zero-add i)) in
+    let yes = D.signed x d mag nz in
+    ((λ ok. yes.1 (sym step ∙ ok)),λ ok. step ∙ yes.0 ok)
+
+-- The divisor stored in memory uses exactly the number of words
+-- inferred by the hexadecimal width preflight, including d = ±1.
+pub measure : (n : ℕ) (ds : Words) → L.Canonical n ds → length ds ≡ D.width n
+measure n ds h =
+    let pos = (D.capacity n).0 in
+    let lo = (D.word n (D.width n) pos).0 omega in
+    let lt : D.width n < length ds → ⊥ = λ e.
+        omega only (lo,(L.threshold n (D.width n) ds h pos).1 e) in
+    let wide : M.B ^ length ds ≤ n → ⊥ = λ big.
+        omega only ((L.threshold n (length ds) ds h h.2).0 big) in
+    let upper = (D.word n (length ds) h.2).1 (omega only wide) in
+    omega only (lt,upper)
+
+pub bottom : (ds : Words) → M.Words ds → P.value ds % P.radix ≡ P.low ds 1
+bottom [] typed = refl
+bottom (a ∷ ds) typed =
+    let x = M.B * M.value ds in
+    ap (◌% P.radix) ((C.words (a ∷ ds)).0 ∙ N.add_comm a x) ∙
+      N.mul-add-mod_self_left M.B (M.value ds) a ∙ N.mod-eq_of_lt typed.0 ∙
+      sym (N.zero-add (1 * a) ∙ N.one-mul a)
+
+abbrev pub W : Values → ℕ
+W ns = D.width (D.peak ns)
+abbrev pub H : ℤ → Values → ℕ
+H d ns = W ns - D.width (nat_abs d) + 2
+
+abbrev pub Ready : ℤ → Values → Type 0
+Ready d ns =
+    D.Ready d ns × (32 < W ns) × (6 ≤ length ns) ×
+    (2 ≤ D.width (nat_abs d)) × (D.width (nat_abs d) ≤ W ns) ×
+    (nat_abs d % P.radix ≢ 0)
+
+abbrev pub Packed : ℤ → Values → Words → Words → Type 0
+Packed d ns xs ds =
+    D.Written (H d ns) (clip (H d ns) ns) xs × M.Words xs ×
+    L.Canonical (nat_abs d) ds × L.Stores (nat_abs d) ds ×
+    (P.value ds ≡ nat_abs d) × (length ds ≡ D.width (nat_abs d)) ×
+    (length xs / H d ns ≡ length ns) × (0 < P.low ds 1) ×
+    (2 ≤ H d ns) × (2 ≤ length ds) ×
+    ((qs rs : Words) → length qs ≡ length xs → length rs ≡ length ds →
+        P.BatchShape xs qs ds rs (H d ns))
+
+pub launch : (d : ℤ) (ns : Values) → Ready d ns →
+    (xs ds : Words) × Packed d ns xs ds
+launch d ns guard =
+    let h = guard.0 in
+    let w = H d ns in
+    let lim = (D.capacity (D.peak ns)).1.1 h.4 in
+    let dims = U.layout (W ns) (D.width (nat_abs d)) (length ns)
+         guard.1 lim guard.3 guard.4 guard.2 h.3 h.5 in
+    let pos : 0 < w = omega only dims.0 in
+    let src = D.write (clip w ns) w pos dims.2 (peak w ns) in
+    let m = D.layout w (clip w ns) src.0 src.1 in
+    let bytes = m.1 ∙ ap (w *◌) (size w ns) in
+    let v = (L.budget (nat_abs d)).0 h.1 in
+    let vd = (C.words v.0).0 ∙ v.1.1 in
+    let count = measure _ v.0 v.1 in
+    let small = (L.full v.0 v.1.0 v.1.2).0 (v.1.5 (Z.nat_abs-pos h.0)) in
+    let bottom' = sym (bottom v.0 v.1.0) ∙ ap (◌% P.radix) vd in
+    let div = P.final (length src.0) w (length ns) 0 pos (bytes ∙ sym (N.add-zero _)) in
+    (src.0,v.0,(src.1,m.0,v.1,L.stores 512 _ v.0 v.1 v.1.3,vd,count,div.0,
+      omega only (bottom',guard.5),dims.0,omega only (count,guard.3),
+      λ qs rs lq lr. (pos,dims.2,omega only (bytes,dims.4),lq,v.1.2,v.1.3,lr,
+        omega only (radix (length v.0 - 1),small,(C.words v.0).0),
+        div.1,omega only (div.0,h.2),omega only (div.0,h.3))))
+
+-- The Rattle success trace covers exactly the low inputs produced by
+-- launch. The last word is a lookahead. Congruence covers all H words,
+-- whereas only H-1 are allowed for the magnitude of a candidate.
+abbrev pub Proposed : ℤ → Values → Words → Words → Words → Type 0
+Proposed d ns xs ds q =
+    P.LowProposed xs ds q (H d ns) (length xs / H d ns)
+
+pub proposed : (d : ℤ) (ns : Values) (xs ds q : Words) →
+    Ready d ns → Packed d ns xs ds → Proposed d ns xs ds q →
+    (i : ℕ) → i < length ns →
+    let a = nat_abs (get_or ns i 𝟘) in
+    a % nat_abs d ≡ 0 → P.block q (H d ns) i ≡ a / nat_abs d
+proposed d ns xs ds q guard wr run i lt fits =
+    let w = W ns in
+    let x = nat_abs (get_or ns i 𝟘) in
+    let y = nat_abs d in
+    let nz : P.value ds % P.radix ≢ 0 = λ bad.
+         guard.5 (ap (◌% P.radix) (sym wr.4) ∙ bad) in
+    let small : x < P.power w = omega only
+        (D.greatest ns i lt,radix w,(D.word (D.peak ns) w (D.capacity (D.peak ns)).0).0 omega) in
+    let eq : P.value ds * (x / y) ≡ x = ap (◌* (x / y)) wr.4 ∙
+        sym (N.add-zero _) ∙ ap (y * (x / y) +◌) (sym fits) ∙ N.div-add-mod x y in
+    let bound = (wr.10 xs ds refl refl).7 in
+    let h = H d ns in
+    let step = U.proposed w xs ds q (length xs / h) i x (x / y)
+         wr.9 (omega only (wr.5,guard.4)) bound nz small eq in
+    let a : P.LowProposed xs ds q h (length xs / h) → i < length xs / h →
+          P.block xs h i ≡ x % P.power h → P.block q h i ≡ x / y =
+        subst (λ k. P.LowProposed xs ds q k (length xs / h) → i < length xs / h →
+          P.block xs k i ≡ x % P.power k → P.block q k i ≡ x / y)
+          (ap (λ j. w - j + 2) wr.5) step in
+    a run (omega only (lt,wr.6)) (placed h ns xs i wr.0 lt)
+
+-- Success of the low kernel alone is *not* a divisibility claim.
+-- If an exact column exists, every honest candidate has its full value.
+-- Conversely even an untrusted receipt cannot certify an inexact column.
+pub published : (d : ℤ) (ns actual : Values) (xs ds q : Words) (typed : M.Words q) →
+    Ready d ns → Packed d ns xs ds → Proposed d ns xs ds q →
+    (result : Values) →
+    let reply = D.packet d ns actual (H d ns) true q typed in
+    (D.verify d ns reply ≡ some result) ↔ ((actual ≡ ns) × D.Exact d ns result)
+published d ns actual xs ds q typed guard wr run result =
+    let h = H d ns in
+    let ys = D.results d ns q typed h 0 in
+    let nz = guard.0.0 in
+    let test = D.checked d ns 1 actual ys result in
+    ((λ ok. let r = test.0 ok in
+         (r.0.1.1.0,subst (D.Exact d ns) r.1 r.0.1.1.1)),
+     λ witness.
+         let divides = (D.integral d ns nz).1 (result,witness.1) in
+         let solved = D.all d ns q typed h 0 nz (λ j lt.
+              let z = divides j lt in
+              (ap (P.block q h) (N.zero-add j) ∙
+                 proposed d ns xs ds q guard wr run j lt z,z)) in
+         test.1 ((nz,(refl,(witness.0,solved))),
+             D.unique d ns ys nz solved ∙ sym (D.unique d ns result nz witness.1)))
+
+-- End to end, on every successful proposal the publication predicate
+-- is identical to the original full-width batch. The status may be
+-- false even for a divisible column. That case remains an ordinary
+-- miss and does not assert anything about the full column.
+pub kernel : (X : B.Matrix) (n c : ℕ) (d : ℤ) (used cap max : ℕ) →
+    let ns = amounts X n c in
+    B.Valid X n c d used cap max → Ready d ns →
+    (xs ds : Words) × Packed d ns xs ds ×
+    ((q : Words) (typed : M.Words q) → Proposed d ns xs ds q →
+      (actual result : Values) →
+      let low = D.packet d ns actual (H d ns) true q typed in
+      let done = B.offer X n c d used cap max true low ≡ some result in
+      (done ↔ ((actual ≡ ns) × D.Exact d ns result)) ×
+      (done → (full : D.Raw) → (b : Bool) (calls : C.Samples) →
+         (prefer true d ns low full ≡ low) ×
+         (used + B.fee n c ≤ cap) × (length result ≡ B.fee n c) ×
+         (B.scalar X n c d (B.sites n c) used cap b calls ≡
+           (used + B.fee n c,false,some (B.commit X n c (B.sites n c) result)))))
+kernel X n c d used cap max fit guard =
+    let ns = amounts X n c in
+    let setup = launch d ns guard in
+    (setup.0,setup.1,setup.2,λ q typed run actual result.
+        let low = D.packet d ns actual (H d ns) true q typed in
+        let pass : B.offer X n c d used cap max true low ≡ D.verify d ns low =
+            if_pos (B.gate X n c d used cap max) fit (D.attempt true d ns low) none ∙
+            if_pos (D.ready d ns) guard.0 _ _ in
+        let check = published d ns actual setup.0 setup.1 q typed guard setup.2 run result in
+        (((λ h. check.0 (sym pass ∙ h)),λ h. pass ∙ check.1 h),
+          λ done full b calls.
+             let old = B.verified X n c d used cap max true low result b calls done in
+             ((hit d ns low full result (sym pass ∙ done)).0,old.0,old.1,old.2)))
+
+-- For arbitrary low data, including a damaged final slot, equivalence
+-- to the old integral test needs only the ordinary full call on misses.
+-- It requires no promise about success of the fast proposal.
+pub retry : (d : ℤ) (ns : Values) (low full : D.Raw) → D.Ready d ns →
+    ((us : Values) → D.Exact d ns us → D.attempt true d ns full ≡ some us) →
+    (result : Values) →
+    (D.attempt true d ns (prefer true d ns low full) ≡ some result) ↔ D.Exact d ns result
+retry d ns low full ready old result =
+    let chosen = prefer true d ns low full in
+    let pass : D.attempt true d ns chosen ≡ D.verify d ns chosen =
+          if_pos (D.ready d ns) ready _ _ in
+    ((λ ok. D.accepted d ns chosen result (sym pass ∙ ok)),go (D.verify d ns low) refl)
+  where
+    go : (v : Option Values) → D.verify d ns low ≡ v → D.Exact d ns result →
+         D.attempt true d ns (select low full v) ≡ some result
+    go none e exact = old result exact
+    go (some us) e exact =
+        let uniq = (hit d ns low full us e).1 ∙ sym (D.unique d ns result ready.0 exact) in
+        if_pos (D.ready d ns) ready (D.verify d ns low) none ∙ e ∙ ap some uniq
+
+-- Construct the old packet afresh from the unshortened snapshot. The
+-- lengths of the new scratch areas are independent of H and no slot
+-- from the low output becomes a full-width input.
+pub repack : (d : ℤ) (ns : Values) → D.Ready d ns →
+    (xs ds : Words) × D.Written (W ns) ns xs × M.Words xs × L.Canonical (nat_abs d) ds ×
+    ((qs rs q : Words) (ok : Bool) (typed : M.Words q) →
+       length qs ≡ length xs → length rs ≡ length ds → P.Batch xs qs ds rs (W ns) ok q →
+       (low : D.Raw) (result : Values) →
+       let full = D.packet d ns ns (W ns) ok q typed in
+       (D.attempt true d ns (prefer true d ns low full) ≡ some result) ↔ D.Exact d ns result)
+repack d ns ready =
+    let setup = D.batch d ns ready in
+    (setup.0,setup.1,setup.2,setup.3,setup.4,λ qs rs q ok typed lq lr full low result.
+        let ordinary = setup.5 qs rs q ok typed lq lr full in
+        retry d ns low (D.packet d ns ns (W ns) ok q typed) ready
+          (λ us exact. (ordinary.1 ns us).1 (refl,exact)) result)
+
+-- Ordered early exits inside the adapter. A stale read discards the
+-- call. A wrong product starts a full retry before any later reads.
+-- none = stop, some false = retry, some true = accept the whole list.
+abbrev pub scan : ℤ → Values → Values → Values → Option Bool
+scan d [] [] [] = some true
+scan d [] [] (_ ∷ _) = none
+scan d [] (_ ∷ _) qs = none
+scan d (_ ∷ _) [] qs = none
+scan d (_ ∷ _) (_ ∷ _) [] = none
+scan d (x ∷ xs) (y ∷ ys) (q ∷ qs) =
+    ite (Z.ℤ_discrete y x)
+      (ite (Z.ℤ_discrete (q *ᶻ d) x) (scan d xs ys qs) (some false)) none
+
+abbrev pub Checked : ℤ → Values → Values → Values → Option Bool → Type 0
+Checked d ns actual qs none = Unit
+Checked d ns actual qs (some false) = D.Exact d ns qs → ⊥
+Checked d ns actual qs (some true) = (actual ≡ ns) × D.Exact d ns qs
+
+pub ordered : (d : ℤ) (ns actual qs : Values) →
+    Checked d ns actual qs (scan d ns actual qs)
+ordered d [] [] [] = (refl,tt)
+ordered d [] [] (_ ∷ _) = tt
+ordered d [] (_ ∷ _) qs = tt
+ordered d (_ ∷ _) [] qs = tt
+ordered d (_ ∷ _) (_ ∷ _) [] = tt
+ordered d (x ∷ xs) (y ∷ ys) (q ∷ qs) =
+    let current = Z.ℤ_discrete y x in
+    let correct = Z.ℤ_discrete (q *ᶻ d) x in
+    let next = scan d xs ys qs in
+    elim (Z.ℤ_discrete y x) [
+        no changed ↦ rw (if_neg current changed (ite correct next (some false)) none) tt
+      | yes same ↦ rw (if_pos current same (ite correct next (some false)) none)
+          (elim (Z.ℤ_discrete (q *ᶻ d) x) [
+              no bad ↦ rw (if_neg correct bad next (some false)) (λ h. bad h.0)
+            | yes valid ↦ rw (if_pos correct valid next (some false))
+                (extend next same valid (ordered d xs ys qs)) ]) ]
+  where
+    extend : (step : Option Bool) → y ≡ x → q *ᶻ d ≡ x → Checked d xs ys qs step →
+        Checked d (x ∷ xs) (y ∷ ys) (q ∷ qs) step
+    extend none same valid previous = tt
+    extend (some false) same valid previous = λ h. previous h.1
+    extend (some true) same valid previous = (rw (same,previous.0) refl,(valid,previous.1))
+
+abbrev pub choose : D.Raw → D.Raw → Option Bool → D.Raw
+choose low full none = none
+choose low full (some false) = full
+choose low full (some true) = low
+
+abbrev pub route : ℤ → Values → Values → Values → D.Raw → D.Raw
+route d ns actual qs full = ite (ℕ_discrete (length actual) (length ns))
+    (choose (some (1,actual,qs)) full (scan d ns actual qs)) none
+
+pub routed : (d : ℤ) (ns actual qs : Values) (full : D.Raw) → d ≢ 𝟘 →
+    let low = some (1,actual,qs) in
+    (route d ns actual qs full ≡ none) ⊎
+      (route d ns actual qs full ≡ prefer true d ns low full)
+routed d ns actual qs full nz =
+    let low = some (1,actual,qs) in
+    let test = ℕ_discrete (length actual) (length ns) in
+    let chosen = choose low full (scan d ns actual qs) in
+    elim (ℕ_discrete (length actual) (length ns)) [
+       no bad ↦ inl (if_neg test bad chosen none)
+     | yes same ↦ rw (if_pos test same chosen none) (go (scan d ns actual qs) (ordered d ns actual qs)) ]
+  where
+    go : (p : Option Bool) → Checked d ns actual qs p →
+        let low = some (1,actual,qs) in
+        (choose low full p ≡ none) ⊎ (choose low full p ≡ prefer true d ns low full)
+    go none h = inl refl
+    go (some false) h =
+        let fail = (D.fault d ns 1 actual qs).1 (λ r. h r.1.1.1) in
+        inr (sym (miss d ns (some (1,actual,qs)) full fail))
+    go (some true) h =
+        let success = (D.checked d ns 1 actual qs qs).1 ((nz,(refl,h)),refl) in
+        inr (sym (hit d ns (some (1,actual,qs)) full qs success).0)
+
+-- Stable reads cannot take a hard exit. There is one output slot
+-- for every frozen value, independent of its contents.
+pub complete : (d : ℤ) (ns : Values) (q : Words) (typed : M.Words q) (h i : ℕ) →
+    let ys = D.results d ns q typed h i in
+    (b : Bool) × (scan d ns ns ys ≡ some b)
+complete d [] q typed h i = (true,refl)
+complete d (x ∷ xs) q typed h i =
+    let u = D.restore x d (D.read q typed h i) in
+    let same = Z.ℤ_discrete x x in
+    let check = Z.ℤ_discrete (u *ᶻ d) x in
+    let next = scan d xs xs (D.results d xs q typed h (suc i)) in
+    let eq = if_pos same refl (ite check next (some false)) none in
+    elim (Z.ℤ_discrete (u *ᶻ d) x) [
+       no bad ↦ (false,eq ∙ if_neg check bad next (some false))
+     | yes ok ↦ let r = complete d xs q typed h (suc i) in
+           (r.0,eq ∙ if_pos check ok next (some false) ∙ r.1) ]
+
+pub stable : (d : ℤ) (ns : Values) (q : Words) (typed : M.Words q) (h : ℕ)
+    (full : D.Raw) → d ≢ 𝟘 →
+    let ys = D.results d ns q typed h 0 in
+    route d ns ns ys full ≡ prefer true d ns (D.packet d ns ns h true q typed) full
+stable d ns q typed h full nz =
+    let ys = D.results d ns q typed h 0 in
+    let low = D.packet d ns ns h true q typed in
+    let test = ℕ_discrete (length ns) (length ns) in
+    let finish = complete d ns q typed h 0 in
+    let ok = subst (Checked d ns ns ys) finish.1 (ordered d ns ns ys) in
+    if_pos test refl (choose low full (scan d ns ns ys)) none ∙
+      ap (choose low full) finish.1 ∙ branch ys finish.0 ok
+  where
+    branch : (ys : Values) (b : Bool) → Checked d ns ns ys (some b) →
+        let low = some (1,ns,ys) in choose low full (some b) ≡ prefer true d ns low full
+    branch ys false bad =
+        sym (miss d ns (some (1,ns,ys)) full ((D.fault d ns 1 ns ys).1 (λ r. bad r.1.1.1)))
+    branch ys true ok =
+        let pass = (D.checked d ns 1 ns ys ys).1 ((nz,(refl,ok)),refl) in
+        sym (hit d ns (some (1,ns,ys)) full ys pass).0
+
+-- Code 0 or a miss at ANY product (including the right side) falls
+-- back to the original batch. A changed length, an observed change
+-- or a malformed code cannot publish a batch.
+abbrev pub ticket : ℤ → Values → Values → Values → ℕ → D.Raw → D.Raw
+ticket d ns actual ys zero full = full
+ticket d ns actual ys (suc zero) full = route d ns actual ys full
+ticket d ns actual ys (suc (suc _)) full = none
+
+pub abort : (d : ℤ) (ns actual ys : Values) (full : D.Raw) →
+    length actual ≢ length ns → ticket d ns actual ys 1 full ≡ none
+abort d ns actual ys full mismatch' = if_neg (ℕ_discrete (length actual) (length ns)) mismatch' _ _
+
+pub check : (d : ℤ) (ns : Values) (q : Words) (typed : M.Words q)
+    (full : D.Raw) (result : Values) → Ready d ns →
+    ((us : Values) → D.Exact d ns us → D.attempt true d ns full ≡ some us) →
+    let chosen = ticket d ns ns (D.results d ns q typed (H d ns) 0) 1 full in
+    (D.attempt true d ns chosen ≡ some result) ↔ D.Exact d ns result
+check d ns q typed full result guard old =
+    let h = H d ns in
+    rw (stable d ns q typed h full guard.0.0)
+       (retry d ns (D.packet d ns ns h true q typed) full guard.0 old result)
+
+-- Combine the actual left-to-right check with a concrete old batch.
+-- Full buffers are quantified counterfactually on a hit: executing
+-- that second call is necessary only on a retry.
+pub replay : (X : B.Matrix) (n c : ℕ) (d : ℤ) (used cap max : ℕ) →
+    let ns = amounts X n c in
+    B.Valid X n c d used cap max → Ready d ns →
+    (xs ds : Words) × D.Written (W ns) ns xs × M.Words xs × L.Canonical (nat_abs d) ds ×
+    ((qs rs q : Words) (ok : Bool) (typed : M.Words q) →
+       length qs ≡ length xs → length rs ≡ length ds → P.Batch xs qs ds rs (W ns) ok q →
+       (low : Words) (typedLow : M.Words low) (result : Values) →
+       let full = D.packet d ns ns (W ns) ok q typed in
+       let values = D.results d ns low typedLow (H d ns) 0 in
+       let reply = ticket d ns ns values 1 full in
+       let done = B.offer X n c d used cap max true reply ≡ some result in
+       (done ↔ D.Exact d ns result) ×
+       (done → (b : Bool) (calls : C.Samples) →
+          (used + B.fee n c ≤ cap) × (length result ≡ B.fee n c) ×
+          (B.scalar X n c d (B.sites n c) used cap b calls ≡
+             (used + B.fee n c,false,some (B.commit X n c (B.sites n c) result)))))
+replay X n c d used cap max fit guard =
+    let ns = amounts X n c in
+    let setup = D.batch d ns guard.0 in
+    (setup.0,setup.1,setup.2,setup.3,setup.4,λ qs rs q ok typed lq lr full low typedLow result.
+       let ordinary = setup.5 qs rs q ok typed lq lr full in
+       let old = D.packet d ns ns (W ns) ok q typed in
+       let reply = ticket d ns ns (D.results d ns low typedLow (H d ns) 0) 1 old in
+       let checked = check d ns low typedLow old result guard
+           (λ us exact. (ordinary.1 ns us).1 (refl,exact)) in
+       let pass : B.offer X n c d used cap max true reply ≡ D.attempt true d ns reply =
+            if_pos (B.gate X n c d used cap max) fit _ _ in
+       (((λ done. checked.0 (sym pass ∙ done)),λ yes. pass ∙ checked.1 yes),
+         λ done b calls. B.verified X n c d used cap max true reply result b calls done))

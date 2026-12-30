@@ -1,0 +1,169 @@
+#![total]
+
+ghost { from native.List use get_or };
+
+fn unit(x: u32, m: u32) -> bool
+    ensures { result ≡ true ↔ specs.Unit m x }
+{
+    let mut a = m;
+    let mut b = x;
+    while b > 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a == 1
+}
+
+fn derivative(p: &[u32], q: &mut [u32], n: usize, m: u32)
+    requires { (n < length p.now) × (n ≤ length q.old) × (n ≤ 96) × (2 ≤ m) }
+    ensures { q.new ≡ specs.derive m p.now q.old n }
+{
+    let mut i = 0usize;
+    while i < n {
+        let v = (i + 1) as u64 * p[i + 1] as u64;
+        q[i] = if m == 2147483647 { (v % 2147483647) as u32 }
+               else { (v % (m as u64)) as u32 };
+        i += 1;
+    }
+}
+
+// Multiply the dividend by the positive divisor lead u. Adding (M-t)
+// times the shifted divisor subtracts t times that divisor modulo M.
+// Keep the default modulus constant throughout this hot loop so Wasm
+// engines can lower the remainder without per-coefficient division.
+// Both implementations satisfy the same parameterized row contract.
+fn row_primary(p: &mut [u32], q: &[u32], n: usize, offset: usize, t: u32, u: u32)
+    requires { (n ≤ length p.old) × (n - offset ≤ length q.now) × (t < 2147483647) × (u < 2147483647) }
+    ensures { p.new ≡ specs.row 2147483647 p.old q.now offset t u n }
+{
+    let mut j = 0usize;
+    while j < n {
+        let y = if j < offset { 0u32 } else { q[j - offset] };
+        let v = u as u64 * p[j] as u64 + (2147483647 - t as u64) * y as u64;
+        p[j] = (v % 2147483647) as u32;
+        j += 1;
+    }
+}
+
+fn row(p: &mut [u32], q: &[u32], n: usize, offset: usize, t: u32, u: u32, m: u32)
+    requires {
+        (n ≤ length p.old) × (n - offset ≤ length q.now) ×
+        (2 ≤ m) × (m ≤ 2147483647) × (t < m) × (u < m)
+    }
+    ensures { p.new ≡ specs.row m p.old q.now offset t u n }
+{
+    if m == 2147483647 {
+        row_primary(p, q, n, offset, t, u);
+        return;
+    }
+    let mut j = 0usize;
+    while j < n {
+        let y = if j < offset { 0u32 } else { q[j - offset] };
+        let v = u as u64 * p[j] as u64 + (m as u64 - t as u64) * y as u64;
+        p[j] = (v % (m as u64)) as u32;
+        j += 1;
+    }
+}
+
+// The caller supplies residues. Retain the general reduction contract
+// and avoid a variable division when the pivot is already reduced.
+fn residue(x: u32, m: u32) -> u32
+    requires { 2 ≤ m }
+    ensures { result ≡ x % m }
+{
+    if x < m { return x; }
+    x % m
+}
+
+// Drop exactly one leading coefficient per iteration. Zero leads are
+// skipped, so a divisor is never multiplied into a row with zero pivot.
+fn reduce(p: &mut [u32], q: &mut [u32], n: usize, m: u32) -> (usize, usize, usize)
+    requires {
+        (2 ≤ n) × (n ≤ 97) × (n ≤ length p.old) × (n - 1 ≤ length q.old) ×
+        (2 ≤ m) × (m ≤ 2147483647)
+    }
+    ensures replay {
+        (p.new, result.1, q.new, result.2) ≡ specs.run m (p.old, n, q.old, n - 1) result.0
+    }
+    ensures bounds { (result.0 ≤ 192) × (0 < result.1) × (0 < result.2) }
+{
+    let mut i = n;
+    let mut j = n - 1;
+    let mut k = 0usize;
+    while i > 1 && j > 1 {
+        let a = residue(p[i - 1], m);
+        let b = residue(q[j - 1], m);
+        if a == 0 {
+            i -= 1;
+        } else if b == 0 {
+            j -= 1;
+        } else if i >= j {
+            row(p, q, i, i - j, a, b, m);
+            i -= 1;
+        } else {
+            row(q, p, j, j - i, b, a, m);
+            j -= 1;
+        }
+        k += 1;
+    }
+    (k, i, j)
+}
+
+// Input p is reduced modulo M; both arrays are scratch. A unit
+// constant suffices. Other outcomes give no characteristic-zero answer.
+// 0 rejects malformed data, 1 is inconclusive, 2 certifies square-free.
+pub fn modular_square_free_at(p: &mut [u32], q: &mut [u32], m: u32) -> u32
+    ensures status { result ≤ 2 }
+    ensures certificate { result ≡ 2 → specs.Certificate m p.old q.old }
+{
+    if m < 2 || m > 2147483647 { return 0; }
+    let n = p.len();
+    if n < 2 || n > 97 || q.len() != n - 1 { return 0; }
+    let mut i = 0usize;
+    while i < n {
+        if p[i] >= m { return 0; }
+        i += 1;
+    }
+    if !unit(p[n - 1], m) { return 1; }
+    derivative(p, q, n - 1, m);
+    if q[n - 2] == 0 { return 1; }
+    let (k, x, y) = reduce(p, q, n, m);
+    if x == 1 && unit(p[0], m) { return 2; }
+    if y == 1 && unit(q[0], m) { return 2; }
+    1
+}
+
+// Preserve the original single-modulus entry and its statuses.
+pub fn modular_square_free(p: &mut [u32], q: &mut [u32]) -> u32
+    ensures status { result ≤ 2 }
+    ensures certificate { result ≡ 2 → specs.Certificate specs.modulus p.old q.old }
+{
+    modular_square_free_at(p, q, 2147483647)
+}
+
+fn main() -> u8 {
+    let mut p = [2147483646u32,0,1];
+    let mut q = [5u32;2];
+    if modular_square_free(&mut p, &mut q) != 2 { return 1; }
+    let mut repeat = [1u32,2147483645,1];
+    if modular_square_free(&mut repeat, &mut q) != 1 { return 2; }
+    let mut drop = [1u32,2,0];
+    if modular_square_free(&mut drop, &mut q) != 1 { return 3; }
+    let mut linear = [2u32,1];
+    let mut d = [0u32;1];
+    if modular_square_free(&mut linear, &mut d) != 2 { return 4; }
+    // X² - 2147483647 has a repeated root in the first reduction,
+    // while its reduction modulo 2147483629 is X² - 18.
+    let mut collision = [0u32,0,1];
+    if modular_square_free(&mut collision, &mut q) != 1 { return 5; }
+    let mut retry = [2147483611u32,0,1];
+    if modular_square_free_at(&mut retry, &mut q, 2147483629) != 2 { return 6; }
+    let mut composite = [1u32,0,1];
+    if modular_square_free_at(&mut composite, &mut q, 9) != 2 { return 7; }
+    let mut nonunit = [1u32,0,3];
+    if modular_square_free_at(&mut nonunit, &mut q, 9) != 1 { return 8; }
+    if modular_square_free_at(&mut nonunit, &mut q, 1) != 0 { return 9; }
+    if modular_square_free_at(&mut nonunit, &mut q, 2147483648) != 0 { return 10; }
+    0
+}

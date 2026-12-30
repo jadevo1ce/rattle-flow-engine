@@ -1,0 +1,238 @@
+-- The two decisions are computed on the same frozen input; agreeing
+-- answers suffice if either endpoint satisfies its native contract.
+-- For the cut mask, the second endpoint is a read-only verifier.
+use CutControlSpec as C
+use OuterSpec as O
+use Flow.CutControlReceipt as K
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌≤◌, ◌<◌
+from native.List use length, length-map, get_or, set, length-set, get_or-set-ne, get_or-set_same, ext_get_or
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+from std.Bool use Bool, true, false, cond, ◌||◌, ◌&&◌, not
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+agree : {A : Type 0} (a b answer : A) → a ≡ b → (a ≡ answer) ⊎ (b ≡ answer) → a ≡ answer
+agree a b answer same ok = elim ok [ inl first ↦ first | inr second ↦ same ∙ second ]
+
+pub activation : (rows : Vec) (root : Bool) (a b : ℕ) → a ≡ b →
+    (a ≡ C.activate rows root) ⊎ (b ≡ C.activate rows root) →
+    (a ≡ 2 ↔ K.Enabling rows)
+activation rows root a b same ok = rw (agree a b _ same ok) (K.trigger rows root)
+
+pub projection : (ids : Vec) (flows : K.Packet) (a b : ℕ × Bool) → a ≡ b →
+    (a ≡ K.report ids flows) ⊎ (b ≡ K.report ids flows) →
+    a ≡ (K.count ids flows,K.numeric flows ids)
+projection ids flows a b same ok =
+    agree a b (K.report ids flows) same ok ∙ K.accurate ids flows
+
+pub commit : (outcome : ℕ) (variable : Bool) (a b : ℕ) → a ≡ b →
+    (a ≡ C.commit outcome variable) ⊎ (b ≡ C.commit outcome variable) →
+    (a ≡ 2 ↔ (outcome ≡ 1) × (variable ≡ true)) ×
+    (a ≡ 1 ↔ (outcome ≡ 1) × (variable ≡ false)) × (a ≡ 3 ↔ outcome ≡ 2)
+commit outcome variable a b same ok =
+    let result = agree a b (C.commit outcome variable) same ok in
+    rw result ((grind_qf,grind_qf),(grind_qf,grind_qf),(K.evidence outcome variable).1)
+
+-- The issued mask may have been written into arbitrary scratch. At step
+-- i the reviewer's bit means that the prefixes [0,i) agree exactly.
+abbrev Prefix : Vec → Vec → ℕ → Type 0
+Prefix written out i = (j : ℕ) → j < i → get_or out j 0 ≡ get_or written j 0
+
+step : (scratch out : Vec) (i value : ℕ) (ok : Bool) → i < length scratch →
+    (ok ≡ true ↔ Prefix scratch out i) →
+    ((ok && eqb (get_or out i 0) value) ≡ true ↔ Prefix (set scratch i value) out (suc i))
+step scratch out i value ok room old =
+    let here = get_or-set_same scratch i value 0 room in
+    ((λ good j inside. elim (ℕ_discrete i j) [
+        yes same ↦ rw (← same) (grind_qf only (here,good))
+      | no diff ↦ old.0 (grind_qf only good) j (omega only (inside,diff)) ∙
+          sym (get_or-set-ne scratch i j value 0 diff) ]),
+     λ h. let earlier : Prefix scratch out i =
+              λ j hj. h j (omega only hj) ∙ get_or-set-ne scratch i j value 0 (λ e. omega only (hj,e)) in
+         grind_qf only (old.1 earlier,h i omega,here))
+
+scan : (groups : Vec) (i : ℕ) (scratch out : Vec) (bad ok : Bool) (code : ℕ) →
+    i + length groups ≡ length scratch → length out ≡ length scratch →
+    (ok ≡ true ↔ Prefix scratch out i) →
+    (C.follows groups i out bad ok code ≡ true ↔ (out,code) ≡ C.settle groups i scratch bad)
+scan [] i scratch out bad ok code room sz old =
+    ((λ h. let matched = old.0 (grind_qf only h) in
+            let masks = ext_get_or 0 out scratch sz (λ j hj. matched j (omega only (hj,room,sz))) in
+            let done : code ≡ cond bad 2 1 = grind_qf only h in
+            λ k. (masks k,done k)),
+     λ e. let masks = ap (λ p. p.0) e in
+          let done = ap (λ p. p.1) e in
+          let match = old.1 (λ j _. ap (λ xs. get_or xs j 0) masks) in
+          grind_qf only (match,done))
+scan (x ∷ xs) i scratch out bad ok code room sz old =
+    let inside : i < length scratch = omega only room in
+    let more : ltb i (length scratch) ≡ true = grind_qf only inside in
+    let len = length-set scratch i (C.mask x) in
+    let order : (C.blocked x || bad) ≡ (bad || C.blocked x) = grind_qf in
+    let next = scan xs (suc i) (set scratch i (C.mask x)) out (bad || C.blocked x)
+        (ok && eqb (get_or out i 0) (C.mask x)) code
+        (omega only (len,room)) (sz ∙ sym len) (step scratch out i (C.mask x) ok inside old) in
+    rw (more,order) next
+
+pub transcript : (groups scratch out : Vec) (code : ℕ) →
+    length groups ≡ length scratch → length out ≡ length groups →
+    C.follows groups 0 out false true code ≡ true ↔ (out,code) ≡ C.settle groups 0 scratch false
+transcript groups scratch out code size sz =
+    scan groups 0 scratch out false true code (omega only size) (sz ∙ size) ((λ _ j hj. absurd omega),λ _. refl)
+
+pub settlement : (l : K.Ledger) (ids scratch out : Vec) (code : ℕ) →
+    length ids ≡ length scratch → length out ≡ length ids →
+    let actual : Vec × ℕ = (out,code) in
+    (C.follows (map (K.word l) ids) 0 out false true code ≡ true ↔
+       actual ≡ (K.masks l ids,cond (K.exists (K.bad l) ids) 2 1))
+settlement l ids scratch out code size sz =
+    let len = length-map ids (K.word l) in
+    let result = transcript _ scratch out code (len ∙ size) (sz ∙ sym len) in
+    let receipt = K.settlement l ids scratch size in
+    ((λ ok. result.0 ok ∙ receipt),λ exact. result.1 (exact ∙ sym receipt))
+
+-- All scalar outer receipts use the disjoint second code range. A
+-- valid response cannot be manufactured by aliasing one export.
+abbrev pub Pair : ℕ → ℕ → ℕ → Type 0
+Pair a b correct = (b ≡ O.stamp a) × ((a ≡ correct) ⊎ (b ≡ O.stamp correct))
+
+pub aligned : (a b correct : ℕ) → Pair a b correct →
+    (a ≡ correct) × (b ≡ O.stamp correct) × (a ≢ b)
+aligned a b correct pair =
+    let exact : a ≡ correct = elim pair.1 [
+        inl left ↦ left
+      | inr right ↦ omega only (right,pair.0) ] in
+    (exact,pair.0 ∙ ap O.stamp exact,λ h. omega only (h,pair.0))
+
+pub start : (eligible tracked shared : Bool) (a b : ℕ × Bool) →
+    b.0 ≡ O.stamp a.0 → a.1 ≡ b.1 →
+    (a ≡ O.start eligible tracked shared) ⊎ (b ≡ O.review_start eligible tracked shared) →
+    (a.1 ≡ shared) × (a.0 ≡ 2 ↔ (eligible ≡ true) × (tracked ≡ true)) ×
+    (a.0 ≡ 0 ↔ eligible ≡ false)
+start eligible tracked shared a b same copy law =
+    let pair : Pair a.0 b.0 (O.start eligible tracked shared).0 =
+          (same,elim law [
+              inl left ↦ inl (ap (λ p. p.0) left)
+            | inr right ↦ inr (ap (λ p. p.0) right) ]) in
+    let domain : a.1 ≡ shared = elim law [
+        inl left ↦ ap (λ p. p.1) left
+      | inr right ↦ copy ∙ ap (λ p. p.1) right ] in
+    let mode = (aligned _ _ _ pair).0 in
+    (domain,(λ h. grind_qf only (mode,h),λ h. grind_qf only (mode,h)),
+     (λ h. grind_qf only (mode,h),λ h. grind_qf only (mode,h)))
+
+-- The proposal may only leave the ordinary queue at a verified phase.
+pub proposal : (stage phase : ℕ) (valid : Bool) (a b : ℕ) →
+    Pair a b (O.proposal stage phase valid) →
+    (a ≡ 2 ↔ (stage ≡ 0) × (phase ≡ 1) × (valid ≡ true)) ×
+    (a ≡ 3 ↔ (stage ≡ 1) × (phase ≡ 2) × (valid ≡ true)) ×
+    (a ≡ 4 ↔ (stage ≡ 2) × (phase ≡ 4)) ×
+    (a ≡ 5 ↔ (stage ≡ 2) × (phase ≡ 3)) ×
+    (a ≡ 0 ↔ (2 < stage) ⊎ ((stage ≡ 2) × (phase ≢ 3) × (phase ≢ 4)))
+proposal stage phase valid a b pair =
+    rw (aligned _ _ _ pair).0
+      ((grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf),
+       (grind_qf,grind_qf),(grind_qf,grind_qf))
+
+pub frontier : (size a b : ℕ) → Pair a b (O.frontier size) →
+    (a ≡ 0 ↔ size ≡ 0) × (a ≡ 1 ↔ (0 < size) × (size ≤ 3)) × (a ≡ 2 ↔ 3 < size)
+frontier size a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf))
+
+-- Absence of a disposition is distinct from the disposition "retain".
+-- Either channel alone suffices to prevent a forged keep in that case.
+pub node : (sampled cached reopen conflict partial present : Bool) (a b : ℕ) →
+    b ≡ O.stamp a →
+    (a ≡ O.checked_node sampled cached reopen conflict partial present) ⊎
+      (b ≡ O.review_node sampled cached reopen conflict partial present) →
+    (a ≡ 7 ↔ (sampled ≡ true) × (reopen ≡ false) × (present ≡ false)) ×
+    (a ≢ 7 → a ≡ O.node sampled cached reopen conflict partial) ×
+    (a ≡ 6 → (sampled ≡ true) × (present ≡ true) × (reopen ≡ false) ×
+        (conflict ≡ false) × (partial ≡ false))
+node sampled cached reopen conflict partial present a b receipt law =
+    let ideal = O.checked_node sampled cached reopen conflict partial present in
+    let check : O.review_node sampled cached reopen conflict partial present ≡ O.stamp ideal = grind_qf in
+    let ok : Pair a b ideal =
+        (receipt,elim law [ inl first ↦ inl first | inr second ↦ inr (second ∙ check) ]) in
+    rw (aligned _ _ _ ok).0 ((grind_qf,grind_qf),grind_qf,grind_qf)
+
+pub finish : (pending refined : Bool) (a b : ℕ) → Pair a b (O.finish pending refined) →
+    (2 ≤ a ↔ pending ≡ true) × ((a ≡ 1) ⊎ (a ≡ 3) ↔ refined ≡ true)
+finish pending refined a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf))
+
+-- Rebuilding is permitted once. A replay with a covered supply account
+-- never double counts it. A missing demand does not become measured zero.
+pub overlay : (inverse derived replay : Bool) (a b : ℕ) →
+    Pair a b (O.overlay inverse derived replay) →
+    (a ≡ 3 ↔ (derived ≡ true) × (inverse ≡ false)) ×
+    (a ≡ 0 ↔ (derived ≡ true) × (inverse ≡ true)) ×
+    (a ≡ 2 ↔ (derived ≡ false) × (replay ≡ true))
+overlay inverse derived replay a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf))
+
+pub demand : (prior driven eligible complete active : Bool) (a b : ℕ) →
+    Pair a b (O.demand prior driven eligible complete active) →
+    (a ≡ 2 ↔ (prior ≡ true) × (complete ≡ true) × (active ≡ false)) ×
+    (a ≡ 3 ↔ (complete ≡ false) × (driven ≡ true) × (eligible ≡ true)) ×
+    (a ≡ 4 ↔ (complete ≡ false) × (prior ≡ true) × ((driven && eligible) ≡ false))
+demand prior driven eligible complete active a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf))
+
+pub supply : (replay covered complete active conflict eligible : Bool) (a b : ℕ) →
+    Pair a b (O.supply replay covered complete active conflict eligible) →
+    (replay ≡ true → covered ≡ true → a ≡ 0) ×
+    (a ≡ 1 ↔ (complete ≡ true) × (covered ≡ false) × (active ≡ true)) ×
+    (a ≡ 2 ↔ (complete ≡ true) × (covered ≡ false) × (active ≡ false) × (replay ≡ true)) ×
+    (a ≡ 3 ↔ (complete ≡ false) ×
+        (((replay && not covered) || (not replay && not conflict && eligible)) ≡ true))
+supply replay covered complete active conflict eligible a b pair =
+    rw (aligned _ _ _ pair).0
+        (grind_qf,(grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf))
+
+-- Neither a duplicate iteration nor a budget overrun can pass as a
+-- repeat. Conversely each well-formed schedule has a non-rejecting code.
+pub feedback : (dirty : Bool) (used limit command next a b : ℕ) →
+    Pair a b (O.feedback dirty used limit command next) →
+    (a ≢ 3 ↔ (command ≡ cond dirty (cond (ltb used limit) 1 2) 0) ×
+        (next ≡ used + cond (eqb command 1) 1 0)) ×
+    (a ≢ 3 → a ≡ command) ×
+    (a ≡ 1 → (next ≡ suc used) × (next ≤ limit) × (dirty ≡ true))
+feedback dirty used limit command next a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),grind_qf,grind_qf)
+
+pub floor : (pending inverse forward above : Bool) (a b : ℕ) →
+    Pair a b (O.floor_row pending inverse forward above) →
+    (a ≡ 0 ↔ pending ≡ true) ×
+    (a ≡ 1 ↔ (pending ≡ false) × ((inverse || (forward && above)) ≡ true))
+floor pending inverse forward above a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf))
+
+pub round : (before left : ℕ) (changed : Bool) (a b : ℕ) →
+    Pair a b (O.floor_round before left changed) →
+    (a ≡ 3 ↔ (before < left) ⊎ ((changed ≡ true) × (before ≡ left))) ×
+    (a ≡ 1 ↔ (changed ≡ true) × (0 < left) × (left < before)) ×
+    (a ≡ 2 ↔ (changed ≡ true) × (left ≡ 0) × (0 < before))
+round before left changed a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf))
+
+-- An empty or partially known relay cannot anchor its own component.
+pub relay : (total known a b : ℕ) → Pair a b (cond (O.relay total known) 1 0) →
+    (a ≡ 1 ↔ (0 < total) × (known ≡ total))
+relay total known a b pair = rw (aligned _ _ _ pair).0 (grind_qf,grind_qf)
+
+pub propagate : (source sink : Bool) (a b : ℕ) → Pair a b (O.propagate source sink) →
+    (a ≡ 0 ↔ source ≡ sink) × (a ≡ 1 ↔ (source ≡ true) × (sink ≡ false)) ×
+    (a ≡ 2 ↔ (source ≡ false) × (sink ≡ true))
+propagate source sink a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf))
+
+pub rescan : (before after a b : ℕ) → Pair a b (O.rescan before after) →
+    (a ≡ 2 ↔ after < before) × (a ≡ 1 ↔ before < after) × (a ≡ 0 ↔ before ≡ after)
+rescan before after a b pair =
+    rw (aligned _ _ _ pair).0 ((grind_qf,grind_qf),(grind_qf,grind_qf),(grind_qf,grind_qf))

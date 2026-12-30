@@ -1,0 +1,629 @@
+-- The certificate uses rows of A for the primal solve, rows of its
+-- transpose for the dual and the inverse, and columns for pricing.
+-- A missing computation proves neither an equation nor a contradiction.
+use Flow.CertBatch as V
+use Flow.PriceBatch as H
+use Flow.LimbDot as L
+use Flow.RadixBalance as K
+use RadixCheckSpec as G
+use CertBatchSpec as J
+use native.Nat as N
+use Flow.ResidualColumns as C
+use Flow.SingleResidual as S
+use Flow.RadixVerification as D
+use Flow.RadixPricing as P
+use Flow.SupplyCutChecked as B
+use Flow.NetworkCutChecked as I
+use Flow.BareissSystem as U
+use Flow.DualFeasible as Y
+use Flow.DualRepair as T
+use Flow.ScalarResidualReceipt as R
+use Flow.MachineInt as M
+use Flow.ConvexCertificate as W
+from reals.Field.CompleteField use OrderedField, 𝟘 as 𝟘ᵣ, ◌<◌ as ◌<ᵣ◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌^◌
+use native.Int as Z
+from native.Int use ℤ, 𝟘, 𝟙, nat_abs, neg, linear, ◌*◌ as ◌*ᶻ◌,
+    ◌+◌ as ◌+ᶻ◌, ◌-◌ as ◌-ᶻ◌, ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌
+from native.List use get_or, length, length-map, take, get_or-map_of_lt
+from native.Decide use dec_le, ℕ_discrete
+from std.Bool use Bool, true, false, Bool-discrete
+from std.List use List, [], ◌∷◌, map, ◌++◌
+from std.Path use refl, sym, ap, ap₂, subst, ◌≡◌, ◌∙◌
+from std.Option use Option, some, none
+from std.Logic.Dec use and
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌, if_pos
+
+-- Convert an independently checked square system to the augmented
+-- representation used by the existing repair proof. No invertibility,
+-- row permutation or solver correctness is assumed here.
+indices : (i n : ℕ) → T.indices i n ≡ B.span i n
+indices i zero = refl
+indices i (suc n) = ap (i ∷◌) (indices (suc i) n)
+
+pub augmented : (n : ℕ) (A : D.Matrix) (b x : D.Vector) (d : ℤ) →
+    D.Solves n A b x d → U.Solve (T.augment A b n) n x d
+augmented n A b x d ok i h =
+    sym (T.array A b x n i 0 n omega) ∙
+    ap (λ is. V.sum (C.pairs is (A i) x)) (indices 0 n) ∙
+    D.dot (B.span 0 n) (A i) x ∙ ok i h ∙
+    ap (◌*ᶻ d) (sym (Y.hit ℕ_discrete n (b i) (A i)))
+
+abbrev pub Leaving : T.Table → Type 0
+Leaving t = (𝟘 <ᶻ t.dp) × (𝟘 <ᶻ t.dy) × (𝟘 <ᶻ t.du) ×
+    (t.leave < t.size) × (t.p t.leave <ᶻ 𝟘) × ((i : ℕ) → i < t.leave → 𝟘 ≤ᶻ t.p i)
+
+pub solves : (t : T.Table) → Leaving t →
+    D.Solves t.size t.basis t.rhs t.p t.dp →
+    D.Solves t.size (T.transpose t) t.costs t.y t.dy →
+    D.Solves t.size (T.transpose t) (T.unit-vector t) t.u t.du →
+    T.Solved t
+solves t h p y u = record {
+    positive-p = h.0; positive-y = h.1; positive-u = h.2;
+    row = h.3; negative = h.4; first = h.5;
+    primal = augmented _ _ _ _ _ p;
+    dual = augmented _ _ _ _ _ y;
+    inverse = augmented _ _ _ _ _ u }
+
+-- Decode the real radix_check contract for rectangular families and
+-- variable-length rows. In particular, the last term of a price check
+-- is charged to storage, not counted as a matrix coordinate.
+abbrev pub Layout : List C.Job → ℕ → ℕ → Type 0
+Layout js a b =
+    let ps = D.stream js in
+    K.Ready (D.ends js) (D.pack D.left a ps) (D.pack D.right b ps) a b
+
+abbrev pub Contract : List C.Job → ℕ → ℕ → Bool → Type 0
+Contract js a b ok = (ok ≡ true) ↔ D.Accept js a b
+
+pub radix : (js : List C.Job) (a b : ℕ) (ok : Bool) →
+    D.Typed a b (D.stream js) → Contract js a b ok →
+    ((ok ≡ true) ↔ (Layout js a b × D.All js))
+radix js a b ok fit law =
+    let ps = D.stream js in
+    let checked = K.accepted (D.ends js) (D.pack D.left a ps) (D.pack D.right b ps) a b ok law in
+    ((λ h. let t = checked.0 h in
+         (t.0,λ i lt. (D.signed-row (V.at js i)).0
+             (sym (D.equation js a b i fit lt) ∙ t.1 i (omega only (D.rows js,lt))))),
+     λ h. checked.1 (h.0,λ i lt.
+         let l : i < length js = omega only (D.rows js,lt) in
+         D.equation js a b i fit l ∙ (D.signed-row _).1 (h.1 i l)))
+
+-- Signed cost first, negated dual coordinates next, promotion constraint
+-- last. The promotion constraint is allowed to consist of several terms.
+-- This also covers an all-zero column after compacting.
+abbrev pub append : C.Job → C.Terms → C.Job
+append j ts = ((P.transform j).0,(P.transform j).1 ++ ts)
+
+abbrev pub correction : ℤ → C.Terms
+correction z = [ (neg z,𝟙) ]
+
+pub corrects : (z : ℤ) → V.sum (correction z) ≡ neg z
+corrects z = Z.add-zero _ ∙ Z.mul-one _
+
+sum-append : (ps ts : C.Terms) → V.sum (ps ++ ts) ≡ V.sum ps +ᶻ V.sum ts
+sum-append [] ts = sym (Z.zero-add _)
+sum-append (p ∷ ps) ts =
+    ap (C.product p +ᶻ◌) (sum-append ps ts) ∙ sym (Z.add_assoc _ _ _)
+
+pub promotion : (j : C.Job) (ts : C.Terms) (z : ℤ) → V.sum ts ≡ neg z →
+    D.Valid (append j ts) ↔ (z ≡ V.residual j.0 j.1)
+promotion j ts z total =
+    let a = sum-append (P.transform j).1 ts in
+    let b = P.flipped j.1 in
+    let c = Z.mul-neg j.0.0 j.0.1 in
+    ((λ h. omega (linear,a,b,c,total,h)),λ h. omega (linear,a,b,c,total,h))
+
+pub packed : (n : ℕ) (A : D.Matrix) (x : D.Vector) (d c : ℤ) (k : ℕ) (ts : C.Terms) →
+    (D.sparse (append (P.column n A x d c k) ts)).1 ≡
+      C.compact ((c,d) ∷ (C.pairs (B.span 0 n) (λ i. A i k) (λ i. neg (x i)) ++ ts))
+packed n A x d c k ts =
+    ap C.compact (ap₂ ◌∷◌ (ap (λ v. (c,v)) (Z.neg-neg d))
+        (ap (◌++ ts) (P.pairs (B.span 0 n) (λ i. A i k) x)))
+
+abbrev pub Terms : Type 0
+Terms = ℕ → C.Terms
+
+abbrev pub checks : List C.Job → Terms → List C.Job
+checks js ts = map (λ i. append (V.at js i) (ts i)) (B.span 0 (length js))
+
+pub size : (js : List C.Job) (ts : Terms) → length (checks js ts) ≡ length js
+size js ts = length-map (B.span 0 (length js)) _ ∙ I.span-size 0 (length js)
+
+pub entry : (js : List C.Job) (ts : Terms) (i : ℕ) → i < length js →
+    V.at (checks js ts) i ≡ append (V.at js i) (ts i)
+entry js ts i lt =
+    let f = λ (k : ℕ). append (V.at js k) (ts k) in
+    get_or-map_of_lt (B.span 0 (length js)) 0 _ i f
+        (omega only (lt,I.span-size 0 (length js))) ∙ ap f (I.span-index 0 (length js) i lt ∙ N.zero-add i)
+
+abbrev pub Encodes : List C.Job → Terms → D.Vector → Type 0
+Encodes js ts z = (i : ℕ) → i < length js → V.sum (ts i) ≡ neg (z i)
+
+abbrev pub Exact : List C.Job → D.Vector → Type 0
+Exact js z = (i : ℕ) → i < length js → z i ≡ V.residual (V.at js i).0 (V.at js i).1
+
+pub criterion : (js : List C.Job) (ts : Terms) (z : D.Vector) (a b : ℕ) (ok : Bool) →
+    Encodes js ts z → D.Typed a b (D.stream (checks js ts)) → Contract (checks js ts) a b ok →
+    ((ok ≡ true) ↔ (Layout (checks js ts) a b × Exact js z))
+criterion js ts z a b ok represented fit law =
+    let k = radix (checks js ts) a b ok fit law in
+    ((λ h. let r = k.0 h in
+          (r.0,λ i lt. (promotion (V.at js i) (ts i) (z i) (represented i lt)).0
+              (subst D.Valid (entry js ts i lt) (r.1 i (omega only (size js ts,lt)))))),
+     λ h. k.1 (h.0,λ i lt.
+          let l : i < length js = omega only (size js ts,lt) in
+          subst D.Valid (sym (entry js ts i l))
+              ((promotion (V.at js i) (ts i) (z i) (represented i l)).1 (h.1 i l))))
+
+-- Basis rows have exactly n original terms and at most one RHS.
+-- The comparison uses the same denominator as the submitted tuple.
+abbrev pub Basis : ℕ → D.Matrix → D.Vector → D.Vector → ℤ → Type 0
+Basis n A b x d =
+    let js = D.source n A b x d in
+    (0 < n) × (n ≤ 192) × D.Supported js × D.Accepted js
+
+pub equations : (n : ℕ) (A : D.Matrix) (b x : D.Vector) (d : ℤ) →
+    Basis n A b x d → D.Solves n A b x d
+equations n A b x d h = (D.verified n A b x d h.0 h.1 h.2).0 h.3
+
+pub contradiction : (n : ℕ) (A : D.Matrix) (b x : D.Vector) (d : ℤ) (i : ℕ) →
+    i < n → I.dot (B.span 0 n) (A i) x ≢ b i *ᶻ d → ¬ Basis n A b x d
+contradiction n A b x d i lt bad h = bad (equations n A b x d h i lt)
+
+products : (bound : ℤ) (ps : C.Terms) → D.Enough bound → V.load ps < 2 ^ 1480 →
+    S.Products bound ps
+products bound [] enough small = tt
+products bound (p ∷ ps) enough small =
+    ((omega (linear,enough,small),omega (linear,enough,small)),
+     products bound ps enough (omega only small))
+
+all-rows : (bound : ℤ) (js : List C.Job) →
+    ((i : ℕ) → i < length js → S.equation bound (V.at js i) ≡ true) →
+    S.rows bound js ≡ true
+all-rows bound [] h = refl
+all-rows bound (j ∷ js) h =
+    if_pos (Bool-discrete (S.equation bound j) true) (h 0 omega) _ _ ∙
+    all-rows bound js (λ i lt. h (suc i) (omega only lt))
+
+-- On a complete accepted basis the previous independent check would
+-- have passed all products, every partial sum and every final comparison.
+pub original : (n : ℕ) (A : D.Matrix) (b x : D.Vector) (d bound : ℤ) →
+    Basis n A b x d → D.Enough bound → S.rows bound (D.source n A b x d) ≡ true
+original n A b x d bound h enough =
+    let js = D.source n A b x d in
+    let square = D.square n A b x d h.0 h.1 in
+    let safe = D.safe js bound square h.2 enough ((D.matrix n A b x d).1 (equations n A b x d h)) in
+    all-rows bound js (λ i lt.
+      let j = V.at js i in
+      let load = D.mass (D.sparse j).1 (λ k. D.short js h.2 i k lt) in
+      let tiny : V.load j.1 < 2 ^ 1480 =
+          omega only (load,D.shorter (D.dense j),square.1,square.2 i lt,D.uncompressed (D.dense j)) in
+      (S.basis-criterion bound j).1 ((safe i lt).1,(safe i lt).2,products bound j.1 enough tiny))
+
+pub basis-debit : (n cap used : ℕ) (A : D.Matrix) (b x : D.Vector) (d bound : ℤ) →
+    Basis n A b x d → D.Enough bound → used + n * n ≤ cap →
+    C.verify cap bound used (D.source n A b x d) ≡ (used + n * n,some true)
+basis-debit n cap used A b x d bound h enough room =
+    let js = D.source n A b x d in
+    let size = D.size-source n A b x d in
+    let eq = ap (λ t. used + t * t) size in
+    D.basis js _ _ cap bound used (D.square n A b x d h.0 h.1) (D.widths js h.2)
+        (D.typed (D.stream js)) h.2 h.3 enough (omega only (eq,room)) ∙
+    ap (λ k. (k,some true)) eq
+
+pub certified : (t : T.Table) → Leaving t →
+    Basis t.size t.basis t.rhs t.p t.dp →
+    Basis t.size (T.transpose t) t.costs t.y t.dy →
+    Basis t.size (T.transpose t) (T.unit-vector t) t.u t.du →
+    T.Solved t
+certified t h p y u =
+    solves t h (equations _ _ _ _ _ p) (equations _ _ _ _ _ y) (equations _ _ _ _ _ u)
+
+-- The verification words are sized from the new stream, including the
+-- correction. The magnitude hypothesis concerns only the original one.
+abbrev pub Batch : List C.Job → Terms → D.Vector → Type 0
+Batch js ts z = H.Wide js × Encodes js ts z × D.Accepted (checks js ts)
+
+pub exact : (js : List C.Job) (ts : Terms) (z : D.Vector) →
+    Batch js ts z → Exact js z
+exact js ts z h =
+    let audit = checks js ts in
+    let a = D.stride D.left (D.stream audit) in
+    let b = D.stride D.right (D.stream audit) in
+    ((criterion js ts z a b true h.1 (D.typed (D.stream audit)) ((λ _. h.2),λ _. refl)).0 refl).1
+
+abbrev pub Checked : List C.Job → D.Vector → Type 0
+Checked js z = H.Wide js × Exact js z
+
+pub checked : (js : List C.Job) (ts : Terms) (z : D.Vector) → Batch js ts z → Checked js z
+checked js ts z h = (h.0,exact js ts z h)
+
+pub good : (js : List C.Job) (z : D.Vector) → Checked js z →
+    (i : ℕ) → i < length js → H.Good (V.at js i) (z i)
+good js z h i lt = (h.1 i lt,H.mass js h.0 i lt)
+
+pub prefixes : (js : List C.Job) (z : D.Vector) → Checked js z →
+    (i : ℕ) → i < length js → (k : ℕ) →
+    let j = V.at js i in
+    (nat_abs (V.sum (take k j.1)) < 2 ^ 1480) ×
+    (nat_abs (V.residual j.0 (take k j.1)) < 2 ^ 1480)
+prefixes js z h i lt k = H.magnitude _ k (good js z h i lt).1
+
+pub replay : (js : List C.Job) (z : D.Vector) (bound : ℤ) →
+    Checked js z → D.Enough bound → (i : ℕ) → i < length js →
+    S.residual bound (V.at js i) (z i) ≡ true
+replay js z bound h enough i lt = S.wide bound _ _ enough (good js z h i lt)
+
+pub price : (n m : ℕ) (A : D.Matrix) (x : D.Vector) (d : ℤ) (col : ℕ → ℕ) (c : D.Vector)
+    (z : D.Vector) → Checked (P.source n m A x d col c) z →
+    (i : ℕ) → i < m → z i ≡ P.price n A x d (c i) (col i)
+price n m A x d col c z h i lt =
+    h.1 i (omega only (P.size n m A x d col c,lt)) ∙
+    ap (λ j. V.residual j.0 j.1) (P.at-source n m A x d col c i lt) ∙
+    ap (c i *ᶻ d -ᶻ◌) (D.dot (B.span 0 n) (λ r. A r (col i)) x)
+
+pub repair : (n m : ℕ) (A : D.Matrix) (u : D.Vector) (d : ℤ) (col : ℕ → ℕ)
+    (z : D.Vector) → Checked (P.source n m A u d col (λ _. 𝟘)) z →
+    (i : ℕ) → i < m → neg (z i) ≡ I.dot (B.span 0 n) (λ r. A r (col i)) u
+repair n m A u d col z h i lt =
+    omega (linear,price n m A u d col (λ _. 𝟘) z h i lt,Z.zero-mul d)
+
+pub empty : (js : List C.Job) (z : D.Vector) → Checked js z →
+    (i : ℕ) → i < length js → (D.sparse (P.transform (V.at js i))).1 ≡ [] → z i ≡ 𝟘
+empty js z h i lt e = h.1 i lt ∙ sym (P.signed _) ∙ ap V.sum e
+
+pub reject : (js : List C.Job) (z : D.Vector) (i : ℕ) → i < length js →
+    z i ≢ V.residual (V.at js i).0 (V.at js i).1 → ¬ Checked js z
+reject js z i lt bad h = bad (h.1 i lt)
+
+-- The concrete unit multiplier need not be split. Its product is
+-- discarded by compact exactly as any other zero product is.
+abbrev pub terms : D.Vector → Terms
+terms z i = correction (z i)
+
+pub unit-check : (js : List C.Job) (z : D.Vector) (a b : ℕ) (ok : Bool) →
+    let audit = checks js (terms z) in
+    D.Typed a b (D.stream audit) → Contract audit a b ok →
+    ((ok ≡ true) ↔ (Layout audit a b × Exact js z))
+unit-check js z a b ok =
+    criterion js (terms z) z a b ok (λ i _. corrects (z i))
+
+-- The proposing kernel need not be trusted. Compute the original
+-- receipt predicate from the shape, unchanged input, digit bounds
+-- and the independent kernel's acceptance of the corrected rows.
+pub receipt : (js : List C.Job) (after : List ℤ) (code : ℕ) (out : K.Vec) →
+    code ≡ 1 → D.Compared (D.saved (map P.transform js)) after →
+    length out ≡ H.count js →
+    ((i : ℕ) → i < length out → nat_abs (M.value (G.at out i)) < 2 ^ 59) →
+    Checked js (H.decoded js out) → H.Receipt js after code out
+receipt js after code out status same len small h =
+    (status,same,len,small,λ i lt. h.1 i lt ∙ sym (H.independent _))
+
+-- Misses and failed checks leave the budget for the next route.
+-- Only a matching reader can advance both its cursor and the bill.
+abbrev pub bill : ℕ → ℕ → C.Fetch → ℕ × ℕ × Option ℤ
+bill used n (pos,none) = (pos,used,none)
+bill used n (pos,some z) = (pos,used + n,some z)
+
+pub refused : (order : List ℕ) (out : K.Vec) (pos col used n cap : ℕ) →
+    ¬ ((pos < length order) × (col ≡ get_or order pos 0) × (used + n ≤ cap)) →
+    bill used n (C.fetch order out pos col (used + n) cap) ≡ (pos,used,none)
+refused order out pos col used n cap h =
+    ap (bill used n) (C.wrong order out pos col (used + n) cap h)
+
+pub consumed : (js : List C.Job) (out : K.Vec) (order : List ℕ)
+    (pos col used n cap : ℕ) → Checked js (H.decoded js out) →
+    length order ≡ length js → pos < length order → col ≡ get_or order pos 0 →
+    used + n ≤ cap →
+    let v = H.values js out in let j = V.at js pos in
+    bill used n (C.fetch order v pos col (used + n) cap) ≡
+        (suc pos,used + n,some (V.residual j.0 j.1))
+consumed js out order pos col used n cap h size lt eq room =
+    let v = H.values js out in
+    let l : pos < length js = omega only (lt,size) in
+    ap (bill used n) (C.hit order v pos col _ cap lt eq room) ∙
+    ap (λ z. (suc pos,used + n,some z)) (H.at-value js out pos l ∙ h.1 pos l)
+
+-- The action may debit for intervening comparisons, stop on the
+-- first bad price, or preserve an earlier winner on an equal ratio.
+-- Dense evaluation here is the specification of the same ordered run.
+pub ledger : {A : Type 0} (add : Bool) (act : C.Action A) (cap : ℕ) (bound : ℤ)
+    (local : ℕ → ℕ) (cs : List C.Column) (out : K.Vec) (old : C.State A) →
+    C.Aborts act → C.PositiveWidth cs → D.Enough bound →
+    let js = C.columns cs in
+    Checked js (H.decoded js out) →
+    C.dispatch add act cap bound local cs (C.order-of local cs) (H.values js out) 0 old ≡
+      C.run add act cap bound cs C.cold 0 old
+ledger add act cap bound local cs out old abort nz enough h =
+    let js = C.columns cs in
+    let e : length js ≡ length cs = length-map cs (λ c. c.2) in
+    H.ordered add act cap bound local cs _ old abort nz enough (λ i lt.
+        let l : i < length js = omega only (lt,e) in
+        subst (H.Good (V.at js i))
+          (sym (ap (C.answer (H.values js out)) (N.zero-add i) ∙ H.at-value js out i l))
+          (good js _ h i l))
+
+-- A pointwise check gives exactly the successful output of the scalar
+-- specification at any sufficiently funded, unchanged snapshot.
+pub scalar : (cap used : ℕ) (j : C.Job) (z : ℤ) →
+    H.Good j z → used + length j.1 ≤ cap →
+    S.read cap used used true R.limit j (some z) ≡ (used + length j.1,some z)
+scalar cap used j z ok room =
+    let n = length j.1 in
+    let gate = and (Bool-discrete true true)
+          (and (ℕ_discrete used used) (dec_le (used + n) cap)) in
+    ap (S.commit cap used used n true)
+       (if_pos (Bool-discrete (S.residual R.limit j z) true)
+          (S.wide R.limit j z D.exact-limit ok) _ _) ∙
+    if_pos gate (refl,(refl,room)) _ _
+
+reference : (j : C.Job) (z : ℤ) → H.Good j z → R.Receipt j z
+reference j z h =
+    let n = length j.1 in
+    let ok = scalar n 0 j z h omega in
+    ((λ _. none),n,0,0,true,some z,
+      ap (λ v. R.Answer (R.select v (R.trace (λ _. none) n R.limit v.0 j)).1) ok)
+
+abbrev pub matrix : T.Table → D.Matrix
+matrix t i j = t.columns j i
+
+pub selected : (t : T.Table) (m : ℕ) (x : D.Vector) (d : ℤ)
+    (col : ℕ → ℕ) (c : D.Vector) (z : D.Vector) →
+    Checked (P.source t.size m (matrix t) x d col c) z →
+    (i : ℕ) → i < m →
+    H.Good ((c i,d),C.pairs (T.indices 0 t.size) (t.columns (col i)) x) (z i)
+selected t m x d col c z h i lt =
+    let eq = P.at-source t.size m (matrix t) x d col c i lt ∙
+       ap (λ is. ((c i,d),C.pairs is (t.columns (col i)) x)) (sym (indices 0 t.size)) in
+    subst (λ j. H.Good j (z i)) eq (good _ z h i
+        (omega only (P.size t.size m (matrix t) x d col c,lt)))
+
+-- The actual reduced-cost and zero-cost inverse batches can have
+-- different ordered column lists. Compare their global ids, not offsets.
+mod _ {ℓ} {K : Type ℓ} ⦃field : OrderedField K⦄ where
+  pub interpreted : (t : T.Table) (ok : T.Solved t) (m r : ℕ)
+      (col inv : ℕ → ℕ) (z w : D.Vector) →
+      Checked (P.source t.size m (matrix t) t.y t.dy col (λ k. t.prices (col k))) z →
+      Checked (P.source t.size r (matrix t) t.u t.du inv (λ _. 𝟘)) w →
+      (i k : ℕ) → i < m → k < r → inv k ≡ col i → W.Listed (col i) t.ids →
+      let a = T.stage {R = K} t ok in let j = col i in
+      (z i ≡ (T.job t j).1) × (w k ≡ C.value (T.job t j)) ×
+      ((z i <ᶻ 𝟘) ↔ T.reduced a j <ᵣ 𝟘ᵣ) × ((𝟘 <ᶻ z i) ↔ 𝟘ᵣ <ᵣ T.reduced a j) ×
+      ((neg (w k) <ᶻ 𝟘) ↔ 𝟘ᵣ <ᵣ T.denominator a j)
+  interpreted t ok m r col inv z w prices cofactors i k li lk same listed =
+      let p = selected t m t.y t.dy col (λ h. t.prices (col h)) z prices i li in
+      let q = selected t r t.u t.du inv (λ _. 𝟘) w cofactors k lk in
+      let a = subst (λ j. H.Good (T.job t j).2 (w k)) same q in
+      R.table {K = K} t ok (col i) (z i) (w k) listed (reference _ _ p) (reference _ _ a)
+
+-- A correct result can still require an unsupported extra factor or
+-- exceed the row limit. Test the actual compacted rows after appending.
+abbrev pub Fits : List C.Job → Type 0
+Fits js = (0 < length js) × (length js ≤ 192) × D.Supported js ×
+    ((i : ℕ) → i < length js → length (D.sparse (V.at js i)).1 ≤ 193)
+
+pub footprint : (js : List C.Job) →
+    let ps = D.stream js in
+    Layout js (D.stride D.left ps) (D.stride D.right ps) ↔ Fits js
+footprint js =
+    let ps = D.stream js in
+    let e = D.ends js in
+    let a = D.stride D.left ps in
+    let b = D.stride D.right ps in
+    let size = D.rows js in
+    let last = D.finish js in
+    ((λ h.
+        (omega only (size,h.0.0),omega only (size,h.0.1),
+         ((D.allocation (D.peak D.left ps)).2.0 h.0.3,
+          (D.allocation (D.peak D.right ps)).2.0 h.0.5),
+         λ i lt. omega only (D.span js i lt,(h.1 i (omega only (lt,size))).2))),
+     λ fit.
+        let w = D.widths js fit.2 in
+        let cuts : (i : ℕ) → i < length e → K.partition e i = λ i lt.
+            let h : i < length js = omega only (size,lt) in
+            (D.increasing js i h,omega only (last,D.bounded js (suc i) h),
+             omega only (D.span js i h,fit.3 i h)) in
+        ((omega only (size,fit.0),omega only (size,fit.1),w.0,w.1,w.2,w.3,
+          omega only (K.cumulative e (length e) cuts,size,fit.1),
+          D.packed-size D.left a ps ∙ ap (◌* a) (sym last),
+          D.packed-size D.right b ps ∙ ap (◌* b) (sym last),
+          D.valid-stream D.left a ps w.0 _ omega,D.valid-stream D.right b ps w.2 _ omega),cuts))
+
+pub admit : (js : List C.Job) (z : D.Vector) →
+    let audit = checks js (terms z) in
+    D.Accepted audit ↔ (Fits audit × Exact js z)
+admit js z =
+    let audit = checks js (terms z) in
+    let ps = D.stream audit in
+    let a = D.stride D.left ps in
+    let b = D.stride D.right ps in
+    let fit = footprint audit in
+    ((λ h.
+       let v = (unit-check js z a b true (D.typed ps) ((λ _. h),λ _. refl)).0 refl in
+       (fit.0 v.0,v.1)),
+     λ h.
+       (K.correct (D.ends audit) (D.pack D.left a ps) (D.pack D.right b ps) a b).1
+          (fit.1 h.0,λ i lt.
+             let l : i < length js = omega only (lt,size js (terms z),D.rows audit) in
+             let s : i < length audit = omega only (lt,D.rows audit) in
+             D.equation audit a b i (D.typed ps) s ∙ (D.signed-row _).1
+               (subst D.Valid (sym (entry js (terms z) i l))
+                 ((promotion (V.at js i) _ _ (corrects (z i))).1 (h.1 i l)))))
+
+-- For a long answer or a completely full row, limb_dot starts with
+-- a positive product and subtracts each remaining one. Flip the right
+-- factor on the suffix only, after omitting zero products.
+abbrev pub dot-terms : C.Terms → C.Terms
+dot-terms [] = []
+dot-terms (p ∷ ps) = p ∷ map P.flip ps
+
+tail : (ps : C.Terms) (x : ℤ) → L.rest (map P.flip ps) x ≡ x +ᶻ V.sum ps
+tail [] x = sym (Z.add-zero _)
+tail (p ∷ ps) x =
+    tail ps (x -ᶻ p.0 *ᶻ neg p.1) ∙
+      omega (linear,Z.mul-neg p.0 p.1)
+
+pub dot-sum : (ps : C.Terms) → L.total (dot-terms ps) ≡ V.sum ps
+dot-sum [] = refl
+dot-sum (p ∷ ps) = tail ps (p.0 *ᶻ p.1)
+
+abbrev pub Fused : C.Job → ℤ → Type 0
+Fused j z =
+    let ps = (D.sparse (P.transform j)).1 in
+    (q : L.Reply) × (L.adapter (dot-terms ps) (2 ^ 1480) (some q) ≡ some z)
+
+pub dot : (j : C.Job) (z : ℤ) → Fused j z → z ≡ V.residual j.0 j.1
+dot j z h =
+    let ps = (D.sparse (P.transform j)).1 in
+    let ok = L.accepted (dot-terms ps) (2 ^ 1480) (some h.0) z h.1 in
+    (L.sound (dot-terms ps) (2 ^ 1480) z ok).1 ∙ dot-sum ps ∙ P.signed j
+
+-- One step per original column. Pack appends its corrected equation,
+-- whereas separate must furnish an independently checked limb dot.
+-- The proof is insensitive to where the two paths are interleaved.
+pub data Split : List C.Job → D.Vector → List C.Job → Type 0 where
+  done : {z : D.Vector} → Split [] z []
+  pack : {j : C.Job} {js : List C.Job} {z : D.Vector} {audit : List C.Job} →
+      Split js (λ i. z (suc i)) audit →
+      Split (j ∷ js) z (append j (correction (z 0)) ∷ audit)
+  separate : {j : C.Job} {js : List C.Job} {z : D.Vector} {audit : List C.Job} →
+      Fused j (z 0) → Split js (λ i. z (suc i)) audit → Split (j ∷ js) z audit
+
+assembled : {js : List C.Job} {z : D.Vector} {audit : List C.Job} →
+    Split js z audit → D.All audit → Exact js z
+assembled done valid i lt = absurd (omega only lt)
+assembled (pack {j} {js} {z} path) valid zero lt =
+    (promotion j _ _ (corrects (z 0))).0 (valid 0 omega)
+assembled (pack path) valid (suc i) lt =
+    assembled path (λ k l. valid (suc k) (omega only l)) i (omega only lt)
+assembled (separate row path) valid zero lt = dot _ _ row
+assembled (separate row path) valid (suc i) lt =
+    assembled path valid i (omega only lt)
+
+pub mixed : (js : List C.Job) (z : D.Vector) (audit : List C.Job) →
+    H.Wide js → Split js z audit → (audit ≡ []) ⊎ D.Accepted audit → Checked js z
+mixed js z audit w path (inl empty) =
+    (w,assembled path (λ i lt. absurd (omega only (lt,ap length empty))))
+mixed js z audit w path (inr ok) =
+    let ps = D.stream audit in
+    let a = D.stride D.left ps in
+    let b = D.stride D.right ps in
+    let v = (radix audit a b true (D.typed ps) ((λ _. ok),λ _. refl)).0 refl in
+    (w,assembled path v.1)
+
+-- The narrow slab_rows contract is the same Shape and Accepted as
+-- cert_batch. Derive the legacy receipt from one successful independent
+-- computation and the host word comparisons. No semantic premise about
+-- the second implementation's arithmetic is required.
+abbrev pub Rows : List V.Row → K.Vec → K.Vec → Bool → Type 0
+Rows rs before audit ok =
+    let ee = V.ends 0 rs in let cc = V.costs rs in let pp = V.terms rs in
+    (length before ≡ length rs) × (length audit ≡ length before) ×
+    ((ok ≡ true) ↔ J.Shape ee cc pp before) × (ok ≡ true → J.Accepted ee cc pp audit)
+
+abbrev pub Compare : List V.Row → K.Vec → List ℕ → List J.Pair → ℕ → C.Terms → Type 0
+Compare rs audit ee pp code words =
+    (ee ≡ V.ends 0 rs) × V.Unchanged rs pp × (code ≡ 1) ×
+    (length words ≡ length rs) ×
+    ((i : ℕ) → i < length rs → V.Narrow (V.at-word words i) ×
+        V.Equal (V.at-word words i) (V.at-word (V.bytes audit) i))
+
+pub narrow : (rs : List V.Row) (before audit : K.Vec) (ok : Bool)
+    (ee : List ℕ) (pp : List J.Pair) (code : ℕ) (words : C.Terms) →
+    V.Prepared rs → Rows rs before audit ok → ok ≡ true →
+    Compare rs audit ee pp code words → V.Receipt rs ee pp code words
+narrow rs before audit ok ee pp code words typed law pass cmp =
+    let actual = (V.kernel rs before audit ok typed law.0 law.1 law.2 law.3 pass).0 in
+    let on = (V.verified rs _ _ 1 (V.bytes audit) typed).1 actual in
+    (cmp.0,cmp.1,cmp.2,on.3,cmp.3,λ i lt.
+       let x = cmp.4 i lt in
+       let y = on.5 i lt in
+       (x.0,λ k bit. x.1 k bit ∙ y.1 k bit))
+
+pub narrow-rows : (js : List C.Job) (before audit : K.Vec) (ok : Bool)
+    (ee : List ℕ) (pp : List J.Pair) (code : ℕ) (words : C.Terms) →
+    let rs = map C.row js in
+    V.Prepared rs → Rows rs before audit ok → ok ≡ true →
+    Compare rs audit ee pp code words → C.Receipt js (V.restored words)
+narrow-rows js before audit ok ee pp code words typed law pass cmp =
+    let receipt = narrow (map C.row js) before audit ok ee pp code words typed law pass cmp in
+    V.accepted _ ee pp code words typed ((V.verified _ ee pp code words typed).0 receipt)
+
+-- Never convert an overflow or a missing audit into an all-zero basis.
+-- For a real two-pass success, the host tests four physical words for
+-- zero in each row. Their interpretation recovers the dense equations.
+pub quiet : (js : List C.Job) (before audit : K.Vec) (ok : Bool)
+    (ee : List ℕ) (pp : List J.Pair) (code : ℕ) (words : C.Terms) →
+    let rs = map C.row js in
+    V.Prepared rs → Rows rs before audit ok → ok ≡ true →
+    Compare rs audit ee pp code words →
+    ((i : ℕ) → i < length rs → V.Equal (V.at-word (V.bytes audit) i) (V.wire 𝟘)) →
+    D.All js
+quiet js before audit ok ee pp code words typed law pass cmp zeros i lt =
+    let rs = map C.row js in
+    let l : i < length rs = omega only (lt,length-map js C.row) in
+    let rec = narrow rs before audit ok ee pp code words typed law pass cmp in
+    let entry = rec.5 i l in
+    let z = λ (k : ℕ) (bit : k < 4). (cmp.4 i l).1 k bit ∙ zeros i l k bit in
+    let zero' = V.split 𝟘 (omega linear,omega linear) in
+    let vanishes = (V.blocks _ _ entry.0 zero'.0).0 z in
+    let check = (V.verified rs ee pp code words typed).0 rec in
+    let eq = sym (check.5 i l).1 ∙ ap V.read vanishes ∙ zero'.1 in
+    let e = get_or-map_of_lt js _ _ i C.row lt in
+    let r = V.at rs i in
+    let price = sym (V.replayed (C.product r.0) r.1) ∙ eq in
+    let correct = sym (ap (λ j. V.residual j.0 j.1) e) ∙ price in
+    (C.balance (V.at js i) _ refl).0 correct
+
+pub overflow : (rs : List V.Row) (before audit : K.Vec) (ok : Bool) →
+    V.Prepared rs → Rows rs before audit ok → (ok ≡ false ↔ ¬ V.Clean rs)
+overflow rs before audit ok typed law = V.decline rs before ok typed law.0 law.2
+
+-- auditNarrowBasis is also used without a second batch call: its
+-- all-zero output must independently substantiate the earlier proposal.
+pub narrow-basis : (js : List C.Job) (before audit : K.Vec) (ok : Bool)
+    (bound : ℤ) →
+    let rs = map C.row js in
+    V.Prepared rs → Rows rs before audit ok → ok ≡ true → C.Enough bound →
+    ((i : ℕ) → i < length rs → V.Equal (V.at-word (V.bytes audit) i) (V.wire 𝟘)) →
+    S.rows bound js ≡ true
+narrow-basis js before audit ok bound typed law pass enough zeros =
+    let rs = map C.row js in
+    let proof = (V.kernel rs before audit ok typed law.0 law.1 law.2 law.3 pass).0 in
+    let cmp : Compare rs audit (V.ends 0 rs) (V.packed-input rs) 1 (V.bytes audit) =
+        (refl,(V.untouched _ _ typed).1 refl,refl,proof.4,
+         λ i lt. ((proof.5 i lt).0,λ _ _. refl)) in
+    let all = quiet js before audit ok _ _ _ _ typed law pass cmp zeros in
+    let clean = V.accepted _ _ _ _ _ typed proof in
+    all-rows bound js (λ i lt.
+       let j = V.at js i in
+       let valid = C.checked js (V.restored (V.bytes audit)) clean i lt in
+       let products = (S.checked bound j _ (S.narrow bound j _ enough valid)).2 in
+       (S.basis-criterion bound j).1 (all i lt,C.small true j bound enough valid.1,products))
+
+pub zero-block : (k : ℕ) → k < 4 → V.block (V.wire 𝟘) k ≡ 0
+unfolding Z.computes
+zero-block zero h = refl
+zero-block (suc zero) h = refl
+zero-block (suc (suc zero)) h = refl
+zero-block (suc (suc (suc zero))) h = refl
+zero-block (suc (suc (suc (suc k)))) h = absurd (omega only h)
+
+-- Commit only after the positive proposal and the final budget guard.
+pub confirm : (n cap start now : ℕ) (live : Bool) (A : D.Matrix) (b x : D.Vector)
+    (d bound : ℤ) (before audit : K.Vec) (ok : Bool) →
+    let js = D.source n A b x d in let rs = map C.row js in
+    V.Prepared rs → Rows rs before audit ok → ok ≡ true → C.Enough bound →
+    ((i : ℕ) → i < length rs → (k : ℕ) → k < 4 → V.block (V.at-word (V.bytes audit) i) k ≡ 0) →
+    S.Gate cap start now (n * n) live →
+    D.Solves n A b x d × (S.verify n cap start now live bound js true ≡ (start + n * n,some true))
+confirm n cap start now live A b x d bound before audit ok typed law pass enough zeros gate =
+    let js = D.source n A b x d in
+    let good = narrow-basis js before audit ok bound typed law pass enough
+        (λ i lt k h. zeros i lt k h ∙ sym (zero-block k h)) in
+    let dec = and (Bool-discrete live true)
+          (and (ℕ_discrete now start) (dec_le (now + n * n) cap)) in
+    (S.equations n A b x d bound good,
+     ap (S.commit cap start now (n * n) live)
+       (if_pos (Bool-discrete (S.rows bound js) true) good _ _) ∙ if_pos dec gate _ _)

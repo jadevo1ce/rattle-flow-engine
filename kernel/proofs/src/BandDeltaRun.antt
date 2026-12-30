@@ -1,0 +1,712 @@
+-- Incremental interval evaluation in continuousCad.  There is one set
+-- of cached terms per search, not one copy for each visited depth.
+use Flow.CadGuardPrefix as X
+use Flow.CadGuardBands as W
+use Flow.CadGuardChecked as E
+use CadGuardSpec as G
+use Flow.CadRowsRun as Y
+use Flow.CadBox as B
+use Flow.CadBoxPrune as P
+use Flow.CadSigns as U
+use Flow.CadLiftChecked as D
+use Flow.CadBandReceipt as A
+use Flow.CadBandChecked as N
+use Flow.CadWideReplay as R
+use Flow.PscBand as H
+use Flow.BandDeltaValue as V
+use Flow.BandDeltaChecked as K
+use BandDeltaSpec as S
+from Flow.GlobalAttainment use Listed
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use get_or, length, length-append, replicate, length-replicate, get_or-replicate
+from native.Decide use ℕ_discrete
+from native.Bool use eqb, eqb-eq-false_iff, ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from reals.Dedekind use ℝ
+from std.Bool use Bool, true, false, cond, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map, List-discrete
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌, ◌↔◌, ite, if_pos, if_neg
+from std.HLevel use ×_discrete
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, ap, ap₂, sym, refl, subst, ◌∙◌
+
+-- The length and support thresholds affect the choice of rows only.
+-- Give every chosen occurrence its dense cache index before selecting
+-- the batch. Identical terms in different rows can have different slots.
+abbrev pub Keep : Type 0
+Keep = X.Row → Bool
+
+abbrev pub Ticket : Type 0
+Ticket = X.Row × Option ℕ
+
+abbrev entry : X.Row → P.Entry
+entry r = (r.0,false,r.1)
+
+abbrev pub pool : Keep → List X.Row → List P.Entry
+pool keep [] = []
+pool keep (r ∷ rs) =
+    let rest = pool keep rs in cond (keep r) (entry r ∷ rest) rest
+
+abbrev pub label : Keep → ℕ → List X.Row → List Ticket
+label keep j [] = []
+label keep j (r ∷ rs) = cond (keep r)
+    ((r,some j) ∷ label keep (suc j) rs)
+    ((r,none) ∷ label keep j rs)
+
+abbrev pub pick : ℕ → List Ticket → List Ticket
+pick d [] = []
+pick d (q ∷ qs) =
+    let rest = pick d qs in cond (X.dirty d q.0) (q ∷ rest) rest
+
+abbrev pub batch : Keep → List X.Row → ℕ → List Ticket
+batch keep rs d = pick d (label keep 0 rs)
+
+abbrev pub rows : List Ticket → List X.Row
+rows qs = map (λ q. q.0) qs
+
+pub valid : (n : ℕ) (keep : Keep) (rs : List X.Row) →
+    X.Valid n rs → H.Valid n (pool keep rs)
+valid n keep [] ok = tt
+valid n keep (r ∷ rs) ok =
+    let h = valid n keep rs (λ a i. ok a (inr i)) in
+    let v = D.closed r.1 n (ok r (inl refl)).1 in
+    let choice : (keep r ≡ true) ⊎ (keep r ≡ false) = grind_qf in
+    elim choice [ inl hit ↦ rw hit (v,h) | inr miss ↦ rw miss h ]
+
+plain : (keep : Keep) (j : ℕ) (rs : List X.Row) →
+    rows (label keep j rs) ≡ rs
+plain keep j [] = refl
+plain keep j (r ∷ rs) =
+    let choice : (keep r ≡ true) ⊎ (keep r ≡ false) = grind_qf in
+    elim choice [
+      inl hit ↦ rw hit (ap (r ∷◌) (plain keep (suc j) rs))
+    | inr miss ↦ rw miss (ap (r ∷◌) (plain keep j rs)) ]
+
+selection : (d : ℕ) (qs : List Ticket) → rows (pick d qs) ≡ X.changed d (rows qs)
+selection d [] = refl
+selection d (q ∷ qs) =
+    let ih = selection d qs in
+    let choice : (X.dirty d q.0 ≡ true) ⊎ (X.dirty d q.0 ≡ false) = grind_qf in
+    elim choice [ inl hit ↦ rw hit (ap (q.0 ∷◌) ih) | inr miss ↦ rw miss ih ]
+
+pub order : (keep : Keep) (rs : List X.Row) (d : ℕ) →
+    rows (batch keep rs d) ≡ X.changed d rs
+order keep rs d = selection d (label keep 0 rs) ∙ ap (X.changed d) (plain keep 0 rs)
+
+-- Both the checked cadRows receipt and its scalar fallback read this
+-- same subsequence of physical row objects. No new ordering by cache id.
+pub indexed : (n : ℕ) (keep : Keep) (rs : List X.Row) (snapshot : List ℕ) (cap : ℕ)
+    (response : Option Y.Reply) (d : ℕ) (zeroRow : X.Row) → Y.Input n rs →
+    let b = Y.route n rs snapshot cap response d in
+    (Y.view rs zeroRow b ≡ Y.original d rs) ×
+    ((Y.view rs zeroRow b).0 ≡ rows (batch keep rs d))
+indexed n keep rs snapshot cap response d zeroRow inp =
+    let a = ap (Y.view rs zeroRow) (Y.fallback n rs snapshot cap response d inp)
+        ∙ Y.equivalent d rs zeroRow in
+    (a,ap (λ v. v.0) a ∙ sym (order keep rs d))
+
+-- Uncached entries are evaluated together in their own dense order.
+abbrev pub rest : List Ticket → List P.Entry
+rest [] = []
+rest ((r,none) ∷ qs) = entry r ∷ rest qs
+rest ((r,some j) ∷ qs) = rest qs
+
+abbrev pub pull : V.Cache → ℕ → H.Range
+pull c i = H.signs (c.total i)
+
+abbrev tail : R.Tags → R.Tags
+tail [] = []
+tail (t ∷ ts) = ts
+
+abbrev pub scatter : V.Cache → List Ticket → R.Tags → R.Tags
+scatter c [] ts = []
+scatter c ((r,none) ∷ qs) ts = get_or ts 0 (0,0) ∷ scatter c qs (tail ts)
+scatter c ((r,some j) ∷ qs) ts = pull c j ∷ scatter c qs ts
+
+-- This invariant is per source occurrence. Derive it from initialization
+-- and the updated term totals, not from the signs returned for a batch.
+abbrev Ready : B.Boxes → V.Cache → List Ticket → Type 0
+Ready bs c [] = Unit
+Ready bs c ((r,none) ∷ qs) = Ready bs c qs
+Ready bs c ((r,some j) ∷ qs) = (pull c j ≡ H.signs (P.band bs r.1)) × Ready bs c qs
+
+place : (bs : B.Boxes) (c : V.Cache) (keep : Keep) (j : ℕ) (rs : List X.Row) →
+    ((i : ℕ) → i < length (pool keep rs) →
+        pull c (j + i) ≡ get_or (H.reference bs (pool keep rs)) i (0,0)) →
+    Ready bs c (label keep j rs)
+place bs c keep j [] eq = tt
+place bs c keep j (r ∷ rs) eq =
+    let choice : (keep r ≡ true) ⊎ (keep r ≡ false) = grind_qf in
+    elim choice [
+      inl hit ↦
+        let e = subst (λ es. (i : ℕ) → i < length es →
+            pull c (j + i) ≡ get_or (H.reference bs es) i (0,0))
+            (show keep r rs hit) eq in
+        let a : j ≡ j + 0 = omega in
+        let b : (i : ℕ) → suc j + i ≡ j + suc i = λ i. omega in
+        rw hit (ap (pull c) a ∙ e 0 omega,place bs c keep (suc j) rs
+            (λ i h. ap (pull c) (b i) ∙ e (suc i) omega))
+    | inr miss ↦
+        let e : pool keep (r ∷ rs) ≡ pool keep rs = rw miss refl in
+        rw miss (place bs c keep j rs (subst (λ es. (i : ℕ) → i < length es →
+           pull c (j + i) ≡ get_or (H.reference bs es) i (0,0)) e eq)) ]
+  where
+    show : (k : Keep) (r : X.Row) (rs : List X.Row) → k r ≡ true →
+        pool k (r ∷ rs) ≡ entry r ∷ pool k rs
+    show k r rs h = rw h refl
+
+reduce : (bs : B.Boxes) (c : V.Cache) (d : ℕ) (qs : List Ticket) →
+    Ready bs c qs → Ready bs c (pick d qs)
+reduce bs c d [] h = tt
+reduce bs c d ((r,none) ∷ qs) h =
+    let t = reduce bs c d qs h in
+    let choice : (X.dirty d r ≡ true) ⊎ (X.dirty d r ≡ false) = grind_qf in
+    elim choice [ inl hit ↦ rw hit t | inr miss ↦ rw miss t ]
+reduce bs c d ((r,some j) ∷ qs) h =
+    let t = reduce bs c d qs h.1 in
+    let choice : (X.dirty d r ≡ true) ⊎ (X.dirty d r ≡ false) = grind_qf in
+    elim choice [ inl hit ↦ rw hit (h.0,t) | inr miss ↦ rw miss t ]
+
+combined : (bs : B.Boxes) (c : V.Cache) (d : ℕ) (reply : X.Row → U.Sign) (qs : List Ticket) →
+    Ready bs c qs →
+    scatter c qs (H.reference bs (rest qs)) ≡ H.reference bs (D.entries (map (X.Mark d reply) (rows qs)))
+combined bs c d reply [] h = refl
+combined bs c d reply ((r,none) ∷ qs) h =
+    ap (H.signs (P.band bs r.1) ∷◌) (combined bs c d reply qs h)
+combined bs c d reply ((r,some j) ∷ qs) h =
+    ap₂ ◌∷◌ h.0 (combined bs c d reply qs h.1)
+
+pub assembled : (bs : B.Boxes) (c : V.Cache) (keep : Keep) (rs : List X.Row) (d : ℕ)
+    (reply : X.Row → U.Sign) (f : V.Fetch) (a : R.Attempt bs (rest (batch keep rs d))) →
+    ((i : P.Axis) → f (H.slot i) ≡ P.read i bs) → V.Correct f (pool keep rs) c →
+    scatter c (batch keep rs d) (R.output bs (rest (batch keep rs d)) a)
+        ≡ H.reference bs (D.entries (X.batch d reply rs))
+assembled bs c keep rs d reply f a law ok =
+    let qs = batch keep rs d in
+    let labels = place bs c keep 0 rs (λ i lt.
+        let e : 0 + i ≡ i = omega in
+        ap (pull c) e ∙ V.read f bs (pool keep rs) c i law ok lt) in
+    ap (scatter c qs) (R.replay bs (rest qs) a)
+      ∙ combined bs c d reply qs (reduce bs c d (label keep 0 rs) labels)
+      ∙ ap (λ ps. H.reference bs (D.entries (map (X.Mark d reply) ps))) (order keep rs d)
+
+-- Use the same sparse snapshot as prepareBandDelta: axis zero is the
+-- constant slot. A zero head for a positive slot leaves its two words
+-- uninitialized (zero), regardless of unused data in the source arrays.
+abbrev pub Index : ℕ → List P.Entry → S.State → Type 0
+Index n es s = (length s.0 ≡ suc n) × K.Accepted (K.tags (H.flat es)) s
+
+abbrev pub mask : S.State → V.Fetch → V.Fetch
+mask s f zero = f 0
+mask s f (suc i) = cond (eqb (S.at s.0 (suc i)) 0) V.nil (f (suc i))
+
+empty : (s : S.State) (x k : ℕ) → S.at s.0 x ≡ 0 → K.walk s x k ≡ []
+empty s x zero eq = refl
+empty s x (suc k) eq = rw eq refl
+
+pub active : (ts : List H.Term) (s : S.State) (x i : ℕ) →
+    0 < x → x < length s.0 → i < length ts → K.Accepted (K.tags ts) s →
+    let t = V.term ts i in ((t.1 ≡ x) ⊎ (t.2 ≡ x)) → S.at s.0 x ≢ 0
+active ts s x i pos lt ok acc seen off =
+    let hit = (K.walks ts s acc x i pos lt ok).1 seen in
+    subst (λ is. Listed is i) (empty s x (length ts) off) hit
+
+pub operands : (n : ℕ) (es : List P.Entry) (s : S.State) (f : V.Fetch) →
+    H.Valid n es → Index n es s → (i : ℕ) → i < length (H.flat es) →
+    let t = V.term (H.flat es) i in
+    (mask s f t.1 ≡ f t.1) × (mask s f t.2 ≡ f t.2)
+operands n es s f h idx i lt =
+    let ts = H.flat es in
+    let t = V.term ts i in
+    let bound = N.enabled n es h t (member ts i lt) in
+    let left = λ (j : ℕ) (e : t.1 ≡ suc j).
+        active ts s (suc j) i omega (omega only (idx.0,bound.0,e)) lt idx.1 (inl e) in
+    let right = λ (j : ℕ) (e : t.2 ≡ suc j).
+        active ts s (suc j) i omega (omega only (idx.0,bound.2,e)) lt idx.1 (inr e) in
+    (read s f t.1 left,read s f t.2 right)
+  where
+    member : (ts : List H.Term) (i : ℕ) → i < length ts → Listed ts (V.term ts i)
+    member [] i h = absurd (omega only h)
+    member (t ∷ ts) zero h = inl refl
+    member (t ∷ ts) (suc i) h = inr (member ts i omega)
+
+    read : (s : S.State) (f : V.Fetch) (i : ℕ) →
+        ((j : ℕ) → i ≡ suc j → S.at s.0 (suc j) ≢ 0) → mask s f i ≡ f i
+    read s f zero live = refl
+    read s f (suc j) live = rw ((eqb-eq-false_iff _ _).1 (live j refl)) refl
+
+pub unmask : (n : ℕ) (es : List P.Entry) (s : S.State) (f : V.Fetch) (c : V.Cache) →
+    H.Valid n es → Index n es s → V.Correct (mask s f) es c → V.Correct f es c
+unmask n es s f c h idx ok = (ok.0,λ i lt.
+    let t = V.term (H.flat es) i in
+    let q = operands n es s f h idx i lt in
+    ok.1 i lt ∙ ap₂ (λ a b. H.product a b t.0) q.0 q.1)
+
+-- current is rewritten from the entire active prefix and the immutable
+-- suffix.  Slots still present from a deeper call cannot affect a read.
+pub prefix : (s : S.State) (d : ℕ) (buf fixed : B.Boxes) (i : ℕ) →
+    S.at s.0 (suc i) ≢ 0 → i < d →
+    mask s (H.choose d buf fixed) (suc i) ≡ get_or buf i (P.unit,P.unit)
+prefix s d buf fixed i live lt =
+    rw ((eqb-eq-false_iff _ _).1 live,(ltb-eq-true_iff i d).1 lt) refl
+
+pub suffix : (s : S.State) (d : ℕ) (buf fixed : B.Boxes) (i : ℕ) →
+    S.at s.0 (suc i) ≢ 0 → d ≤ i →
+    mask s (H.choose d buf fixed) (suc i) ≡ mask s (H.choose 0 [] fixed) (suc i)
+suffix s d buf fixed i live le =
+    rw ((eqb-eq-false_iff _ _).1 live,(ltb-eq-false_iff i d).1 le,
+        (ltb-eq-false_iff i 0).1 omega) refl
+
+-- Arbitrary visits, including repeated prefixes, rejections and returns
+-- from a deeper branch. The live part of assigned is written in search
+-- order. The rest of assigned can have any previous contents.
+pub record Visit (keep : Keep) (rs : List X.Row) (fixed : B.Boxes) : Type 1 where
+  pub ws : List H.Window
+  pub pre : List ℝ
+  pub tracked : H.Tracks ws pre
+  pub stale : B.Boxes
+  pub skip : B.Boxes
+  pub bs : B.Boxes
+  pub offset : length skip ≡ length pre
+  pub boxes : fixed ≡ skip ++ P.scale-boxes bs
+  pub reply : X.Row → U.Sign
+  pub captured : Bool
+  pub published : Bool
+  pub whole : R.Attempt (P.frame (H.assigned ws) bs) (D.entries (X.batch (length pre) reply rs))
+  pub partial : R.Attempt (P.frame (H.assigned ws) bs) (rest (batch keep rs (length pre)))
+  pub old : List G.Pair
+  pub wire : Option A.Wire
+  pub oracle : E.Oracle
+  pub gap : ℕ
+
+-- An absent index means no incremental attempts for this solve.
+-- On an individual failed capture no state is published. Scratch
+-- writes in next do not survive a subsequent successful read.
+abbrev pub Store : Type 0
+Store = V.Fetch × V.Cache
+
+abbrev unit : B.Box
+unit = (P.unit,P.unit)
+
+abbrev pub Sound : List P.Entry → Store → Type 0
+Sound es z = (z.0 0 ≡ unit) × V.Correct z.0 es z.1
+
+abbrev pub begin : List P.Entry → S.State → B.Boxes → Store
+begin es s fixed = let f = mask s (H.choose 0 [] fixed) in (f,V.initialize f es)
+
+pub initial : (es : List P.Entry) (s : S.State) (fixed : B.Boxes) → Sound es (begin es s fixed)
+initial es s fixed = (refl,V.initialized (mask s (H.choose 0 [] fixed)) es)
+
+abbrev pub State : Type 0
+State = Option (S.State × Store)
+
+abbrev pub Good : ℕ → List P.Entry → State → Type 0
+Good n es none = Unit
+Good n es (some p) = Index n es p.0 × Sound es p.1
+
+abbrev pub open-index : List P.Entry → B.Boxes → Option S.State → State
+open-index es fixed none = none
+open-index es fixed (some s) = some (s,begin es s fixed)
+
+abbrev pub Prepared : ℕ → List P.Entry → Option S.State → Type 0
+Prepared n es none = Unit
+Prepared n es (some s) = Index n es s
+
+pub launch : (es : List P.Entry) (fixed : B.Boxes) (index : Option S.State) →
+    Prepared (length fixed) es index → Good (length fixed) es (open-index es fixed index)
+launch es fixed none h = tt
+launch es fixed (some s) h = (h,initial es s fixed)
+
+-- Limits count every input occurrence, including terms that cancel.
+abbrev pub Capacity : ℕ → List X.Row → Type 0
+Capacity n rs = (n ≤ 80) × (length rs ≤ 656) × (length (H.flat (map entry rs)) ≤ 16384)
+
+pub subset : (d : ℕ) (reply : X.Row → U.Sign) (rs : List X.Row) →
+    let ms = X.batch d reply rs in (length ms ≤ length rs) ×
+    (length (H.flat (D.entries ms)) ≤ length (H.flat (map entry rs)))
+subset d reply [] = (omega,omega)
+subset d reply (r ∷ rs) =
+    let h = subset d reply rs in
+    let a = length-append (H.pack r.1) (H.flat (D.entries (X.batch d reply rs))) in
+    let b = length-append (H.pack r.1) (H.flat (map entry rs)) in
+    let choice : (X.dirty d r ≡ true) ⊎ (X.dirty d r ≡ false) = grind_qf in
+    elim choice [
+      inl hit ↦ rw hit (omega only h.0,omega only (a,b,h.1))
+    | inr miss ↦ rw miss (omega only h.0,omega only (b,h.1)) ]
+
+mod _ (keep : Keep) (rs : List X.Row) (fixed : B.Boxes) (q : Visit keep rs fixed) where
+  abbrev n : ℕ
+  n = length fixed
+  abbrev d : ℕ
+  d = length q.pre
+  abbrev es : List P.Entry
+  es = pool keep rs
+  abbrev ms : List D.Mark
+  ms = X.batch d q.reply rs
+  abbrev frame : B.Boxes
+  frame = P.frame (H.assigned q.ws) q.bs
+  abbrev pub fetch : V.Fetch
+  fetch = H.choose d (H.assigned q.ws ++ q.stale) fixed
+
+  pub snapshot : (i : P.Axis) → fetch (H.slot i) ≡ P.read i frame
+  snapshot i =
+      ap (λ v. H.choose d (H.assigned q.ws ++ q.stale) v (H.slot i)) q.boxes
+      ∙ H.current d (H.assigned q.ws) q.stale q.skip q.bs
+           (H.prefix q.ws q.pre q.tracked).1 q.offset i
+
+  pub sibling : (gone ws : List H.Window) (pre : List ℝ) (w : H.Window) (x : ℝ) →
+      q.ws ≡ w ∷ ws → q.pre ≡ x ∷ pre → H.Tracks ws pre →
+      let buf = X.write (length pre) (H.enclose w) (H.assigned (gone ++ ws) ++ q.stale) in
+      (i : P.Axis) → H.choose d buf fixed (H.slot i) ≡ P.read i frame
+  sibling gone ws pre w x child at track =
+      let off : length q.skip ≡ suc (length pre) = q.offset ∙ ap length at in
+      rw (child,at,q.boxes) (X.sibling ws gone pre w q.stale q.skip q.bs track off)
+
+  abbrev pub fallback : R.Tags
+  fallback = R.output frame (D.entries ms) q.whole
+
+  abbrev pub merge : V.Cache → R.Tags
+  merge c =
+      let qs = batch keep rs d in scatter c qs (R.output frame (rest qs) q.partial)
+
+  pub signs : (s : S.State) (c : V.Cache) → X.Valid n rs → Index n es s →
+      V.Correct (mask s fetch) es c → merge c ≡ H.reference frame (D.entries ms)
+  signs s c valid-input idx ok =
+      assembled frame c keep rs d q.reply fetch q.partial snapshot
+          (unmask n es s fetch c (valid n keep rs valid-input) idx ok)
+
+  abbrev pub charge : R.Tags → ℕ → E.Outcome
+  charge tags start = A.route (W.pack ms (W.charge d) tags)
+      (2000000 - start) q.old q.wire q.oracle
+
+  abbrev pub legacy : ℕ → E.Outcome
+  legacy start = E.legacy (W.input frame ms (W.charge d)) (2000000 - start) q.oracle
+
+  pub replay : (out : R.Tags) (start : ℕ) → out ≡ H.reference frame (D.entries ms) →
+      charge out start ≡ legacy start
+  replay out start law =
+      ap (λ u. charge u start) law
+      ∙ A.arbitrary (W.input frame ms (W.charge d)) (2000000 - start) q.old q.wire q.oracle
+
+  pub original : (start : ℕ) → charge fallback start ≡ legacy start
+  original start = replay fallback start (R.replay frame (D.entries ms) q.whole)
+
+
+  abbrev full : R.Tags
+  full = fallback
+
+  abbrev pub move : S.State → Store → Store
+  move s z =
+      let g = mask s (fetch) in
+      (g,V.update n es (K.visits (H.flat es) s) z.0 g z.1)
+
+  -- The index can be built by the kernel or by the host. In either
+  -- case the queue is driven by the actual head and next pointers.
+  pub moved : (s : S.State) (z : Store) → X.Valid n rs → Index n es s → Sound es z →
+      Sound es (move s z)
+  moved s z src idx ok =
+      let ts = H.flat es in let walk = K.visits ts s in
+      let g = mask s (fetch) in
+      let a = subst (λ k. V.Walks k ts walk) idx.0 (K.walks ts s idx.1) in
+      let b = subst (λ k. V.Safe k ts walk) idx.0 (K.safe ts s idx.1) in
+      (refl,V.updated n es walk z.0 g z.1 (valid n keep rs src) a b ok.0 ok.1)
+
+  -- A getter can detach the output after move succeeds. The new
+  -- snapshot is retained even when both output arrays are discarded.
+  abbrev commit : V.Cache → R.Tags
+  commit c = cond q.published (merge c) full
+
+  pub commit-law : (c : V.Cache) → merge c ≡ H.reference frame (D.entries ms) →
+      commit c ≡ H.reference frame (D.entries ms)
+  commit-law c eq =
+      let cases : (q.published ≡ true) ⊎ (q.published ≡ false) = grind_qf in
+      elim cases [ inl h ↦ rw h eq | inr off ↦ rw off (R.replay frame (D.entries ms) q.whole) ]
+
+  abbrev pub apply : State → State × R.Tags
+  apply none = (none,full)
+  apply (some p) =
+      let z = move p.0 p.1 in
+      cond q.captured (some (p.0,z),commit z.1) (some p,full)
+
+  pub aborted : (state : State) → q.captured ≡ false → apply state ≡ (state,full)
+  aborted none off = refl
+  aborted (some p) off = rw off refl
+
+  pub detached : (s : S.State) (z : Store) → q.captured ≡ true → q.published ≡ false →
+      apply (some (s,z)) ≡ (some (s,move s z),full)
+  detached s z done off = rw (done,off) refl
+
+  pub correct : (state : State) → X.Valid n rs → Good n es state →
+      Good n es (apply state).0 × ((apply state).1 ≡ H.reference frame (D.entries ms))
+  correct none src ok = (tt,R.replay frame (D.entries ms) q.whole)
+  correct (some p) src ok =
+      let live = moved p.0 p.1 src ok.0 ok.1 in
+      let hit = signs p.0 (move p.0 p.1).1 src ok.0 live.1 in
+      let choice : (q.captured ≡ true) ⊎ (q.captured ≡ false) = grind_qf in
+      elim choice [
+        inl done ↦ rw done ((ok.0,live),commit-law (move p.0 p.1).1 hit)
+      | inr off ↦ rw off (ok,R.replay frame (D.entries ms) q.whole) ]
+
+  abbrev pub run : State → ℕ → E.Outcome
+  run state start = charge (apply state).1 start
+
+  pub unchanged : (state : State) (start : ℕ) → X.Valid n rs → Good n es state →
+      run state start ≡ legacy start
+  unchanged state start src ok = replay _ start (correct state src ok).1
+
+  pub old-path : (state : State) (start : ℕ) → X.Valid n rs → Good n es state →
+      run state start ≡ charge full start
+  old-path state start src ok =
+      unchanged state start src ok ∙ sym (original start)
+
+  pub width : n ≡ P.width q.pre q.bs
+  width = omega only (q.offset,ap length q.boxes,length-append q.skip (P.scale-boxes q.bs),size q.bs)
+    where
+      size : (bs : B.Boxes) → length (P.scale-boxes bs) ≡ length bs
+      size [] = refl
+      size (b ∷ bs) = ap suc (size bs)
+
+  pub limits : Capacity n rs → R.Limits ms d
+  limits cap =
+      let sub = subset d q.reply rs in
+      (omega only (cap.0,width),omega only (cap.1,sub.0),omega only (cap.2,sub.1))
+
+  abbrev pub Enough : ℕ → Type 0
+  Enough start = Capacity n rs × (length q.old ≡ length ms) × (start ≤ 2000000)
+
+  abbrev pub baseline : (start : ℕ) → Enough start → R.Level rs q.ws q.bs q.pre start
+  baseline start h = record { signs = q.reply; attempt = q.whole; old = q.old; wire = q.wire;
+      oracle = q.oracle; cap = limits h.0; size = h.1; funded = h.2 }
+
+  abbrev pub Answers : State → ℕ → Type 1
+  Answers state start = X.Signs rs q.pre q.reply q.oracle (run state start).2
+
+  -- The trace records batch index and cumulative price at each exact
+  -- callback. The debit still counts every source term in a closed row.
+  pub requested : (state : State) (start : ℕ) → X.Valid n rs → Good n es state → Enough start →
+      (i v : ℕ) → E.Hit (run state start).2 i v →
+      X.Origin rs q.ws q.bs q.pre q.reply (2000000 - start) q.old q.oracle i v ×
+      (start + v ≤ 2000000)
+  requested state start src ok h i v hit =
+      let wire-hit = subst (λ t. E.Hit t.2 i v) (old-path state start src ok) hit in
+      R.requested rs q.ws q.bs q.pre start (baseline start h) i v wire-hit
+
+  pub dispatch : (state : State) (start : ℕ) → X.Valid n rs → Good n es state →
+      Enough start → Answers state start →
+      ((run state start).0 ≡ 3 → X.Pass rs q.ws q.pre q.bs) ×
+      ((run state start).0 ≡ 1 → ¬ B.Solution q.bs (X.compile n rs) q.pre)
+  dispatch state start src ok h answers =
+      let e = old-path state start src ok in
+      let prev = subst (λ t. X.Signs rs q.pre q.reply q.oracle t.2) e answers in
+      let result = R.dispatch rs q.ws q.bs q.pre start (baseline start h) q.tracked prev in
+      let eq = sym (ap (λ t. t.0) e) in
+      ((λ pass. result.0 (eq ∙ pass)),λ bad point.
+         result.1 (eq ∙ bad) (subst (λ k. B.Solution q.bs (X.compile k rs) q.pre) width point))
+
+  pub charged : (state : State) (start : ℕ) → X.Valid n rs → Good n es state →
+      (h : Enough start) → Answers state start → (run state start).0 ≡ 3 →
+      ((run state start).1 ≡ R.due rs q.ws q.bs q.pre start (baseline start h)) ×
+      (start + (run state start).1 ≤ 2000000)
+  charged state start src ok h answers pass =
+      let e = old-path state start src ok in
+      let prev = subst (λ t. X.Signs rs q.pre q.reply q.oracle t.2) e answers in
+      let src' = subst (λ k. X.Valid k rs) width src in
+      let bill = R.charged rs q.ws q.bs q.pre start (baseline start h)
+          src' prev (sym (ap (λ t. t.0) e) ∙ pass) in
+      (ap (λ t. t.1) e ∙ bill.0,rw e bill.1)
+
+-- Replay the budget across a visit stream. A rejected prefix may lead
+-- to its sibling. Exhaustion or an exceptional exact callback stops
+-- immediately. External work before each call is charged in full.
+abbrev pub Log : Type 0
+Log = ℕ × List (ℕ × E.Outcome)
+
+abbrev pub post : ℕ → E.Outcome → Log → Log
+post start bill more =
+    let next = cond (eqb bill.0 1 || eqb bill.0 3) more (start + bill.1,[]) in
+    cond (ltb 2000000 start) (start,[]) (next.0,(start,bill) ∷ next.1)
+
+mod _ (keep : Keep) (rs : List X.Row) (fixed : B.Boxes) where
+  abbrev VisitList : Type 1
+  VisitList = List (Visit keep rs fixed)
+
+  abbrev pub execute : VisitList → State → ℕ → Log
+  execute [] state paid = (paid,[])
+  execute (q ∷ qs) state paid =
+      let start = paid + q.gap in
+      let result = run keep rs fixed q state start in
+      post start result (execute qs (apply keep rs fixed q state).0 (start + result.1))
+
+  abbrev pub reference : VisitList → ℕ → Log
+  reference [] paid = (paid,[])
+  reference (q ∷ qs) paid =
+      let start = paid + q.gap in
+      let result = legacy keep rs fixed q start in
+      post start result (reference qs (start + result.1))
+
+  pub history : (qs : VisitList) (state : State) (paid : ℕ) →
+      X.Valid (length fixed) rs → Good (length fixed) (pool keep rs) state →
+      execute qs state paid ≡ reference qs paid
+  history [] state paid src ok = refl
+  history (q ∷ qs) state paid src ok =
+      let start = paid + q.gap in
+      let result = run keep rs fixed q state start in
+      let equal = unchanged keep rs fixed q state start src ok in
+      let next = (apply keep rs fixed q state).0 in
+      let safe = (correct keep rs fixed q state src ok).0 in
+      ap (post start result) (history qs next (start + result.1) src safe)
+        ∙ ap (λ b. post start b (reference qs (start + b.1))) equal
+
+  pub sequence : (qs : VisitList) (paid : ℕ) (index : Option S.State) →
+      X.Valid (length fixed) rs → Prepared (length fixed) (pool keep rs) index →
+      execute qs (open-index (pool keep rs) fixed index) paid ≡ reference qs paid
+  sequence qs paid index src chosen =
+      history qs _ paid src (launch (pool keep rs) fixed index chosen)
+
+  -- A trap, disabled runtime or unsupported model may leave no index.
+  -- No unverified endpoint, term id or sign is consumed in this case.
+  pub disabled : (qs : VisitList) (paid : ℕ) → execute qs none paid ≡ reference qs paid
+  disabled [] paid = refl
+  disabled (q ∷ qs) paid =
+      let start = paid + q.gap in
+      let result = run keep rs fixed q none start in
+      ap (post start result) (disabled qs (start + result.1))
+        ∙ ap (λ b. post start b (reference qs (start + b.1))) (original keep rs fixed q start)
+
+-- The runtime starts with all heads zero and all links poisoned. The
+-- local constructor starts with zero links. Every pair is overwritten.
+abbrev pub Raw : Type 0
+Raw = ℕ × (List S.Tag × S.State)
+
+abbrev compare : (a b : Raw) → Dec (a ≡ b)
+compare a b = ×_discrete ℕ_discrete (×_discrete tagList (×_discrete (List-discrete ℕ_discrete) tagList)) a b
+  where
+    tagList : (xs ys : List S.Tag) → Dec (xs ≡ ys)
+    tagList = List-discrete (×_discrete ℕ_discrete ℕ_discrete)
+
+abbrev pub heads : ℕ → List ℕ
+heads size = replicate (suc size) 0
+
+abbrev pub links : List S.Tag → ℕ → List S.Tag
+links ts x = replicate (length ts) (x,x)
+
+abbrev pub host : ℕ → List S.Tag → S.State
+host size ts = K.scan ts (heads size,links ts 0) (length ts)
+
+abbrev pub check : ℕ → List S.Tag → Option Raw → Option S.State
+check size ts none = none
+check size ts (some r) = ite (compare r (1,(ts,host size ts))) (some r.1.1) none
+
+pub total : (keep : Keep) (rs : List X.Row) →
+    length (H.flat (pool keep rs)) ≤ length (H.flat (map entry rs))
+total keep [] = omega
+total keep (r ∷ rs) =
+    let h = total keep rs in
+    let a = length-append (H.pack r.1) (H.flat (pool keep rs)) in
+    let b = length-append (H.pack r.1) (H.flat (map entry rs)) in
+    let choice : (keep r ≡ true) ⊎ (keep r ≡ false) = grind_qf in
+    elim choice [ inl hit ↦ rw hit (omega only (a,b,h)) | inr miss ↦ rw miss (omega only (b,h)) ]
+
+abbrev pub tags : Keep → List X.Row → List S.Tag
+tags keep rs = K.tags (H.flat (pool keep rs))
+
+pub shape : (size : ℕ) (keep : Keep) (rs : List X.Row) (x : ℕ) →
+    X.Valid size rs → Capacity size rs →
+    let ts = tags keep rs in S.Shape ts (heads size) (links ts x)
+shape size keep rs x src cap =
+    let ts = H.flat (pool keep rs) in
+    let a : length (heads size) ≡ suc size = length-replicate (suc size) 0 in
+    let b = K.count ts in
+    let ok = valid size keep rs src in
+    (omega only a,omega only (cap.0,a),omega only (cap.2,b,total keep rs),
+      length-replicate (length (K.tags ts)) (x,x),
+      (λ i lt. get_or-replicate 0 0 (suc size) (omega only (a,lt))),
+      λ i lt.
+        let t = V.valid size _ i ok (omega only (b,lt)) in
+        rw (K.item ts i) (omega only (a,t.0),omega only (a,t.1)))
+
+pub local : (size : ℕ) (keep : Keep) (rs : List X.Row) →
+    X.Valid size rs → Capacity size rs →
+    Prepared size (pool keep rs) (some (host size (tags keep rs)))
+local size keep rs src cap =
+    let ts = tags keep rs in let hs = heads size in let ls = links ts 0 in
+    let sh = shape size keep rs 0 src cap in
+    let h = ap (λ v. length v.0) (K.same ts (hs,ls) (length ts))
+        ∙ (K.trace ts hs ls sh (length ts) omega).0 ∙ length-replicate (suc size) 0 in
+    (h,K.host ts hs ls sh)
+
+-- Equivalence to checking status, every unmodified input byte, each
+-- predecessor and every final head in the independent host audit.
+pub audited : (size : ℕ) (keep : Keep) (rs : List X.Row) (r : Raw) →
+    X.Valid size rs → Capacity size rs →
+    let ts = tags keep rs in let hs = heads size in
+    K.Receipt ts hs r.1.0 r.0 r.1.1 ↔ (r ≡ (1,(ts,host size ts)))
+audited size keep rs r src cap =
+    let ts = tags keep rs in let hs = heads size in let ls = links ts 4294967295 in
+    let sh = shape size keep rs 4294967295 src cap in
+    let same = K.overwritten ts hs ls (links ts 0) sh (length-replicate (length ts) (0,0)) in
+    let ok = K.receipt ts hs ls r.1.0 r.0 r.1.1 sh in
+    ((λ h. let v = ok.0 h in let e = v.2 ∙ same in λ i. (v.0 i,(v.1 i,e i))),
+     λ h. ok.1 (ap (λ x. x.0) h,ap (λ x. x.1.0) h,ap (λ x. x.1.1) h ∙ sym same))
+
+pub ignored : (size : ℕ) (keep : Keep) (rs : List X.Row) (r : Raw) →
+    X.Valid size rs → Capacity size rs →
+    ¬ K.Receipt (tags keep rs) (heads size) r.1.0 r.0 r.1.1 →
+    check size (tags keep rs) (some r) ≡ none
+ignored size keep rs r src cap bad =
+    if_neg (compare r (1,(tags keep rs,host size (tags keep rs))))
+        (λ same. bad ((audited size keep rs r src cap).1 same)) (some r.1.1) none
+
+pub prepared : (size : ℕ) (keep : Keep) (rs : List X.Row) (reply : Option Raw) →
+    X.Valid size rs → Capacity size rs →
+    Prepared size (pool keep rs) (check size (tags keep rs) reply)
+prepared size keep rs none src cap = tt
+prepared size keep rs (some r) src cap =
+    let ts = tags keep rs in let wanted : Raw = (1,(ts,host size ts)) in
+    let t = compare r wanted in
+    elim t [
+       yes h ↦ rw (if_pos (compare r wanted) h (some r.1.1) none)
+         (subst (λ s. Index size (pool keep rs) s) (sym (ap (λ v. v.1.1) h))
+           (local size keep rs src cap))
+     | no ne ↦ rw (if_neg (compare r wanted) ne (some r.1.1) none) tt ]
+
+-- End-to-end at the band/guard boundary. Validation of the raw
+-- response is internal; no premise about its status, tags or output.
+pub data Mode : Type 0 where
+  skip : Mode
+  scalar : Mode
+  kernel : Option Raw → Mode
+
+abbrev pub select : ℕ → List S.Tag → Mode → Option S.State
+select size ts skip = none
+select size ts scalar = some (host size ts)
+select size ts (kernel reply) = check size ts reply
+
+pub safe : (size : ℕ) (keep : Keep) (rs : List X.Row) (mode : Mode) →
+    X.Valid size rs → Capacity size rs →
+    Prepared size (pool keep rs) (select size (tags keep rs) mode)
+safe size keep rs skip src cap = tt
+safe size keep rs scalar src cap = local size keep rs src cap
+safe size keep rs (kernel reply) src cap = prepared size keep rs reply src cap
+
+abbrev pub solve : (keep : Keep) (rs : List X.Row) (fixed : B.Boxes) →
+    List (Visit keep rs fixed) → ℕ → Mode → Log
+solve keep rs fixed qs paid mode =
+    let index = select (length fixed) (tags keep rs) mode in
+    execute keep rs fixed qs (open-index (pool keep rs) fixed index) paid
+
+pub verified : (keep : Keep) (rs : List X.Row) (fixed : B.Boxes)
+    (qs : List (Visit keep rs fixed)) (paid : ℕ) (mode : Mode) →
+    X.Valid (length fixed) rs → Capacity (length fixed) rs →
+    solve keep rs fixed qs paid mode ≡ reference keep rs fixed qs paid
+verified keep rs fixed qs paid mode src cap =
+    sequence keep rs fixed qs paid _ src (safe (length fixed) keep rs mode src cap)
+
+pub fault : (keep : Keep) (rs : List X.Row) (fixed : B.Boxes)
+    (qs : List (Visit keep rs fixed)) (paid : ℕ) (reply : Option Raw) →
+    X.Valid (length fixed) rs → Capacity (length fixed) rs →
+    let log = solve keep rs fixed qs paid in
+    (log (kernel reply) ≡ log scalar) × (log (kernel reply) ≡ log skip)
+fault keep rs fixed qs paid reply src cap =
+    let eq = verified keep rs fixed qs paid (kernel reply) src cap in
+    (eq ∙ sym (verified keep rs fixed qs paid scalar src cap),
+     eq ∙ sym (disabled keep rs fixed qs paid))

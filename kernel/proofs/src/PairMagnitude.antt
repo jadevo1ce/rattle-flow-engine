@@ -1,0 +1,175 @@
+-- In both kernels a cell starts with a blank buffer and adds at most
+-- two signed products. Bound every accumulator *before* the operation,
+-- including partial rows. A small final sum alone would allow cancellation.
+use ModWideSpec as D
+use AffineWideSpec as A
+use Flow.ModWideWords as R
+use Flow.AffineWideWords as W
+use Flow.ModWideChecked as C
+use Flow.AffineWideChecked as F
+use Flow.MachineInt as M
+use RattleIntegers.Integer as T
+from RattleIntegers.Integer use pos
+use native.Int as Z
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Int use 𝟘, nat_abs, linear, ◌≤◌ as ◌≤ᶻ◌
+from native.List use get_or-set-ne, length, replicate, length-replicate, get_or-replicate
+from native.Bool use leb
+from std.Bool use Bool, true, false, cond
+from std.Path use ap, sym, refl, ◌∙◌, ◌≡◌
+
+-- A row only writes positions strictly below dst + count.
+untouched : (p t : D.Vec) (src dst : ℕ) (c : T.ℤ) (count j : ℕ) → dst + count ≤ j →
+    D.at (D.accum p t src dst c count) j ≡ D.at t j
+untouched p t src dst c zero j le = refl
+untouched p t src dst c (suc i) j le =
+    get_or-set-ne _ (dst + i) j _ (pos 0) (λ e. omega only (le,e))
+      ∙ untouched p t src dst c i j (omega only le)
+
+abbrev blank : ℕ → ℕ → D.Vec
+blank w h = replicate (w + h) (pos 0)
+
+-- At entry to either product, at most one complete product is present.
+abbrev pub Budget : D.Vec → ℕ → ℕ → Type 0
+Budget t w h = (length t ≡ w + h) × ((j : ℕ) → j < w + h → R.mag t j ≤ 171 * 281474976710656)
+
+abbrev pub Room : T.ℤ → Type 0
+Room z =
+    (nat_abs (M.value z) < 144115188075855872) ×
+    (Z.neg (Z.of_nat 9223090561878065152) ≤ᶻ M.value z) ×
+    (M.value z ≤ᶻ Z.of_nat 9223090561878065151)
+
+-- The exact comparisons in product_row reserve one 48-bit product
+-- on each side of the signed 64-bit range.
+room : (z : T.ℤ) → nat_abs (M.value z) < 144115188075855872 → Room z
+room z h = elim (Z.dec_le 𝟘 (M.value z)) [
+    yes ge ↦ (h,omega linear,omega (linear,h,Z.abs_of_nonneg ge))
+  | no neg ↦ let lo : M.value z ≤ᶻ 𝟘 = omega linear in
+             (h,omega (linear,h,Z.abs_of_nonpos lo),omega linear)
+  ]
+
+abbrev pub Rows : D.Vec → ℕ → ℕ → D.Vec → ℕ → Bool → D.Vec → ℕ → Type 0
+Rows p src w a off neg t h =
+    (v u : ℕ) → v < h → u < w →
+    let z = D.product p src w a off neg t v in
+    let acc = D.accum p z src v (D.signedFactor (D.at a (off + v)) neg) u in
+    Room (D.at acc (v + u))
+
+pub guard : (p : D.Vec) (src w : ℕ) (a : D.Vec) (off : ℕ) (neg : Bool) (t : D.Vec) (h : ℕ) →
+    h ≤ 171 → Budget t w h → R.small p src w → R.small a off h → Rows p src w a off neg t h
+guard p src w a off neg t h cap fit hp ha v u hv hu =
+    let z = D.product p src w a off neg t v in
+    let f = D.signedFactor (D.at a (off + v)) neg in
+    let bound = R.product-bound p src w a off neg t v (v + u) hp
+                (λ j lt. ha j (omega only (lt,hv))) (omega only (fit.0,hv)) in
+    rw (untouched p z src v f u (v + u) omega)
+       (room _ (omega only (bound,cap,hv,fit.1 (v + u) (omega only (hv,hu)))))
+
+empty : (w h j : ℕ) → j < w + h → R.mag (blank w h) j ≡ 0
+empty w h j lt = ap (λ x. nat_abs (M.value x)) (get_or-replicate (pos 0) (pos 0) (w + h) lt)
+    ∙ Z.nat_abs-of_nat 0
+
+first : (p : D.Vec) (src w : ℕ) (a : D.Vec) (off h : ℕ) →
+    h ≤ 171 → R.small p src w → R.small a off h →
+    Rows p src w a off false (blank w h) h ×
+    Budget (D.product p src w a off false (blank w h) h) w h
+first p src w a off h cap hp ha =
+    let t = blank w h in
+    let len = length-replicate (w + h) (pos 0) in
+    let size = (R.product p src w a off false t h (w + h) omega (omega only len)).0 in
+    (guard p src w a off false t h cap
+        (len,λ j lt. omega only (empty w h j lt)) hp ha,
+     (size ∙ len,λ j lt. omega only (cap,empty w h j lt,
+             R.product-bound p src w a off false t h j hp ha (omega only len))))
+
+-- The denominator is slot zero. A later slot uses the pivot only at
+-- or beyond its offset. Monic and empty-slot shortcuts can only skip work.
+pub reduction : (p a : D.Vec) (n m w h : ℕ) (tmp : D.Vec) → D.Shape p a n m w h tmp →
+    (r i : ℕ) → r < n - m → i < n - r →
+    let t = n - r in
+    let q = D.pass (D.run p a n m w h r) a m w h t i in
+    let left = D.product q (i * w) w a (m * h) false (blank w h) h in
+    Rows q (i * w) w a (m * h) false (blank w h) h ×
+    (t - m ≤ i → Rows q (t * w) w a ((i - (t - m)) * h) true left h)
+reduction p a n m w h tmp shape r i hr hi =
+    let t = n - r in
+    let prior = D.run p a n m w h r in
+    let q = D.pass prior a m w h t i in
+    let size = C.pass-size prior a m w h t i ∙ C.run-size p a n m w h r ∙ shape.0.7 in
+    let vp = R.pass-valid prior a m w h t i (R.run-valid p a n m w h r shape.1) in
+    let source : (j : ℕ) → j ≤ n → R.small q (j * w) w = λ j le.
+        let hi : suc j ≤ n + 1 = omega only le in
+        R.region q (j * w) w vp (omega only (size,N.suc-mul j w,N.mul-le-mul_right w hi)) in
+    let scalar : (j : ℕ) → j ≤ m → R.small a (j * h) h = λ j le.
+        let hi : suc j ≤ m + 1 = omega only le in
+        R.region a (j * h) h shape.2 (omega only (shape.0.8,N.suc-mul j h,N.mul-le-mul_right h hi)) in
+    let left = first q (i * w) w a (m * h) h shape.0.6 (source i (omega only hi)) (scalar m omega) in
+    (left.0,λ active. guard q (t * w) w a ((i - (t - m)) * h) true _ h shape.0.6 left.1
+                       (source t omega) (scalar (i - (t - m)) (omega only (hi,hr))))
+
+-- The affine kernel passes its multiplier as a separate slice. At
+-- offset zero the same word theorem applies without touching the input.
+abbrev pub AffineRows : A.Vec → ℕ → ℕ → A.Vec → Bool → A.Vec → Type 0
+AffineRows p src w a neg t =
+    (v u : ℕ) → v < length a → u < w →
+    let z = A.product p src w a neg t v in
+    let acc = A.accum p z src v (A.signedFactor (A.at a v) neg) u in
+    Room (A.at acc (v + u))
+
+bridge : (p : A.Vec) (src w : ℕ) (a : A.Vec) (neg : Bool) (t : A.Vec) →
+    Rows p src w a 0 neg t (length a) → AffineRows p src w a neg t
+bridge p src w a neg t safe v u hv hu =
+    let z = A.product p src w a neg t v in
+    let f = A.signedFactor (A.at a v) neg in
+    let eq : A.signedFactor (A.at a (0 + v)) neg ≡ f = rw (N.zero-add v) refl in
+    rw (sym (R.accum p z src v f u),sym (R.offset p src w a 0 neg t v),sym eq) (safe v u hv hu)
+
+as-valid : (p : A.Vec) (n : ℕ) → A.valid p n → D.valid p n
+as-valid p zero valid = tt
+as-valid p (suc i) valid = (as-valid p i valid.0,valid.1)
+
+factors : (flag : Bool) (s d : A.Vec) (h : ℕ) → length s ≡ h → length d ≡ h →
+    A.valid s (length s) → A.valid d (length d) →
+    let f = cond flag s d in (length f ≡ h) × D.valid f (length f)
+factors true s d h hs hd vs vd = (hs,as-valid s (length s) vs)
+factors false s d h hs hd vs vd = (hd,as-valid d (length d) vd)
+
+pass-valid : (a b s d : A.Vec) (n w k i : ℕ) →
+    length s ≡ length b → length d ≡ length b → A.valid a (length a) →
+    let y = A.pass a b s d n w k i in A.valid y (length y)
+pass-valid a b s d n w k zero hs hd va = va
+pass-valid a b s d n w k (suc i) hs hd va =
+    W.cell-valid (A.pass a b s d n w k i) b s d n w k i hs hd
+                 (pass-valid a b s d n w k i hs hd va)
+
+pub affine : (a b s d : A.Vec) (n w : ℕ) (tmp : A.Vec) → A.Shape a b s d n w tmp →
+    (r i : ℕ) → r < n - 1 → i < n →
+    let k = n - (r + 2) in
+    let q = A.pass (A.run a b s d n w r) b s d n w k i in
+    let f = cond (leb i k) s d in
+    let left = A.product q (i * w) w f false (blank w (length b)) (length f) in
+    AffineRows q (i * w) w f false (blank w (length b)) ×
+    (k ≤ i → i + 1 < n → AffineRows q ((i + 1) * w) w b true left)
+affine a b s d n w tmp shape r i hr hi =
+    let k = n - (r + 2) in
+    let prior = A.run a b s d n w r in
+    let q = A.pass prior b s d n w k i in
+    let size = F.pass-length prior b s d n w k i ∙ F.run-length a b s d n w r ∙ shape.0.8 in
+    let hs = shape.0.6 in
+    let hd = shape.0.7 in
+    let ok = pass-valid prior b s d n w k i hs hd (W.run-valid a b s d n w r hs hd shape.1) in
+    let valid = as-valid q (length q) ok in
+    let source : (j : ℕ) → j < n → R.small q (j * w) w = λ j lt.
+        R.region q (j * w) w valid (omega only (size,N.suc-mul j w,N.mul-le-mul_right w lt)) in
+    let f = cond (leb i k) s d in
+    let scalar = factors (leb i k) s d (length b) hs hd shape.3 shape.4 in
+    let f-small = R.region f 0 (length b) scalar.1 (omega only scalar.0) in
+    let b-small = R.region b 0 (length b) (as-valid b (length b) shape.2) omega in
+    let t = blank w (length b) in
+    let left = first q (i * w) w f 0 (length b) shape.0.5 (source i hi) f-small in
+    let ready : Budget (A.product q (i * w) w f false t (length f)) w (length b) =
+        rw (scalar.0,sym (R.offset q (i * w) w f 0 false t (length b))) left.1 in
+    (bridge q (i * w) w f false t (rw scalar.0 left.0),
+     λ active next. bridge q ((i + 1) * w) w b true _
+       (guard q ((i + 1) * w) w b 0 true _ (length b) shape.0.5 ready (source _ next) b-small))

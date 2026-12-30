@@ -1,0 +1,623 @@
+-- Decisions on unsigned row and column magnitudes. Only the order of
+-- magnitudes is passed to the kernel; the signed matrix stays unchanged.
+use ScalePlanSpec as P
+use Flow.ScaledBareiss as B
+use Flow.SparseScaling as A
+use Flow.SparseWords as W
+use Flow.StepGapChecked as X
+use Flow.MachineInt as M
+use RattleIntegers.Integer as T
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, ◌∣◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, 𝟘, nat_abs, of_nat, ◌*◌ as ◌*ᶻ◌
+from native.Gcd use gcd
+from native.Bool use eqb, ltb, leb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use drop, take, take_left, drop_left, get_or, length, length-map, length-append, get_or-append, get_or-append_right
+from std.List use List, [], ◌∷◌, ◌++◌, map, append_assoc
+from std.Path use ◌≡◌, ap, ap₂, subst, refl, sym, ◌∙◌
+from std.Logic use ite, ◌⊎◌, inl, inr, ◌≢◌, ◌↔◌, if_pos, if_neg
+from std.Bool use cond
+from std.Option use some, none-ne-some, some_inj
+
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+-- Stopping on a nonzero remainder is intentional. Even when the prefix
+-- is not a gcd it is divisible by every common factor of the pair.
+pub prefix : (k a b r : ℕ) → r ∣ a → r ∣ b → r ∣ P.prefix k a b
+prefix zero a b r ha hb = rw (P.base a b) (elim (ℕ_discrete b 0) [
+    yes eq ↦ rw ((eqb-eq-true_iff b 0).1 eq) ha
+  | no ne ↦ rw ((eqb-eq-false_iff b 0).1 ne) hb ])
+prefix (suc k) a b r ha hb =
+    let e : suc k - 1 ≡ k = omega in
+    rw (P.more (suc k) a b omega,e) (elim (ℕ_discrete b 0) [
+        yes eq ↦ rw ((eqb-eq-true_iff b 0).1 eq) ha
+      | no ne ↦ rw ((eqb-eq-false_iff b 0).1 ne)
+          (prefix k b (a % b) r hb ((N.dvd-mod_iff r hb).1 ha)) ])
+
+abbrev pub Divides : ℕ → Vec → Type 0
+Divides r xs = (i : ℕ) → i < length xs → r ∣ get_or xs i 0
+
+pub retained : (xs : Vec) (x r n : ℕ) → n ≤ length xs → r ∣ x → Divides r xs →
+    r ∣ P.fold xs x 32 n
+retained xs x r zero le h hs = rw (P.begin xs x 32) h
+retained xs x r (suc n) le h hs =
+    let turn : suc n ≡ n + 1 = omega in
+    rw (turn,P.next xs x 32 n) (prefix 32 _ _ r
+        (retained xs x r n (omega only le) h hs) (hs n le))
+
+abbrev pub bound : ℕ → Vec → ℕ
+bound x xs = P.fold xs x 32 (length xs)
+
+abbrev pub magnitude : ℕ → ℕ → ℕ
+magnitude x neg = cond (eqb neg 0) x (x - 1)
+
+probe-rule : (x r c neg : ℕ) →
+    cond (eqb x 0) zero (cond (eqb r 0) 0 (cond (eqb c 0) 0
+        (cond (leb c (magnitude x neg / 9223372036854775808 / r)) 1 0))) ≡ 1 ↔
+    ((0 < x) × (0 < r) × (0 < c) × (c ≤ magnitude x neg / 9223372036854775808 / r))
+probe-rule x r c neg = grind_qf
+
+-- The host tests the product, whereas the kernel never forms it.
+pub probe : (x : ℕ) (row column : Vec) (neg : ℕ) →
+    let r = bound x row in let c = bound x column in
+    P.probe x row column neg ≡ 1 ↔ ((0 < x) × (0 < r) × (0 < c)
+       × (r * c * 2 ^ 63 ≤ magnitude x neg))
+probe x row column neg =
+    let r = bound x row in let c = bound x column in
+    let rule = probe-rule x r c neg in
+    ((λ ok. let h = rule.0 ok in
+       (h.0,h.1,h.2,(N.le-div_iff_mul-le omega).0
+             (subst (◌≤ magnitude x neg / 2 ^ 63) (N.mul_comm c r) ((N.le-div_iff_mul-le h.1).0 h.3)))),
+     λ h. rule.1 (h.0,h.1,h.2,(N.le-div_iff_mul-le h.1).1
+        (subst (◌≤ magnitude x neg / 2 ^ 63) (N.mul_comm r c) ((N.le-div_iff_mul-le omega).1 h.3))))
+
+abbrev pub flag : ℤ → ℕ
+flag x = cond (Z.ltb x 𝟘) 1 0
+
+abbrev pub Fits : ℤ → Type 0
+Fits x = (Z.neg (of_nat (2 ^ 63)) Z.≤ x) × (x Z.< of_nat (2 ^ 63))
+
+-- +2^63 is excluded whereas -2^63 is legal. The subtraction in
+-- magnitude accounts for this before dividing by the two factors.
+pub too-wide : (x y : ℤ) (r c : ℕ) → 0 < r → 0 < c →
+    x ≡ of_nat r *ᶻ of_nat c *ᶻ y → r * c * 2 ^ 63 ≤ magnitude (nat_abs x) (flag x) →
+    Fits y → ⊥
+too-wide x y r c rp cp eq le narrow =
+    let p = r * c in
+    let pos = N.mul-pos rp cp in
+    let value : x ≡ of_nat p *ᶻ y = eq ∙ ap (◌*ᶻ y) (sym (Z.of_nat-mul r c)) in
+    let exact : nat_abs x ≡ p * nat_abs y =
+        ap nat_abs value ∙ Z.nat_abs-mul _ y ∙ ap (◌* nat_abs y) (Z.nat_abs-of_nat p) in
+    let size : nat_abs y ≤ 2 ^ 63 = omega only (Z.linear,narrow) in
+    let top = N.mul-le-mul_left p size in
+    let wide : p * 2 ^ 63 ≤ nat_abs x = by-wide _ _ _ le in
+    let bottom = N.le_of_mul-le-mul_left (subst (p * 2 ^ 63 ≤◌) exact wide) pos in
+    let negative : y Z.< 𝟘 = omega only (Z.linear,narrow,bottom) in
+    let sign = Z.mul-lt-mul_left negative (Z.of_nat-<.1 pos) in
+    let z : x Z.< 𝟘 = omega only (Z.linear,sign,value,Z.mul-zero (of_nat p)) in
+    let minus : flag x ≡ 1 = rw ((Z.ltb-eq-true_iff x 𝟘).1 z) refl in
+    let tight = subst (λ f. p * 2 ^ 63 ≤ magnitude (nat_abs x) f) minus le in
+    let nz = N.mul-pos pos (N.one-le-pow 63 2 omega) in
+    omega only (top,exact,tight,nz)
+  where
+    by-wide : (a b f : ℕ) → a ≤ magnitude b f → a ≤ b
+    by-wide a b f le = grind_qf
+
+-- Projection of a row or a column may omit the chosen pivot, zeros
+-- and any other entries. Every retained item is tied to its source.
+abbrev pub Entries : ℕ → A.Vec → Vec → Type 0
+Entries n v xs = (i : ℕ) → i < length xs →
+    (j : ℕ) × (j < n) × (get_or xs i 0 ≡ nat_abs (v j))
+
+pub factored : (k n : ℕ) (a : A.Mat) (b : A.Vec) (i j : ℕ) → i < n → j < n →
+    nat_abs (a i j) ≡ A.row k n a b i * A.col k n a b j * nat_abs (A.scaled k n a b i j)
+factored k n a b i j hi hj =
+    ap nat_abs (A.scaled-entry k n a b i j hi hj) ∙ Z.nat_abs-mul _ _
+      ∙ ap (◌* nat_abs (A.scaled k n a b i j))
+          (Z.nat_abs-mul _ _ ∙ ap₂ ◌*◌ (Z.nat_abs-of_nat _) (Z.nat_abs-of_nat _))
+
+pub skip : (k n : ℕ) (a : A.Mat) (b : A.Vec) (i j : ℕ) (row column : Vec) →
+    i < n → j < n → Entries n (a i) row → Entries n (λ l. a l j) column →
+    P.probe (nat_abs (a i j)) row column (flag (a i j)) ≡ 1 →
+    Fits (A.scaled k n a b i j) → ⊥
+skip k n a b i j row column hi hj rs cs hit =
+    let x = nat_abs (a i j) in let r = A.row k n a b i in let c = A.col k n a b j in
+    let rowDiv = (A.row-divides k n a b i).1 in
+    let colDiv : (l : ℕ) → l < n → c ∣ nat_abs (a l j) =
+        λ l lt. rw (factored k n a b l j lt hj)
+          (N.dvd-mul_right_of_dvd c (N.dvd-mul_left c (A.row k n a b l)) _) in
+    let left : Divides r row = λ t lt. let h = rs t lt in rw h.2 (rowDiv h.0 h.1) in
+    let right : Divides c column = λ t lt. let h = cs t lt in rw h.2 (colDiv h.0 h.1) in
+    let ok = (probe x row column (flag (a i j))).0 hit in
+    let lr = N.le_of_dvd ok.1 (retained row x r _ (N.le_refl _) (rowDiv j hj) left) in
+    let lc = N.le_of_dvd ok.2 (retained column x c _ (N.le_refl _) (colDiv i hi) right) in
+    let nz : a i j ≢ 𝟘 = λ zero. omega only (ok.0,ap nat_abs zero,Z.nat_abs-of_nat 0) in
+    too-wide (a i j) _ r c (B.row-positive k n a b i) (A.live-column k n a b i j hi hj nz)
+      (A.scaled-entry k n a b i j hi hj)
+      (N.le_trans (N.mul-le-mul_right (2 ^ 63) (N.mul-le-mul lr lc)) ok.3)
+
+-- A full common_scale word has 128 magnitude bits, so the zero
+-- inspection occurs well before the cap. The 32-step probe above has
+-- no such hypothesis and is not used as a divisor.
+exact-prefix : (fuel a b g : ℕ) → X.euclid fuel a b ≡ some g → P.prefix fuel a b ≡ g
+exact-prefix zero a b g h = absurd (none-ne-some g h)
+exact-prefix (suc k) a zero g h = rw (P.more (suc k) a zero omega) (some_inj.0 h)
+exact-prefix (suc k) a (suc b) g h =
+    let sub : suc k - 1 ≡ k = omega in
+    rw (P.more (suc k) a (suc b) omega,sub,(eqb-eq-false_iff (suc b) 0).1 (λ q. omega))
+      (exact-prefix k (suc b) (a % suc b) g h)
+
+pub factor : (a b : ℕ) → b < 2 ^ 128 →
+    (P.prefix 4096 a b ≡ gcd a b) × (P.prefix 4096 a b ≡ A.merge 4096 a b)
+factor a b small =
+    let ok = X.sufficient 128 4096 a b small omega in
+    let h = exact-prefix 4096 a b (gcd a b) (X.computed 4096 a b ∙ rw ok refl) in
+    (h,h ∙ sym (W.merge a b (omega only small)))
+
+abbrev pub sum : Vec → ℕ
+sum xs = P.fold xs 0 4096 (length xs)
+
+same-fold : (xs ys : Vec) (n : ℕ) →
+    ((i : ℕ) → i < n → get_or xs i 0 ≡ get_or ys i 0) →
+    P.fold xs 0 4096 n ≡ P.fold ys 0 4096 n
+same-fold xs ys zero h = P.begin xs _ _ ∙ sym (P.begin ys _ _)
+same-fold xs ys (suc n) h =
+    let up : suc n ≡ n + 1 = omega in
+    rw (up,P.next xs 0 4096 n,P.next ys 0 4096 n)
+       (ap₂ (P.prefix 4096) (same-fold xs ys n (λ i hi. h i omega)) (h n omega))
+
+append : (xs : Vec) (v : ℕ) → v < 2 ^ 128 →
+    sum (xs ++ (v ∷ [])) ≡ A.merge 4096 (sum xs) v
+append xs v small =
+    let ys = xs ++ (v ∷ []) in
+    let n = length xs in
+    let same = same-fold ys xs n (get_or-append xs (v ∷ []) 0) in
+    let last : get_or ys n 0 ≡ v =
+        get_or-append_right xs (v ∷ []) 0 n omega ∙ ap (λ i. get_or (v ∷ []) i 0) (N.sub_self n) in
+    rw (length-append xs (v ∷ []),P.next ys 0 4096 n,same,last)
+       (factor (sum xs) v small).1
+
+-- A seed is always present (RHS, or zero). The remaining stream may
+-- contain explicit zeros or omit them, as in the sparse column scan.
+pub data Staged (v : A.Vec) (seed : ℕ) : ℕ → Vec → Type 0 where
+  first : seed < 2 ^ 128 → Staged v seed 0 (seed ∷ [])
+  omit : {i : ℕ} {xs : Vec} → Staged v seed i xs → nat_abs (v i) ≡ 0 →
+      Staged v seed (suc i) xs
+  store : {i : ℕ} {xs : Vec} → Staged v seed i xs → nat_abs (v i) < 2 ^ 128 →
+      Staged v seed (suc i) (xs ++ (nat_abs (v i) ∷ []))
+
+pub accumulated : {v : A.Vec} {seed n : ℕ} {xs : Vec} → Staged v seed n xs →
+    sum xs ≡ A.content 4096 n seed v
+accumulated {seed = seed} (first small) = append [] seed small ∙ ap (λ a. A.merge 4096 a seed) (P.begin [] 0 4096)
+accumulated {v = v} {seed = s} (omit {i} {xs} h eq) =
+    accumulated h ∙ sym (A.skip-zero 4096 (A.content 4096 i s v))
+      ∙ ap (A.merge 4096 (A.content 4096 i s v)) (sym eq)
+accumulated {v = v} (store {i} {xs} h small) =
+    append xs (nat_abs (v i)) small ∙ ap (λ a. A.merge 4096 a (nat_abs (v i))) (accumulated h)
+
+abbrev pub unit : ℕ → ℕ
+unit zero = 1
+unit (suc x) = suc x
+
+abbrev pub decode : (ℕ × ℕ) → ℕ
+decode z = z.0 + z.1 * 2 ^ 64
+
+pub split : (x : ℕ) → decode (P.split x) ≡ unit x
+split zero = refl
+split (suc x) = rw ((eqb-eq-false_iff (suc x) 0).1 (λ e. omega))
+    (N.add_comm _ _ ∙ N.div-add-mod' (suc x) (2 ^ 64))
+
+pub common : (v : A.Vec) (seed n : ℕ) (xs : Vec) → Staged v seed n xs →
+    decode (P.split (sum xs)) ≡ unit (A.content 4096 n seed v)
+common v seed n xs h = split (sum xs) ∙ ap unit (accumulated h)
+
+pub row : (n : ℕ) (a : A.Mat) (b : A.Vec) (i : ℕ) (xs : Vec) →
+    Staged (a i) (nat_abs (b i)) n xs →
+    decode (P.split (sum xs)) ≡ B.R 4096 n a b i
+row n a b i xs staged =
+    common (a i) (nat_abs (b i)) n xs staged ∙
+      normalize (A.content 4096 n (nat_abs (b i)) (a i)) refl
+  where
+    normalize : (t : ℕ) → A.content 4096 n (nat_abs (b i)) (a i) ≡ t →
+        unit t ≡ B.R 4096 n a b i
+    normalize zero e = rw (A.compact-content 4096 n (nat_abs (b i)) (a i) ∙ e) refl
+    normalize (suc t) e = rw (A.compact-content 4096 n (nat_abs (b i)) (a i) ∙ e) refl
+
+pub rhs : (n : ℕ) (a : A.Mat) (b : A.Vec) (xs : Vec) →
+    Staged (A.right 4096 n a b) 0 n xs →
+    decode (P.split (sum xs)) ≡ B.H 4096 n a b
+rhs n a b xs staged =
+    common (A.right 4096 n a b) 0 n xs staged ∙
+      normalize (A.content 4096 n 0 (A.right 4096 n a b)) refl
+  where
+    normalize : (t : ℕ) → A.content 4096 n 0 (A.right 4096 n a b) ≡ t →
+        unit t ≡ B.H 4096 n a b
+    normalize zero e = rw e refl
+    normalize (suc t) e = rw e refl
+
+-- A column must still be live. The unit convention for a row of
+-- zeros cannot certify that a missing basis column has a pivot.
+pub column : (n : ℕ) (a : A.Mat) (b : A.Vec) (j : ℕ) (xs : Vec) →
+    j < n → 0 < B.C 4096 n a b j →
+    Staged (λ i. A.reduced 4096 n a b i j) 0 n xs →
+    decode (P.split (sum xs)) ≡ B.C 4096 n a b j
+column n a b j xs hj live staged =
+    common (λ i. A.reduced 4096 n a b i j) 0 n xs staged ∙
+      ap unit (sym (A.column-content 4096 n a b n j hj)) ∙ normalize _ live
+  where
+    normalize : (x : ℕ) → 0 < x → unit x ≡ x
+    normalize zero lt = absurd (omega only lt)
+    normalize (suc x) lt = refl
+
+-- restore_plan counts nonunit row and column factors. The tag for the
+-- separately divided RHS gates deferral but contributes no count.
+abbrev pub tag : ℕ → ℕ
+tag x = cond (eqb x 1) 0 (cond (ltb x (2 ^ 63)) 1 128)
+
+abbrev pub score : Vec → ℕ
+score xs = P.score (map tag xs) (length (map tag xs))
+
+shift : (x : ℕ) (xs : Vec) (i : ℕ) →
+    P.score (x ∷ xs) (suc i) ≡ x + P.score xs i
+shift x xs zero =
+    P.add (x ∷ xs) 0 ∙ ap (◌+ x) (P.start (x ∷ xs)) ∙ N.add_comm _ _ ∙ ap (x +◌) (sym (P.start xs))
+shift x xs (suc i) =
+    let e : suc (suc i) ≡ suc i + 1 = omega in
+    let f : suc i ≡ i + 1 = omega in
+    ap (P.score (x ∷ xs)) e ∙ P.add (x ∷ xs) (suc i) ∙ ap (◌+ get_or xs i 0) (shift x xs i)
+      ∙ N.add_assoc _ _ _ ∙ ap (x +◌) (sym (P.add xs i) ∙ ap (P.score xs) (sym f))
+
+abbrev pub Nonunits : Vec → Type 0
+Nonunits = B.every (◌≢ 1)
+
+abbrev pub Small : Vec → Type 0
+Small = B.every (◌< 2 ^ 63)
+
+pub scoring : (xs : Vec) → Nonunits xs → (length xs ≤ score xs)
+    × (score xs < 128 → Small xs) × (Small xs → score xs ≡ length xs)
+scoring [] h = rw (P.start []) (omega,λ _. tt,λ _. refl)
+scoring (x ∷ xs) h =
+    let ih = scoring xs h.1 in
+    let bump : score (x ∷ xs) ≡ tag x + score xs =
+        shift (tag x) (map tag xs) (length (map tag xs)) in
+    let facts : (0 < tag x) × (tag x < 128 → x < 2 ^ 63) × (x < 2 ^ 63 → tag x ≡ 1) =
+        grind_qf only h.0 in
+    (omega only (bump,facts.0,ih.0),
+     λ ok. (facts.1 (omega only (bump,ok)),ih.1 (omega only (bump,ok))),
+     λ ok. omega only (bump,facts.2 ok.0,ih.2 ok.1))
+
+abbrev pub plan : Vec → ℕ → ℕ
+plan xs h = P.order (score xs) (tag h)
+
+pub routing : (xs : Vec) (h : ℕ) → Nonunits xs →
+    ((plan xs h ≡ 0) ↔ ((length xs ≡ 0) × (h ≡ 1)))
+    × ((plan xs h ≡ 1) ↔ (B.defer xs h → ⊥))
+    × ((plan xs h ≡ 2) ↔ (B.defer xs h × (((length xs ≡ 0) × (h ≡ 1)) → ⊥)))
+routing xs h nonunits =
+    let s = scoring xs nonunits in
+    let empty : length xs ≡ 0 → score xs ≡ 0 = is-empty xs in
+    let defer : B.defer xs h ↔ ((score xs < 128) × (tag h < 128)) =
+        ((λ gate. (omega only (s.2 gate.2,gate.0),grind_qf only gate.1)),
+         λ gate. (omega only (s.0,gate.0),grind_qf only gate.1,s.1 gate.0)) in
+    let zeroed : plan xs h ≡ 0 ↔ ((length xs ≡ 0) × (h ≡ 1)) =
+        (λ stop. (grind_qf only (stop,s.0),grind_qf only stop),
+         λ pair. rw (empty pair.0,pair.1) refl) in
+    (zeroed,
+     ((λ early gate. absurd (grind_qf only (early,defer.0 gate))),
+      λ deny. elim (dec_lt (score xs) 128) [
+          no wide ↦ grind_qf only wide
+        | yes narrow ↦ elim (dec_lt (tag h) 128) [
+            no tall ↦ grind_qf only tall
+          | yes small ↦ absurd (deny (defer.1 (narrow,small))) ] ]),
+     ((λ late. (defer.1 (grind_qf only late), λ skip. omega only (zeroed.1 skip,late))),
+       λ gate. let ok = defer.0 gate.0 in
+          let nz : plan xs h ≢ 0 = λ z. gate.1 (zeroed.0 z) in
+          grind_qf only (ok,nz)))
+  where
+    is-empty : (xs : Vec) → length xs ≡ 0 → score xs ≡ 0
+    is-empty [] _ = P.start []
+    is-empty (x ∷ xs) h = absurd (omega only h)
+
+joined : (xs ys : Vec) → Nonunits xs → Nonunits ys → Nonunits (xs ++ ys)
+joined [] ys h q = q
+joined (x ∷ xs) ys h q = (h.0,joined xs ys h.1 q)
+
+emitted : (n : ℕ) (v : ℕ → ℕ) → Nonunits (B.emit n v) × (length (B.emit n v) ≤ n)
+emitted zero v = (tt,omega)
+emitted (suc n) v =
+    let prior = emitted n v in
+    elim (ℕ_discrete (v n) 1) [
+      yes e ↦ rw (if_pos {C = Vec} (ℕ_discrete (v n) 1) e _ _) (prior.0,omega only prior.1)
+    | no ne ↦ rw (if_neg {C = Vec} (ℕ_discrete (v n) 1) ne _ _)
+       (joined (B.emit n v) (v n ∷ []) prior.0 (ne,tt),
+        omega only (prior.1,length-append (B.emit n v) (v n ∷ []))) ]
+
+mod _ (k n : ℕ) (a : A.Mat) (b : A.Vec) where
+  abbrev pub factors : Vec
+  factors = B.factors k n a b
+
+  abbrev pub h : ℕ
+  h = B.H k n a b
+
+  pub tags : Nonunits factors × (length factors ≤ 2 * n)
+  tags =
+      let xs = B.emit n (B.R k n a b) in let ys = B.emit n (B.C k n a b) in
+      let left = emitted n (B.R k n a b) in let right = emitted n (B.C k n a b) in
+      (joined xs ys left.0 right.0,omega only (left.1,right.1,length-append xs ys))
+
+  pub shape : n ≤ 192 → length (map tag factors) ≤ 384
+  shape size = omega only (size,tags.1,length-map factors tag)
+
+  -- An early plan needs a successful bound check *before* the solve.
+  -- For a delayed plan the tag proof discharges this obligation upfront.
+  abbrev pub Scheduled : ℕ → Type 0
+  Scheduled code = (code ≡ plan factors h) ×
+      (((code ≡ 1) × (B.run 1 factors * h < 2 ^ 8128)) ⊎ (code ≡ 2))
+
+  pub allowed : (code : ℕ) → Scheduled code → B.Allowed k n a b
+  allowed code scheduled = elim scheduled.1 [
+      inl early ↦ inr early.1
+    | inr late ↦ inl (((routing factors h tags.0).2.0 (sym scheduled.0 ∙ late)).0) ]
+
+  pub delayed : plan factors h ≡ 2 → B.F k n a b * h < 2 ^ 8064
+  delayed late = B.delayed-bound k n a b ((routing factors h tags.0).2.0 late).0
+
+  pub publish : (code : ℕ) → Scheduled code →
+      (input x : A.Buffer) (d : T.ℤ) (y : A.Vec) (den : ℤ) → B.live k n a b →
+      A.Layout n (A.scaled k n a b) (A.target k n a b) input →
+      T.pos 0 T.<ℤ d → A.Solves input n x d →
+      den ≡ M.value d *ᶻ of_nat (B.run 1 factors) → B.Outputs k n a b (A.decode x) y →
+      (𝟘 Z.< den) × A.Equations n a b y den
+      × ((j : ℕ) → j < n → y j ≡ A.restored k n a b (A.decode x) j)
+      × B.peak 1 (factors ++ (h ∷ []))
+      × ((v f g : ℕ) → v < 2 ^ 128 → f ≤ B.F k n a b * h → g ≤ B.F k n a b * h →
+            v * f * g < 2 ^ 16384)
+  publish code scheduled input x d y den live layout positive solved denominator out =
+      let ok = allowed code scheduled in
+      let checked = B.checked k n a b input x d y den live ok layout positive solved denominator out in
+      (checked.0,checked.1,checked.2,B.prefixes k n a b live ok,B.intermediate k n a b ok)
+
+-- The independent verifier may stop as soon as it reaches one.
+-- Even an arbitrarily long unused suffix in the kernel cannot change it.
+step : (k a b : ℕ) → P.prefix (suc k) a (suc b) ≡ P.prefix k (suc b) (a % suc b)
+step k a b =
+    let e : suc k - 1 ≡ k = omega in
+    rw (P.more (suc k) a (suc b) omega,e,(eqb-eq-false_iff (suc b) 0).1 (λ q. omega)) refl
+
+one : (k b : ℕ) → 3 ≤ k → P.prefix k 1 b ≡ 1
+one zero b h = absurd omega
+one (suc zero) b h = absurd omega
+one (suc (suc zero)) b h = absurd omega
+one (suc (suc (suc k))) zero h = rw (P.more (suc (suc (suc k))) 1 0 omega) refl
+one (suc (suc (suc k))) (suc zero) h =
+    rw (step (suc (suc k)) 1 0,P.more (suc (suc k)) 1 0 omega) refl
+one (suc (suc (suc k))) (suc (suc b)) h =
+    let small : 1 < suc (suc b) = omega in
+    rw (step (suc (suc k)) 1 (suc b),N.mod-eq_of_lt small,step (suc k) (suc (suc b)) 0,
+        N.mod-eq-zero_of_dvd 1 (N.one-dvd (suc (suc b))),P.more (suc k) 1 0 omega) refl
+
+pub stopped : (xs : Vec) (seed fuel i n : ℕ) → 3 ≤ fuel → i ≤ n →
+    P.fold xs seed fuel i ≡ 1 → P.fold xs seed fuel n ≡ 1
+stopped xs seed fuel i zero cap le h = let e : i ≡ 0 = omega in subst (λ k. P.fold xs seed fuel k ≡ 1) e h
+stopped xs seed fuel i (suc n) cap le h = elim (ℕ_discrete i (suc n)) [
+    yes eq ↦ subst (λ k. P.fold xs seed fuel k ≡ 1) eq h
+  | no ne ↦ let turn : suc n ≡ n + 1 = omega in
+      rw (turn,P.next xs seed fuel n,stopped xs seed fuel i n cap (omega only (ne,le)) h)
+        (one fuel (get_or xs n 0) cap) ]
+
+abbrev pub payload : List A.Cell → Vec
+payload = map (λ (c : A.Cell). nat_abs c.1)
+
+extend : (xs : List A.Cell) (x : A.Cell) →
+    payload (xs ++ (x ∷ [])) ≡ payload xs ++ (nat_abs x.1 ∷ [])
+extend [] x = refl
+extend (y ∷ ys) x = ap (nat_abs y.1 ∷◌) (extend ys x)
+
+pub packed : (n seed : ℕ) (v : A.Vec) → seed < 2 ^ 128 →
+    ((i : ℕ) → i < n → nat_abs (v i) < 2 ^ 128) →
+    Staged v seed n (seed ∷ payload (A.scan n v))
+packed zero seed v s small = first s
+packed (suc n) seed v s small =
+    let prev = packed n seed v s (λ i hi. small i omega) in
+    elim (Z.ℤ_discrete (v n) 𝟘) [
+      yes eq ↦ rw (if_pos {C = List A.Cell} (Z.ℤ_discrete (v n) 𝟘) eq _ _)
+          (omit prev (ap nat_abs eq ∙ Z.nat_abs-of_nat 0))
+    | no ne ↦ rw (if_neg {C = List A.Cell} (Z.ℤ_discrete (v n) 𝟘) ne _ _,extend (A.scan n v) (n,v n))
+          (store prev (small n omega)) ]
+
+-- Each span in a batch starts before its seed and ends just after
+-- the last nonzero coefficient. Neither neighbouring line contributes.
+abbrev pub flat : List Vec → Vec
+flat [] = []
+flat (xs ∷ lines) = xs ++ flat lines
+
+abbrev pub spans : ℕ → List Vec → List (ℕ × ℕ)
+spans offset [] = []
+spans offset (xs ∷ lines) =
+    (offset,offset + length xs) ∷ spans (offset + length xs) lines
+
+size : (offset : ℕ) (lines : List Vec) → length (spans offset lines) ≡ length lines
+size offset [] = refl
+size offset (xs ∷ lines) = ap suc (size (offset + length xs) lines)
+
+segment : (before : Vec) (lines : List Vec) (i : ℕ) → i < length lines →
+    P.group (before ++ flat lines) (get_or (spans (length before) lines) i (0,0)) ≡
+    sum (get_or lines i [])
+segment before [] i lt = absurd omega
+segment before (xs ∷ lines) zero lt =
+    let cut = ap₂ take (sym (length-append before xs)) (sym (append_assoc before xs (flat lines)))
+            ∙ take_left (before ++ xs) (flat lines) in
+    ap sum (ap (drop (length before)) cut ∙ drop_left before xs)
+segment before (xs ∷ lines) (suc i) lt =
+    rw (sym (length-append before xs),sym (append_assoc before xs (flat lines)))
+      (segment (before ++ xs) lines i omega)
+
+pub batch : (lines : List Vec) (out : Vec) →
+    P.Checked (flat lines) (spans 0 lines) out (length (spans 0 lines)) →
+    (i : ℕ) → i < length lines →
+    get_or out i 0 ≡ sum (get_or lines i [])
+batch lines out ok i lt = ok i (omega only (lt,size 0 lines)) ∙ segment [] lines i lt
+
+pub batch-content : (lines : List Vec) (out : Vec) →
+    P.Checked (flat lines) (spans 0 lines) out (length (spans 0 lines)) →
+    (i n seed : ℕ) (v : A.Vec) → i < length lines →
+    Staged v seed n (get_or lines i []) →
+    (get_or out i 0 ≡ A.content 4096 n seed v)
+      × (unit (get_or out i 0) ≡ decode (P.split (sum (get_or lines i []))))
+batch-content lines out ok i n seed v lt staged =
+    let eq = batch lines out ok i lt in
+    (eq ∙ accumulated staged,ap unit eq ∙ sym (split (sum (get_or lines i []))))
+
+pub width : {v : A.Vec} {seed n : ℕ} {xs : Vec} → Staged v seed n xs → sum xs < 2 ^ 128
+width {seed = seed} (first small) =
+    let eq = append [] seed small ∙ ap (λ a. A.merge 4096 a seed) (P.begin [] 0 4096) in
+    rw eq (elim (ℕ_discrete seed 0) [
+       yes z ↦ rw z omega
+     | no nz ↦ omega only (small,N.le_of_dvd (omega only nz) (A.factors 4096 0 seed).1) ])
+width (omit h eq) = width h
+width {v = v} (store {i} {xs} h small) =
+    let m = nat_abs (v i) in
+    rw (append xs m small) (elim (ℕ_discrete m 0) [
+       yes z ↦ rw (z,A.skip-zero 4096 (sum xs)) (width h)
+     | no nz ↦ omega only (small,N.le_of_dvd (omega only nz) (A.factors 4096 (sum xs) m).1) ])
+
+pub words : (x : ℕ) → x < 2 ^ 128 →
+    (x % 2 ^ 64 < 2 ^ 64) × (x / 2 ^ 64 < 2 ^ 64) ×
+    (decode (x % 2 ^ 64,x / 2 ^ 64) ≡ x)
+words x small =
+    (N.mod-lt x omega,(N.div-lt_iff_lt-mul omega).1 small,
+      N.add_comm _ _ ∙ N.div-add-mod' x (2 ^ 64))
+
+-- All nonempty probes start from a nonzero cell. Thus the host can
+-- compare a product against the shifted pivot without separate zero tests.
+positive-prefix : (k a b : ℕ) → 0 < a → 0 < P.prefix k a b
+positive-prefix zero a zero h = rw (P.base a zero) h
+positive-prefix zero a (suc b) h =
+    rw (P.base a (suc b),(eqb-eq-false_iff (suc b) 0).1 (λ e. omega)) omega
+positive-prefix (suc k) a zero h = rw (P.more (suc k) a 0 omega) h
+positive-prefix (suc k) a (suc b) h =
+    rw (step k a b) (positive-prefix k (suc b) (a % suc b) omega)
+
+positive : (xs : Vec) (x n : ℕ) → 0 < x → 0 < P.fold xs x 32 n
+positive xs x zero h = rw (P.begin xs x 32) h
+positive xs x (suc n) h =
+    let turn : suc n ≡ n + 1 = omega in
+    rw (turn,P.next xs x 32 n) (positive-prefix 32 _ _ (positive xs x n h))
+
+pub replay : (x : ℕ) (r c : Vec) (neg : ℕ) → 0 < x →
+    (P.probe x r c neg ≡ 1 ↔ (bound x r * bound x c ≤ magnitude x neg / 2 ^ 63))
+replay x r c neg h =
+    ((λ ok. (N.le-div_iff_mul-le omega).1 ((probe x r c neg).0 ok).3),
+     λ le. (probe x r c neg).1 (h,positive r x _ h,positive c x _ h,(N.le-div_iff_mul-le omega).0 le))
+
+-- Read a global CSR position. The column scan can use all matching
+-- offsets outside the pivot row, including ones in preceding rows.
+mod _ (n : ℕ) (a : A.Mat) where
+  abbrev pub col : ℕ → ℕ
+  col p = get_or (A.index n a) p 0
+
+  abbrev pub val : ℕ → ℤ
+  val p = get_or (A.values n a) p 𝟘
+
+  abbrev pub Inside : ℕ → ℕ → Type 0
+  Inside i p = (A.start n a i ≤ p) × (p < A.start n a (suc i))
+
+  pub at : (i p : ℕ) → i < n → Inside i p →
+      (col p < n) × (val p ≡ a i (col p)) × (val p ≢ 𝟘)
+  at i p hi inside =
+      let j = p - A.start n a i in
+      let lt : j < length (A.scan n (a i)) = omega only (inside,(A.offsets i n a).1) in
+      let eq : p ≡ A.start n a i + j = omega only inside in
+      let coords : (col p,val p) ≡ get_or (A.scan n (a i)) j (0,𝟘) =
+          ap (λ k. (col k,val k)) eq ∙ A.coordinates n i j a hi lt in
+      subst (λ (z : A.Cell). (z.0 < n) × (z.1 ≡ a i z.0) × (z.1 ≢ 𝟘))
+        (sym coords) (A.support n j (a i) lt)
+
+  locate : (i p : ℕ) → p < A.start n a i → (l : ℕ) × (l < i) × Inside l p
+  locate zero p lt = absurd (omega only lt)
+  locate (suc i) p lt = elim (dec_lt p (A.start n a i)) [
+      yes earlier ↦ let h = locate i p earlier in (h.0,omega only h.1,h.2)
+    | no here ↦ (i,omega,(omega only here,lt)) ]
+
+  pub csr-skip : (k : ℕ) (b : A.Vec) (i p : ℕ) (rs cs : Vec) → i < n → Inside i p →
+      ((q : ℕ) → q < length rs → (t : ℕ) × Inside i t × (get_or rs q 0 ≡ nat_abs (val t))) →
+      ((q : ℕ) → q < length cs → (t : ℕ) × (t < length (A.values n a))
+          × (col t ≡ col p) × (get_or cs q 0 ≡ nat_abs (val t))) →
+      P.probe (nat_abs (val p)) rs cs (flag (val p)) ≡ 1 →
+      Fits (A.scaled k n a b i (col p)) → ⊥
+  csr-skip k b i p rs cs hi inside left right hit =
+      let entry = at i p hi inside in
+      let rs-ok : Entries n (a i) rs = λ q h. let r = left q h in let cell = at i r.0 hi r.1 in
+          (col r.0,cell.0,r.2 ∙ ap nat_abs cell.1) in
+      let cs-ok : Entries n (λ l. a l (col p)) cs = λ q h. let c = right q h in
+          let line = locate n c.0 (omega only ((A.aligned n a).1,c.1)) in
+          let cell = at line.0 c.0 line.1 line.2 in
+          (line.0,line.1,c.3 ∙ ap nat_abs (cell.1 ∙ ap (a line.0) c.2)) in
+      skip k n a b i (col p) rs cs hi entry.0 rs-ok cs-ok
+        (subst (λ z. P.probe (nat_abs z) rs cs (flag z) ≡ 1) entry.1 hit)
+
+-- In the second batch, groups[j].push(v) is controlled by the
+-- original support, while the pushed value already has its row factor
+-- removed. Nonempty groups give the exact liveness premise of publish.
+mod _ (n : ℕ) (a : A.Mat) (b : A.Vec) where
+  abbrev pub reduced : ℕ → A.Vec
+  reduced j i = A.reduced 4096 n a b i j
+
+  abbrev pub group : ℕ → ℕ → Vec
+  group j zero = []
+  group j (suc i) =
+      ite (Z.ℤ_discrete (a i j) 𝟘) (group j i) (group j i ++ (nat_abs (reduced j i) ∷ []))
+
+  nonempty : (j t : ℕ) → j < n → t ≤ n → 0 < length (group j t) → 0 < B.C 4096 n a b j
+  nonempty j zero hj le h = absurd omega
+  nonempty j (suc i) hj le h = elim (Z.ℤ_discrete (a i j) 𝟘) [
+      yes z ↦ nonempty j i hj omega
+        (subst (λ xs. 0 < length xs) (if_pos {C = Vec} (Z.ℤ_discrete (a i j) 𝟘) z _ _) h)
+    | no nz ↦ A.live-column 4096 n a b i j le hj nz ]
+
+  pub live : ((j : ℕ) → j < n → 0 < length (group j n)) → B.live 4096 n a b
+  live h j hj = nonempty j n hj omega (h j hj)
+
+  pub pushed : (j t : ℕ) → j < n → t ≤ n →
+      ((i : ℕ) → i < t → a i j ≢ 𝟘 → nat_abs (reduced j i) < 2 ^ 128) →
+      Staged (reduced j) 0 t (0 ∷ group j t)
+  pushed j zero hj le small = first omega
+  pushed j (suc i) hj le small =
+      let prev = pushed j i hj omega (λ l lt. small l omega) in
+      elim (Z.ℤ_discrete (a i j) 𝟘) [
+        yes z ↦
+          let zeroed : reduced j i ≡ 𝟘 =
+              A.scatter n j (a i) (λ _ x. x Z./ of_nat (A.row 4096 n a b i))
+                  (λ _. Z.zero-div _) hj
+              ∙ ap (λ x. x Z./ of_nat (A.row 4096 n a b i)) z ∙ Z.zero-div _ in
+          rw (if_pos {C = Vec} (Z.ℤ_discrete (a i j) 𝟘) z _ _)
+            (omit prev (ap nat_abs zeroed ∙ Z.nat_abs-of_nat 0))
+      | no nz ↦ rw (if_neg {C = Vec} (Z.ℤ_discrete (a i j) 𝟘) nz _ _)
+          (store prev (small i omega nz)) ]
+
+  pub column-batch : (lines : List Vec) (out : Vec) →
+      P.Checked (flat lines) (spans 0 lines) out (length (spans 0 lines)) →
+      (j : ℕ) → j < n → j < length lines → get_or lines j [] ≡ 0 ∷ group j n →
+      0 < length (group j n) →
+      ((i : ℕ) → i < n → a i j ≢ 𝟘 → nat_abs (reduced j i) < 2 ^ 128) →
+      unit (get_or out j 0) ≡ B.C 4096 n a b j
+  column-batch lines out ok j hj lt packed-line nz small =
+      let ready = pushed j n hj omega small in
+      let eq = batch lines out ok j lt ∙ ap sum packed-line in
+      ap unit eq ∙ sym (split (sum (0 ∷ group j n)))
+        ∙ column n a b j (0 ∷ group j n) hj (nonempty j n hj omega nz) ready
+
+  pub row-batch : (lines : List Vec) (out : Vec) →
+      P.Checked (flat lines) (spans 0 lines) out (length (spans 0 lines)) →
+      (i : ℕ) → i < n → i < length lines →
+      get_or lines i [] ≡ nat_abs (b i) ∷ payload (A.scan n (a i)) →
+      nat_abs (b i) < 2 ^ 128 → ((j : ℕ) → j < n → nat_abs (a i j) < 2 ^ 128) →
+      unit (get_or out i 0) ≡ B.R 4096 n a b i
+  row-batch lines out ok i hi lt packed-line seed small =
+      let ready = packed n (nat_abs (b i)) (a i) seed small in
+      let eq = batch lines out ok i lt ∙ ap sum packed-line in
+      ap unit eq ∙ sym (split (sum (nat_abs (b i) ∷ payload (A.scan n (a i)))))
+        ∙ row n a b i _ ready

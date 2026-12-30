@@ -1,0 +1,263 @@
+-- Reuse a certified empty LP only in the direction of restriction.
+-- A source row and the ordinary slacks of a branch have different lives:
+-- source rows are retained by prefix, branch slacks are rebuilt from scratch.
+use Flow.SkipAux as K
+use Flow.ViolationCut as V
+use Flow.ProbeRetry as P
+use Flow.PhaseSeparation as D
+use Flow.UnitRows.Dyadic as Y
+use Flow.ExactPivotResult as R
+use Flow.Simplex as S
+use Flow.MixedSearch as T
+use Flow.FreePairValue as L
+use Flow.FaceElimination as E
+use MixedSpec as M
+use Flow.BranchCoverage as B
+from Flow.Certificates use dot, dot_zero, On
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌ as ◌+ₙ◌, ◌<◌, ◌-◌, ◌≤◌ as ◌≤ₙ◌
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length
+from native.Rat use ℚ, 𝟘, nat, nat_mono, fraction, of_int, ◌+◌, ◌*◌,
+    ◌≤◌, ≤_trans, add-zero, mul_comm, zero-mul
+from std.Bool use Bool, true, false, cond
+from std.List use List
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, subst₂, fun_ext, ◌∙◌
+
+abbrev pub Prefix : K.Node → K.Node → Type 0
+Prefix p q = (p.n ≡ q.n) × (p.m ≤ₙ q.m) ×
+    ((i : ℕ) → i < p.m → (p.b i ≡ q.b i) × ((j : ℕ) → j < p.n → p.A i j ≡ q.A i j))
+
+-- Ordinary dyadics, an exact locked right side, or the entire signed
+-- integer equation. In the last case no rounded coefficient is used.
+abbrev pub Same : ℕ → D.Row → D.Row → Type 0
+Same n (D.ordinary a e z k) (D.ordinary b f w t) =
+    (z ≡ w) × (k ≡ t) × ((j : ℕ) → j < n → (a j ≡ b j) × (e j ≡ f j))
+Same n (D.mixed a e z k hk) (D.mixed b f w t ht) =
+    (z ≡ w) × (k ≡ t) × ((j : ℕ) → j < n → (a j ≡ b j) × (e j ≡ f j))
+Same n (D.wide a) (D.wide b) = (j : ℕ) → j < n → a j ≡ b j
+Same n _ _ = ⊥
+
+pub decoded : (n : ℕ) (a b : D.Row) → Same n a b →
+    (D.rhs a ≡ D.rhs b) × ((j : ℕ) → j < n → D.entry a j ≡ D.entry b j)
+decoded n (D.ordinary a e z k) (D.ordinary b f w t) h =
+    (ap₂ Y.value h.0 h.1,λ j hj. ap₂ Y.value (h.2 j hj).0 (h.2 j hj).1)
+decoded n (D.mixed a e z k hk) (D.mixed b f w t ht) h =
+    (ap₂ fraction h.0 h.1,λ j hj. ap₂ Y.value (h.2 j hj).0 (h.2 j hj).1)
+decoded n (D.wide a) (D.wide b) h = (refl,λ j hj. ap of_int (h j hj))
+decoded n (D.ordinary _ _ _ _) (D.mixed _ _ _ _ _) h = absurd h
+decoded n (D.ordinary _ _ _ _) (D.wide _) h = absurd h
+decoded n (D.mixed _ _ _ _ _) (D.ordinary _ _ _ _) h = absurd h
+decoded n (D.mixed _ _ _ _ _) (D.wide _) h = absurd h
+decoded n (D.wide _) (D.ordinary _ _ _ _) h = absurd h
+decoded n (D.wide _) (D.mixed _ _ _ _ _) h = absurd h
+
+pub sources : (p q : K.Node) (a b : ℕ → D.Row) (f g : ℕ → Bool) →
+    K.Original p (D.matrix a f) (D.right a f) → K.Original q (D.matrix b g) (D.right b g) →
+    p.n ≡ q.n → p.m ≤ₙ q.m → ((i : ℕ) → i < p.m → Same p.n (a i) (b i)) → Prefix p q
+sources p q a b f g old fresh width more same = (width,more,λ i hi.
+    let x = old i hi in
+    let y = fresh i omega in
+    let r = decoded p.n (a i) (b i) (same i hi) in
+    (sym x.0 ∙ r.0 ∙ y.0,λ j hj. sym (x.1 j hj) ∙ r.1 j hj ∙ y.1 j omega))
+
+all : (n : ℕ) (Q : ℕ → Type 0) → ((j : ℕ) → j < n → Q j) → On (R.columns n) Q
+all zero Q h = tt
+all (suc n) Q h = (h n omega,all n Q (λ j lt. h j omega))
+
+here : (n j : ℕ) (Q : ℕ → Type 0) → j < n → On (R.columns n) Q → Q j
+here n j Q lt h = K.at-index _ Q j ((L.range n j).1 lt) h
+
+abbrev pub Dominates : K.Node → K.Node → Type 0
+Dominates p q = (i : ℕ) → i < p.depth →
+    (j : ℕ) × (j < q.depth) × (q.group j ≡ p.group i) × (q.upper j ≡ p.upper i) ×
+    ((p.upper i ≡ false) → q.low j ≤ₙ p.low i) ×
+    ((p.upper i ≡ true) → suc (p.low i) ≤ₙ suc (q.low j))
+
+abbrev test : Bool → ℕ → ℚ → Type 0
+test upper low value = V.Bound (cond upper V.lower V.upper) value
+    (nat (cond upper (suc low) low))
+
+weaken : (u : Bool) (old new : ℕ) (v : ℚ) → (u ≡ false → new ≤ₙ old) →
+    (u ≡ true → suc old ≤ₙ suc new) → test u new v → test u old v
+weaken false old new v lo hi h = ≤_trans _ _ _ h (nat_mono new old (lo refl))
+weaken true old new v lo hi h = ≤_trans _ _ _ (nat_mono (suc old) (suc new) (hi refl)) h
+
+pub restrict : (p q : K.Node) → Prefix p q → Dominates p q →
+    (x : K.Vec) → K.Path q x → K.Path p x
+restrict p q pre cov x h =
+    let nn = subst (λ n. On (R.columns n) (λ j. 𝟘 ≤ x j)) (sym pre.0) h.0.0 in
+    let row = λ (i : ℕ). dot (R.columns p.n) x (p.A i) ≡ p.b i in
+    let old = λ (i : ℕ) (hi : i < p.m).
+        let same = pre.2 i hi in
+        let eq = here q.m i (λ k. dot (R.columns q.n) x (q.A k) ≡ q.b k)
+             (omega only (hi,pre.1)) h.0.1 in
+        E.congruent (R.columns p.n) x (p.A i) (q.A i)
+            (all p.n (λ j. p.A i j ≡ q.A i j) same.1)
+          ∙ ap (λ n. dot (R.columns n) x (q.A i)) pre.0 ∙ eq ∙ sym same.0 in
+    ((nn,all p.m row old),λ i hi.
+       let r = cov i hi in
+       let j = r.0 in
+       weaken (p.upper i) (p.low i) (q.low j) (T.activity (p.group i) x) r.4 r.5
+         (subst₂ (λ u group. test u (q.low j) (T.activity group x)) r.3 r.2 (h.1 j r.1)))
+
+pub inherit : (p q : K.Node) → Prefix p q → Dominates p q → K.Empty p → K.Empty q
+inherit p q pre cov denied x h = denied x (restrict p q pre cov x h)
+
+-- The host compared the group lists in their original order and checked
+-- the old and new packed paths against their respective LPs. Frame order
+-- between the two paths is unrestricted. Several old cuts may use one hit.
+abbrev pub Trace : K.Node → (ℕ → List ℕ) → List M.Frame → ℕ → Type 0
+Trace p groups frames base = (i : ℕ) → i < p.depth →
+    let a = M.frame frames (base +ₙ i) in
+    (p.group i ≡ groups a.0) × (a.1 ≡ p.low i) ×
+    (a.2 ≡ suc (p.low i)) × (a.3 ≡ cond (p.upper i) 1 0)
+
+same-bit : (x y : Bool) → cond x (suc 0) 0 ≡ cond y 1 0 → x ≡ y
+same-bit x y eq = grind_qf only eq
+
+pub dominates : (p q : K.Node) (groups : ℕ → List ℕ) (known path : List M.Frame) (base : ℕ) →
+    Trace p groups known base → Trace q groups path 0 → length path ≡ q.depth →
+    B.Covers known path base p.depth → Dominates p q
+dominates p q groups known path base prev now len cov i hi =
+    let a = prev i hi in
+    let t = cov i hi in
+    let j = t.0 in
+    let lt : j < q.depth = omega only (t.1,len) in
+    let b = now j lt in
+    let pos : 0 +ₙ j ≡ j = omega in
+    let f = ap (M.frame path) pos in
+    let name = b.0 ∙ ap groups (ap (λ v. v.0) f ∙ t.2.0) ∙ sym a.0 in
+    let flag = sym b.3 ∙ ap (λ v. v.3) f ∙ t.2.1 ∙ a.3 in
+    let floor = sym b.1 ∙ ap (λ v. v.1) f in
+    (j,lt,name,same-bit _ _ flag,
+      λ eq. omega only (a.1,floor,t.2.2.0 (a.3 ∙ ap (λ v. cond v 1 0) eq)),
+      λ eq. omega only (a.1,floor,t.2.2.1 (a.3 ∙ ap (λ v. cond v 1 0) eq)))
+
+pub transfer : (p q : K.Node) (groups : ℕ → List ℕ) (known path : List M.Frame) (base : ℕ) →
+    Prefix p q → Trace p groups known base → Trace q groups path 0 → length path ≡ q.depth →
+    B.Covers known path base p.depth → K.Empty p → K.Empty q
+transfer p q groups known path base pre prev now len cov =
+    inherit p q pre (dominates p q groups known path base prev now len cov)
+
+-- Recover the path predicate from any point of the *new* padded LP.
+-- Interpret the extra columns as its own slack vector, not the old one.
+abbrev tail : ℕ → K.Vec → K.Vec
+tail n z k = z (n +ₙ k)
+
+join-tail : (n : ℕ) (z : K.Vec) → K.append n z (tail n z) ≡ z
+join-tail n z = fun_ext λ j. read j (dec_lt j n)
+  where
+    read : (j : ℕ) → Dec (j < n) → K.append n z (tail n z) j ≡ z j
+    read j (yes lt) = grind_qf only lt
+    read j (no ge) = let eq : n +ₙ (j - n) ≡ j = omega in grind_qf only (ge,ap z eq)
+
+split : (n k : ℕ) (z a : K.Vec) →
+    dot (R.columns (n +ₙ k)) z a ≡
+      dot (R.columns n) z a + dot (R.columns k) (tail n z) (tail n a)
+split n k z a =
+    sym (ap (λ x. dot (R.columns (n +ₙ k)) x a) (join-tail n z)) ∙ K.split n k z (tail n z) a
+
+mod _ (p : K.Node) (H : K.Mat) (d : K.Vec) (raw : K.Original p H d) (cuts : K.Cuts p H d)
+    (z : K.Vec) (point : P.Domain (K.rows p) (K.cols p) H d z) where
+  nonneg : (j : ℕ) → j < p.n +ₙ p.depth → 𝟘 ≤ z j
+  nonneg j hj = here _ _ (λ k. 𝟘 ≤ z k) hj point.0
+
+  equation : (i : ℕ) → i < p.m +ₙ p.depth → dot (K.cols p) z (H i) ≡ d i
+  equation i hi = here _ _ (λ k. dot (K.cols p) z (H k) ≡ d k) hi point.1
+
+  original : (i : ℕ) → i < p.m → dot (R.columns p.n) z (p.A i) ≡ p.b i
+  original i hi =
+      let a = H i in
+      let h = raw i hi in
+      let u = E.congruent (R.columns p.n) z a (p.A i)
+             (all p.n (λ j. a j ≡ p.A i j) h.1) in
+      let v = E.congruent (R.columns p.depth) (tail p.n z) (tail p.n a) (λ _. 𝟘)
+             (all p.depth (λ k. tail p.n a k ≡ 𝟘) h.2) in
+      sym (split p.n p.depth z a ∙ ap₂ ◌+◌ u (v ∙ dot_zero _ _) ∙ add-zero _)
+        ∙ equation i omega ∙ h.0
+
+  cut : (i : ℕ) → i < p.depth → V.Bound (K.side p i) (T.activity (p.group i) z) (K.target p i)
+  cut i hi =
+      let h = cuts i hi in
+      let a = H (p.m +ₙ i) in
+      let s = tail p.n z in
+      let w = S.identity ℕ_discrete i in
+      let total = T.activity (p.group i) z in
+      let u = E.congruent (R.columns p.n) z a (K.bit h.1)
+          (all p.n (λ j. a j ≡ K.bit h.1 j) h.3)
+          ∙ K.group-total _ (p.group i) h.1 (R.unique p.n) h.2 z in
+      let v = E.congruent (R.columns p.depth) s (tail p.n a) (λ j. K.sign p i * w j)
+          (all p.depth (λ j. tail p.n a j ≡ K.sign p i * w j) h.4)
+          ∙ E.scaled _ s w (K.sign p i)
+          ∙ ap (K.sign p i *◌) (S.identity-dot ℕ_discrete _ s i
+               (R.unique p.depth) ((L.range p.depth i).1 hi)) ∙ mul_comm _ _ in
+      let row = sym (split p.n p.depth z a ∙ ap₂ ◌+◌ u v) ∙ equation (p.m +ₙ i) omega ∙ h.0 in
+      let nil = add-zero (𝟘 * V.coefficients (K.side p i) true) ∙ zero-mul _ in
+      let exact = ap (total +◌) (ap (s i * K.sign p i +◌) nil ∙ add-zero _) ∙ row in
+      (V.zero-row (K.side p i) total (K.target p i)).1 (s i,nonneg _ omega,exact)
+
+  pub project : K.Path p z
+  project =
+      ((all p.n (λ j. 𝟘 ≤ z j) (λ j lt. nonneg j omega),
+        all p.m (λ i. dot (R.columns p.n) z (p.A i) ≡ p.b i) original),cut)
+
+-- An explicit map from the padded new feasible set to the old one.
+-- The two depths need not agree. No new slack is used as an old slack.
+pub restore : (p q : K.Node) → Prefix p q → Dominates p q →
+    (H : K.Mat) (d : K.Vec) → K.Original p H d → K.Cuts p H d →
+    (newA : K.Mat) (e : K.Vec) → K.Original q newA e → K.Cuts q newA e →
+    (z : K.Vec) → P.Domain (K.rows q) (K.cols q) newA e z →
+    (s : K.Vec) × K.slacks p z s ×
+      ((j : ℕ) → j < p.n → K.append p.n z s j ≡ z j) ×
+      P.Domain (K.rows p) (K.cols p) H d (K.append p.n z s)
+restore p q pre cov H d origin cuts newA e raw checked z h =
+    let point = restrict p q pre cov z (project q newA e raw checked z h) in
+    let s = λ (i : ℕ). (K.slack p z point i).0 in
+    let ok : K.slacks p z s = λ i. (K.slack p z point i).1 in
+    (s,ok,(λ j hj. grind_qf only hj),K.padded-rows p H d origin cuts z s point ok)
+
+abbrev pub Rejection : K.Node → (ℕ → D.Row) → (ℕ → Bool) → Type 0
+Rejection q b g = K.Empty q ×
+    ((z : K.Vec) → ¬ P.Domain (K.rows q) (K.cols q) (D.matrix b g) (D.right b g) z)
+
+-- Source checks use the pre-orientation rows from both calls. Extra
+-- equations are unrestricted. Changes of objective do not enter any
+-- premise of the domain inclusion.
+mod _ (p q : K.Node) (a b : ℕ → D.Row) (f g : ℕ → Bool)
+    (old : K.Original p (D.matrix a f) (D.right a f))
+    (before : K.Cuts p (D.matrix a f) (D.right a f))
+    (fresh : K.Original q (D.matrix b g) (D.right b g))
+    (after : K.Cuts q (D.matrix b g) (D.right b g))
+    (width : p.n ≡ q.n) (more : p.m ≤ₙ q.m)
+    (same : (i : ℕ) → i < p.m → Same p.n (a i) (b i))
+    (H : K.Mat) (d : K.Vec) (proof : K.Evidence p a f H d) where
+  pub certified : Dominates p q → Rejection q b g
+  certified cov =
+      let pre = sources p q a b f g old fresh width more same in
+      let denied = K.certified p a f H d old before proof in
+      let empty = inherit p q pre cov denied in
+      (empty,λ z h. empty z (project q _ _ fresh after z h))
+
+  -- New and old frames are independently bound to the original groups.
+  -- An accepted one-based host reply supplies both non-root checks,
+  -- even if the reply itself came from a faulty accelerator.
+  pub receipt : (groups : ℕ → List ℕ) (ends : List ℕ) (known path : List M.Frame) (i : ℕ) →
+      Trace p groups known (M.start ends i) → Trace q groups path 0 →
+      M.start ends (suc i) - M.start ends i ≡ p.depth → length path ≡ q.depth →
+      M.Shape ends known path → B.verify ends known path (suc i) ≡ true →
+      (0 < p.depth) × (0 < q.depth) × Rejection q b g
+  receipt groups ends known path i prev now count len shape ok =
+      let check = B.sound ends known path i shape ok in
+      let chunk = B.chunk ends (length known) (length ends) i shape.8 check.0 in
+      let cov = subst (B.Covers known path (M.start ends i)) count check.1 in
+      (omega only (chunk.0,count),omega only (shape.4,len),
+        certified (dominates p q groups known path _ prev now len cov))
+
+  pub selected : (groups : ℕ → List ℕ) (ends : List ℕ) (known path : List M.Frame) (i : ℕ) →
+      Trace p groups known (M.start ends i) → Trace q groups path 0 →
+      M.start ends (suc i) - M.start ends i ≡ p.depth → length path ≡ q.depth →
+      M.Shape ends known path → M.first ends known path (length ends) ≡ suc i → Rejection q b g
+  selected groups ends known path i prev now count len shape hit =
+      let found = B.selected ends known path i shape hit in
+      let cov = subst (B.Covers known path (M.start ends i)) count found in
+      certified (dominates p q groups known path _ prev now len cov)

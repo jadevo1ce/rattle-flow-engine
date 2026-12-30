@@ -1,0 +1,568 @@
+-- Dynamic affine equality elimination in affineFaces.ts. Coordinates
+-- range over the reals. All integer/rational calculations here are exact.
+use Flow.FixedCoordinates as F
+use Flow.ConvexCertificate as K
+use Flow.CadPivot as C
+use Flow.CadBox as B
+use Flow.CadSpecialization as S
+from Prim.Native.Nat use ℕ, zero, suc
+from native.List use length
+from native.Int use ℤ
+from Flow.CadObjectiveBounds use rev
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘, 𝟙, neg, whole, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌
+from reals.Field.FieldLaws use algebra, reify, fold-rat, ≤_refl, ≤_antisymm,
+    ≤_of_<, ≤_of_not-lt, not-≤_of_<, mul-lt-mul, mul-pos, mul_assoc, mul_comm,
+    mul-zero, mul-one, one-mul, add-zero, add-neg, mul-add
+from reals.Field.Size use square_nonneg, add_nonneg, ≤_of_≡, whole-suc
+from reals.Field.Strict use lt_of_mul-lt-mul, whole-suc-pos
+from reals.Solver.Linear use over, lin, to_≡, of_≡, ◌&◌
+from reals.Solver.Poly use alike, follows
+from reals.Solver.Ring use ring
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Path use ◌≡◌, ap, ap₂, sym, subst, subst₂, refl, ◌∙◌
+
+pub scale-order : (d x y : ℝ) → 𝟘 < d → (d * x ≤ d * y) ↔ (x ≤ y)
+scale-order d x y pos =
+    ((λ k. ≤_of_not-lt _ _ λ h. not-≤_of_< _ _
+       (subst₂ ◌<◌ (mul_comm y d) (mul_comm x d) (mul-lt-mul y x d pos h)) k),
+      λ k. ≤_of_not-lt _ _ λ h. not-≤_of_< _ _
+       (lt_of_mul-lt-mul y x d pos (subst₂ ◌<◌ (mul_comm d y) (mul_comm d x) h)) k)
+
+pub scale-equal : (d x y : ℝ) → 𝟘 < d → d * x ≡ d * y → x ≡ y
+scale-equal d x y pos h = ≤_antisymm _ _
+    ((scale-order d x y pos).0 (≤_of_≡ _ _ h))
+    ((scale-order d y x pos).0 (≤_of_≡ _ _ (sym h)))
+
+-- Orient a*z+b=0 as d*z=v with d=|a|>0. The positive and negative
+-- branches use opposite numerator signs.
+abbrev pub Oriented : ℝ → ℝ → ℝ → ℝ → Type 1
+Oriented a b d v = ((a ≡ d) × (v ≡ neg b)) ⊎ ((a ≡ neg d) × (v ≡ b))
+
+pub orient : (a b d v z : ℝ) → Oriented a b d v → (a * z + b ≡ 𝟘) ↔ (d * z ≡ v)
+orient a b d v z (inl h) =
+    let e = ap (λ w. w * z + b) h.0 in
+    ((λ p. move (d * z) b (sym e ∙ p) ∙ sym h.1),
+      λ p. e ∙ ap (◌+ b) (p ∙ h.1) ∙ cancel b)
+  where
+    move : (x y : ℝ) → x + y ≡ 𝟘 → x ≡ neg y
+    move = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h.
+        to_≡ (lin (of_≡ h) unfold follows in tt)
+    cancel : (x : ℝ) → neg x + x ≡ 𝟘
+    cancel = over (algebra ℝ) 1 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+orient a b d v z (inr h) =
+    let e = ap (λ w. w * z + b) h.0 ∙ reverse d z b in
+    ((λ p. move (d * z) b (sym e ∙ p) ∙ sym h.1),
+      λ p. e ∙ ap (b -◌) (p ∙ h.1) ∙ add-neg b)
+  where
+    reverse : (x y z : ℝ) → neg x * y + z ≡ z - x * y
+    reverse = over (algebra ℝ) 3 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+    move : (x y : ℝ) → y - x ≡ 𝟘 → x ≡ y
+    move = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h.
+        to_≡ (lin (of_≡ h) unfold follows in tt)
+
+-- The two new affine inequalities keep the original closed box.
+pub box : (d z v l u : ℝ) → 𝟘 < d → d * z ≡ v →
+    ((l ≤ z) × (z ≤ u)) ↔ ((d * l ≤ v) × (v ≤ d * u))
+box d z v l u pos eq =
+    let lo = scale-order d l z pos in
+    let hi = scale-order d z u pos in
+    ((λ b. (subst (d * l ≤◌) eq (lo.1 b.0), subst (◌≤ d * u) eq (hi.1 b.1))),
+      λ b. (lo.0 (subst (d * l ≤◌) (sym eq) b.0), hi.0 (subst (◌≤ d * u) (sym eq) b.1)))
+
+-- Reinsert the eliminated column between any two blocks of survivors.
+-- Slot 0 is the unit, just as in FixedCoordinates.
+pub data Slot : Type 0 where
+  pivot : Slot
+  survivor : ℕ → Slot
+
+abbrev shift : Slot → Slot
+shift pivot = pivot
+shift (survivor zero) = survivor zero
+shift (survivor (suc i)) = survivor (suc (suc i))
+
+abbrev pub column : ℕ → ℕ → Slot
+column k zero = survivor zero
+column zero (suc zero) = pivot
+column zero (suc (suc i)) = survivor (suc i)
+column (suc k) (suc zero) = survivor 1
+column (suc k) (suc (suc i)) = shift (column k (suc i))
+
+abbrev read : Slot → List ℝ → ℝ → ℝ
+read pivot ys z = z
+read (survivor i) ys z = F.read ys i
+
+skip : (s : Slot) (x : ℝ) (xs : List ℝ) (z : ℝ) →
+    read (shift s) (x ∷ xs) z ≡ read s xs z
+skip pivot x xs z = refl
+skip (survivor zero) x xs z = refl
+skip (survivor (suc i)) x xs z = refl
+
+pub reindex : (pre post : List ℝ) (z : ℝ) (i : ℕ) →
+    read (column (length pre) i) (pre ++ post) z ≡ F.read (pre ++ (z ∷ post)) i
+reindex pre post z zero = refl
+reindex [] post z (suc zero) = refl
+reindex [] post z (suc (suc i)) = refl
+reindex (x ∷ pre) post z (suc zero) = refl
+reindex (x ∷ pre) post z (suc (suc i)) =
+    skip (column (length pre) (suc i)) x (pre ++ post) z ∙ reindex pre post z (suc i)
+
+-- Use the sparse affine numerator b for the pivot and d*y for every
+-- surviving coordinate, including d*1 in the constant slot.
+abbrev pub numerator : S.Sparse → ℤ → ℕ → Slot → S.Sparse
+numerator b d n pivot = b
+numerator b d n (survivor i) = F.sparse n [ (d, i, 0) ]
+
+num-value : (b : S.Sparse) (d : ℤ) (ys : List ℝ) (z : ℝ) →
+    S.embed d * z ≡ S.value b (rev ys) → (s : Slot) →
+    S.value (numerator b d (length ys) s) (rev ys) ≡ S.embed d * read s ys z
+num-value b d ys z h pivot = sym h
+num-value b d ys z h (survivor i) =
+    F.sparse-value ys [ (d, i, 0) ] ∙ add-zero _ ∙ ap (S.embed d *◌) (mul-one _)
+
+abbrev pub expand : (ℕ → S.Sparse) → F.Poly → S.Sparse
+expand m [] = []
+expand m (t ∷ ts) = S.scale t.0 (C.multiply (m t.1) (m t.2)) ++ expand m ts
+
+pub expansion : (m : ℕ → S.Sparse) (d : ℝ) (xs ys : List ℝ) →
+    ((i : ℕ) → S.value (m i) (rev ys) ≡ d * F.read xs i) → (p : F.Poly) →
+    S.value (expand m p) (rev ys) ≡ d * d * F.eval p xs
+expansion m d xs ys h [] = sym (mul-zero _)
+expansion m d xs ys h (t ∷ ts) =
+    let ab = C.multiply (m t.1) (m t.2) in
+    let e = C.product (m t.1) (m t.2) (rev ys) ∙ ap₂ ◌*◌ (h t.1) (h t.2) in
+    let first = S.value-scale t.0 ab (rev ys) ∙ ap (◌* S.embed t.0) e
+           ∙ regroup d (F.read xs t.1) (F.read xs t.2) (S.embed t.0) in
+    C.append (S.scale t.0 ab) (expand m ts) (rev ys)
+    ∙ ap₂ ◌+◌ first (expansion m d xs ys h ts)
+    ∙ sym (mul-add _ _ _)
+  where
+    regroup : (d x y k : ℝ) → (d * x * (d * y)) * k ≡ d * d * (k * (x * y))
+    regroup = over (algebra ℝ) 4 _ λ ρ. simp reify (ring _ _ _ _ unfold alike in tt)
+
+-- Zero rows need no division and use content 1. For a nonempty row,
+-- S.Reduce records exact reorder/merge/cancellation followed by division
+-- by a positive common factor. This also accommodates gcds larger than 1.
+abbrev pub cleared : S.Sparse → ℤ → ℕ → ℕ → F.Poly → S.Sparse
+cleared b d k n = expand (λ i. numerator b d n (column k i))
+
+pub normalized : (b : S.Sparse) (d : ℤ) (pre post : List ℝ) (z : ℝ) →
+    S.embed d * z ≡ S.value b (rev (pre ++ post)) → (p : F.Poly) (r : S.Sparse) (g : ℤ) →
+    S.Reduce (cleared b d (length pre) (length (pre ++ post)) p) (S.scale g r) →
+    S.embed g * S.value r (rev (pre ++ post)) ≡ S.embed d * S.embed d * F.eval p (pre ++ (z ∷ post))
+normalized b d pre post z h p r g trace =
+    let ys = pre ++ post in
+    let m = λ (i : ℕ). numerator b d (length ys) (column (length pre) i) in
+    let w = λ (i : ℕ). num-value b d ys z h (column (length pre) i)
+               ∙ ap (S.embed d *◌) (reindex pre post z i) in
+    mul_comm _ _ ∙ sym (S.primitive (expand m p) r g trace (rev ys))
+    ∙ expansion m (S.embed d) (pre ++ (z ∷ post)) ys w p
+
+pub compare : (d g x y u v : ℝ) → 𝟘 < d → 𝟘 < g →
+    g * u ≡ d * d * x → g * v ≡ d * d * y → (x ≤ y) ↔ (u ≤ v)
+compare d g x y u v dp gp ex ey =
+    let old = scale-order (d * d) x y (mul-pos d d dp dp) in
+    let new = scale-order g u v gp in
+    ((λ h. new.0 (subst₂ ◌≤◌ (sym ex) (sym ey) (old.1 h))),
+      λ h. old.0 (subst₂ ◌≤◌ ex ey (new.1 h)))
+
+pub relation : (d g x u : ℝ) → 𝟘 < d → 𝟘 < g → g * u ≡ d * d * x →
+    (op : C.Relation) → C.holds op x ↔ C.holds op u
+relation d g x u dp gp e C.le =
+    compare d g x 𝟘 u 𝟘 dp gp e (mul-zero _ ∙ sym (mul-zero _))
+relation d g x u dp gp e C.ge =
+    compare d g 𝟘 x 𝟘 u dp gp (mul-zero _ ∙ sym (mul-zero _)) e
+relation d g x u dp gp e C.eq =
+    let z = mul-zero g ∙ sym (mul-zero (d * d)) in
+    let lo = compare d g 𝟘 x 𝟘 u dp gp z e in
+    let hi = compare d g x 𝟘 u 𝟘 dp gp e z in
+    ((λ h. (hi.0 h.0, lo.0 h.1)), λ h. (hi.1 h.0, lo.1 h.1))
+
+-- Dynamic substitution over arbitrary columns. The original indices in
+-- the implementation become compact only at its final remap. The same
+-- survivor order is used here after each step.
+mod _ (b : S.Sparse) (d : ℤ) (pos : 𝟘 < S.embed d) (pre post : List ℝ) where
+  abbrev pub lifted : ℝ
+  lifted = C.recover b d pos (rev (pre ++ post))
+
+  pub pivot-law : (z : ℝ) → (S.embed d * z ≡ S.value b (rev (pre ++ post))) ↔ (z ≡ lifted)
+  pivot-law z =
+      ((λ h. C.unique b d pos (rev (pre ++ post)) z (mul_comm _ _ ∙ h)),
+        λ e. ap (S.embed d *◌) e ∙ mul_comm _ _ ∙ C.satisfies b d pos (rev (pre ++ post)))
+
+  pub projection : (l u : ℝ) →
+      ((z : ℝ) × (S.embed d * z ≡ S.value b (rev (pre ++ post))) × (l ≤ z) × (z ≤ u)) ↔
+      ((S.embed d * l ≤ S.value b (rev (pre ++ post))) ×
+       (S.value b (rev (pre ++ post)) ≤ S.embed d * u))
+  projection l u =
+      ((λ h. (box _ h.0 _ l u pos h.1).0 (h.2, h.3)),
+        λ p. let eq = (pivot-law lifted).1 refl in
+             let w = (box _ lifted _ l u pos eq).1 p in (lifted, eq, w.0, w.1))
+
+  pub row : (p : F.Poly) (r : S.Sparse) (g : ℤ) → 𝟘 < S.embed g →
+      S.Reduce (cleared b d (length pre) (length (pre ++ post)) p) (S.scale g r) →
+      (op : C.Relation) → C.holds op (F.eval p (pre ++ (lifted ∷ post))) ↔
+                           C.holds op (S.value r (rev (pre ++ post)))
+  row p r g gp trace op =
+      relation _ _ _ _ pos gp (normalized b d pre post lifted ((pivot-law lifted).1 refl) p r g trace) op
+
+-- Each objective can have a different content. It must be the same
+-- positive scalar at both candidate points. A skipped objective has
+-- d=g=1. A chain transports strict comparisons and ties in priority order.
+pub data Trace : List ℝ → List ℝ → List ℝ → List ℝ → Type 1 where
+  unchanged : (xs ys : List ℝ) → Trace xs ys xs ys
+  scaled : {xs ys us vs : List ℝ} (d g x y u v : ℝ) →
+      𝟘 < d → 𝟘 < g → g * u ≡ d * d * x → g * v ≡ d * d * y →
+      Trace xs ys us vs → Trace (x ∷ xs) (y ∷ ys) (u ∷ us) (v ∷ vs)
+  chain : {xs ys us vs zs bs : List ℝ} →
+      Trace xs ys us vs → Trace us vs zs bs → Trace xs ys zs bs
+
+strict : (d g x y u v : ℝ) → 𝟘 < d → 𝟘 < g →
+    g * u ≡ d * d * x → g * v ≡ d * d * y → u < v → x < y
+strict d g x y u v dp gp ex ey h =
+    lt_of_mul-lt-mul x y (d * d) (mul-pos d d dp dp)
+       (subst₂ ◌<◌ (mul_comm u g ∙ ex ∙ mul_comm _ _) (mul_comm v g ∙ ey ∙ mul_comm _ _)
+           (mul-lt-mul u v g gp h))
+
+pub reflect : {xs ys us vs : List ℝ} → Trace xs ys us vs → B.Lex us vs → B.Lex xs ys
+reflect (unchanged xs ys) best = best
+reflect (scaled d g x y u v dp gp ex ey tail) (inl lt) = inl (strict d g x y u v dp gp ex ey lt)
+reflect (scaled d g x y u v dp gp ex ey tail) (inr tie) =
+    inr (scale-equal _ _ _ (mul-pos d d dp dp) (sym ex ∙ ap (g *◌) tie.0 ∙ ey),
+         reflect tail tie.1)
+reflect (chain first second) best = reflect first (reflect second best)
+
+-- A relaxed optimum must pass the original feasibility replay, including
+-- all eliminated integer flags. Every original competitor projects to a
+-- feasible competitor with the corresponding per-stage scaling trace.
+-- No integrality is inferred from a rational pivot.
+pub replay : (vs ws : F.Vars) (rs qs : F.Constraints) (ps gs : F.Goals) (x : List ℝ) →
+    F.Feasible vs rs x → (best : F.Optimum ws qs gs) →
+    ((y : List ℝ) → F.Feasible vs rs y →
+      (z : List ℝ) × F.Feasible ws qs z ×
+      Trace (F.Values vs ps x) (F.Values vs ps y) (F.Values ws gs best.0) (F.Values ws gs z)) →
+    F.Optimum vs rs ps
+replay vs ws rs qs ps gs x ok best project = (x, ok, λ y h.
+    let p = project y h in reflect p.2 (best.2 p.0 p.1))
+
+-- h+c=2 makes the bilinear factor h+c constant. The second pivot
+-- then leaves T free, with h=(T-20)/30 and c=(80-T)/30.
+abbrev pub Mix : ℝ → ℝ → ℝ → Type 1
+Mix h c t = (h + c ≡ whole 2) × ((h + c) * t ≡ whole 80 * h + whole 20 * c)
+
+abbrev pub Face : ℝ → ℝ → ℝ → Type 1
+Face h c t = (whole 30 * h ≡ t - whole 20) × (whole 30 * c ≡ whole 80 - t)
+
+linearize : (h c t : ℝ) → h + c ≡ whole 2 → whole 2 * t ≡ whole 80 * h + whole 20 * c →
+    Face h c t
+linearize = over (algebra ℝ) 3 _ λ ρ. simp (reify, fold-rat ρ) λ a b.
+    (to_≡ (lin (of_≡ a & of_≡ b) unfold follows in tt),
+     to_≡ (lin (of_≡ a & of_≡ b) unfold follows in tt))
+
+restore : (h c t : ℝ) → whole 30 * h ≡ t - whole 20 → whole 30 * c ≡ whole 80 - t →
+    (h + c ≡ whole 2) × (whole 2 * t ≡ whole 80 * h + whole 20 * c)
+restore = over (algebra ℝ) 3 _ λ ρ. simp (reify, fold-rat ρ) λ a b.
+    (to_≡ (lin (of_≡ a & of_≡ b) unfold follows in tt),
+     to_≡ (lin (of_≡ a & of_≡ b) unfold follows in tt))
+
+pub mixture : (h c t : ℝ) → Mix h c t ↔ Face h c t
+mixture h c t =
+    ((λ m. linearize h c t m.0 (ap (◌* t) (sym m.0) ∙ m.1)),
+      λ p. let w = restore h c t p.0 p.1 in (w.0, ap (◌* t) w.0 ∙ w.1))
+
+abbrev pub Box : ℝ → Type 0
+Box x = (𝟘 ≤ x) × (x ≤ whole 4)
+
+pub flow-bounds : (h c t : ℝ) → Face h c t → (Box h × Box c) ↔ ((whole 20 ≤ t) × (t ≤ whole 80))
+flow-bounds h c t e = (forward h c t e.0 e.1, backward h c t e.0 e.1)
+  where
+    forward : (h c t : ℝ) → whole 30 * h ≡ t - whole 20 → whole 30 * c ≡ whole 80 - t →
+        (Box h × Box c) → (whole 20 ≤ t) × (t ≤ whole 80)
+    forward = over (algebra ℝ) 3 _ λ ρ. simp (reify, fold-rat ρ) λ a b ok.
+        (lin (of_≡ a & ok.0.0) unfold follows in tt, lin (of_≡ b & ok.1.0) unfold follows in tt)
+    backward : (h c t : ℝ) → whole 30 * h ≡ t - whole 20 → whole 30 * c ≡ whole 80 - t →
+        ((whole 20 ≤ t) × (t ≤ whole 80)) → Box h × Box c
+    backward = over (algebra ℝ) 3 _ λ ρ. simp (reify, fold-rat ρ) λ a b ok.
+        ((lin (of_≡ a & ok.0) unfold follows in tt, lin (of_≡ a & ok.1) unfold follows in tt),
+         (lin (of_≡ b & ok.1) unfold follows in tt, lin (of_≡ b & ok.0) unfold follows in tt))
+
+balanced : Face 𝟙 𝟙 (whole 50)
+balanced = (left, right)
+  where
+    left : whole {R = ℝ} 30 * 𝟙 ≡ whole 50 - whole 20
+    left = simp (reify, fold-rat []) (ring (algebra ℝ) [] _ _ unfold alike in tt)
+    right : whole {R = ℝ} 30 * 𝟙 ≡ whole 80 - whole 50
+    right = simp (reify, fold-rat []) (ring (algebra ℝ) [] _ _ unfold alike in tt)
+
+pub unique-flow : (h c t : ℝ) → Mix h c t → t ≡ whole 50 → (h ≡ 𝟙) × (c ≡ 𝟙)
+unique-flow h c t m e =
+    let b = (mixture h c t).0 m in
+    let pos = whole-suc-pos ℝ 29 in
+    (scale-equal _ h 𝟙 pos (b.0 ∙ ap (◌- whole 20) e ∙ sym balanced.0),
+     scale-equal _ c 𝟙 pos (b.1 ∙ ap (whole 80 -◌) e ∙ sym balanced.1))
+
+nonnegative : (x y : ℝ) → x ≤ y → 𝟘 ≤ y - x
+nonnegative = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+order : (x y : ℝ) → 𝟘 ≤ y - x → x ≤ y
+order = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+
+equal : (x y : ℝ) → x - y ≡ 𝟘 → x ≡ y
+equal = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h.
+    to_≡ (lin (of_≡ h) unfold follows in tt)
+
+split-zero : (x y : ℝ) → 𝟘 ≤ x → 𝟘 ≤ y → x + y ≡ 𝟘 → (x ≡ 𝟘) × (y ≡ 𝟘)
+split-zero = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h k e.
+    (to_≡ (lin (h & k & of_≡ e) unfold follows in tt),
+     to_≡ (lin (h & k & of_≡ e) unfold follows in tt))
+
+mod _ {J : Type 0} where
+  abbrev pub count : List J → ℝ
+  count js = whole (length js)
+
+  abbrev pub sum : List J → (J → ℝ) → ℝ
+  sum [] f = 𝟘
+  sum (i ∷ js) f = f i + sum js f
+
+  pub constant : (js : List J) (r : ℝ) → sum js (λ _. r) ≡ r * count js
+  constant [] r = sym (mul-zero r)
+  constant (i ∷ js) r =
+      ap (r +◌) (constant js r) ∙ step r (count js) ∙ ap (r *◌) (sym (whole-suc (length js)))
+    where
+      step : (a n : ℝ) → a + a * n ≡ a * (n + 𝟙)
+      step = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  pub mass-gap : (js : List J) (h c t : J → ℝ) → ((i : J) → Mix (h i) (c i) (t i)) →
+      whole 30 * (sum js h - count js) ≡ sum js t - whole 50 * count js
+  mass-gap [] h c t m = empty
+    where
+      empty : whole {R = ℝ} 30 * (𝟘 - 𝟘) ≡ 𝟘 - whole 50 * 𝟘
+      empty = simp (reify, fold-rat []) (ring (algebra ℝ) [] _ _ unfold alike in tt)
+  mass-gap (i ∷ js) h c t m =
+      let face = (mixture (h i) (c i) (t i)).0 (m i) in
+      subst (λ n. whole 30 * (h i + sum js h - n) ≡ t i + sum js t - whole 50 * n)
+        (sym (whole-suc (length js)))
+        (step (h i) (t i) (sum js h) (sum js t) (count js) face.0 (mass-gap js h c t m))
+    where
+      step : (h t a b n : ℝ) → whole 30 * h ≡ t - whole 20 → whole 30 * (a - n) ≡ b - whole 50 * n →
+          whole 30 * (h + a - (n + 𝟙)) ≡ t + b - whole 50 * (n + 𝟙)
+      step = over (algebra ℝ) 5 _ λ ρ. simp (reify, fold-rat ρ) λ x y.
+          to_≡ (lin (of_≡ x & of_≡ y) unfold follows in tt)
+
+  pub threshold : (js : List J) (h c t : J → ℝ) → ((i : J) → Mix (h i) (c i) (t i)) →
+      (count js ≤ sum js h) ↔ (whole 50 * count js ≤ sum js t)
+  threshold js h c t m =
+      let e = mass-gap js h c t m in
+      let w = scale-order (whole 30) 𝟘 (sum js h - count js) (whole-suc-pos ℝ 29) in
+      ((λ k. order _ _ (subst₂ ◌≤◌ (mul-zero _) e (w.1 (nonnegative _ _ k)))),
+        λ k. order _ _ (w.0 (subst₂ ◌≤◌ (sym (mul-zero _)) (sym e) (nonnegative _ _ k))))
+
+  -- The quadratic certificate uses multiplier 100 on 50*n - sum T.
+  abbrev pub balancedT : J → ℝ
+  balancedT i = whole 50
+
+  abbrev pub error : (J → ℝ) → J → ℝ
+  error t = K.diff t balancedT
+
+  pub square-gap : (js : List J) (t : J → ℝ) →
+      K.dot js t t ≡ whole 2500 * count js +
+         (K.dot js (error t) (error t) + whole 100 * (sum js t - whole 50 * count js))
+  square-gap [] t = simp (reify, fold-rat []) (ring (algebra ℝ) [] _ _ unfold alike in tt)
+  square-gap (i ∷ js) t =
+      let n = count js in
+      let q = K.dot js (error t) (error t) in
+      ap (t i * t i +◌) (square-gap js t)
+      ∙ step (t i) n q (sum js t)
+      ∙ ap (λ u. whole 2500 * u +
+           (K.dot (i ∷ js) (error t) (error t) + whole 100 * (sum (i ∷ js) t - whole 50 * u)))
+           (sym (whole-suc (length js)))
+    where
+      step : (x n q s : ℝ) →
+          x * x + (whole 2500 * n + (q + whole 100 * (s - whole 50 * n))) ≡
+          whole 2500 * (n + 𝟙) + (((x - whole 50) * (x - whole 50) + q) +
+              whole 100 * (x + s - whole 50 * (n + 𝟙)))
+      step = over (algebra ℝ) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  norm-nonnegative : (js : List J) (t : J → ℝ) → 𝟘 ≤ K.dot js t t
+  norm-nonnegative [] t = ≤_refl _
+  norm-nonnegative (i ∷ js) t = add_nonneg _ _ (square_nonneg (t i)) (norm-nonnegative js t)
+
+  abbrev pub Admissible : List J → (J → ℝ) → (J → ℝ) → (J → ℝ) → Type 1
+  Admissible js h c t = ((i : J) → Mix (h i) (c i) (t i)) ×
+      ((i : J) → Box (h i) × Box (c i)) × (count js ≤ sum js h)
+
+  abbrev pub unit : J → ℝ
+  unit i = 𝟙
+
+  pub witness : (js : List J) → Admissible js unit unit balancedT
+  witness js = ((λ i. (mixture _ _ _).1 balanced),
+      (λ i. (in-box, in-box)),
+      ≤_of_≡ _ _ (sym (constant js 𝟙 ∙ one-mul _)))
+    where
+      upper : (x : ℝ) → x ≤ 𝟙 → x ≤ whole 4
+      upper = over (algebra ℝ) 1 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      in-box : Box 𝟙
+      in-box = (≤_of_< (𝟘 {R = ℝ}) _ (whole-suc-pos ℝ 0), upper 𝟙 (≤_refl _))
+
+  pub witness-square : (js : List J) → K.dot js balancedT balancedT ≡ whole 2500 * count js
+  witness-square [] = sym (mul-zero _)
+  witness-square (i ∷ js) =
+      ap (whole 50 * whole 50 +◌) (witness-square js)
+      ∙ step (count js) ∙ ap (whole 2500 *◌) (sym (whole-suc (length js)))
+    where
+      step : (n : ℝ) → whole 50 * whole 50 + whole 2500 * n ≡ whole 2500 * (n + 𝟙)
+      step = over (algebra ℝ) 1 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  abbrev pub Balanced : List J → (J → ℝ) → (J → ℝ) → (J → ℝ) → Type 1
+  Balanced js h c t =
+      (i : J) → K.Listed i js → (h i ≡ 𝟙) × (c i ≡ 𝟙) × (t i ≡ whole 50)
+
+  pub square-minimum : (js : List J) (h c t : J → ℝ) → Admissible js h c t →
+      (whole 2500 * count js ≤ K.dot js t t) ×
+      (K.dot js t t ≡ whole 2500 * count js → Balanced js h c t)
+  square-minimum js h c t p =
+      let bound = (threshold js h c t p.0).0 p.2 in
+      let pos = (scale-order (whole 100) 𝟘 _ (whole-suc-pos ℝ 99)).1 (nonnegative _ _ bound) in
+      let b = subst (λ u. u ≤ whole 100 * (sum js t - whole 50 * count js)) (mul-zero _) pos in
+      let a = norm-nonnegative js (error t) in
+      let e = square-gap js t in
+      (subst (whole 2500 * count js ≤◌) (sym e) (increase _ _ (add_nonneg _ _ a b)),
+       λ tie i listed.
+         let z = split-zero _ _ a b (drop _ _ (sym e ∙ tie)) in
+         let val = equal _ _ (K.norm-zero js (error t) z.0 i listed) in
+         let u = unique-flow _ _ _ (p.0 i) val in
+         (u.0, u.1, val))
+    where
+      increase : (x y : ℝ) → 𝟘 ≤ y → x ≤ x + y
+      increase = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h. lin h unfold follows in tt
+      drop : (x y : ℝ) → x + y ≡ x → y ≡ 𝟘
+      drop = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) λ h.
+          to_≡ (lin (of_≡ h) unfold follows in tt)
+
+  -- For a common upper bound R, multiply the entire certificate by n.
+  -- Each cap and the sum constraint then have multiplier 1. The bound
+  -- 50 on R requires at least one stream.
+  abbrev pub slack : ℝ → (J → ℝ) → J → ℝ
+  slack r t i = r - t i
+
+  pub cap-gap : (js : List J) (t : J → ℝ) (r : ℝ) →
+      count js * (r - whole 50) ≡ sum js (slack r t) + (sum js t - whole 50 * count js)
+  cap-gap [] t r = empty r
+    where
+      empty : (r : ℝ) → 𝟘 * (r - whole 50) ≡ 𝟘 + (𝟘 - whole 50 * 𝟘)
+      empty = over (algebra ℝ) 1 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+  cap-gap (i ∷ js) t r =
+      subst (λ n. n * (r - whole 50) ≡ sum (i ∷ js) (slack r t) + (sum (i ∷ js) t - whole 50 * n))
+        (sym (whole-suc (length js)))
+        (step r (t i) (count js) (sum js (slack r t)) (sum js t) (cap-gap js t r))
+    where
+      step : (r x n a b : ℝ) → n * (r - whole 50) ≡ a + (b - whole 50 * n) →
+          (n + 𝟙) * (r - whole 50) ≡ r - x + a + (x + b - whole 50 * (n + 𝟙))
+      step r x n a b eq = distribute r n ∙ ap (r - whole 50 +◌) eq ∙ rearrange r x a b n
+        where
+          distribute : (r n : ℝ) → (n + 𝟙) * (r - whole 50) ≡ r - whole 50 + n * (r - whole 50)
+          distribute = over (algebra ℝ) 2 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+          rearrange : (r x a b n : ℝ) → r - whole 50 + (a + (b - whole 50 * n)) ≡
+              r - x + a + (x + b - whole 50 * (n + 𝟙))
+          rearrange = over (algebra ℝ) 5 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  slack-law : (js : List J) (t : J → ℝ) (r : ℝ) → ((i : J) → t i ≤ r) →
+      (𝟘 ≤ sum js (slack r t)) ×
+      (sum js (slack r t) ≡ 𝟘 → (i : J) → K.Listed i js → t i ≡ r)
+  slack-law [] t r h = (≤_refl _, λ e i m. absurd m)
+  slack-law (j ∷ js) t r h =
+      let tail = slack-law js t r h in
+      let head = nonnegative _ _ (h j) in
+      (add_nonneg _ _ head tail.0, λ e i m.
+        let w = split-zero _ _ head tail.0 e in
+        elim m [ inl p ↦ ap t p ∙ sym (equal _ _ w.0) | inr p ↦ tail.1 w.1 i p ])
+
+  pub cap-witness : (js : List J) →
+      Admissible js unit unit balancedT × ((i : J) → balancedT i ≤ whole 50)
+  cap-witness js = (witness js, λ i. ≤_refl _)
+
+  pub cap-minimum : (j : J) (js : List J) (h c t : J → ℝ) (r : ℝ) →
+      Admissible (j ∷ js) h c t → ((i : J) → t i ≤ r) →
+      (whole 50 ≤ r) × (r ≡ whole 50 → Balanced (j ∷ js) h c t)
+  cap-minimum j js h c t r a k =
+      let is = j ∷ js in
+      let w = slack-law is t r k in
+      let p = nonnegative _ _ ((threshold is h c t a.0).0 a.2) in
+      let e = cap-gap is t r in
+      let bound = subst (𝟘 ≤◌) (sym e) (add_nonneg _ _ w.0 p) in
+      let pos = whole-suc-pos ℝ (length js) in
+      let compare-zero = scale-order (count is) 𝟘 (r - whole 50) pos in
+      (order _ _ (compare-zero.0 (subst (◌≤ count is * (r - whole 50)) (sym (mul-zero _)) bound)),
+       λ tie i listed.
+         let z = sym e ∙ ap (λ u. count is * (u - whole 50)) tie
+                    ∙ ap (count is *◌) (add-neg _) ∙ mul-zero _ in
+         let val = w.1 (split-zero _ _ w.0 p z).0 i listed ∙ tie in
+         let u = unique-flow _ _ _ (a.0 i) val in
+         (u.0, u.1, val))
+
+  -- A leaf E occurs in h*T=E and linearly in the objective. Dropping
+  -- its box gives a relaxation only. The witness must still pass replay.
+  pub leaf : (h c t e : ℝ) → Mix h c t → (e ≡ h * t) ↔ (whole 30 * e ≡ t * t - whole 20 * t)
+  leaf h c t e m =
+      let a = (mixture h c t).0 m in
+      let b = sym (mul_assoc (whole 30) h t) ∙ ap (◌* t) a.0 ∙ distribute t in
+      ((λ w. ap (whole 30 *◌) w ∙ b), λ w. scale-equal _ e _ (whole-suc-pos ℝ 29) (w ∙ sym b))
+    where
+      distribute : (t : ℝ) → (t - whole 20) * t ≡ t * t - whole 20 * t
+      distribute = over (algebra ℝ) 1 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  pub energy : (js : List J) (h c t e : J → ℝ) → ((i : J) → Mix (h i) (c i) (t i)) →
+      ((i : J) → e i ≡ h i * t i) → whole 30 * sum js e ≡ K.dot js t t - whole 20 * sum js t
+  energy [] h c t e m eq = simp (reify, fold-rat []) (ring (algebra ℝ) [] _ _ unfold alike in tt)
+  energy (i ∷ js) h c t e m eq =
+      mul-add (whole 30) (e i) (sum js e)
+      ∙ ap₂ ◌+◌ ((leaf _ _ _ _ (m i)).0 (eq i)) (energy js h c t e m eq)
+      ∙ rearrange _ _ _ _
+    where
+      rearrange : (a b x y : ℝ) →
+          a - whole 20 * x + (b - whole 20 * y) ≡ a + b - whole 20 * (x + y)
+      rearrange = over (algebra ℝ) 4 _ λ ρ. simp (reify, fold-rat ρ) (ring _ _ _ _ unfold alike in tt)
+
+  pub energy-gap : (js : List J) (h c t e : J → ℝ) → ((i : J) → Mix (h i) (c i) (t i)) →
+      ((i : J) → e i ≡ h i * t i) →
+      whole 30 * (sum js e - whole 50 * count js) ≡
+           K.dot js (error t) (error t) + whole 80 * (sum js t - whole 50 * count js)
+  energy-gap js h c t e m eq =
+      let x = sum js e in
+      let n = count js in
+      let s = sum js t in
+      let q = K.dot js (error t) (error t) in
+      step x n s q (energy js h c t e m eq ∙ ap (◌- whole 20 * s) (square-gap js t))
+    where
+      step : (x n s q : ℝ) →
+          whole 30 * x ≡ whole 2500 * n + (q + whole 100 * (s - whole 50 * n)) - whole 20 * s →
+          whole 30 * (x - whole 50 * n) ≡ q + whole 80 * (s - whole 50 * n)
+      step = over (algebra ℝ) 4 _ λ ρ. simp (reify, fold-rat ρ) λ h.
+          to_≡ (lin (of_≡ h) unfold follows in tt)
+
+  pub energy-witness : (js : List J) →
+      Admissible js unit unit balancedT × ((i : J) → balancedT i ≡ unit i * balancedT i) ×
+      (sum js balancedT ≡ whole 50 * count js)
+  energy-witness js = (witness js, (λ i. sym (one-mul _)), constant js (whole 50))
+
+  pub energy-minimum : (js : List J) (h c t e : J → ℝ) → Admissible js h c t →
+      ((i : J) → e i ≡ h i * t i) →
+      (whole 50 * count js ≤ sum js e) ×
+      (sum js e ≡ whole 50 * count js → Balanced js h c t)
+  energy-minimum js h c t e a eq =
+      let bound = (threshold js h c t a.0).0 a.2 in
+      let pos = (scale-order (whole 80) 𝟘 _ (whole-suc-pos ℝ 79)).1 (nonnegative _ _ bound) in
+      let slack = subst (λ u. u ≤ whole 80 * (sum js t - whole 50 * count js)) (mul-zero _) pos in
+      let q = norm-nonnegative js (error t) in
+      let gap = energy-gap js h c t e a.0 eq in
+      let w = scale-order (whole 30) 𝟘 (sum js e - whole 50 * count js) (whole-suc-pos ℝ 29) in
+      (order _ _ (w.0 (subst₂ ◌≤◌ (sym (mul-zero _)) (sym gap) (add_nonneg _ _ q slack))),
+       λ tie i listed.
+         let z = sym gap ∙ ap (λ v. whole 30 * (v - whole 50 * count js)) tie
+                     ∙ ap (whole 30 *◌) (add-neg _) ∙ mul-zero _ in
+         let v = split-zero _ _ q slack z in
+         let val = equal _ _ (K.norm-zero js (error t) v.0 i listed) in
+         let u = unique-flow _ _ _ (a.0 i) val in
+         (u.0, u.1, val))

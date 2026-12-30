@@ -1,0 +1,304 @@
+-- linsolve strictPrice. All numbers below are the actual exact values
+-- of the selected terms. The proof is independent of chunk order and
+-- does not assert that an arbitrary split fits the machine representation.
+use Flow.LexStages as L
+use Flow.ProbeRetry as P
+use Flow.PriorityScale as R
+use Flow.UnitRows as U
+from Flow.ExactRetry use unresolved
+from Flow.Certificates use On, dot, dot_mono, dot_zero, dot_linear, transpose_rows,
+    transpose_dot, apply_rows, check_on, check_le
+from Prim.Native.Nat use ℕ, ◌^◌, ◌+◌ as ◌+ₙ◌, ◌<◌ as ◌<ₙ◌
+from native.Int use of_nat
+use native.Rat as Q
+from native.Rat use ℚ, 𝟘, 𝟙, ◌//◌, nat, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, inv,
+    mul_assoc, mul_comm, mul-add, mul-zero, zero-mul, mul-one, mul-pos, mul_nonneg,
+    inv-pos, mul-inv_of_pos, add-zero, ≤_refl, ≤_of_≡, computes
+from std.Bool use Bool, true, false, cond, ◌&&◌, and-eq-true_iff, false≢true, decide, decide_iff
+from std.List use List, [], ◌∷◌, map, ◌++◌
+from std.Logic.Dec use and, not
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, fun_ext, subst, subst₂, ◌∙◌
+
+abbrev pub V : Type 0
+V = ℕ → ℚ
+
+abbrev pub Plan : Type 0
+Plan = V × V
+
+abbrev pub total : List ℚ → ℚ
+total [] = 𝟘
+total (f ∷ fs) = f + total fs
+
+abbrev pub sum : List ℕ → ℕ
+sum [] = 0
+sum (n ∷ ns) = n +ₙ sum ns
+
+-- n is the integer chunk after its bit shift. Both high-first and
+-- low-first partitions have the same sum. Positive s is the inverse
+-- power of two chosen for this price.
+scaled : (s : ℚ) (ns : List ℕ) → total (map (λ n. s * nat n) ns) ≡ s * nat (sum ns)
+scaled s [] = sym (mul-zero s)
+scaled s (n ∷ ns) =
+    ap (s * nat n +◌) (scaled s ns) ∙ sym (mul-add _ _ _) ∙ ap (s *◌) (sym (Q.nat-add _ _))
+
+pub split : (n d bits : ℕ) (ns : List ℕ) → 0 <ₙ d → sum ns ≡ n →
+    let s = inv (nat (2 ^ bits)) in
+    let scale = s * nat d in
+    (𝟘 < scale) × (scale * (n // d) ≡ total (map (λ k. s * nat k) ns))
+split n d bits ns pos count =
+    let s = inv (nat (2 ^ bits)) in
+    let pd : 𝟘 < nat d = λ bad. omega only (pos,Q.nat_reflects _ _ bad) in
+    let cancel = mul_comm (nat d) (n // d)
+        ∙ ap₂ ◌*◌ (sym (Q.fraction-of_nat n d)) (sym (Q.of_int-of_nat d))
+        ∙ Q.fraction-mul_cancel (of_nat n) pos ∙ Q.of_int-of_nat n in
+    (mul-pos _ _ (inv-pos _ (U.Dyadic.positive bits)) pd,
+     mul_assoc s _ _ ∙ ap (s *◌) (cancel ∙ ap nat (sym count)) ∙ sym (scaled s ns))
+
+-- If scale = 1 a single part may be placed on the original column.
+-- Otherwise all the parts belong on auxiliary columns.
+pub stageTerms : (q a : ℚ) (tail : List ℚ) → 𝟙 * q ≡ total (a ∷ tail) →
+    𝟙 * q ≡ 𝟙 * a + total tail
+stageTerms q a tail h = h ∙ ap (◌+ total tail) (sym (mul_comm _ _ ∙ mul-one _))
+
+pub copies : (q s : ℚ) (parts : List ℚ) → s * q ≡ total parts → s * q ≡ s * 𝟘 + total parts
+copies q s parts h = h ∙ sym (ap (◌+ total parts) (mul-zero _) ∙ Q.add_comm _ _ ∙ add-zero _)
+
+pub record Layout : Type 0 where
+  pub cols : List ℕ
+  pub ids : List ℕ
+  pub scale : V
+  pub mask : ℕ → ℕ → Bool
+
+pub record Price : Type 0 where
+  pub exact : V
+  pub head : V
+  pub fees : V
+
+same : (is : List ℕ) (x a b : V) → On is (λ j. a j ≡ b j) → dot is x a ≡ dot is x b
+unfolding dot
+same [] x a b h = refl
+same (i ∷ is) x a b h = ap₂ ◌+◌ (ap (x i *◌) h.0) (same is x a b h.1)
+
+mod _ (g : Layout) where
+  abbrev pub member : ℕ → V
+  member k j = cond (g.mask k j) 𝟙 𝟘
+
+  abbrev pub coeff : ℕ → V
+  coeff k j = inv (g.scale k) * member k j
+
+  abbrev pub Positive : Type 0
+  Positive = On g.ids (λ k. 𝟘 < g.scale k)
+
+  abbrev pub Extend : Plan → Type 0
+  Extend z = On g.ids (λ k. (𝟘 ≤ z.1 k) × (g.scale k * z.1 k ≡ dot g.cols z.0 (member k)))
+
+  abbrev pub lift : V → Plan
+  lift x = (x,apply_rows g.cols coeff x)
+
+  pub feasible : Positive → (x : V) → On g.cols (λ j. 𝟘 ≤ x j) → Extend (lift x)
+  feasible pos x nonnegative = go g.ids pos
+    where
+      binary : (k : ℕ) (js : List ℕ) → On js (λ j. 𝟘 ≤ member k j)
+      binary k [] = tt
+      binary k (j ∷ js) = (step (g.mask k j),binary k js)
+        where
+          step : (b : Bool) → 𝟘 ≤ cond b 𝟙 𝟘
+          step true = Q.total _ _ Q.zero-lt-one
+          step false = ≤_refl _
+      go : (ks : List ℕ) → On ks (λ k. 𝟘 < g.scale k) →
+          On ks (λ k. (𝟘 ≤ (lift x).1 k) × (g.scale k * (lift x).1 k ≡ dot g.cols x (member k)))
+      go [] _ = tt
+      go (k ∷ ks) h =
+          let v = dot g.cols x (member k) in
+          let ok = subst (◌≤ v) (dot_zero g.cols x)
+            (dot_mono g.cols x (λ _. 𝟘) (member k) nonnegative (binary k g.cols)) in
+          let s = g.scale k in let eq = U.row-value g.cols (member k) x (inv s) in
+          ((subst (𝟘 ≤◌) (sym eq) (mul_nonneg _ _ (Q.total _ _ (inv-pos s h.0)) ok),
+            ap (s *◌) eq ∙ sym (mul_assoc _ _ _) ∙ ap (◌* v) (mul-inv_of_pos _ h.0)
+              ∙ mul_comm _ _ ∙ mul-one _),go ks h.1)
+
+  pub unique : Positive → (z : Plan) → Extend z →
+      On g.ids (λ k. z.1 k ≡ (lift z.0).1 k)
+  unique pos z h = go g.ids pos h
+    where
+      go : (ks : List ℕ) → On ks (λ k. 𝟘 < g.scale k) →
+          On ks (λ k. (𝟘 ≤ z.1 k) × (g.scale k * z.1 k ≡ dot g.cols z.0 (member k))) →
+          On ks (λ k. z.1 k ≡ (lift z.0).1 k)
+      go [] _ _ = tt
+      go (k ∷ ks) hp ok =
+          let s = g.scale k in
+          let eq = U.row-value g.cols (member k) z.0 (inv s) in
+          (sym (mul_comm 𝟙 (z.1 k) ∙ mul-one _) ∙ ap (◌* z.1 k) (sym (mul_comm (inv s) s ∙ mul-inv_of_pos _ hp.0))
+               ∙ mul_assoc _ _ _ ∙ ap (inv s *◌) ok.0.1 ∙ sym eq,go ks hp.1 ok.1)
+
+  -- Each fee is attached to a whole row. A column in that row must
+  -- use the same scale; unrelated rows and inactive stages contribute zero.
+  abbrev pub Receipt : Price → Type 0
+  Receipt p = On g.cols (λ j. p.exact j ≡ p.head j + transpose_rows g.ids coeff p.fees j)
+
+  abbrev pub Group : Price → ℕ → ℚ → ℕ → Type 0
+  Group p j s k = (p.fees k ≡ 𝟘) ⊎ ((member k j ≡ 𝟘) ⊎ (s ≡ g.scale k))
+
+  pub column : (p : Price) (j : ℕ) (s : ℚ) (tail : List ℚ) → 𝟘 < s →
+      s * p.exact j ≡ s * p.head j + total tail →
+      dot g.ids p.fees (λ k. member k j) ≡ total tail →
+      On g.ids (Group p j s) →
+      p.exact j ≡ p.head j + transpose_rows g.ids coeff p.fees j
+  unfolding dot
+  column p j s tail pos split-ok grouped links =
+      (U.scale-eq _ _ _ (λ e. pos (≤_of_≡ _ _ e))).1
+          (split-ok ∙ ap (s * p.head j +◌) (sym grouped ∙ sym (paid g.ids links)) ∙ sym (mul-add _ _ _))
+    where
+      term : (k : ℕ) → Group p j s k → s * (p.fees k * coeff k j) ≡ p.fees k * member k j
+      term k (inl zero) =
+          ap (s *◌) (ap (◌* coeff k j) zero ∙ zero-mul _) ∙ mul-zero _
+            ∙ sym (ap (◌* member k j) zero ∙ zero-mul _)
+      term k (inr (inl zero)) =
+          ap (s *◌) (ap (p.fees k *◌) (ap (inv (g.scale k) *◌) zero ∙ mul-zero _) ∙ mul-zero _)
+          ∙ mul-zero _ ∙ sym (ap (p.fees k *◌) zero ∙ mul-zero _)
+      term k (inr (inr eq)) =
+          sym (mul_assoc _ _ _) ∙ ap (◌* coeff k j) (mul_comm _ _) ∙ mul_assoc _ _ _
+          ∙ ap (p.fees k *◌) (sym (mul_assoc _ _ _)
+            ∙ ap (◌* member k j) (ap (s *◌) (ap inv (sym eq)) ∙ mul-inv_of_pos _ pos)
+            ∙ mul_comm _ _ ∙ mul-one _)
+      paid : (ks : List ℕ) → On ks (Group p j s) →
+          s * dot ks p.fees (λ k. coeff k j) ≡ dot ks p.fees (λ k. member k j)
+      paid [] _ = mul-zero _
+      paid (k ∷ ks) h = mul-add _ _ _ ∙ ap₂ ◌+◌ (term k h.0) (paid ks h.1)
+
+  abbrev pub original : Price → V → ℚ
+  original p x = dot g.cols x p.exact
+
+  abbrev pub stage : Price → Plan → ℚ
+  stage p z = dot g.cols z.0 p.head + dot g.ids p.fees z.1
+
+  -- Transposition counts a shared auxiliary variable once, with the
+  -- weight of the stage being evaluated. The row never depends on p.
+  pub cost : Positive → (p : Price) → Receipt p → (z : Plan) → Extend z →
+      original p z.0 ≡ stage p z
+  cost pos p receipt z ok =
+      let a = transpose_rows g.ids coeff p.fees in
+      let h = same g.cols z.0 p.exact (λ j. p.head j + a j) receipt in
+      let head : (λ j. p.head j + a j) ≡ (λ j. 𝟙 * p.head j + a j) =
+          fun_ext λ j. ap (◌+ a j) (sym (mul_comm 𝟙 (p.head j) ∙ mul-one _)) in
+      h ∙ ap (dot g.cols z.0) head ∙ dot_linear g.cols z.0 𝟙 p.head a ∙ ap₂ ◌+◌
+          (mul_comm _ _ ∙ mul-one _)
+          (transpose_dot g.ids g.cols coeff z.0 p.fees ∙ sym (same g.ids p.fees z.1 (lift z.0).1 (unique pos z ok)))
+
+
+  pub order : Positive → (ps : List Price) → On ps Receipt → (z w : Plan) → Extend z → Extend w →
+      L.Lex (map original ps) z.0 w.0 ↔ L.Lex (map stage ps) z w
+  order _ [] _ z w _ _ = (λ h. h,λ h. h)
+  order hp (p ∷ ps) hr z w hz hw =
+      let a = cost hp p hr.0 z hz in
+      let b = cost hp p hr.0 w hw in
+      let ih = order hp ps hr.1 z w hz hw in
+      (λ h. (subst₂ ◌≤◌ a b h.0,λ eq. ih.0 (h.1 (a ∙ eq ∙ sym b))),
+       λ h. (subst₂ ◌≤◌ (sym a) (sym b) h.0,λ eq. ih.1 (h.1 (sym a ∙ eq ∙ b))))
+
+  pub lock : Positive → (p : Price) → Receipt p → (z w : Plan) → Extend z → Extend w →
+      (stage p z ≡ stage p w) ↔ (original p z.0 ≡ original p w.0)
+  lock hp p h z w hz hw =
+      let a = cost hp p h z hz in let b = cost hp p h w hw in
+      (λ eq. a ∙ eq ∙ sym b,λ eq. sym a ∙ eq ∙ b)
+
+  -- Each stage can have a different incumbent. Transfer the entire
+  -- stack of already imposed equalities, in the original order.
+  pub locks : Positive → (ws : List (Price × Plan)) →
+      On ws (λ w. Receipt w.0 × Extend w.1) → (z : Plan) → Extend z →
+      On ws (λ w. stage w.0 z ≡ stage w.0 w.1) ↔
+      On ws (λ w. original w.0 z.0 ≡ original w.0 w.1.0)
+  locks _ [] _ _ _ = (λ _. tt,λ _. tt)
+  locks hp (w ∷ ws) h z ok =
+      let a = lock hp w.0 h.0.0 z w.1 ok h.0.1 in
+      let b = locks hp ws h.1 z ok in
+      (λ e. (a.0 e.0,b.0 e.1),λ e. (a.1 e.0,b.1 e.1))
+
+  pub strict : Positive → (ps : List Price) → On ps Receipt → (z w : Plan) → Extend z → Extend w →
+      R.Strict (map original ps) z.0 w.0 ↔ R.Strict (map stage ps) z w
+  strict hp ps h z w hz hw =
+      let a = order hp ps h z w hz hw in let b = order hp ps h w z hw hz in
+      (λ e. (a.0 e.0,λ r. e.1 (b.1 r)),λ e. (a.1 e.0,λ r. e.1 (b.0 r)))
+
+  -- Other rows, integrality restrictions and prior locks use original
+  -- coordinates. Each later objective can use a different fee vector.
+  abbrev pub Base : (V → Type 0) → V → Type 0
+  Base pred x = pred x × On g.cols (λ j. 𝟘 ≤ x j)
+
+  abbrev pub Expanded : (V → Type 0) → Plan → Type 0
+  Expanded pred z = Base pred z.0 × Extend z
+
+  pub optimal : Positive → (ps : List Price) → On ps Receipt → (pred : V → Type 0) (z : Plan) →
+      L.Optimal (map stage ps) (Expanded pred) z ↔
+      (Extend z × L.Optimal (map original ps) (Base pred) z.0)
+  optimal hp ps h pred z =
+      (λ win. (win.0.1,(win.0.0,λ y hy.
+            let ext = feasible hp y hy.1 in
+            (order hp ps h z (lift y) win.0.1 ext).1 (win.1 (lift y) (hy,ext)))),
+       λ src. ((src.1.0,src.0),λ w hw. (order hp ps h z w src.0 hw.1).0 (src.1.1 w.0 hw.0)))
+
+  -- An exact certificate check independent of the chunk generator.
+  abbrev pub check : (p : Price) → Dec (Positive × Receipt p)
+  check p = and (check_on g.ids (λ k. 𝟘 < g.scale k) (λ k. not (check_le (g.scale k) 𝟘)))
+      (check_on g.cols (λ j. p.exact j ≡ p.head j + transpose_rows g.ids coeff p.fees j)
+        (λ j. Q.ℚ_discrete _ _))
+
+  abbrev pub verify : Bool → Price → Bool
+  verify available p = available && decide (check p)
+
+  pub verified : (available : Bool) (p : Price) →
+      (verify available p ≡ true) ↔ ((available ≡ true) × (Positive × Receipt p))
+  verified available p =
+      (λ ok. let a = (and-eq-true_iff _ _).0 ok in (a.0,(decide_iff (check p)).0 a.1),
+       λ ok. (and-eq-true_iff _ _).1 (ok.0,(decide_iff (check p)).1 ok.1))
+
+  -- A missing split or a failed exact comparison cannot authorize a
+  -- main candidate. The probe must remain unresolved until rechecked.
+  pub incomplete : (available : Bool) (p : Price) (rs : List ℕ) (A : ℕ → V) (b x : V) →
+      (available ≡ false) ⊎ (¬ (Positive × Receipt p)) →
+      P.retry rs g.cols A b [ P.main false (verify available p) x ] ≡ unresolved
+  incomplete available p rs A b x failed = go (verify available p) refl
+    where
+      go : (v : Bool) → verify available p ≡ v →
+          P.retry rs g.cols A b [ P.main false v x ] ≡ unresolved
+      go false _ = refl
+      go true ok =
+          let h = (verified available p).0 ok in
+          absurd (elim failed [ inl miss ↦ false≢true (sym miss ∙ h.0) | inr reject ↦ reject h.1 ])
+
+
+-- When a complete stage has just one priced variable, its positive
+-- original coefficient can be replaced by 1. All surrounding stages,
+-- including any compatibility objective, are left unchanged.
+pub singleton : (j : ℕ) (q : ℚ) → 𝟘 < q → (pred : V → Type 0)
+    (before after : List (V → ℚ)) (w : V) → pred w →
+    let unit = λ (x : V). x j in let full = R.scaled q unit in
+    let u = before ++ (unit ∷ after) in let r = before ++ (full ∷ after) in
+    R.order pred unit full ×
+    ((x y : V) → pred x → pred y → R.Strict u x y ↔ R.Strict r x y) ×
+    ((x : V) → pred x → (unit x ≡ unit w) ↔ (full x ≡ full w)) ×
+    ((x : V) → L.Optimal u pred x ↔ L.Optimal r pred x) ×
+    ((x : V) → L.Optimal after (λ y. pred y × (unit y ≡ unit w)) x ↔
+               L.Optimal after (λ y. pred y × (full y ≡ full w)) x)
+singleton j q h pred before after w hw =
+    let f = λ (x : V). x j in let g = R.scaled q f in
+    let e = R.factor pred q f h in let law = R.compare pred f g e in
+    let seq = R.sequence pred f g e before after in
+    (law,seq.1,λ x hx. R.tied pred f g law x w hx hw,seq.0,R.remaining pred f g e w hw after)
+
+-- Two original variables share y = (x₀+x₁)/(3/2). Source fee 1/2
+-- gives each an effective 1/3, sink fee 1 gives 2/3. Reusing the
+-- source fee for the sink or omitting the split must fail verification.
+abbrev example : Layout
+example = record { cols = [ 0,1 ]; ids = [ 0 ]; scale = λ _. 3 // 2; mask = λ _ _. true }
+
+abbrev bill : ℚ → ℚ → Price
+bill q f = record { exact = λ _. q; head = λ _. 𝟘; fees = λ _. f }
+
+pub shared : (verify example true (bill (1 // 3) (1 // 2)) ≡ true) ×
+    (verify example true (bill (2 // 3) 𝟙) ≡ true) ×
+    (verify example true (bill (2 // 3) (1 // 2)) ≡ false) ×
+    (verify example false (bill (2 // 3) 𝟙) ≡ false)
+unfolding computes dot check_on check_le decide and not
+shared = (refl,refl,refl,refl)

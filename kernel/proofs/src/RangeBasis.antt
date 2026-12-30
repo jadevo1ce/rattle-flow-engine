@@ -1,0 +1,441 @@
+-- spillRangeQuery transposes the coefficients, then selects *source* rows.
+-- The last column of the transposed scratch is padding, not b. The check
+-- on b is separate. All equalities and endpoint witnesses here are exact.
+use Flow.BasisReplay as B
+use Flow.Simplex as S
+use Flow.SpillOptimalFace as O
+use Flow.LexStages as L
+from Flow.Certificates use On, dot, dot_zero, apply_rows, transpose_rows, transpose_dot
+from native.Rat use ℚ, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌, ◌//◌, neg, add_assoc, add_comm,
+    add-zero, add-neg, add_mono, mul_comm, mul-one, mul-zero, zero-mul, mul-add,
+    mul-pos, ≤_refl, ≤_dec, ≤_antisymm, ≤_of_≡, total, zero-lt-one, computes
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, subst₂, fun_ext, ◌∙◌
+
+mod _ {I : Type 0} where
+  each : (is : List I) (P Q : I → Type 0) → ((i : I) → P i → Q i) → On is P → On is Q
+  each [] P Q f h = tt
+  each (i ∷ is) P Q f h = (f i h.0,each is P Q f h.1)
+
+  all : (is : List I) (P : I → Type 0) → ((i : I) → P i) → On is P
+  all [] P f = tt
+  all (i ∷ is) P f = (f i,all is P f)
+
+  replace : (is : List I) (x a b : I → ℚ) →
+      On is (λ i. a i ≡ b i) → dot is x a ≡ dot is x b
+  unfolding dot
+  replace [] x a b h = refl
+  replace (i ∷ is) x a b h =
+      ap₂ ◌+◌ (ap (x i *◌) h.0) (replace is x a b h.1)
+
+-- The exact analogue of the host verifier needs neither a rank oracle
+-- nor the row-operation log. The selected rows themselves are exempt
+-- from the reconstruction loop. The other rows use signed weights.
+mod _ {R C K : Type 0} (rs : List R) (js : List C) (ks : List K)
+    (A : R → C → ℚ) (b : R → ℚ) (pivot : K → R) where
+  abbrev pub source : (C → ℚ) → Type 0
+  source = S.Equalities rs js A b
+
+  abbrev pub rows : K → C → ℚ
+  rows k = A (pivot k)
+
+  abbrev pub rhs : K → ℚ
+  rhs k = b (pivot k)
+
+  abbrev pub selected : (C → ℚ) → Type 0
+  selected = S.Equalities ks js rows rhs
+
+  abbrev pub Valid : Type 0
+  Valid = On ks (λ k. S.Present (pivot k) rs)
+
+  abbrev pub Picked : R → Type 0
+  Picked i = (k : K) × S.Present k ks × (pivot k ≡ i)
+
+  abbrev pub Rebuilt : (K → R → ℚ) → R → Type 0
+  Rebuilt table i =
+      On js (λ j. A i j ≡ dot ks (λ k. table k i) (λ k. rows k j)) ×
+      (b i ≡ dot ks (λ k. table k i) rhs)
+
+  abbrev pub Checked : (K → R → ℚ) → Type 0
+  Checked table = On rs (λ i. Picked i ⊎ Rebuilt table i)
+
+  -- makeFace skips 0 = 0 after projecting columns. Such an original
+  -- row is covered even if the reduced table has no column for it.
+  pub empty-row : (table : K → R → ℚ) (i : R) →
+      On js (λ j. A i j ≡ 𝟘) → b i ≡ 𝟘 → On ks (λ k. table k i ≡ 𝟘) → Rebuilt table i
+  unfolding dot
+  empty-row table i zero rhs-zero blank =
+      let vanish : (v : K → ℚ) → dot ks (λ k. table k i) v ≡ 𝟘 = λ v.
+          vanish-at ks v blank in
+      (each js (λ j. A i j ≡ 𝟘) (λ j. A i j ≡ dot ks (λ k. table k i) (λ k. rows k j))
+         (λ j e. e ∙ sym (vanish (λ k. rows k j))) zero,rhs-zero ∙ sym (vanish rhs))
+    where
+      vanish-at : (is : List K) (v : K → ℚ) → On is (λ k. table k i ≡ 𝟘) →
+          dot is (λ k. table k i) v ≡ 𝟘
+      vanish-at [] v h = refl
+      vanish-at (k ∷ is) v h =
+          ap₂ ◌+◌ (ap (◌* v k) h.0 ∙ zero-mul (v k)) (vanish-at is v h.1) ∙ add-zero 𝟘
+
+  pub relax : Valid → (x : C → ℚ) → source x → selected x
+  relax valid x hx =
+      (hx.0,each ks (λ k. S.Present (pivot k) rs) (λ k. dot js x (rows k) ≡ rhs k)
+          (λ k p. O.member (pivot k) rs (λ i. dot js x (A i) ≡ b i) p hx.1) valid)
+
+  pub reconstruct : (table : K → R → ℚ) (i : R) → Picked i ⊎ Rebuilt table i →
+      (x : C → ℚ) → selected x → dot js x (A i) ≡ b i
+  reconstruct table i (inl keep) x hx =
+      subst (λ r. dot js x (A r) ≡ b r) keep.2
+        (O.member keep.0 ks (λ k. dot js x (rows k) ≡ rhs k) keep.1 hx.1)
+  reconstruct table i (inr ok) x hx =
+      let w = λ (k : K). table k i in
+      replace js x (A i) (transpose_rows ks rows w) ok.0
+      ∙ transpose_dot ks js rows x w
+      ∙ replace ks w (apply_rows js rows x) rhs hx.1 ∙ sym ok.1
+
+  pub feasible : Valid → (table : K → R → ℚ) → Checked table → O.Same source selected
+  feasible valid table check x =
+      (relax valid x,λ hx. (hx.0,each rs (λ i. Picked i ⊎ Rebuilt table i)
+          (λ i. dot js x (A i) ≡ b i) (λ i h. reconstruct table i h x hx) check))
+
+  pub optimal : Valid → (table : K → R → ℚ) → Checked table →
+      (fs : List ((C → ℚ) → ℚ)) → O.Same (L.Optimal fs source) (L.Optimal fs selected)
+  optimal valid table check fs = O.optimal-same fs source selected (feasible valid table check)
+
+  pub range : Valid → (table : K → R → ℚ) → Checked table →
+      (fs : List ((C → ℚ) → ℚ)) (f : (C → ℚ) → ℚ) (l u : ℚ) →
+      O.Range (L.Optimal fs source) f l u ↔ O.Range (L.Optimal fs selected) f l u
+  range valid table check fs f l u =
+      O.range _ _ (optimal valid table check fs) f l u
+
+  -- A successful reduced minimization is also a source optimum iff
+  -- its witness satisfies the original constraints. No span claim or
+  -- independence of the selected equations is used in this direction.
+  pub endpoint : Valid → (c x : C → ℚ) → S.Best ks js rows rhs c x →
+      source x ↔ S.Best rs js A b c x
+  endpoint valid c x best =
+      ((λ hx. (hx,λ z hz. best.1 z (relax valid z hz))),λ h. h.0)
+
+  pub certified : Valid → (c x : C → ℚ) (y : K → ℚ) → source x →
+      S.Reduced ks js rows rhs c y → dot js x c ≡ dot ks y rhs → S.Best rs js A b c x
+  certified valid c x y hx dual gap =
+      (endpoint valid c x
+        (S.phase-two-cert ks js rows rhs c x y (relax valid x hx) dual gap)).0 hx
+
+-- Combine the signs of the two actual cost vectors without imposing
+-- that the endpoints come from the same basis or even the same solve.
+zero-left : (a : ℚ) → 𝟘 + a ≡ a
+zero-left a = add_comm _ _ ∙ add-zero a
+
+cancel : (a b : ℚ) → a + b - b ≡ a
+cancel a b = add_assoc _ _ _ ∙ ap (a +◌) (add-neg b) ∙ add-zero a
+
+swap : (a b c d : ℚ) → a + b + (c + d) ≡ a + c + (b + d)
+swap a b c d =
+    add_assoc _ _ _
+    ∙ ap (a +◌) (sym (add_assoc _ _ _) ∙ ap (◌+ d) (add_comm b c) ∙ add_assoc _ _ _)
+    ∙ sym (add_assoc _ _ _)
+
+mod _ {C : Type 0} where
+  abbrev pub opposite : (C → ℚ) → C → ℚ
+  opposite c j = neg (c j)
+
+  opposite-dot : (js : List C) (x c : C → ℚ) → dot js x c + dot js x (opposite c) ≡ 𝟘
+  unfolding dot
+  opposite-dot [] x c = add-zero 𝟘
+  opposite-dot (j ∷ js) x c =
+      swap _ _ _ _ ∙ ap₂ ◌+◌
+        (sym (mul-add (x j) (c j) (neg (c j))) ∙ ap (x j *◌) (add-neg (c j)) ∙ mul-zero (x j))
+        (opposite-dot js x c) ∙ add-zero 𝟘
+
+  pub max-value : (js : List C) (x c : C → ℚ) →
+      neg (dot js x (opposite c)) ≡ dot js x c
+  max-value js x c =
+      let q = dot js x (opposite c) in
+      sym (zero-left (neg q)) ∙ ap (◌- q) (sym (opposite-dot js x c)) ∙ cancel _ _
+
+  upper : (js : List C) (x z c : C → ℚ) →
+      dot js x (opposite c) ≤ dot js z (opposite c) → dot js z c ≤ dot js x c
+  upper js x z c h =
+      let p = dot js x c in
+      let q = dot js z c in
+      let restore = λ (u v : ℚ) (h : u + v ≡ 𝟘) (w : ℚ).
+          add_comm v (u + w) ∙ add_assoc u w v ∙ ap (u +◌) (add_comm w v)
+          ∙ sym (add_assoc _ _ _) ∙ ap (◌+ w) h ∙ zero-left w in
+      subst₂ ◌≤◌ (restore p _ (opposite-dot js x c) q)
+        (ap (dot js z (opposite c) +◌) (add_comm p q) ∙ restore q _ (opposite-dot js z c) p)
+        (add_mono _ _ (p + q) h)
+
+mod _ {R C K : Type 0} (rs : List R) (js : List C) (ks : List K)
+    (A : R → C → ℚ) (b : R → ℚ) (pivot : K → R)
+    (valid : Valid rs js ks A b pivot) where
+  -- Original fallback and a verified optimum on the relaxation can
+  -- be mixed freely, independently for +c and -c.
+  abbrev pub Answer : (C → ℚ) → (C → ℚ) → Type 0
+  Answer c x = S.Best rs js A b c x ⊎
+      (S.Best ks js (λ k. A (pivot k)) (λ k. b (pivot k)) c x × S.Equalities rs js A b x)
+
+  pub answer : (c x : C → ℚ) → Answer c x → S.Best rs js A b c x
+  answer c x (inl full) = full
+  answer c x (inr verified) = (endpoint rs js ks A b pivot valid c x verified.0).0 verified.1
+
+  pub endpoints : (c lo hi : C → ℚ) → Answer c lo → Answer (opposite c) hi →
+      O.Range (S.Equalities rs js A b) (λ x. dot js x c) (dot js lo c) (dot js hi c)
+  endpoints c lo hi a z =
+      let l = answer c lo a in
+      let u = answer (opposite c) hi z in
+      (l.1,(λ x hx. upper js hi x c (u.1 x hx)),(lo,l.0,refl),(hi,u.0,refl))
+
+-- Replaying a *rectangular* exact elimination explains the orientation
+-- table[k][i]. In a reduced transpose each row either reads back a
+-- pivot slot through the unit block, or is identically zero. Elementary
+-- steps are injective, so the relation also holds before the replay.
+mod _ {R C : Type 0} (eq : Discrete C) (ks : List C) (distinct : S.Distinct ks)
+    (A : R → C → ℚ) (pivot : C → R) (log : List (B.Step C R)) where
+  abbrev transposed : C → R → ℚ
+  transposed j i = A i j
+
+  abbrev pub table : C → R → ℚ
+  table = B.result eq log transposed
+
+  abbrev pub Form : Type 0
+  Form = (j : C) →
+      (S.Present j ks × On ks (λ k. table j (pivot k) ≡ S.identity eq j k)) ⊎
+      ((i : R) → table j i ≡ 𝟘)
+
+  read-slot : Form → (i : R) (j : C) →
+      table j i ≡ dot ks (λ k. table k i) (λ k. table j (pivot k))
+  read-slot form i j =
+      let w = λ (k : C). table k i in
+      let a = λ (k : C). table j (pivot k) in
+      elim (form j) [
+        inl h ↦ sym (replace ks w a (S.identity eq j) h.1 ∙ S.identity-dot eq ks w j distinct h.0)
+      | inr z ↦ z i ∙ sym (ap (dot ks w) (fun_ext λ k. z (pivot k)) ∙ dot_zero ks w) ]
+
+  pub transpose-replay : B.Legal eq log transposed → Form →
+      (i : R) (j : C) → A i j ≡ dot ks (λ k. table k i) (λ k. A (pivot k) j)
+  transpose-replay legal form i j =
+      let w = λ (k : C). table k i in
+      let m = λ (a k : C). A (pivot k) a in
+      let replay = fun_ext (read-slot form i) ∙ B.linear eq ks w log transposed m in
+      ap (λ f. f j) (B.injective eq log transposed legal (A i) (apply_rows ks m w) replay)
+
+  pub replay-domain : B.Legal eq log transposed → Form →
+      (rs : List R) (js : List C) (b : R → ℚ) → Valid rs js ks A b pivot →
+      On rs (λ i. Picked rs js ks A b pivot i ⊎
+          (b i ≡ dot ks (λ k. table k i) (λ k. b (pivot k)))) →
+      O.Same (S.Equalities rs js A b)
+          (S.Equalities ks js (λ k. A (pivot k)) (λ k. b (pivot k)))
+  replay-domain legal form rs js b valid h =
+      let keep = Picked rs js ks A b pivot in
+      let rhs-ok = λ (i : R). b i ≡ dot ks (λ k. table k i) (λ k. b (pivot k)) in
+      let ok = Rebuilt rs js ks A b pivot table in
+      feasible rs js ks A b pivot valid table
+          (each rs (λ i. keep i ⊎ rhs-ok i) (λ i. keep i ⊎ ok i)
+              (λ i r. elim r [
+                  inl q ↦ inl q
+                | inr q ↦ inr (all js _ (transpose-replay legal form i),q) ]) h)
+
+-- With independently validated endpoints we can also transport the
+-- interval through the hidden-column projection. This requires no
+-- reconstruction certificate for the omitted equations. The original
+-- point recheck is on the projected source rows, including their RHS.
+pub spill-endpoints : {R C K : Type 0} (show : C → Bool) (rs : List R) (cols : List C)
+    (ks : List K) (A : R → C → ℚ) (b : R → ℚ) (pivot : K → R)
+    (hidden : (x : C → ℚ) → S.Equalities rs cols A b x → O.Hidden show cols x)
+    (valid : Valid rs (O.pending show cols) ks A b pivot) (c lo hi : C → ℚ) →
+    let js = O.pending show cols in
+    Answer rs js ks A b pivot valid c lo →
+    Answer rs js ks A b pivot valid (opposite c) hi →
+    O.Range (S.Equalities rs cols A b) (λ x. dot cols x c) (dot js lo c) (dot js hi c)
+spill-endpoints show rs cols ks A b pivot hidden valid c lo hi l u =
+    let js = O.pending show cols in
+    let eq = O.same-range (S.Equalities rs cols A b) (λ x. dot cols x c)
+               (S.Equalities rs js A b) (λ x. dot js x c)
+               (O.projected-values show cols A b rs hidden c) (dot js lo c) (dot js hi c) in
+    eq.1 (endpoints rs js ks A b pivot valid c lo hi l u)
+
+-- Bind the reported pair (lo.value, -hi.value) to the two evaluated
+-- costs. A status code or plausible ordering of the prices cannot
+-- replace either of these equalities.
+pub reported : {R C K : Type 0} (show : C → Bool) (rs : List R) (cols : List C)
+    (ks : List K) (A : R → C → ℚ) (b : R → ℚ) (pivot : K → R)
+    (hidden : (x : C → ℚ) → S.Equalities rs cols A b x → O.Hidden show cols x)
+    (valid : Valid rs (O.pending show cols) ks A b pivot) (c lo hi : C → ℚ) (l u : ℚ) →
+    let js = O.pending show cols in
+    Answer rs js ks A b pivot valid c lo →
+    Answer rs js ks A b pivot valid (opposite c) hi →
+    l ≡ dot js lo c → u ≡ dot js hi (opposite c) →
+    O.Range (S.Equalities rs cols A b) (λ x. dot cols x c) l (neg u)
+reported show rs cols ks A b pivot hidden valid c lo hi l u low high left right =
+    subst₂ (O.Range (S.Equalities rs cols A b) (λ x. dot cols x c))
+        (sym left) (sym (ap neg right ∙ max-value (O.pending show cols) hi c))
+        (spill-endpoints show rs cols ks A b pivot hidden valid c lo hi low high)
+
+-- The first dimension change in makeFace drops known zeros. The second
+-- selects original equations after projection. Transport the same cost
+-- along both changes. A projected 0 = 0 row may use all-zero weights.
+mod _ {R C K : Type 0} (show : C → Bool) (rs : List R) (cols : List C)
+    (ks : List K) (A : R → C → ℚ) (b : R → ℚ) (pivot : K → R)
+    (hidden : (x : C → ℚ) → S.Equalities rs cols A b x → O.Hidden show cols x)
+    (valid : Valid rs (O.pending show cols) ks A b pivot)
+    (w : K → R → ℚ) (check : Checked rs (O.pending show cols) ks A b pivot w) where
+  abbrev projected : (C → ℚ) → Type 0
+  projected = S.Equalities rs (O.pending show cols) A b
+
+  abbrev small : (C → ℚ) → Type 0
+  small = S.Equalities ks (O.pending show cols) (λ k. A (pivot k)) (λ k. b (pivot k))
+
+  pub spill-values : (c : C → ℚ) (q : ℚ) →
+      O.Values (S.Equalities rs cols A b) (λ x. dot cols x c) q ↔
+      O.Values small (λ x. dot (O.pending show cols) x c) q
+  spill-values c q =
+      let js = O.pending show cols in
+      let eq = feasible rs js ks A b pivot valid w check in
+      let a = O.projected-values show cols A b rs hidden c q in
+      let d = O.image projected small eq (λ x. dot js x c) q in
+      ((λ h. d.0 (a.0 h)),λ h. a.1 (d.1 h))
+
+  pub spill-range : (c : C → ℚ) (l u : ℚ) →
+      O.Range (S.Equalities rs cols A b) (λ x. dot cols x c) l u ↔
+      O.Range small (λ x. dot (O.pending show cols) x c) l u
+  spill-range c =
+      O.same-range (S.Equalities rs cols A b) (λ x. dot cols x c) small
+          (λ x. dot (O.pending show cols) x c) (spill-values c)
+
+  pub spill-fixed : (c : C → ℚ) (q : ℚ) →
+      O.Determined (S.Equalities rs cols A b) (λ x. dot cols x c) q ↔
+      O.Determined small (λ x. dot (O.pending show cols) x c) q
+  spill-fixed c =
+      O.same-fixed (S.Equalities rs cols A b) (λ x. dot cols x c) small
+          (λ x. dot (O.pending show cols) x c) (spill-values c)
+
+  pub spill-multiple : (c : C → ℚ) →
+      O.Multiple (S.Equalities rs cols A b) (λ x. dot cols x c) ↔
+      O.Multiple small (λ x. dot (O.pending show cols) x c)
+  spill-multiple c =
+      O.same-multiple (S.Equalities rs cols A b) (λ x. dot cols x c) small
+          (λ x. dot (O.pending show cols) x c) (spill-values c)
+
+-- A small omitted coefficient can change an entire interval. In the
+-- source system x+y=1, εy=0, both variables are nonnegative. The
+-- reduced system keeps only x+y=1. At its maximum of y the residual
+-- ε is also the error of the only incorrectly reconstructed coefficient.
+mod _ where
+  abbrev cols : List Bool
+  cols = [ false,true ]
+
+  abbrev pick : List Bool
+  pick = [ false ]
+
+  abbrev unit : Bool → ℚ
+  unit false = 𝟙
+  unit true = 𝟘
+
+  abbrev cost : Bool → ℚ
+  cost false = 𝟘
+  cost true = 𝟙
+
+  abbrev matrix : ℚ → Bool → Bool → ℚ
+  matrix e false j = 𝟙
+  matrix e true false = 𝟘
+  matrix e true true = e
+
+  abbrev full : ℚ → (Bool → ℚ) → Type 0
+  full e = S.Equalities cols cols (matrix e) unit
+
+  abbrev loose : ℚ → (Bool → ℚ) → Type 0
+  loose e = S.Equalities pick cols (matrix e) unit
+
+  abbrev read : (Bool → ℚ) → ℚ
+  read x = dot cols x cost
+
+  one : 𝟘 ≤ 𝟙
+  one = total 𝟙 𝟘 zero-lt-one
+
+  balance : (x : Bool → ℚ) (e : ℚ) → dot cols x (matrix e false) ≡ x false + x true
+  unfolding dot
+  balance x e = ap₂ ◌+◌ (mul-one _) (add-zero _ ∙ mul-one _)
+
+  amount : (x : Bool → ℚ) → read x ≡ x true
+  unfolding dot
+  amount x = ap₂ ◌+◌ (mul-zero _) (add-zero _ ∙ mul-one _) ∙ zero-left _
+
+  residual : (x : Bool → ℚ) (e : ℚ) → dot cols x (matrix e true) ≡ x true * e
+  unfolding dot
+  residual x e = ap₂ ◌+◌ (mul-zero _) (add-zero _) ∙ zero-left _
+
+  left : (e : ℚ) → full e unit
+  left e = ((one,(≤_refl _,tt)),
+      (balance unit e ∙ add-zero _,(residual unit e ∙ zero-mul _,tt)))
+
+  right : (e : ℚ) → loose e cost
+  right e = ((≤_refl _,(one,tt)),(balance cost e ∙ zero-left _,tt))
+
+  fixed : (e : ℚ) → 𝟘 < e → O.Determined (full e) read 𝟘
+  fixed e positive x h =
+      let zero = sym (residual x e) ∙ h.1.1.0 in
+      let le : x true ≤ 𝟘 = elim (≤_dec (x true) 𝟘) [
+          inl h ↦ h
+        | inr bad ↦ absurd ((mul-pos _ _ bad positive) (≤_of_≡ _ _ zero)) ] in
+      amount x ∙ ≤_antisymm _ _ le h.0.1.0
+
+  interval : (e : ℚ) → O.Range (loose e) read 𝟘 𝟙
+  interval e =
+      ((λ x h. subst (𝟘 ≤◌) (sym (amount x)) h.0.1.0),
+       (λ x h. subst₂ ◌≤◌ (zero-left _ ∙ sym (amount x))
+          (sym (balance x e) ∙ h.1.0) (add_mono _ _ (x true) h.0.0)),
+       (unit,((left e).0,((left e).1.0,tt)),amount unit),
+       (cost,right e,amount cost))
+
+  -- The first column of [Aᵀ|0] is the pivot. At the second source
+  -- row the weight is zero, so [0,ε|0] is compared with [0,0|0].
+  abbrev rebuilt : ℚ → Bool → ℚ
+  rebuilt e j = dot pick (λ _. 𝟘) (λ i. matrix e i j)
+
+  pub approximate : (e tol : ℚ) → 𝟘 < e → e < tol →
+      (rebuilt e false ≡ matrix e true false) ×
+      (matrix e true true - rebuilt e true < tol) ×
+      (dot pick (λ _. 𝟘) unit ≡ unit true) ×
+      (dot cols cost (matrix e true) - unit true < tol) ×
+      O.Range (loose e) read 𝟘 𝟙 × O.Range (full e) read 𝟘 𝟘 ×
+      (¬ full e cost) × (¬ O.Same (full e) (loose e))
+  unfolding dot
+  approximate e tol positive tiny =
+      let zero = add-zero (𝟘 * 𝟙) ∙ zero-mul 𝟙 in
+      let sub = λ (a : ℚ). sym (ap (◌- 𝟘) (add-zero a)) ∙ cancel a 𝟘 in
+      let near = λ (u : ℚ) (eq : u ≡ e). subst (◌< tol) (sym eq) tiny in
+      let equal = fixed e positive in
+      let witness : O.Values (full e) read 𝟘 = (unit,left e,amount unit) in
+      let bad : ¬ full e cost = λ h. zero-lt-one (≤_of_≡ _ _ (sym (amount cost) ∙ equal cost h)) in
+      (zero,near _ (ap (e -◌) zero ∙ sub e),zero,
+       near _ (sub _ ∙ residual cost e ∙ mul_comm 𝟙 e ∙ mul-one e),
+       interval e,
+       ((λ x h. ≤_of_≡ _ _ (sym (equal x h))),(λ x h. ≤_of_≡ _ _ (equal x h)),witness,witness),
+       bad,λ same. bad ((same cost).1 (right e)))
+
+  -- Conversely, mere source feasibility of an alleged minimum does
+  -- not prove it optimal, even if the source test has zero residual.
+  pub feasible-only : loose 𝟘 cost × (¬ S.Best pick cols (matrix 𝟘) unit cost cost)
+  feasible-only =
+      (right 𝟘,λ h. let p = left 𝟘 in
+        zero-lt-one (subst₂ ◌≤◌ (amount cost) (amount unit)
+            (h.1 unit (p.0,(p.1.0,tt)))))
+
+  -- A dyadic example. Even the stricter 10^-8 absolute part of the
+  -- point residual budget accepts the error. The relative allowance is
+  -- unnecessary here. This is a logical limit of tests by tolerance.
+  abbrev tiny : ℚ
+  tiny = 1 // 1073741824
+
+  pub tolerance :
+      (matrix tiny true true - rebuilt tiny true < 1 // 10000000) ×
+      (dot cols cost (matrix tiny true) - unit true < 1 // 100000000) ×
+      O.Range (loose tiny) read 𝟘 𝟙 × O.Range (full tiny) read 𝟘 𝟘 ×
+      (¬ full tiny cost)
+  unfolding computes
+  tolerance =
+      let a = approximate tiny (1 // 10000000) (λ e. e) (λ e. e) in
+      let b = approximate tiny (1 // 100000000) (λ e. e) (λ e. e) in
+      (a.1,b.3,a.4,a.5,a.6)

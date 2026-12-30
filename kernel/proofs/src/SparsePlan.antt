@@ -1,0 +1,1183 @@
+-- The sparse solver exchanges the pivot with row j, skips rows whose
+-- pivot entry is zero, then touches only the union of two supports.
+-- Width counts entries of the entire augmented row, including the RHS.
+use SparsePlanSpec as G
+use Flow.EuclidBlockMeter as E
+use native.Int as Z
+use native.Bits as B
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌, bit_or, bit_and, log2
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length, set, length-set, get_or-set-ne, get_or-set_same
+from native.Bits use test_bit, test_bit-bit_or
+from native.Nat use mul-le-mul_right, suc-mul
+from std.Bool use Bool, true, false, not, cond, decide, and-eq-true_iff, true≢false, false≢true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+abbrev pub Matrix : Type 0
+Matrix = ℕ → ℕ → Z.ℤ
+
+abbrev pub size : ℕ → (ℕ → Z.ℤ) → ℕ
+size zero row = 0
+size (suc k) row = size k row + cond (decide (Z.ℤ_discrete (row k) Z.𝟘)) 0 1
+
+abbrev pub width : ℕ → (ℕ → Z.ℤ) → ℕ
+width n row = size (suc n) row
+
+abbrev pub swap : ℕ → ℕ → ℕ → ℕ
+swap j p i = cond (eqb i j) p (cond (eqb i p) j i)
+
+abbrev pub Schedule : ℕ → ℕ → ℕ → Matrix → (ℕ → Bool) → (ℕ → ℕ → Bool) → Type 0
+Schedule n j p a on hit =
+    (j ≤ p) × (p < n) × (a p j ≢ Z.𝟘) ×
+    ((i : ℕ) → j < i → i < n → ((on i ≡ true) ↔ (a (swap j p i) j ≢ Z.𝟘))) ×
+    ((i k : ℕ) → j < i → i < n → on i ≡ true → j < k → k ≤ n →
+      ((hit i k ≡ true) ↔ ((a (swap j p i) k ≢ Z.𝟘) ⊎ (a p k ≢ Z.𝟘))))
+
+-- Matrix relation at the start of a step. Neither positivity nor a
+-- machine bound on the integer entries is needed.
+abbrev pub Encoded : ℕ → Matrix → G.Vec → G.Vec → Type 0
+Encoded n a ws ms =
+    ((i : ℕ) → i < n → G.at ws i ≡ width n (a i)) ×
+    ((i k : ℕ) → i < n → k ≤ n → (G.live k n ms i ≡ true) ↔ (a i k ≢ Z.𝟘))
+
+abbrev pub Candidate : ℕ → ℕ → Matrix → ℕ → Type 0
+Candidate n j a p = (j ≤ p) × (p < n) × (a p j ≢ Z.𝟘)
+
+abbrev pub First : ℕ → ℕ → Matrix → ℕ → Type 0
+First n j a p = Candidate n j a p ×
+    ((k : ℕ) → Candidate n j a k →
+        (width n (a p) ≤ width n (a k)) × ((width n (a p) ≡ width n (a k)) → p ≤ k))
+
+abbrev pub Singular : ℕ → ℕ → Matrix → Type 0
+Singular n j a = (k : ℕ) → j ≤ k → k < n → a k j ≡ Z.𝟘
+
+either : (a b : Bool) → (a || b) ≡ true → ((a ≡ true) ⊎ (b ≡ true))
+either true b h = inl refl
+either false b h = inr h
+
+yes-left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+yes-left a b e = rw e refl
+
+yes-right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+yes-right true b e = refl
+yes-right false b e = e
+
+mod _ (j : ℕ) (a : Matrix) (ws ms : G.Vec) (fit : Encoded (length ws) a ws ms) where
+  abbrev n : ℕ
+  n = length ws
+
+  abbrev w : ℕ → ℕ
+  w i = width n (a i)
+
+  abbrev Choice : ℕ → ℕ → Type 0
+  Choice i p = ((p ≡ n) × Singular i j a) ⊎
+      (Candidate i j a p ×
+        ((k : ℕ) → Candidate i j a k → (w p ≤ w k) × ((w p ≡ w k) → p ≤ k)))
+
+  take : (i p : ℕ) → i < n → Choice i p → Candidate (suc i) j a i →
+      ((p ≡ n) ⊎ (G.at ws i < G.at ws p)) → Choice (suc i) i
+  take i p lt old now cheaper =
+      inr (now,λ k h. elim (ℕ_discrete i k) [
+        yes e ↦ (omega only (ap w e),λ _. omega only (e))
+      | no ne ↦ let ki : k < i = omega only (h.1,ne) in
+          elim old [
+            inl none ↦ absurd (h.2 (none.1 k h.0 ki))
+          | inr some ↦ let better = some.1 k (h.0,ki,h.2) in
+              elim cheaper [
+                inl no-prev ↦ absurd (omega only (lt,some.0.1,no-prev))
+              | inr strict ↦ let less : w i < w k =
+                      omega only (fit.0 i lt,fit.0 p (omega only (some.0.1,lt)),strict,better.0) in
+                    (omega only (less),λ eq. absurd (omega only (eq,less))) ] ] ])
+
+  abbrev flag : ℕ → ℕ → Bool
+  flag i p = leb j i && G.live j n ms i && (eqb p n || ltb (G.at ws i) (G.at ws p))
+
+  retain : (i p : ℕ) → i < n → Choice i p → flag i p ≡ false → Choice (suc i) p
+  retain i p lt old skip =
+      let reject : j ≤ i → a i j ≢ Z.𝟘 →
+            ¬ ((eqb p n || ltb (G.at ws i) (G.at ws p)) ≡ true) = λ le nz e.
+              let ok = (fit.1 i j lt (omega only (le,lt))).1 nz in
+              let eligible = (and-eq-true_iff _ _).1 ((leb-eq-true_iff _ _).1 le,ok) in
+              false≢true (sym skip ∙ (and-eq-true_iff _ _).1 (eligible,e)) in
+      elim old [
+        inl none ↦ inl (none.0,λ k jk ks. elim (ℕ_discrete k i) [
+            yes e ↦ let le : j ≤ i = omega only (jk,e) in
+              let z : a i j ≡ Z.𝟘 = elim (Z.ℤ_discrete (a i j) Z.𝟘) [
+                  yes eq ↦ eq
+                | no nz ↦ absurd (reject le nz (yes-left _ _ ((eqb-eq-true_iff _ _).1 none.0))) ] in
+              ap (λ r. a r j) e ∙ z
+          | no ne ↦ none.1 k jk (omega only (ks,ne)) ])
+      | inr some ↦ inr ((some.0.0,omega only (some.0.1),some.0.2),λ k h.
+          elim (ℕ_discrete k i) [
+            no ne ↦ some.1 k (h.0,omega only (h.1,ne),h.2)
+          | yes e ↦ let le : j ≤ i = omega only (h.0,e) in
+              let nz : a i j ≢ Z.𝟘 = λ z. h.2 (ap (λ r. a r j) e ∙ z) in
+              let ge : ¬ (G.at ws i < G.at ws p) = λ l.
+                    reject le nz (yes-right _ _ ((ltb-eq-true_iff _ _).1 l)) in
+              (omega only (fit.0 i lt,fit.0 p (omega only (some.0.1,lt)),ge,ap w e),
+               λ _. omega only (e,some.0.1)) ]) ]
+
+  advance : (i p : ℕ) → i < n → Choice i p → (b : Bool) →
+      flag i p ≡ b → Choice (suc i) (cond b i p)
+  advance i p lt old false off = retain i p lt old off
+  advance i p lt old true on =
+      let hd = (and-eq-true_iff _ _).0 on in
+      let h = (and-eq-true_iff _ _).0 hd.0 in
+      let le = (leb-eq-true_iff j i).0 h.0 in
+      take i p lt old (le,omega,(fit.1 i j lt (omega only (le,lt))).0 h.1)
+          (elim (either _ _ hd.1) [
+            inl eq ↦ inl ((eqb-eq-true_iff _ _).0 eq)
+          | inr improve ↦ inr ((ltb-eq-true_iff _ _).0 improve) ])
+
+  chosen : (i : ℕ) → i ≤ n → Choice i (G.select j ws ms i)
+  chosen zero le = inl (refl,λ k _ lt. absurd (omega only (lt)))
+  chosen (suc i) le =
+      advance i (G.select j ws ms i) le (chosen i (omega only (le))) _ refl
+
+  pub pivot : ((G.pivot j ws ms ≡ n) × Singular n j a) ⊎ First n j a (G.pivot j ws ms)
+  pivot = chosen n omega
+
+-- A slot consists of its swapped row number followed by every support
+-- word. In particular bit 31 and the first bit of the next word are
+-- read from distinct addresses.
+abbrev pub row : ℕ → G.Vec → ℕ → ℕ
+row n ys t = G.at ys (G.start n t)
+
+abbrev pub block : ℕ → G.Vec → ℕ → ℕ → ℕ
+block n ys t k = G.at ys (G.start n t + 1 + k)
+
+abbrev pub merged : ℕ → G.Vec → ℕ → ℕ → ℕ → ℕ
+merged n ms p i k = bit_or (G.word n ms p k) (G.word n ms i k)
+
+abbrev pub Rows : ℕ → ℕ → G.Vec → ℕ → ℕ → ℕ → G.Vec → Type 0
+Rows n j ms p stop count ys =
+    ((t : ℕ) → t < count →
+       let i = row n ys t in
+       (j < i) × (i < stop) × (G.live j n ms (G.source j p i) ≡ true) ×
+       ((k : ℕ) → k < G.words n → block n ys t k ≡ merged n ms p (G.source j p i) k)) ×
+    ((r t : ℕ) → r < t → t < count → row n ys r < row n ys t) ×
+    ((i : ℕ) → j < i → i < stop → G.live j n ms (G.source j p i) ≡ true →
+       (t : ℕ) × (t < count) × (row n ys t ≡ i))
+
+before : (n r t : ℕ) → r < t → G.start n r + G.words n < G.start n t
+before n r t h = omega only (mul-le-mul_right (G.stride n) h,suc-mul r (G.stride n))
+
+abbrev Frame : G.Vec → G.Vec → ℕ → ℕ → Type 0
+Frame xs ys a b = (i : ℕ) → ((i < a) ⊎ (b ≤ i)) → G.at ys i ≡ G.at xs i
+
+mod _ (n : ℕ) (ms : G.Vec) (p i : ℕ) (xs : G.Vec) (a : ℕ) where
+  abbrev write : ℕ → G.Vec
+  write = G.merge n ms p i xs a
+
+  written : (m : ℕ) → length (write m) ≡ length xs
+  written zero = refl
+  written (suc m) = length-set (write m) (a + m) (merged n ms p i m) ∙ written m
+
+  outside : (m : ℕ) → Frame xs (write m) a (a + m)
+  outside zero k _ = refl
+  outside (suc m) k h =
+      get_or-set-ne (write m) (a + m) k (merged n ms p i m) 0
+        (λ e. elim h [ inl lt ↦ omega only (lt,e) | inr ge ↦ omega only (ge,e) ])
+        ∙ outside m k (elim h [ inl lt ↦ inl lt | inr ge ↦ inr (omega only (ge)) ])
+
+  word : (m k : ℕ) → a + m ≤ length xs → k < m → G.at (write m) (a + k) ≡ merged n ms p i k
+  word zero k fit lt = absurd (omega only (lt))
+  word (suc m) k fit lt =
+      elim (ℕ_discrete k m) [
+        yes e ↦ rw e (get_or-set_same (write m) (a + m) (merged n ms p i m) 0
+                       (omega only (written m,fit)))
+      | no ne ↦ get_or-set-ne (write m) (a + m) (a + k) (merged n ms p i m) 0
+           (λ e. omega only (ne,e)) ∙ word m k (omega only (fit)) (omega only (lt,ne)) ]
+
+abbrev Kept : ℕ → ℕ → G.Vec → G.Vec → Type 0
+Kept n c xs ys = (t : ℕ) → t < c →
+    (row n ys t ≡ row n xs t) ×
+    ((k : ℕ) → k < G.words n → block n ys t k ≡ block n xs t k)
+
+inherit : (n j : ℕ) (ms : G.Vec) (p i c : ℕ) (xs ys : G.Vec) →
+    Rows n j ms p i c xs → Kept n c xs ys → Rows n j ms p i c ys
+inherit n j ms p i c xs ys old kept =
+    ((λ t lt.
+      let e = kept t lt in let h = old.0 t lt in
+      rw e.0 (h.0,h.1,h.2,λ k l. e.1 k l ∙ h.3 k l)),
+     (λ r t rt tc. omega only ((kept r (omega only (rt,tc))).0,(kept t tc).0,old.1 r t rt tc)),
+     λ u ju ui live. let f = old.2 u ju ui live in (f.0,f.1,(kept f.0 f.1).0 ∙ f.2))
+
+grow : (n j : ℕ) (ms : G.Vec) (p i c : ℕ) (ys : G.Vec) → j < i →
+    G.live j n ms (G.source j p i) ≡ true → Rows n j ms p i c ys →
+    row n ys c ≡ i →
+    ((k : ℕ) → k < G.words n → block n ys c k ≡ merged n ms p (G.source j p i) k) →
+    Rows n j ms p (suc i) (suc c) ys
+grow n j ms p i c ys ji live old id cols =
+      ((λ t tc. elim (ℕ_discrete t c) [
+          yes e ↦ rw (e,id) (ji,omega,live,cols)
+        | no ne ↦ let a = old.0 t (omega only (tc,ne)) in
+            (a.0,omega only (a.1),a.2,a.3) ]),
+       (λ r t rt tc. elim (ℕ_discrete t c) [
+          yes e ↦ rw (e,id) (old.0 r (omega only (e,rt))).1
+        | no ne ↦ old.1 r t rt (omega only (tc,ne)) ]),
+       λ k jk ki active. elim (ℕ_discrete k i) [
+          yes e ↦ (c,omega,id ∙ sym e)
+        | no ne ↦ let a = old.2 k jk (omega only (ki,ne)) active in
+            (a.0,omega only (a.1),a.2) ])
+
+pass : (n j : ℕ) (ms : G.Vec) (p i c : ℕ) (ys : G.Vec) →
+    (j < i → ¬ (G.live j n ms (G.source j p i) ≡ true)) →
+    Rows n j ms p i c ys → Rows n j ms p (suc i) c ys
+pass n j ms p i c ys denied h =
+    ((λ t tc. let a = h.0 t tc in (a.0,omega only (a.1),a.2,a.3)),
+     h.1,λ k jk ki live.
+          let ne : k ≢ i = λ eq. denied (omega only (eq,jk)) (rw eq at live) in
+          h.2 k jk (omega only (ki,ne)) live)
+
+mod _ (n j : ℕ) (ms : G.Vec) (p i c : ℕ) (xs : G.Vec) where
+  abbrev begin : ℕ
+  begin = G.start n c
+
+  abbrev src : ℕ
+  src = G.source j p i
+
+  abbrev headed : G.Vec
+  headed = set xs begin i
+
+  abbrev after : G.Vec
+  after = (G.record-row j n ms p i (c,xs)).1
+
+  record-size : length after ≡ length xs
+  record-size = written n ms p src headed (begin + 1) (G.words n) ∙ length-set xs begin i
+
+  record-frame : Frame xs after begin (G.start n (suc c))
+  record-frame k h =
+      outside n ms p src headed (begin + 1) (G.words n) k
+        (elim h [ inl lt ↦ inl (omega only (lt))
+                | inr ge ↦ inr (omega only (ge,suc-mul c (G.stride n))) ])
+        ∙ get_or-set-ne xs begin k i 0 (λ e. elim h [
+             inl lt ↦ omega only (lt,e)
+           | inr ge ↦ omega only (ge,e,suc-mul c (G.stride n)) ])
+
+  record-old : Rows n j ms p i c xs → Rows n j ms p i c after
+  record-old old = inherit n j ms p i c xs after old λ t lt.
+      let h = before n t c lt in
+      (record-frame _ (inl (omega only (h))),
+       λ k valid. record-frame _ (inl (omega only (h,valid))))
+
+  record-new : j < i → i < n → G.live j n ms src ≡ true →
+      length xs ≡ G.start n n → Rows n j ms p i c xs → c ≤ i →
+      Rows n j ms p (suc i) (suc c) after
+  record-new ji lt live len prev count =
+      let old = record-old prev in
+      let fit : begin + G.words n < length xs =
+            omega only (before n c n (omega only (count,lt)),len) in
+      let id : row n after c ≡ i = outside n ms p src headed (begin + 1)
+          (G.words n) begin (inl omega) ∙ get_or-set_same xs begin i 0 (omega only (fit)) in
+      grow n j ms p i c after ji live old id λ k valid.
+          word n ms p src headed (begin + 1) (G.words n) k
+               (omega only (fit,length-set xs begin i)) valid
+
+abbrev Fits : ℕ → ℕ → ℕ → Type 0
+Fits j i c = (c ≤ i) × (j < i → j + c < i) × (i ≤ j → c ≡ 0)
+
+abbrev Progress : ℕ → ℕ → G.Vec → ℕ → G.Vec → ℕ → G.State → Type 0
+Progress n j ms p out i s =
+    Fits j i s.0 × (length s.1 ≡ G.start n n) ×
+    Rows n j ms p i s.0 s.1 × Frame out s.1 2 (G.start n s.0)
+
+mod _ (n j : ℕ) (ms : G.Vec) (p : ℕ) (out : G.Vec) where
+  step : (i : ℕ) → i < n → (s : G.State) →
+      Progress n j ms p out i s → (b : Bool) →
+      (ltb j i && G.live j n ms (G.source j p i)) ≡ b →
+      Progress n j ms p out (suc i) (cond b (G.record-row j n ms p i s) s)
+  step i lt (c,xs) h false e =
+      let denied : j < i → ¬ (G.live j n ms (G.source j p i) ≡ true) =
+           λ ji hit. false≢true (sym e ∙ (and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 ji,hit)) in
+      ((omega only (h.0.0),
+        (λ le. elim (dec_lt j i) [
+             yes ji ↦ omega only (h.0.1 ji)
+           | no ge ↦ omega only (le,h.0.2 (omega only (ge))) ]),
+        λ le. h.0.2 (omega only (le))),h.1,
+       pass n j ms p i c xs denied h.2,h.3)
+  step i lt (c,xs) h true e =
+      let both = (and-eq-true_iff _ _).0 e in
+      let ji = (ltb-eq-true_iff j i).0 both.0 in
+      ((omega only (h.0.0),(λ _. omega only (h.0.1 ji)),λ le. absurd (omega only (le,ji))),
+       record-size n j ms p i c xs ∙ h.1,
+       record-new n j ms p i c xs ji lt both.1 h.1 h.2 h.0.0,
+       λ k bound. elim bound [
+          inl low ↦ record-frame n j ms p i c xs k (inl (omega only (low))) ∙ h.3 k (inl low)
+        | inr high ↦ record-frame n j ms p i c xs k (inr high) ∙
+            h.3 k (inr (omega only (high,suc-mul c (G.stride n)))) ])
+
+  transcript : length out ≡ G.start n n → (i : ℕ) → i ≤ n →
+      Progress n j ms p out i (G.run j n ms p out i)
+  transcript h zero le =
+      ((omega,(λ lt. absurd (omega only (lt))),λ _. refl),h,
+       ((λ t lt. absurd (omega only (lt))),(λ r t rt lt. absurd (omega only (lt))),
+         λ i ji lt live. absurd (omega only (lt))),λ _ _. refl)
+  transcript h (suc i) le = step i le _ (transcript h i (omega only (le))) _ refl
+
+abbrev pub RowFrame : ℕ → ℕ → G.Vec → ℕ → G.Vec → G.Vec → ℕ → Type 0
+RowFrame n j ms p out ys code =
+    let c = G.at ys 1 in
+    (G.at ys 0 ≡ p) × (code ≡ c + 2) × (j + c < n) × (length ys ≡ length out) ×
+    Rows n j ms p n c ys × ((k : ℕ) → G.start n c ≤ k → G.at ys k ≡ G.at out k)
+
+header : (p c : ℕ) (xs : G.Vec) → 2 ≤ length xs →
+    let ys = G.publish p (c,xs) in
+    (G.at ys 0 ≡ p) × (G.at ys 1 ≡ c) × (length ys ≡ length xs) ×
+    ((k : ℕ) → 2 ≤ k → G.at ys k ≡ G.at xs k)
+header p c xs h =
+    let head = set xs 0 p in
+    (get_or-set-ne head 1 0 c 0 (λ e. omega only (e)) ∙ get_or-set_same xs 0 p 0 (omega only (h)),
+     get_or-set_same head 1 c 0 (omega only (h,length-set xs 0 p)),
+     length-set head 1 c ∙ length-set xs 0 p,
+     λ k hk. get_or-set-ne head 1 k c 0 (λ e. omega only (e,hk))
+            ∙ get_or-set-ne xs 0 k p 0 (λ e. omega only (e,hk)))
+
+pub recorded : (n j : ℕ) (ms : G.Vec) (p : ℕ) (out : G.Vec) →
+    j < n → length out ≡ G.start n n →
+    let s = G.run j n ms p out n in RowFrame n j ms p out (G.publish p s) (s.0 + 2)
+recorded n j ms p out hj len =
+    let s = G.run j n ms p out n in
+    let r = transcript n j ms p out len n omega in
+    let a = header p s.0 s.1 (omega only (r.1)) in
+    let changed = inherit n j ms p n s.0 s.1 (G.publish p s) r.2
+          (λ t ht. (a.3 _ omega,λ k valid. a.3 _ omega)) in
+    let tail : (k : ℕ) → G.start n s.0 ≤ k → G.at (G.publish p s) k ≡ G.at out k =
+          λ k late. a.3 k (omega only (late)) ∙ r.3 k (inr late) in
+    rw a.1 (a.0,refl,r.0.1 hj,a.2 ∙ r.1 ∙ sym len,changed,tail)
+
+-- Looking up a row is only a specification of the consumer. The host
+-- streams these very slots once, from the lowest row to the highest.
+abbrev pub find : ℕ → G.Vec → ℕ → ℕ → ℕ
+find n ys i zero = 0
+find n ys i (suc t) = cond (eqb (row n ys t) i) (suc t) (find n ys i t)
+
+abbrev pub active : ℕ → G.Vec → ℕ → Bool
+active n ys i = ltb 0 (find n ys i (G.at ys 1))
+
+abbrev pub supported : ℕ → G.Vec → ℕ → ℕ → Bool
+supported n ys i k =
+    test_bit (block n ys (find n ys i (G.at ys 1) - 1) (k / 32)) (k % 32)
+
+mod _ (n : ℕ) (ys : G.Vec) (i : ℕ) where
+  read : (c : ℕ) → 0 < find n ys i c →
+      ((find n ys i c - 1) < c) × (row n ys (find n ys i c - 1) ≡ i)
+  read zero pos = absurd (omega only (pos))
+  read (suc t) pos = elim (ℕ_discrete (row n ys t) i) [
+      yes eq ↦ let e : suc t - 1 ≡ t = omega in
+        rw ((eqb-eq-true_iff _ _).1 eq) (omega,ap (row n ys) e ∙ eq)
+    | no ne ↦ let no-hit = (eqb-eq-false_iff _ _).1 ne in
+        let v = read t (rw no-hit at pos) in rw no-hit (omega only (v.0),v.1) ]
+
+  present : (c t : ℕ) → t < c → row n ys t ≡ i → 0 < find n ys i c
+  present zero t lt eq = absurd (omega only (lt))
+  present (suc c) t lt eq = elim (ℕ_discrete (row n ys c) i) [
+      yes e ↦ rw ((eqb-eq-true_iff _ _).1 e) omega
+    | no ne ↦ let diff : t ≢ c = λ e. ne (rw e at eq) in
+        rw ((eqb-eq-false_iff _ _).1 ne) (present c t (omega only (lt,diff)) eq) ]
+
+pub swapped : (j p i : ℕ) → j < i → swap j p i ≡ G.source j p i
+swapped j p i ji = rw ((eqb-eq-false_iff i j).1 (λ e. omega only (ji,e))) refl
+
+source-fits : (n j p i : ℕ) → j < i → i < n → G.source j p i < n
+source-fits n j p i ji lt = elim (ℕ_discrete i p) [
+    yes eq ↦ rw ((eqb-eq-true_iff _ _).1 eq) (omega only (ji,lt))
+  | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne) lt ]
+
+mod _ (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (fit : Encoded n a ws ms)
+      (p : ℕ) (valid : Candidate n j a p) (ys : G.Vec)
+      (rows : Rows n j ms p n (G.at ys 1) ys) where
+  pub addressed : (i : ℕ) → active n ys i ≡ true →
+      let t = find n ys i (G.at ys 1) - 1 in
+      (G.live j n ms (G.source j p i) ≡ true) ×
+      ((k : ℕ) → k < G.words n → block n ys t k ≡ merged n ms p (G.source j p i) k)
+  addressed i on =
+      let h = read n ys i (G.at ys 1) ((ltb-eq-true_iff _ _).0 on) in
+      let e = rows.0 _ h.0 in
+      (rw h.1 at e.2,rw h.1 at e.3)
+
+  enabled : (i : ℕ) → j < i → i < n →
+      (active n ys i ≡ true) ↔ (a (swap j p i) j ≢ Z.𝟘)
+  enabled i ji lt =
+      let e = fit.1 _ j (source-fits n j p i ji lt) (omega only (ji,lt)) in
+      rw (swapped j p i ji)
+        ((λ ok. e.0 (addressed i ok).0),
+         λ nz. let t = rows.2 i ji lt (e.1 nz) in
+               (ltb-eq-true_iff _ _).1 (present n ys i (G.at ys 1) t.0 t.1 t.2))
+
+  covered : (i k : ℕ) → j < i → i < n → active n ys i ≡ true → j < k → k ≤ n →
+      (supported n ys i k ≡ true) ↔ ((a (swap j p i) k ≢ Z.𝟘) ⊎ (a p k ≢ Z.𝟘))
+  covered i k ji lt on jk kn =
+      let l = fit.1 _ k (source-fits n j p i ji lt) kn in
+      let r = fit.1 p k valid.1 kn in
+      let word = (addressed i on).1 (k / 32) (omega only (kn)) in
+      rw (swapped j p i ji,word,test_bit-bit_or)
+        ((λ yes. elim (either _ _ yes) [
+             inl head ↦ inr (r.0 head)
+           | inr old ↦ inl (l.0 old) ]),
+         λ any. elim any [
+             inl old ↦ yes-right _ _ (l.1 old)
+           | inr head ↦ yes-left _ _ (r.1 head) ])
+
+  pub schedule : Schedule n j p a (active n ys) (supported n ys)
+  schedule = (valid.0,valid.1,valid.2,enabled,covered)
+
+abbrev pub Success : ℕ → ℕ → Matrix → G.Vec → G.Vec → ℕ → G.Vec → Type 0
+Success n j a ms out code ys =
+    let p = G.at ys 0 in
+    (2 ≤ code) × First n j a p × Schedule n j p a (active n ys) (supported n ys) ×
+    RowFrame n j ms p out ys code
+
+abbrev pub Outcome : ℕ → ℕ → Matrix → G.Vec → G.Vec → ℕ → G.Vec → Type 0
+Outcome n j a ms out code ys =
+    ((code ≡ 1) × (ys ≡ out) × Singular n j a) ⊎ Success n j a ms out code ys
+
+pub result : (j : ℕ) (a : Matrix) (ws ms out : G.Vec) (code : ℕ) (ys : G.Vec) →
+    Encoded (length ws) a ws ms → G.shape j ws ms out →
+    (code,ys) ≡ G.answer j ws ms out → Outcome (length ws) j a ms out code ys
+result j a ws ms out code ys fit shape eq =
+    let n = length ws in
+    let p = G.pivot j ws ms in
+    let answer = G.answer j ws ms out in
+    let correct : Outcome n j a ms out answer.0 answer.1 = elim (pivot j a ws ms fit) [
+          inl none ↦ rw ((eqb-eq-true_iff _ _).1 none.0) (inl (refl,refl,none.1))
+        | inr some ↦ let ne : p ≢ n = λ e. omega only (e,some.0.1) in
+            let r = G.run j n ms p out n in
+            let y = G.publish p r in
+            let frame = recorded n j ms p out shape.0 shape.3 in
+            let ok = schedule n j a ws ms fit p some.0 y frame.4 in
+            let success : Success n j a ms out (r.0 + 2) y =
+                   (omega,rw frame.0 some,rw frame.0 ok,
+                    subst (λ t. RowFrame n j ms t out y (r.0 + 2)) (sym frame.0) frame) in
+            rw ((eqb-eq-false_iff _ _).1 ne) (inr success) ] in
+    subst (λ pair. Outcome n j a ms out pair.0 pair.1) (sym eq) correct
+
+-- The kernel declines malformed buffers without changing them. In the
+-- singular case, too, the old header and scratch words are not a plan.
+abbrev pub Contract : ℕ → G.Vec → G.Vec → G.Vec → ℕ → G.Vec → Type 0
+Contract j ws ms out code ys =
+    (G.shape j ws ms out → code ≢ 0) × (code ≢ 0 → G.shape j ws ms out) ×
+    (code ≢ 0 → (code,ys) ≡ G.answer j ws ms out) × (code ≡ 0 → ys ≡ out)
+
+pub checked : (j : ℕ) (a : Matrix) (ws ms out : G.Vec) (code : ℕ) (ys : G.Vec) →
+    Encoded (length ws) a ws ms → Contract j ws ms out code ys →
+    ((code ≡ 0) × (ys ≡ out) × (¬ G.shape j ws ms out)) ⊎
+    (G.shape j ws ms out × Outcome (length ws) j a ms out code ys)
+checked j a ws ms out code ys fit h = elim (ℕ_discrete code 0) [
+    yes z ↦ inl (z,h.3 z,λ good. h.0 good z)
+  | no nz ↦ inr (h.1 nz,result j a ws ms out code ys fit (h.1 nz) (h.2 nz)) ]
+
+-- Padding consists only of columns beyond the RHS in the last
+-- allocated word. Bits outside the row's storage have no interpretation.
+abbrev pub NoPadding : ℕ → G.Vec → Type 0
+NoPadding n ms = (i k : ℕ) → i < n → n < k → k / 32 < G.words n → G.live k n ms i ≡ false
+
+pub index : (w b : ℕ) → b < 32 → ((32 * w + b) / 32 ≡ w) × ((32 * w + b) % 32 ≡ b)
+index w b lt = (omega only (lt),omega only (lt))
+
+pub increasing : (w b u k : ℕ) → b < 32 → k < 32 →
+    (32 * w + b < 32 * u + k) ↔ ((w < u) ⊎ ((w ≡ u) × (b < k)))
+increasing w b u k hb hk =
+    ((λ lt. elim (ℕ_discrete w u) [
+       yes eq ↦ inr (eq,omega only (lt,eq))
+     | no ne ↦ inl (omega only (lt,hb,hk,ne)) ]),
+     λ pair. elim pair [
+       inl earlier ↦ omega only (earlier,hb)
+     | inr same ↦ omega only (same) ])
+
+pub unpack : (n j p : ℕ) (ms ys : G.Vec) → p < n → NoPadding n ms →
+    Rows n j ms p n (G.at ys 1) ys →
+    (t w b : ℕ) → t < G.at ys 1 → w < G.words n → b < 32 →
+    test_bit (block n ys t w) b ≡ true → 32 * w + b ≤ n
+unpack n j p ms ys pn pad rows t w b tc hw hb on =
+    let v = rows.0 t tc in
+    let k = 32 * w + b in
+    let pos = index w b hb in
+    let live : (G.live k n ms p || G.live k n ms (G.source j p (row n ys t))) ≡ true =
+          rw (pos.0,pos.1) (rw (v.3 w hw,test_bit-bit_or) at on) in
+    elim (dec_lt n k) [
+      no le ↦ omega only (le)
+    | yes lt ↦ let fit : k / 32 < G.words n = omega only (pos.0,hw) in
+       absurd (false≢true (rw (pad p k pn lt fit) at
+          (rw (pad _ k (source-fits n j p _ v.0 v.1) lt fit) at live))) ]
+
+-- The host distrusts both the status and the output. It rereads width
+-- and support from the untouched copy, starting the cursor at slot 0.
+-- No agreement with select, run, or the unused tail is assumed.
+abbrev pub cursor : ℕ → ℕ → G.Vec → ℕ → ℕ → ℕ
+cursor n j ms p zero = 0
+cursor n j ms p (suc i) =
+    let c = cursor n j ms p i in
+    cond (ltb j i && G.live j n ms (G.source j p i)) (suc c) c
+
+abbrev pub Inspected : ℕ → ℕ → G.Vec → G.Vec → ℕ → G.Vec → Type 0
+Inspected n j ws ms p ys =
+    (i : ℕ) → j < i → i < n →
+    let r = G.source j p i in
+    G.live j n ms r ≡ true →
+    let c = cursor n j ms p i in
+    (¬ (G.at ws r < G.at ws p)) ×
+    (¬ ((G.at ws r ≡ G.at ws p) × (r < p))) ×
+    (row n ys c ≡ i) ×
+    ((k : ℕ) → k < G.words n → block n ys c k ≡ bit_or (G.word n ms r k) (G.word n ms p k))
+
+abbrev pub Verified : ℕ → ℕ → G.Vec → G.Vec → ℕ → G.Vec → Type 0
+Verified n j ws ms code ys =
+    let p = G.at ys 0 in let c = G.at ys 1 in
+    ((code ≡ 1) × ((i : ℕ) → j ≤ i → i < n → G.live j n ms i ≢ true)) ⊎
+    ((j ≤ p) × (p < n) × (c < n - j) × (code ≡ 2 + c) ×
+      (G.live j n ms p ≡ true) × Inspected n j ws ms p ys ×
+      (G.start n (cursor n j ms p n) ≡ G.start n c))
+
+-- Every eligible rival is rechecked once. The pivot itself is the
+-- only row missing from the post-swap suffix.
+pub rival : (n j p k : ℕ) → j ≤ p → p < n → j ≤ k → k < n → k ≢ p →
+    (i : ℕ) × (j < i) × (i < n) × (G.source j p i ≡ k)
+rival n j p k jp pn jk kn ne = elim (ℕ_discrete k j) [
+    yes e ↦ (p,omega only (jp,ne,e),pn,rw ((eqb-eq-true_iff p p).1 refl) (sym e))
+  | no diff ↦ (k,omega only (jk,diff),kn,rw ((eqb-eq-false_iff k p).1 ne) refl) ]
+
+pub inspected-first : (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (p : ℕ) (ys : G.Vec) →
+    Encoded n a ws ms → Candidate n j a p → Inspected n j ws ms p ys → First n j a p
+inspected-first n j a ws ms p ys fit valid ok =
+    (valid,λ k h. elim (ℕ_discrete k p) [
+        yes e ↦ rw e (omega,λ _. omega)
+      | no ne ↦
+          let r = rival n j p k valid.0 valid.1 h.0 h.1 ne in
+          let live = (fit.1 k j h.1 (omega only (h.0,h.1))).1 h.2 in
+          let checked = ok r.0 r.1 r.2 (rw r.3 live) in
+          let no-cheaper = rw r.3 at checked.0 in
+          let no-earlier = rw r.3 at checked.1 in
+          let wp = fit.0 p valid.1 in let wk = fit.0 k h.1 in
+          (omega only (no-cheaper,wp,wk),λ e.
+             let not-first : ¬ (k < p) = λ lt. no-earlier (wk ∙ sym e ∙ sym wp,lt) in
+             omega only (not-first)) ])
+
+mod _ (n j : ℕ) (ws ms : G.Vec) (p : ℕ) (ys : G.Vec) (ok : Inspected n j ws ms p ys) where
+  audit-step : (i : ℕ) → i < n → (c : ℕ) → cursor n j ms p i ≡ c →
+      Rows n j ms p i c ys → (b : Bool) → (ltb j i && G.live j n ms (G.source j p i)) ≡ b →
+      Rows n j ms p (suc i) (cond b (suc c) c) ys
+  audit-step i lt c eq prior false bad = pass n j ms p i c ys
+      (λ ji live. false≢true (sym bad ∙ (and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 ji,live))) prior
+  audit-step i lt c eq prior true hit =
+      let h = (and-eq-true_iff _ _).0 hit in
+      let ji = (ltb-eq-true_iff j i).0 h.0 in
+      let r = ok i ji lt h.1 in
+      grow n j ms p i c ys ji h.1 prior (rw eq at r.2)
+        (λ k hk. (rw eq at r.3 k hk) ∙ B.bit_or_comm _ _)
+
+  inspect : (i : ℕ) → i ≤ n → Rows n j ms p i (cursor n j ms p i) ys
+  inspect zero le =
+      ((λ t lt. absurd (omega only (lt))),(λ r t rt lt. absurd (omega only (lt))),
+        λ k jk lt live. absurd (omega only (lt)))
+  inspect (suc i) le = audit-step i le _ refl (inspect i (omega only (le))) _ refl
+
+pub offset : (n a b : ℕ) → G.start n a ≡ G.start n b → a ≡ b
+offset n a b eq = elim (dec_lt a b) [
+    yes lt ↦ absurd (omega only (eq,before n a b lt))
+  | no ge ↦ elim (dec_lt b a) [
+       yes gt ↦ absurd (omega only (eq,before n b a gt))
+     | no le ↦ omega only (le,ge) ] ]
+
+abbrev pub Decision : ℕ → ℕ → Matrix → G.Vec → ℕ → G.Vec → Type 0
+Decision n j a ms code ys =
+    let p = G.at ys 0 in let c = G.at ys 1 in
+    ((code ≡ 1) × Singular n j a) ⊎
+    ((code ≡ 2 + c) × (j + c < n) × First n j a p ×
+      Rows n j ms p n c ys × Schedule n j p a (active n ys) (supported n ys))
+
+pub host : (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (code : ℕ) (ys : G.Vec) →
+    Encoded n a ws ms → Verified n j ws ms code ys → Decision n j a ms code ys
+host n j a ws ms code ys fit verified = elim verified [
+    inl empty ↦ inl (empty.0,λ k le lt. elim (Z.ℤ_discrete (a k j) Z.𝟘) [
+        yes z ↦ z
+      | no nz ↦ absurd (empty.1 k le lt ((fit.1 k j lt (omega only (le,lt))).1 nz)) ])
+  | inr ok ↦
+      let p = G.at ys 0 in
+      let valid : Candidate n j a p = (ok.0,ok.1,(fit.1 p j ok.1 (omega only (ok.0,ok.1))).0 ok.4) in
+      let first = inspected-first n j a ws ms p ys fit valid ok.5 in
+      let rows = subst (λ c. Rows n j ms p n c ys) (offset n _ _ ok.6)
+            (inspect n j ws ms p ys ok.5 n omega) in
+      inr (ok.3,omega only (ok.0,ok.1,ok.2),first,rows,schedule n j a ws ms fit p valid ys rows) ]
+
+-- Recover the host's cursor directly from a sorted, gap-free frame.
+-- This proves the converse without relying on untouched padding words.
+mod _ (n j : ℕ) (ms : G.Vec) (p c : ℕ) (ys : G.Vec) (rows : Rows n j ms p n c ys) where
+  abbrev Rank : ℕ → ℕ → Type 0
+  Rank i s = (s ≤ c) × ((t : ℕ) → t < c → (t < s) ↔ (row n ys t < i))
+
+  position : (i s : ℕ) → i < n → Rank i s → j < i →
+      G.live j n ms (G.source j p i) ≡ true → (s < c) × (row n ys s ≡ i)
+  position i s bound prev ji live =
+      let hit = rows.2 i ji bound live in
+      let not-low : ¬ (hit.0 < s) = λ lt. omega only ((prev.1 hit.0 hit.1).0 lt,hit.2) in
+      let not-high : ¬ (s < hit.0) = λ gt.
+            let lt = rows.1 s hit.0 gt hit.1 in
+            let low : row n ys s < i = omega only (lt,hit.2) in
+            omega only ((prev.1 s (omega only (gt,hit.1))).1 low) in
+      let eq : s ≡ hit.0 = omega only (not-low,not-high) in
+      (omega only (eq,hit.1),ap (row n ys) eq ∙ hit.2)
+
+  next : (i s : ℕ) → i < n → Rank i s → (b : Bool) →
+      (ltb j i && G.live j n ms (G.source j p i)) ≡ b →
+      Rank (suc i) (cond b (suc s) s)
+  next i s lt prev false e =
+      (prev.0,λ t tc.
+        let h = rows.0 t tc in
+        let off : row n ys t ≢ i = λ eq. false≢true (sym e ∙
+            (and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 (omega only (eq,h.0)),rw eq at h.2)) in
+        ((λ ts. omega only ((prev.1 t tc).0 ts)),λ low. (prev.1 t tc).1 (omega only (low,off))))
+  next i s lt prev true e =
+      let hit = (and-eq-true_iff _ _).0 e in
+      let now = position i s lt prev ((ltb-eq-true_iff _ _).0 hit.0) hit.1 in
+      (now.0,λ t tc. elim (ℕ_discrete t s) [
+          yes eq ↦ ((λ _. omega only (ap (row n ys) eq,now.1)),λ _. omega only (eq))
+        | no ne ↦ ((λ ts. omega only ((prev.1 t tc).0 (omega only (ts,ne)))),λ low.
+            let late : ¬ (s < t) = λ st. omega only (rows.1 s t st tc,now.1,low) in
+            omega only (late)) ])
+
+  rank : (i : ℕ) → i ≤ n → Rank i (cursor n j ms p i)
+  rank zero le = (omega,λ t tc. ((λ lt. absurd (omega only (lt))),λ lt. absurd (omega only (lt))))
+  rank (suc i) le = next i _ le (rank i (omega only (le))) _ refl
+
+  pub amount : cursor n j ms p n ≡ c
+  amount =
+      let q = rank n omega in
+      let no-gap : ¬ (cursor n j ms p n < c) = λ lt.
+          omega only ((q.1 _ lt).1 (rows.0 _ lt).1) in
+      omega only (no-gap,q.0)
+
+pub replay : (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (code : ℕ) (ys : G.Vec) →
+    Encoded n a ws ms → Decision n j a ms code ys → Verified n j ws ms code ys
+replay n j a ws ms code ys fit decision = elim decision [
+    inl bad ↦ inl (bad.0,λ i ji lt e.
+        (fit.1 i j lt (omega only (ji,lt))).0 e (bad.1 i ji lt))
+  | inr ok ↦ let p = G.at ys 0 in let c = G.at ys 1 in
+      let h = ok.2.0 in let rows = ok.3 in
+      let checks : Inspected n j ws ms p ys = λ i ji lt live.
+          let r = G.source j p i in
+          let hi = source-fits n j p i ji lt in
+          let low : j ≤ r = elim (ℕ_discrete i p) [
+               yes e ↦ rw ((eqb-eq-true_iff _ _).1 e) omega
+             | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne) (omega only (ji)) ] in
+          let best = ok.2.1 r (low,hi,(fit.1 r j hi (omega only (low,hi))).0 live) in
+          let wp = fit.0 p h.1 in let wr = fit.0 r hi in
+          let prev = rank n j ms p c ys rows i (omega only (lt)) in
+          let id = position n j ms p c ys rows i _ lt prev ji live in
+          let merge = (rows.0 _ id.0).3 in
+          ((λ cheap. omega only (cheap,wp,wr,best.0)),
+           (λ tie. omega only (tie.1,best.1 (sym wp ∙ sym tie.0 ∙ wr))),
+           id.1,λ k hk. (rw id.1 at merge k hk) ∙ B.bit_or_comm _ _) in
+      inr (h.0,h.1,omega only (ok.1),ok.0,(fit.1 p j h.1 (omega only (h.0,h.1))).1 h.2,
+           checks,ap (G.start n) (amount n j ms p c ys rows)) ]
+
+pub validator : (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (code : ℕ) (ys : G.Vec) →
+    Encoded n a ws ms → Verified n j ws ms code ys ↔ Decision n j a ms code ys
+validator n j a ws ms code ys fit =
+    (host n j a ws ms code ys fit,replay n j a ws ms code ys fit)
+
+pub accepts : (j : ℕ) (a : Matrix) (ws ms out : G.Vec) (code : ℕ) (ys : G.Vec) →
+    Encoded (length ws) a ws ms → G.shape j ws ms out → Contract j ws ms out code ys →
+    Verified (length ws) j ws ms code ys
+accepts j a ws ms out code ys fit shape h =
+    replay (length ws) j a ws ms code ys fit
+       (elim (result j a ws ms out code ys fit shape (h.2 (h.0 shape))) [
+           inl bad ↦ inl (bad.0,bad.2)
+         | inr ok ↦ inr (omega only (ok.3.1),ok.3.2,ok.1,ok.3.4,ok.2) ])
+
+-- Model JS bitwise operands by their unsigned 32-bit residues. This
+-- retains the sign bit even when bits & -bits is negative as an int32.
+abbrev pub clear : ℕ → ℕ
+clear x = bit_and x (x - 1)
+
+abbrev pub low : ℕ → ℕ
+low x = bit_and x (2 ^ 32 - x)
+
+abbrev pub clz : ℕ → ℕ
+clz x = cond (eqb x 0) 32 (31 - log2 x)
+
+abbrev pub digit : ℕ → ℕ
+digit x = 31 - clz (low x)
+
+pub low-power : (x : ℕ) → 0 < x → x < 2 ^ 32 →
+    (digit x < 32) × (low x ≡ 2 ^ digit x) × (x % (2 ^ digit x) ≡ 0)
+low-power x pos range =
+    let t = E.power x pos in
+    let eq = E.mask x 32 pos range ∙ t.1 in
+    let small : t.0 < 32 = elim (dec_lt t.0 32) [
+          yes lt ↦ lt
+        | no ge ↦ absurd (omega only (range,eq,B.bit_and-le_left x (2 ^ 32 - x),
+                      B.two-pow-le-two-pow 32 t.0 (omega only (ge)))) ] in
+    let nz : low x ≢ 0 = λ e. omega only (eq,e,B.two-pow-pos t.0) in
+    let ge : ¬ (log2 (low x) < t.0) = λ lt.
+          omega only (eq,B.lt-log2_self (low x),B.two-pow-le-two-pow _ _ lt) in
+    let le : ¬ (t.0 < log2 (low x)) = λ lt.
+          omega only (eq,B.log2_self-le (low x) (omega only (nz)),
+                      B.two-pow-lt-two-pow _ _ lt) in
+    let d : digit x ≡ t.0 = rw ((eqb-eq-false_iff _ _).1 nz) (omega only (small,ge,le)) in
+    rw d (small,eq,t.2)
+
+test-low : (x k : ℕ) → 0 < x → x < 2 ^ 32 → k < 32 →
+    (test_bit x k && not (test_bit (x - 1) k)) ≡ eqb k (digit x)
+test-low x k pos range lt =
+    let neg : B.bit_not 32 (x - 1) ≡ 2 ^ 32 - x =
+          omega only (B.bit_not_of_lt 32 (x - 1) (omega only (range)),pos,range) in
+    let raw = B.test_bit-bit_and x (B.bit_not 32 (x - 1)) k ∙
+          rw (B.test_bit-bit_not,(ltb-eq-true_iff _ _).1 lt) refl in
+    sym raw ∙ ap (λ q. test_bit (bit_and x q) k) neg ∙
+      ap (λ q. test_bit q k) (low-power x pos range).1 ∙ B.test_bit-two-pow _ k
+
+pub least : (x : ℕ) → 0 < x → x < 2 ^ 32 →
+    let i = digit x in (i < 32) × (test_bit x i ≡ true) ×
+      ((k : ℕ) → k < i → test_bit x k ≡ false)
+least x pos range =
+    let t = low-power x pos range in let i = digit x in
+    let here = test-low x i pos range t.0 ∙ (eqb-eq-true_iff i i).1 refl in
+    (t.0,((and-eq-true_iff _ _).0 here).0,λ k lt.
+      let eq = sym (B.test_bit-mod-two-pow i x k) ∙
+               ap (λ y. test_bit y k) t.2 ∙ B.zero-test_bit k in
+      rw ((ltb-eq-true_iff _ _).1 lt) at eq)
+
+pub clears : (x k : ℕ) → 0 < x → x < 2 ^ 32 → k < 32 →
+    (test_bit (clear x) k ≡ true) ↔ ((digit x < k) × (test_bit x k ≡ true))
+clears x k pos range lt =
+    let t = least x pos range in let l = test-low x k pos range lt in
+    rw B.test_bit-bit_and
+      ((λ h. let both = (and-eq-true_iff _ _).0 h in
+             let ne : k ≢ digit x = λ eq.
+                false≢true ((rw (both.0,both.1) at l) ∙ (eqb-eq-true_iff _ _).1 eq) in
+             let ge : ¬ (k < digit x) = λ less.
+                false≢true (sym (t.2 k less) ∙ both.0) in
+             (omega only (ne,ge),both.0)),
+       λ h. let off : eqb k (digit x) ≡ false =
+                  (eqb-eq-false_iff _ _).1 (λ eq. omega only (h.0,eq)) in
+            let on : test_bit (x - 1) k ≡ true = was _ (rw h.1 at l ∙ off) in
+            (and-eq-true_iff _ _).1 (h.1,on))
+  where
+    was : (b : Bool) → not b ≡ false → b ≡ true
+    was true h = refl
+    was false h = absurd (true≢false h)
+
+abbrev pub enumerate : ℕ → ℕ → List ℕ
+enumerate zero x = []
+enumerate (suc f) x =
+    cond (eqb x 0) [] (digit x ∷ enumerate f (clear x))
+
+abbrev pub Listed : List ℕ → ℕ → Type 0
+Listed [] i = ⊥
+Listed (x ∷ xs) i = (i ≡ x) ⊎ Listed xs i
+
+abbrev pub Rising : List ℕ → Type 0
+Rising [] = Unit
+Rising (x ∷ xs) = ((i : ℕ) → Listed xs i → x < i) × Rising xs
+
+abbrev pub Traversal : ℕ → List ℕ → Type 0
+Traversal x [] = x ≡ 0
+Traversal x (k ∷ xs) = (0 < x) × (k ≡ digit x) × Traversal (clear x) xs
+
+abbrev pub Exact : ℕ → List ℕ → Type 0
+Exact x xs = Traversal x xs × Rising xs ×
+    ((i : ℕ) → Listed xs i ↔ ((i < 32) × (test_bit x i ≡ true)))
+
+empty : Exact 0 []
+empty = (refl,tt,λ i. ((λ no-hit. absurd no-hit),λ h. false≢true (sym (B.zero-test_bit i) ∙ h.1)))
+
+more : (x : ℕ) (xs : List ℕ) → 0 < x → x < 2 ^ 32 →
+    Exact (clear x) xs → Exact x (digit x ∷ xs)
+more x xs pos range old =
+    let t = least x pos range in
+    let rest : (i : ℕ) → Listed xs i → (digit x < i) × (i < 32) × (test_bit x i ≡ true) =
+         λ i hit. let k = (old.2 i).0 hit in
+           let g = (clears x i pos range k.0).0 k.1 in (g.0,k.0,g.1) in
+    ((pos,refl,old.0),((λ i hit. (rest i hit).0),old.1),λ i.
+       ((λ hit. elim hit [
+           inl eq ↦ rw eq (t.0,t.1)
+         | inr later ↦ let k = rest i later in (k.1,k.2) ]),
+        λ h. elim (ℕ_discrete i (digit x)) [
+          yes eq ↦ inl eq
+        | no ne ↦ let ge : ¬ (i < digit x) = λ lt. false≢true (sym (t.2 i lt) ∙ h.1) in
+          inr ((old.2 i).1 (h.0,(clears x i pos range h.0).1 (omega only (ge,ne),h.1))) ]))
+
+scan : (f x : ℕ) → x < 2 ^ 32 →
+    ((i : ℕ) → i < 32 → test_bit x i ≡ true → 32 ≤ i + f) → Exact x (enumerate f x)
+scan zero x range h = elim (ℕ_discrete x 0) [
+    yes z ↦ rw z empty
+  | no nz ↦ let v = least x (omega only (nz)) range in
+      absurd (omega only (h _ v.0 v.1,v.0)) ]
+scan (suc f) x range h = elim (ℕ_discrete x 0) [
+    yes z ↦ rw z empty
+  | no nz ↦ let pos : 0 < x = omega only (nz) in
+      let v = least x pos range in
+      let bound = h _ v.0 v.1 in
+      let step = scan f (clear x) (omega only (B.bit_and-le_left x (x - 1),range))
+          (λ i lt bit. omega only (bound,((clears x i pos range lt).0 bit).0)) in
+      rw ((eqb-eq-false_iff _ _).1 nz) (more x _ pos range step) ]
+
+pub word-scan : (x : ℕ) → x < 2 ^ 32 → Exact x (enumerate 32 x)
+word-scan x range = scan 32 x range (λ _ _ _. omega)
+
+-- The first participating word masks off the old pivot and all
+-- earlier columns. A pivot in bit 31 starts with a fresh word.
+abbrev pub first-word : ℕ → ℕ
+first-word j = (j + 1) / 32
+
+abbrev pub keep : ℕ → ℕ → ℕ → ℕ
+keep j w x = cond (eqb w (first-word j))
+    (bit_and x (B.bit_not 32 (2 ^ ((j + 1) % 32) - 1))) x
+
+mask-bound : (j w x : ℕ) → x < 2 ^ 32 → keep j w x < 2 ^ 32
+mask-bound j w x bound = elim (ℕ_discrete w (first-word j)) [
+    yes e ↦ rw ((eqb-eq-true_iff _ _).1 e)
+      (omega only (bound,B.bit_and-le_left x (B.bit_not 32 (2 ^ ((j + 1) % 32) - 1))))
+  | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne) bound ]
+
+pub masking : (j w x b : ℕ) → first-word j ≤ w → b < 32 →
+    (test_bit (keep j w x) b ≡ true) ↔ ((j < 32 * w + b) × (test_bit x b ≡ true))
+masking j w x b first digit-ok = elim (ℕ_discrete w (first-word j)) [
+    yes e ↦
+      let mask = B.bit_not 32 (2 ^ ((j + 1) % 32) - 1) in
+      let test : test_bit mask b ≡ not (ltb b ((j + 1) % 32)) =
+          B.test_bit-bit_not 32 _ b ∙
+          rw ((ltb-eq-true_iff _ _).1 digit-ok,B.test_bit-two-pow-sub-one) refl in
+      rw ((eqb-eq-true_iff _ _).1 e,B.test_bit-bit_and,test)
+        ((λ h. let r = (and-eq-true_iff _ _).0 h in
+           let ge = (ltb-eq-false_iff _ _).0 (off _ r.1) in
+           (omega only (e,ge),r.0)),
+         λ h. let ge : (j + 1) % 32 ≤ b = omega only (h.0,e) in
+             (and-eq-true_iff _ _).1 (h.1,rw ((ltb-eq-false_iff _ _).1 ge) refl))
+  | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne)
+      ((λ h. (omega only (first,ne),h)),λ h. h.1) ]
+  where
+    off : (v : Bool) → not v ≡ true → v ≡ false
+    off false h = refl
+    off true h = absurd (false≢true h)
+
+abbrev pub Words : ℕ → G.Vec → Type 0
+Words n ms = (i w : ℕ) → i < n → w < G.words n → G.word n ms i w < 2 ^ 32
+
+abbrev pub Support : ℕ → ℕ → ℕ → Matrix → ℕ → ℕ → ℕ → Type 0
+Support n j p a i w b =
+    let k = 32 * w + b in
+    (b < 32) × (j < k) × (k ≤ n) × ((a (swap j p i) k ≢ Z.𝟘) ⊎ (a p k ≢ Z.𝟘))
+
+-- Exact loop for one output word. Rows gives ascending nonzero rows,
+-- increasing lifts Rising to strict order across consecutive words.
+pub cells : (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (p : ℕ) (ys : G.Vec) →
+    Encoded n a ws ms → NoPadding n ms → Words n ms → p < n →
+    Rows n j ms p n (G.at ys 1) ys →
+    (r w : ℕ) → r < G.at ys 1 → first-word j ≤ w → w < G.words n →
+    let bits = keep j w (block n ys r w) in
+    let xs = enumerate 32 bits in
+    Exact bits xs × ((b : ℕ) → Listed xs b ↔ Support n j p a (row n ys r) w b)
+cells n j a ws ms p ys fit pad words pn rows r w rc first wn =
+    let i = row n ys r in
+    let h = rows.0 r rc in
+    let src = G.source j p i in
+    let sn = source-fits n j p i h.0 h.1 in
+    let x = block n ys r w in
+    let small : x < 2 ^ 32 = rw (h.3 w wn)
+          (B.bit_or-lt-two-pow 32 _ _ (words p w pn wn) (words src w sn wn)) in
+    let exact = word-scan _ (mask-bound j w x small) in
+    let eq = h.3 w wn in
+    let both : (b : ℕ) → b < 32 →
+          test_bit x b ≡ (G.live (32 * w + b) n ms p || G.live (32 * w + b) n ms src) =
+          λ b valid. let pos = index w b valid in
+          rw (eq,pos.0,pos.1) (test_bit-bit_or _ _ _) in
+    (exact,λ b.
+      ((λ hit.
+          let v = (exact.2 b).0 hit in
+          let raw = (masking j w x b first v.0).0 v.1 in
+          let k = 32 * w + b in
+          let kn = unpack n j p ms ys pn pad rows r w b rc wn v.0 raw.1 in
+          (v.0,raw.0,kn,rw (swapped j p i h.0)
+            (elim (either _ _ (sym (both b v.0) ∙ raw.1)) [
+               inl right ↦ inr ((fit.1 p k pn kn).0 right)
+             | inr left ↦ inl ((fit.1 src k sn kn).0 left) ]))),
+       λ z. (exact.2 b).1 (z.0,(masking j w x b first z.0).1 (z.1,
+          both b z.0 ∙ elim z.3 [
+              inl left ↦ yes-right _ _ ((fit.1 src _ sn z.2).1 (rw (swapped j p i h.0) at left))
+            | inr right ↦ yes-left _ _ ((fit.1 p _ pn z.2).1 right) ]))))
+
+-- A support word is packed from zero with a bitwise OR for each
+-- surviving column. This applies to initialization and reconstruction.
+abbrev pub pack : ℕ → (ℕ → Bool) → ℕ → ℕ
+pack w s zero = 0
+pack w s (suc i) =
+    let x = pack w s i in
+    cond (eqb (i / 32) w && s i) (bit_or x (2 ^ (i % 32))) x
+
+pub word-limit : (w : ℕ) (s : ℕ → Bool) (i : ℕ) → pack w s i < 2 ^ 32
+word-limit w s zero = omega
+word-limit w s (suc i) =
+    let prev = word-limit w s i in
+    let both = B.bit_or-lt-two-pow 32 _ _ prev (B.two-pow-lt-two-pow (i % 32) 32 omega) in
+    grind_qf only (prev,both)
+
+pub unpack-word : (w : ℕ) (s : ℕ → Bool) (i k : ℕ) → k / 32 ≡ w →
+    test_bit (pack w s i) (k % 32) ≡ (ltb k i && s k)
+unpack-word w s zero k same =
+    rw ((ltb-eq-false_iff k 0).1 omega) (B.zero-test_bit (k % 32))
+unpack-word w s (suc i) k same =
+    let prev = unpack-word w s i k same in
+    rw (B.test_bit-cond,test_bit-bit_or,B.test_bit-two-pow,prev)
+       (elim (ℕ_discrete k i) [
+          yes eq ↦ rw eq (grind_qf only (same,eq))
+        | no ne ↦ grind_qf only (ne,same) ])
+
+abbrev pub nonzero : Z.ℤ → Bool
+nonzero x = not (decide (Z.ℤ_discrete x Z.𝟘))
+
+pub nonzero-iff : (x : Z.ℤ) → (nonzero x ≡ true) ↔ (x ≢ Z.𝟘)
+unfolding decide
+nonzero-iff x = go (Z.ℤ_discrete x Z.𝟘)
+  where
+    go : (b : Dec (x ≡ Z.𝟘)) → (not (decide b) ≡ true) ↔ (x ≢ Z.𝟘)
+    go (yes z) = ((λ e. absurd (false≢true e)),λ ne. absurd (ne z))
+    go (no ne) = ((λ _. ne),λ _. refl)
+
+abbrev pub Initial : ℕ → Matrix → G.Vec → G.Vec → Type 0
+Initial n a ws ms =
+    ((i : ℕ) → i < n → G.at ws i ≡ width n (a i)) ×
+    ((i w : ℕ) → i < n → w < G.words n → G.word n ms i w ≡ pack w (λ k. nonzero (a i k)) (suc n))
+
+pub initial : (n : ℕ) (a : Matrix) (ws ms : G.Vec) → Initial n a ws ms →
+    Encoded n a ws ms × NoPadding n ms × Words n ms
+initial n a ws ms h =
+    let one : (i k : ℕ) → i < n → k / 32 < G.words n →
+          G.live k n ms i ≡ (ltb k (suc n) && nonzero (a i k)) = λ i k lt col.
+        rw (h.1 i _ lt col) (unpack-word (k / 32) (λ z. nonzero (a i z)) (suc n) k refl) in
+    ((h.0,λ i k lt kn. rw (one i k lt (omega only (kn)),(ltb-eq-true_iff k (suc n)).1 (omega only (kn)))
+            (nonzero-iff (a i k))),
+     (λ i k lt nk col. one i k lt col ∙ rw ((ltb-eq-false_iff k (suc n)).1 nk) refl),
+     λ i w lt col. rw (h.1 i w lt col) (word-limit w (λ k. nonzero (a i k)) (suc n)))
+
+-- Rebuild one word while streaming the visited bits. A cancellation
+-- leaves the accumulator unchanged, even for a bit present in both rows.
+abbrev pub store : ℕ → (ℕ → Bool) → ℕ → List ℕ → ℕ
+store w s acc [] = acc
+store w s acc (b ∷ bs) =
+    store w s (cond (s (32 * w + b)) (bit_or acc (2 ^ b)) acc) bs
+
+stored-step : (x k b : ℕ) (live : Bool) →
+    (test_bit (cond live (bit_or x (2 ^ b)) x) k ≡ true) ↔
+       ((test_bit x k ≡ true) ⊎ ((k ≡ b) × (live ≡ true)))
+stored-step x k b false =
+    (inl,λ h. elim h [ inl was ↦ was | inr new ↦ absurd (false≢true new.1) ])
+stored-step x k b true = rw (test_bit-bit_or,B.test_bit-two-pow)
+    ((λ h. elim (either _ _ h) [
+          inl was ↦ inl was
+        | inr bit ↦ inr ((eqb-eq-true_iff _ _).0 bit,refl) ]),
+     λ h. elim h [
+          inl was ↦ yes-left _ _ was
+        | inr new ↦ yes-right _ _ ((eqb-eq-true_iff _ _).1 new.0) ])
+
+stored-bits : (w : ℕ) (s : ℕ → Bool) (acc : ℕ) (bs : List ℕ) (k : ℕ) →
+    (test_bit (store w s acc bs) k ≡ true) ↔
+      ((test_bit acc k ≡ true) ⊎ (Listed bs k × (s (32 * w + k) ≡ true)))
+stored-bits w s acc [] k =
+    (inl,λ h. elim h [ inl bit ↦ bit | inr bad ↦ absurd bad.0 ])
+stored-bits w s acc (b ∷ bs) k =
+    let live = s (32 * w + b) in
+    let one = stored-step acc k b live in
+    let sub = stored-bits w s (cond live (bit_or acc (2 ^ b)) acc) bs k in
+    ((λ h. elim (sub.0 h) [
+         inl head ↦ elim (one.0 head) [
+            inl before ↦ inl before
+          | inr here ↦ inr (inl here.0,rw here.0 here.1) ]
+       | inr tail ↦ inr (inr tail.0,tail.1) ]),
+     λ h. sub.1 (elim h [
+        inl bit ↦ inl (one.1 (inl bit))
+      | inr saved ↦ elim saved.0 [
+           inl e ↦ inl (one.1 (inr (e,rw e at saved.1)))
+         | inr rest ↦ inr (rest,saved.1) ] ]))
+
+pub stored : (w : ℕ) (s : ℕ → Bool) (bs : List ℕ) (k : ℕ) →
+    (test_bit (store w s 0 bs) k ≡ true) ↔ (Listed bs k × (s (32 * w + k) ≡ true))
+stored w s bs k =
+    let h = stored-bits w s 0 bs k in
+    ((λ marked. elim (h.0 marked) [
+         inl bad ↦ absurd (false≢true (sym (B.zero-test_bit k) ∙ bad))
+       | inr saved ↦ saved ]),
+     λ kept. h.1 (inr kept))
+
+bit-ext : (a b : Bool) → ((a ≡ true) ↔ (b ≡ true)) → a ≡ b
+bit-ext true b h = sym (h.0 refl)
+bit-ext false true h = h.1 refl
+bit-ext false false h = refl
+
+pub rebuilt : (w : ℕ) (s : ℕ → Bool) (x n : ℕ) → x < 2 ^ 32 →
+    ((b : ℕ) → Listed (enumerate 32 x) b → 32 * w + b ≤ n) →
+    store w s 0 (enumerate 32 x) ≡ pack w (λ k. test_bit x (k % 32) && s k) (suc n)
+rebuilt w s x n bound full =
+    let bs = enumerate 32 x in
+    let g : ℕ → Bool = λ k. test_bit x (k % 32) && s k in
+    B.eq_of_test_bit-eq _ _ λ i.
+      let v = (word-scan x bound).2 i in
+      let a = stored w s bs i in
+      elim (dec_lt i 32) [
+          no high ↦ let ge : 32 ≤ i = omega only (high) in
+            bit-ext _ _
+              ((λ on. absurd (high (v.0 (a.0 on).0).0)),λ on. absurd (false≢true
+                (sym (B.test_bit_of_lt-two-pow 32 _ i (word-limit w g (suc n)) ge) ∙ on)))
+        | yes lt ↦ let k = 32 * w + i in let pos = index w i lt in
+            let r : test_bit (pack w g (suc n)) i ≡ (ltb k (suc n) && (test_bit x i && s k)) =
+                  rw pos.1 at (unpack-word w g (suc n) k pos.0) in
+            rw r (bit-ext _ _
+              ((λ on. let u = a.0 on in
+                 (and-eq-true_iff _ _).1 ((ltb-eq-true_iff k (suc n)).1 (omega only (full i u.0)),
+                      (and-eq-true_iff _ _).1 ((v.0 u.0).1,u.1))),
+               λ on. let h = (and-eq-true_iff _ _).0 ((and-eq-true_iff _ _).0 on).1 in
+                 a.1 (v.1 (lt,h.0),h.1))) ]
+
+-- Two accepted replies can differ in unused scratch, but never in the
+-- status or a word read by elimination. A singular reply reads no slots.
+pub unique : (n j : ℕ) (a : Matrix) (p q : ℕ) →
+    First n j a p → First n j a q → p ≡ q
+unique n j a p q x y =
+    let f = x.1 q y.0 in let g = y.1 p x.0 in
+    let e : width n (a p) ≡ width n (a q) = omega only (f.0,g.0) in
+    omega only (f.1 e,g.1 (sym e))
+
+pub row-position : (n j : ℕ) (ms : G.Vec) (p c : ℕ) (ys : G.Vec) →
+    Rows n j ms p n c ys → (t : ℕ) → t < c →
+    cursor n j ms p (row n ys t) ≡ t
+row-position n j ms p c ys rows t tc =
+    let h = rows.0 t tc in let i = row n ys t in
+    let r = rank n j ms p c ys rows i (omega only (h.1)) in
+    let now = position n j ms p c ys rows i _ h.1 r h.0 h.2 in
+    let s = cursor n j ms p i in
+    let le : ¬ (t < s) = λ lt. omega only (rows.1 t s lt now.0,now.1) in
+    let ge : ¬ (s < t) = λ lt. omega only (rows.1 s t lt tc,now.1) in
+    omega only (le,ge)
+
+same-rows : (n j : ℕ) (ms : G.Vec) (p c : ℕ) (xs : G.Vec) (q d : ℕ) (ys : G.Vec) →
+    Rows n j ms p n c xs → Rows n j ms q n d ys → p ≡ q →
+    (c ≡ d) × Kept n c xs ys
+same-rows n j ms p c xs q d ys left right eq =
+    let e = sym (amount n j ms p c xs left) ∙ ap (λ k. cursor n j ms k n) eq ∙
+          amount n j ms q d ys right in
+    (e,λ t tc. let x = left.0 t tc in
+       let td : t < d = omega only (e,tc) in
+       let y = right.0 t td in
+       let k = right.2 _ x.0 x.1 (rw⁻¹ eq x.2) in
+       let ti : k.0 ≡ t = sym (row-position n j ms q d ys right k.0 k.1) ∙
+              ap (cursor n j ms q) k.2 ∙ ap (λ v. cursor n j ms v (row n xs t)) (sym eq) ∙
+              row-position n j ms p c xs left t tc in
+       let id : row n ys t ≡ row n xs t = ap (row n ys) (sym ti) ∙ k.2 in
+       (id,λ w hw. y.3 w hw ∙ rw (id,← eq) (sym (x.3 w hw))))
+
+pub agreement : (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (f : ℕ) (xs : G.Vec)
+    (g : ℕ) (ys : G.Vec) → Encoded n a ws ms →
+    Verified n j ws ms f xs → Verified n j ws ms g ys →
+    (f ≡ g) × ((f ≡ 1) ⊎ ((G.at xs 0 ≡ G.at ys 0) × (G.at xs 1 ≡ G.at ys 1) ×
+      Kept n (G.at xs 1) xs ys))
+agreement n j a ws ms f xs g ys fit ok actual =
+    let b = host n j a ws ms g ys fit actual in
+    elim (host n j a ws ms f xs fit ok) [
+      inl blank ↦ elim b [
+          inl other ↦ (blank.0 ∙ sym other.0,inl blank.0)
+        | inr chosen ↦ let v = chosen.2.0 in absurd (v.2 (blank.1 _ v.0 v.1)) ]
+    | inr first ↦ elim b [
+        inl blank ↦ let v = first.2.0 in absurd (v.2 (blank.1 _ v.0 v.1))
+      | inr second ↦ let eq = unique n j a _ _ first.2 second.2 in
+          let m = same-rows n j ms _ _ xs _ _ ys first.3 second.3 eq in
+          (omega only (first.0,second.0,m.0),inr (eq,m.0,m.1)) ] ]
+
+-- The ordered consumer and the lookup view of the same frame agree
+-- even when the row exchanged into the suffix has changed its index.
+pub lookup : (n j : ℕ) (ms : G.Vec) (p : ℕ) (ys : G.Vec) →
+    Rows n j ms p n (G.at ys 1) ys → (r : ℕ) → r < G.at ys 1 →
+    let i = row n ys r in
+    (active n ys i ≡ true) × (find n ys i (G.at ys 1) - 1 ≡ r)
+lookup n j ms p ys rows r rc =
+    let i = row n ys r in
+    let pos = present n ys i (G.at ys 1) r rc refl in
+    let x = read n ys i (G.at ys 1) pos in
+    let t = find n ys i (G.at ys 1) - 1 in
+    let le : ¬ (t < r) = λ lt. omega only (x.1,rows.1 t r lt rc) in
+    let ge : ¬ (r < t) = λ gt. omega only (x.1,rows.1 r t gt x.0) in
+    ((ltb-eq-true_iff _ _).1 pos,omega only (le,ge))
+
+abbrev pub visit : ℕ → ℕ → G.Vec → ℕ → ℕ → Bool
+visit n j ys i k = ltb j k && leb k n && supported n ys i k
+
+pub visits : (n j : ℕ) (ms : G.Vec) (p : ℕ) (ys : G.Vec) →
+    Rows n j ms p n (G.at ys 1) ys →
+    (r w : ℕ) → r < G.at ys 1 → first-word j ≤ w →
+    (k : ℕ) → k / 32 ≡ w → k ≤ n →
+    test_bit (keep j w (block n ys r w)) (k % 32) ≡ visit n j ys (row n ys r) k
+visits n j ms p ys rows r w rc first k eq kn =
+    let test = masking j w (block n ys r w) (k % 32) first omega in
+    let at-k : 32 * w + k % 32 ≡ k = omega only (eq) in
+    rw ((lookup n j ms p ys rows r rc).1,eq,(leb-eq-true_iff k n).1 kn)
+      (bit-ext _ _
+        ((λ hit. let h = test.0 hit in
+           (and-eq-true_iff _ _).1 ((and-eq-true_iff _ _).1
+             ((ltb-eq-true_iff j k).1 (omega only (at-k,h.0)),refl),h.1)),
+         λ hit. let h = (and-eq-true_iff _ _).0 hit in
+             let less = (ltb-eq-true_iff j k).0 ((and-eq-true_iff _ _).0 h.0).0 in
+             test.1 (omega only (at-k,less),h.1)))
+
+pack-eq : (w : ℕ) (x y : ℕ → Bool) (n : ℕ) →
+    ((k : ℕ) → k < n → k / 32 ≡ w → x k ≡ y k) → pack w x n ≡ pack w y n
+pack-eq w x y zero eq = refl
+pack-eq w x y (suc n) eq =
+    let e = pack-eq w x y n (λ k lt. eq k (omega only (lt))) in
+    elim (ℕ_discrete (n / 32) w) [
+        yes same ↦ rw (e,eq n omega same) refl
+      | no diff ↦ rw (e,(eqb-eq-false_iff _ _).1 diff) refl ]
+
+pub repacked : (n j : ℕ) (a : Matrix) (ws ms : G.Vec) (p : ℕ) (ys : G.Vec) →
+    Encoded n a ws ms → NoPadding n ms → Words n ms → p < n →
+    Rows n j ms p n (G.at ys 1) ys →
+    (r w : ℕ) → r < G.at ys 1 → first-word j ≤ w → w < G.words n → (s : ℕ → Bool) →
+    let bits = keep j w (block n ys r w) in
+    store w s 0 (enumerate 32 bits) ≡ pack w (λ k. visit n j ys (row n ys r) k && s k) (suc n)
+repacked n j a ws ms p ys fit pad words pn rows r w rc first wn s =
+    let bits = keep j w (block n ys r w) in
+    let slot = rows.0 r rc in
+    let src = G.source j p (row n ys r) in
+    let src-fit = source-fits n j p _ slot.0 slot.1 in
+    let bounded : bits < 2 ^ 32 = mask-bound j w _ (rw (slot.3 w wn)
+          (B.bit_or-lt-two-pow 32 _ _ (words p w pn wn) (words src w src-fit wn))) in
+    let cover = cells n j a ws ms p ys fit pad words pn rows r w rc first wn in
+    rebuilt w s bits n bounded (λ b hit. ((cover.1 b).0 hit).2) ∙
+      pack-eq w (λ k. test_bit bits (k % 32) && s k)
+        (λ k. visit n j ys (row n ys r) k && s k) (suc n)
+        (λ k lt eq. ap (◌&& s k) (visits n j ms p ys rows r w rc first k eq (omega only (lt))))
+
+-- Link the physical input to both the proved kernel and an arbitrary
+-- additional reply accepted against that same protected input.
+pub certified : (j : ℕ) (a : Matrix) (ws ms out : G.Vec) (code : ℕ) (ys : G.Vec) →
+    let n = length ws in
+    Initial n a ws ms → G.shape j ws ms out → Contract j ws ms out code ys →
+    Verified n j ws ms code ys × Outcome n j a ms out code ys ×
+    ((g : ℕ) (zs : G.Vec) → Verified n j ws ms g zs →
+        (code ≡ g) × ((code ≡ 1) ⊎
+            ((G.at ys 0 ≡ G.at zs 0) × (G.at ys 1 ≡ G.at zs 1) × Kept n (G.at ys 1) ys zs)))
+certified j a ws ms out code ys packed shape h =
+    let fit = (initial (length ws) a ws ms packed).0 in
+    let ok = accepts j a ws ms out code ys fit shape h in
+    (ok,result j a ws ms out code ys fit shape (h.2 (h.0 shape)),
+      λ g zs. agreement (length ws) j a ws ms code ys g zs fit ok)
+
+-- Same frame and canary as the native and Wasm self-test. Rows 1 and 2
+-- tie, row 0 moves to position 1, and bit 4 names the RHS.
+pub sample :
+    (G.answer 0 [ 3,2,2,2 ] [ 13,9,17,12 ] [ 99,99,99,99,99,99,99,99,99,99 ] ≡
+       (4,[ 1,2,1,13,2,25,99,99,99,99 ])) ×
+    (G.answer 1 [ 3,2,2,2 ] [ 13,9,17,12 ] [ 99,99,99,99,99,99,99,99,99,99 ] ≡
+       (1,[ 99,99,99,99,99,99,99,99,99,99 ])) ×
+    (G.answer 3 [ 3,2,2,2 ] [ 13,9,17,12 ] [ 1,2,1,13,2,25,99,99,99,99 ] ≡
+       (2,[ 3,0,1,13,2,25,99,99,99,99 ]))
+unfolding test_bit
+sample = (refl,refl,refl)
+
+pub boundary :
+    (enumerate 32 (keep 30 0 4294967295) ≡ [ 31 ]) ×
+    (enumerate 32 (keep 31 1 2147483651) ≡ [ 0,1,31 ]) ×
+    (store 1 (λ k. ltb 32 k) 0 [ 0,1,31 ] ≡ 2147483650)
+boundary = (refl,refl,refl)

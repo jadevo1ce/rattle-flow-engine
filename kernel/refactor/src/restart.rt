@@ -1,0 +1,106 @@
+use crate::{Scalar, polish, roster, trial};
+use std::num::MaybeNan;
+
+ghost { from Rattle.refactor.specs.Restart use wins as ahead, consider as update, scan, Decision, Completed };
+ghost { from Rattle.refactor.specs.Trial use Shape };
+
+type Choice = (u32, Scalar, u32);
+
+// Preserve the two rounded differences from the certified tableau scan.
+fn wins(ratio: Scalar, previous: Choice, variable: u32) -> bool
+    ensures { result ≡ ahead ratio previous variable }
+{
+    let by_basis = (previous.0 == 0) | (variable < previous.2);
+    (ratio < previous.1 - 1e-12) | (((ratio - previous.1).abs() < 1e-12) & by_basis)
+}
+
+fn consider(previous: Choice, row: u32, coefficient: Scalar, rhs: Scalar, variable: u32) -> Choice
+    ensures exact { result ≡ update previous row coefficient rhs variable }
+    ensures number { (result.0 ≡ previous.0) ⊎ (result.0 ≡ row) }
+{
+    if coefficient > 1e-9 {
+        let ratio = rhs / coefficient;
+        if wins(ratio, previous, variable) {
+            return (row,ratio,variable);
+        }
+    }
+    previous
+}
+
+fn leaving(table: &[Scalar], rhs: &[Scalar], basis: &[u32], col: usize) -> u32
+    requires { length rhs.now ≤ 192 × length basis.now ≡ length rhs.now }
+    requires { length table.now ≡ length rhs.now * 1032 × col < 512 }
+    ensures exact { result ≡ (scan table.now rhs.now basis.now col (length rhs.now)).0 }
+    ensures bound { result ≤ length rhs.now }
+{
+    let mut choice: Choice = (0,MaybeNan::new(f64::INFINITY),0);
+    let mut i = 0usize;
+    while i < rhs.len() {
+        choice = consider(choice,(i+1) as u32,table[i*1032+col],rhs[i],basis[i]);
+        i += 1;
+    }
+    choice.0
+}
+
+// Only the entering column is shared. Near equal ratios can legitimately
+// select a different leaving row, even on a finite, well-scaled tableau.
+fn certified(table: &[Scalar], rhs: &[Scalar], basis: &[u32], position: &[u32]) -> (u32,u32)
+    ensures valid { Shape table.now rhs.now basis.now position.now ↔ result.0 < 4294967295 }
+    ensures range {
+        Shape table.now rhs.now basis.now position.now → result.0 ≤ length position.now × result.1 ≤ length rhs.now
+    }
+    ensures exact {
+        Shape table.now rhs.now basis.now position.now → Decision table.now rhs.now basis.now position.now result
+    }
+    ensures invalid { ¬ (Shape table.now rhs.now basis.now position.now) → result ≡ (4294967295,0) }
+{
+    let step = trial::trial_next(table, rhs, basis, position);
+    if step.0 == u32::MAX { return (u32::MAX,0); }
+    if step.0 == 0 { return (0,0); }
+    let col = position[(step.0 - 1) as usize] as usize;
+    let row = leaving(table,rhs,basis,col);
+    (step.0,row)
+}
+
+// All writable slices are private scratch. The caller publishes only a
+// nonzero return and otherwise restarts at the original tableau. The first
+// ordered basis and each following one occupy exactly one history block.
+pub fn restart_resident(source: &[Scalar], rhs: &[Scalar], basis: &mut [u32],
+                    order: &mut [u32], position: &mut [u32],
+                    table: &mut [Scalar], matrix: &mut [Scalar], inverse: &mut [Scalar],
+                    solution: &mut [Scalar], residual: &mut [Scalar], candidate: &mut [Scalar],
+                    history: &mut [u32], limit: usize) -> u32
+    ensures bound { result ≤ 513 }
+    ensures trace {
+        0 < result → Completed source.now rhs.now
+            table.old solution.old basis.old position.old history.old
+            table.new solution.new basis.new position.new history.new limit result
+    }
+{
+    let m = rhs.len();
+    let w = position.len();
+    if limit > 512 || m == 0 || m > 192 || w <= m || w > 512 { return 0; }
+    if source.len() != m * w || basis.len() != m || order.len() != w { return 0; }
+    if table.len() != m * 1032 || matrix.len() != m * 1032 || inverse.len() != m * 1032 { return 0; }
+    if solution.len() != m || residual.len() != m || candidate.len() != m { return 0; }
+    if history.len() != (limit + 1) * m { return 0; }
+    // Check the original source once. Arithmetic creates only quiet
+    // NaNs, while a signaling payload at the raw ABI must still go
+    // through the original multiplication on a unit pivot.
+    let quiet = crate::staging::numeric(source, 0, source.len())
+              & crate::staging::numeric(rhs, 0, m);
+    let mut used = 0usize;
+    while used <= limit {
+        if roster::remember(basis, history, used) != 1 { return 0; }
+        let step = certified(table, solution, basis, position);
+        if step.0 == u32::MAX { return 0; }
+        if step.0 == 0 { return (used + 1) as u32; }
+        if step.1 == 0 || used == limit || step.1 as usize > basis.len() { return 0; }
+        basis[(step.1 - 1) as usize] = step.0 - 1;
+        if roster::order_basis(basis, order, position) != 1 { return 0; }
+        if polish::polish(source, rhs, order, position, table, matrix, inverse,
+                          solution, residual, candidate, quiet) != 1 { return 0; }
+        used += 1;
+    }
+    0
+}

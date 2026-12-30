@@ -1,0 +1,1228 @@
+-- Phase II reads an augmented tableau in place. Reproduce the original
+-- refine_scan, leaving and pivot contracts on their staged arrays.
+use Rattle.tableau.specs as T
+use Rattle.pivots.specs as P
+use Rattle.pivots.specs.Bound as B
+use Rattle.pivots.specs.Scan as S
+use Rattle.pivots.specs.Pivot as V
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIeee.Arithmetic use sub, mul, add, div
+from RattleIeee.Compare use lt, le, eq
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64, with_sign, canonicalize, neg, fin, inf, nan
+from RattleIntegers.Integer use pos, negsuc
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length, set, get_or, ext_get_or, length-set, get_or-set_same, get_or-set-ne
+from native.Nat use mul-le-mul_right, suc-mul, mul-add-div_right, div-eq_of_lt,
+    mul-add-mod_self_right, mod-eq_of_lt, add-zero, div-lt_iff_lt-mul, mod-lt, div-add-mod', eq_of_mul-eq-mul_right
+from std.Bool use Bool, cond, false, true, not, ◌||◌, ◌&&◌, false≢true, or-true, or-false, and-eq-true_iff
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌, ◌↔◌
+from std.Path use ◌≡◌, subst, refl, ap, sym, ◌∙◌
+
+abbrev Values : Type 0
+Values = List Float
+abbrev Ids : Type 0
+Ids = List ℕ
+
+-- The host stages only the first end columns for a fine scan. The column
+-- weights nevertheless include costs from every original basic variable.
+abbrev vec : {A : Type 0} → ℕ → (ℕ → A) → List A
+vec zero f = []
+vec (suc n) f = f 0 ∷ vec n (λ i. f (suc i))
+
+size : {A : Type 0} → (n : ℕ) (f : ℕ → A) → length (vec n f) ≡ n
+size zero f = refl
+size (suc n) f = ap suc (size n (λ i. f (suc i)))
+
+read : {A : Type 0} → (n : ℕ) (f : ℕ → A) (d : A) (i : ℕ) → i < n → get_or (vec n f) i d ≡ f i
+read zero f d i h = absurd (omega h)
+read (suc n) f d zero h = refl
+read (suc n) f d (suc i) h = read n (λ j. f (suc j)) d i (omega h)
+
+abbrev member : Ids → ℕ → ℕ → Bool
+member _ _ zero = false
+member b j (suc i) = member b j i || eqb (get_or b i 0) j
+
+abbrev cell : Values → ℕ → ℕ → ℕ → Float
+cell t width i j = P.entry t (i * width + j)
+
+abbrev dense : Values → ℕ → ℕ → ℕ → Values
+dense t w m end = vec (m * end) (λ k. cell t w (k / end) (k % end))
+
+abbrev column : Values → ℕ → ℕ → ℕ → Values
+column t w m j = vec m (λ i. cell t w i j)
+
+abbrev basic : Ids → ℕ → Ids
+basic b end = vec end (λ j. cond (member b j (length b)) 1 0)
+
+abbrev weights : Ids → Values → Values
+weights b c = vec (length b) (λ i. P.entry c (get_or b i 0))
+
+abbrev costs : Values → ℕ → Values
+costs c end = vec end (P.entry c)
+
+offset : (i m j w : ℕ) → i < m → j < w → i * w + j < m * w
+offset i m j w row col =
+    let h = mul-le-mul_right w row in omega only (h,col,suc-mul i w)
+
+at : (t : Values) (w m end i j : ℕ) → i < m → j < end →
+    S.entry (dense t w m end) (i * end + j) ≡ cell t w i j
+at t w m end i j row col =
+    let r = mul-add-div_right {m = end} (omega only col) i j
+            ∙ ap (λ x. i + x) (div-eq_of_lt col) ∙ add-zero i in
+    let c = mul-add-mod_self_right i end j ∙ mod-eq_of_lt col in
+    read (m * end) (λ k. cell t w (k / end) (k % end)) P.zero64 (i * end + j)
+         (offset i m j end row col) ∙ (λ s. cell t w (r s) (c s))
+
+-- The third component is independent of the floating point products.
+pub price : (t : Values) (b : Ids) (c : Values) (end j i : ℕ) → j < end → i ≤ length b →
+    let w = length c + 1 in let tab = dense t w (length b) end in
+    let weight = weights b c in let initial = P.entry c j in
+    T.price t b c j i ≡ (S.reduced tab weight end j initial i,
+        B.column_magnitude tab weight end j initial i,member b j i)
+price t b c end j zero hj hi = refl
+price t b c end j (suc i) hj hi =
+    let before = price t b c end j i hj (omega only hi) in
+    let value = sym (at t (length c + 1) (length b) end i j hi hj) in
+    let weight = sym (read (length b) (λ u. P.entry c (get_or b u 0)) P.zero64 i hi) in
+    λ s. let term = mul binary64 (weight s) (value s) in
+       (sub binary64 (before s).0 term,add binary64 (before s).1 (with_sign false term),
+           (before s).2 || eqb (get_or b i 0) j)
+
+-- 16 * Number.EPSILON is exactly 2^-48 in binary64.
+abbrev pub noise : ℕ → Float
+noise m = mul binary64 (fin false 1 (negsuc 47)) (of_int binary64 (pos (m + 1)))
+
+-- NaN payload normalization cannot change a strict comparison. In
+-- particular both unordered comparisons below must bypass the column.
+canonical : (x y : Float) → lt x (canonicalize y) ≡ lt x y
+canonical x (fin s m e) = refl
+canonical x (inf s) = refl
+canonical (fin s m e) (nan u v p) = refl
+canonical (inf s) (nan u v p) = refl
+canonical (nan s q a) (nan u v p) = refl
+
+abbrev pub skip : Values → Ids → Values → ℕ → ℕ → Bool
+skip t b c end = B.bypass (dense t (length c + 1) (length b) end)
+                          (weights b c) (costs c end) (basic b end) false end
+
+skipping : (x y : Float) (flag : Bool) →
+    (not (eqb (cond flag 1 0) 0) || not (lt x (canonicalize y))) ≡
+         not (not flag && lt x y)
+skipping x y true = refl
+skipping x y false =
+    let law : (q : Bool) → not q ≡ not (true && q) =
+       λ q. elim q [ true ↦ refl | false ↦ refl ] in
+    ap not (canonical x y) ∙ law (lt x y)
+
+-- Unpack the compact arrays used by refine_scan. In particular the input
+-- for its noise factor is the number of rows, irrespective of end.
+pub bypass : (t : Values) (b : Ids) (c : Values) (end j : ℕ) → j < end →
+    skip t b c end j ≡ not (T.wanted (T.price t b c j (length b)) (noise (length b)))
+bypass t b c end j ltj =
+    let m = length b in let w = length c + 1 in let tab = dense t w m end in
+    let we = weights b c in
+    let flag = read end (λ h. cond (member b h m) 1 0) 0 j ltj in
+    let count = size m (λ i. P.entry c (get_or b i 0)) in
+    let first = read end (P.entry c) P.zero64 j ltj in
+    let screen : (a : Float) (i tag : ℕ) → Bool =
+        λ a i tag. not (eqb tag 0) ||
+             not (lt (S.reduced tab we end j a i)
+                     (canonicalize (neg (B.noise i (B.column_magnitude tab we end j a i))))) in
+    let q = price t b c end j m ltj omega in
+    (λ s. screen (first s) (count s) (flag s))
+       ∙ skipping (S.reduced tab we end j (P.entry c j) m)
+           (neg (B.noise m (B.column_magnitude tab we end j (P.entry c j) m))) (member b j m)
+       ∙ sym (ap (λ p. not (T.wanted p (noise m))) q)
+
+-- The fine scan uses the row number alone. Only the host may classify
+-- a missing leaving row as a ray after looking at the full column.
+pub leaving : (t : Values) (b : Ids) (w j : ℕ) (cert : Bool) (i : ℕ) →
+    i ≤ length b →
+    (T.scan t b w j cert i).0 ≡
+      P.scan (column t w (length b) j) (column t w (length b) (w - 1)) b cert i
+leaving t b w j cert zero h = refl
+leaving t b w j cert (suc i) h =
+    let same = leaving t b w j cert i (omega only h) in
+    let a = sym (read (length b) (λ u. cell t w u j) P.zero64 i h) in
+    let rhs = sym (read (length b) (λ u. cell t w u (w - 1)) P.zero64 i h) in
+    λ s. P.consider (same s) (suc i) (a s) (rhs s) (get_or b i 0) cert
+
+abbrev pub exit : Values → Ids → Values → Bool → ℕ → ℕ
+exit t b c cert j =
+    let w = length c + 1 in let m = length b in
+    (P.scan (column t w m j) (column t w m (w - 1)) b cert m).0
+
+offer-zero : (flag : Bool) (x : ℕ) → cond flag (x + 1) 0 ≡ 0 → not flag ≡ true
+offer-zero true x h = absurd (omega only h)
+offer-zero false x h = refl
+
+offer-selected : (flag : Bool) (x y : ℕ) → cond flag (x + 1) 0 ≡ y → 0 < y →
+    (not flag ≡ false) × (x + 1 ≡ y)
+offer-selected true x y h _ = (refl,h)
+offer-selected false x y h gt = absurd (omega only (h,gt))
+
+pub skipped : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool) (j : ℕ) →
+    j ≤ end → T.Skipped (T.offer t b c cert (noise (length b))) j →
+    S.Skipped (skip t b c end) 0 j
+skipped t b c end cert j hj all i _ hi =
+    bypass t b c end i (omega only (hi,hj)) ∙
+    offer-zero (T.wanted (T.price t b c i (length b)) (noise (length b)))
+       (T.leave t b (length c + 1) i cert (length b)).0 (all i hi)
+
+-- Code 1 is included: its first improving price has no leaving row.
+pub selected : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool) (j code : ℕ) →
+    T.First (T.offer t b c cert (noise (length b))) end j code → 0 < code →
+    (j < end) × S.Selection (skip t b c end) 0 end (j + 1) × (exit t b c cert j + 1 ≡ code)
+selected t b c end cert j code h pos-code =
+    elim h.1 [
+      inl done ↦ absurd (omega only (done.1,pos-code))
+    | inr found ↦
+        let w = length c + 1 in let m = length b in
+        let row = offer-selected (T.wanted (T.price t b c j m) (noise m))
+                    (T.leave t b w j cert m).0 code found.2 pos-code in
+        (found.0,inr (j,refl,omega,found.0,bypass t b c end j found.0 ∙ row.0,
+                       skipped t b c end cert j (omega only found.0) h.0),
+         sym (ap (λ q. q.0 + 1) (leaving t b w j cert m omega)) ∙ row.1) ]
+
+-- In-place sweeps. First prove non-aliasing of the reads that precede
+-- each cell write. A factor is saved once, even at the entering column.
+pass-size : (t : Values) (a p : ℕ) (f : Float) (scale : Bool) (k : ℕ) →
+    length (T.pass t a p f scale k) ≡ length t
+pass-size t a p f scale zero = refl
+pass-size t a p f scale (suc k) =
+    let prev = T.pass t a p f scale k in
+    length-set prev (a + k) (T.change (P.entry prev (a + k)) (P.entry prev (p + k)) f scale)
+       ∙ pass-size t a p f scale k
+
+preserved : (t : Values) (a p : ℕ) (f : Float) (scale : Bool) (k i : ℕ) →
+    ((u : ℕ) → u < k → a + u ≢ i) →
+    P.entry (T.pass t a p f scale k) i ≡ P.entry t i
+preserved t a p f scale zero i ne = refl
+preserved t a p f scale (suc k) i ne =
+    let prev = T.pass t a p f scale k in
+    let value = T.change (P.entry prev (a + k)) (P.entry prev (p + k)) f scale in
+    get_or-set-ne prev (a + k) i value P.zero64 (ne k omega)
+      ∙ preserved t a p f scale k i (λ u hu. ne u (omega only hu))
+
+written : (t : Values) (a p : ℕ) (f : Float) (scale : Bool) (k j : ℕ) →
+    j < k → a + j < length t → ((u : ℕ) → u < j → a + u ≢ p + j) →
+    P.entry (T.pass t a p f scale k) (a + j) ≡
+      T.change (P.entry t (a + j)) (P.entry t (p + j)) f scale
+written t a p f scale zero j hj bound ne = absurd (omega only hj)
+written t a p f scale (suc k) j hj bound ne =
+    let prev = T.pass t a p f scale k in
+    let value = T.change (P.entry prev (a + k)) (P.entry prev (p + k)) f scale in
+    let split : (j < k) ⊎ (j ≡ k) = omega only hj in
+    elim split [
+      inl earlier ↦
+        get_or-set-ne prev (a + k) (a + j) value P.zero64 (λ e. absurd (omega only (e,earlier)))
+        ∙ written t a p f scale k j earlier bound ne
+    | inr last ↦
+        let at-j = ap (λ u. P.entry (set prev (a + k) value) (a + u)) last in
+        let old = preserved t a p f scale k (a + k) (λ u hu e. absurd (omega only (hu,e))) in
+        let pivot = preserved t a p f scale k (p + k) (λ u hu e.
+                        ne u (omega only (hu,last)) (omega only (e,last))) in
+        at-j ∙ get_or-set_same prev (a + k) value P.zero64
+                   (omega only (pass-size t a p f scale k,last,bound))
+             ∙ (λ s. T.change (old s) (pivot s) f scale)
+             ∙ ap (λ u. T.change (P.entry t (a + u)) (P.entry t (p + u)) f scale) (sym last) ]
+
+separate : (i r w j k : ℕ) → i ≢ r → j < w → k < w → i * w + j ≢ r * w + k
+separate i r w j k ne hj hk same =
+    let split : (i < r) ⊎ (r < i) = omega only ne in
+    elim split [
+      inl earlier ↦ absurd (omega only (offset i r j w earlier hj,same))
+    | inr later ↦ absurd (omega only (offset r i k w later hk,same)) ]
+
+eliminate-size : (t : Values) (a p e : ℕ) (cert : Bool) (w : ℕ) →
+    length (T.eliminate t a p w e cert) ≡ length t
+eliminate-size t a p e cert w =
+    let f = P.entry t (a + e) in
+    let active = not (eqb a p) && T.active f cert in
+    let h : (flag : Bool) →
+       length (cond flag (T.pass t a p f false w) t) ≡ length t =
+       λ flag. elim flag as (λ x. length (cond x (T.pass t a p f false w) t) ≡ length t) [
+         false ↦ refl | true ↦ pass-size t a p f false w ] in
+    h active
+
+eliminate-other : (t : Values) (w i r e : ℕ) (cert : Bool) (u j : ℕ) →
+    i ≢ u → j < w →
+    cell (T.eliminate t (i * w) (r * w) w e cert) w u j ≡ cell t w u j
+eliminate-other t w i r e cert u j ne col =
+    let a = i * w in let p = r * w in let f = cell t w i e in
+    let h : (flag : Bool) → cell (cond flag (T.pass t a p f false w) t) w u j ≡ cell t w u j =
+       λ flag. elim flag as (λ x. cell (cond x (T.pass t a p f false w) t) w u j ≡ cell t w u j) [
+         false ↦ refl
+       | true ↦ preserved t a p f false w (u * w + j) (λ k hk. separate i u w k j ne hk col) ] in
+    h (not (eqb a p) && T.active f cert)
+
+eliminate-self : (t : Values) (w r e : ℕ) (cert : Bool) →
+    T.eliminate t (r * w) (r * w) w e cert ≡ t
+eliminate-self t w r e cert =
+    let p = r * w in let f = cell t w r e in
+    ap (λ same. cond (not same && T.active f cert) (T.pass t p p f false w) t)
+        ((eqb-eq-true_iff p p).1 refl)
+
+eliminate-row : (t : Values) (w i r e : ℕ) (cert : Bool) (j : ℕ) →
+    i ≢ r → j < w → i * w + j < length t →
+    let f = cell t w i e in
+    cell (T.eliminate t (i * w) (r * w) w e cert) w i j ≡
+        V.update (cell t w i j) (cell t w r j) f false (V.active f cert)
+eliminate-row t w i r e cert j ne col valid =
+    let a = i * w in let p = r * w in let f = cell t w i e in
+    let apart : a ≢ p = λ eq. ne (eq_of_mul-eq-mul_right w (omega only col) i r eq) in
+    let test = (eqb-eq-false_iff a p).1 apart in
+    let h : (flag : Bool) →
+        cell (cond (not false && flag) (T.pass t a p f false w) t) w i j ≡
+        V.update (cell t w i j) (cell t w r j) f false flag =
+        λ flag. elim flag as (λ x. cell (cond (not false && x) (T.pass t a p f false w) t) w i j ≡
+            V.update (cell t w i j) (cell t w r j) f false x) [
+          false ↦ refl
+        | true ↦ written t a p f false w j col valid
+                      (λ k hk. separate i r w k j ne (omega only (col,hk)) col) ] in
+    ap (λ x. cell (cond (not x && T.active f cert) (T.pass t a p f false w) t) w i j) test
+       ∙ h (T.active f cert)
+
+-- At a prefix of the sweep, the normalized pivot row stays available,
+-- every other completed row matches the old two-buffer pivot, and each
+-- later row is identical to the input. No algebraic reassociation is used.
+abbrev Prefix : Values → ℕ → ℕ → ℕ → Bool → ℕ → Type 0
+Prefix t w e r cert i =
+    let now = T.sweep t w e (r * w) cert i in
+    (length now ≡ length t) ×
+    ((j : ℕ) → j < w → cell now w r j ≡ V.normalized t w e r j) ×
+    ((u j : ℕ) → u ≢ r → j < w →
+       ((u < i → cell now w u j ≡ V.cell t w e r cert u j) ×
+        (i ≤ u → cell now w u j ≡ cell t w u j)))
+
+prefix : (t : Values) (m w e r : ℕ) (cert : Bool) (i : ℕ) →
+    length t ≡ m * w → e < w → r < m → i ≤ m → Prefix t w e r cert i
+prefix t m w e r cert zero sz he hr _ =
+    let p = r * w in let f = cell t w r e in
+    (pass-size t p p f true w,
+     (λ j hj. written t p p f true w j hj (omega only (offset r m j w hr hj,sz))
+                    (λ u hu eq. absurd (omega only (hu,eq)))),
+     λ u j ne hj. ((λ lt. absurd (omega only lt)),
+       λ _. preserved t p p f true w (u * w + j)
+         (λ k hk. separate r u w k j (λ eq. ne (sym eq)) hk hj)))
+prefix t m w e r cert (suc i) sz he hr limit =
+    let before = prefix t m w e r cert i sz he hr (omega only limit) in
+    let old = T.sweep t w e (r * w) cert i in
+    let now = T.eliminate old (i * w) (r * w) w e cert in
+    let pivot : (j : ℕ) → j < w → cell now w r j ≡ V.normalized t w e r j =
+       λ j hj.
+          let split : (i ≡ r) ⊎ (i ≢ r) = omega in
+          elim split [
+            inl same ↦
+               ap (λ z. cell (T.eliminate old (z * w) (r * w) w e cert) w r j) same
+               ∙ ap (λ xs. cell xs w r j) (eliminate-self old w r e cert) ∙ before.1 j hj
+          | inr ne ↦ eliminate-other old w i r e cert r j ne hj ∙ before.1 j hj ] in
+    let current : (j : ℕ) → i ≢ r → j < w → cell now w i j ≡ V.cell t w e r cert i j =
+       λ j ne hj.
+          let value = (before.2 i j ne hj).1 omega in
+          let factor = (before.2 i e ne he).1 omega in
+          eliminate-row old w i r e cert j ne hj
+              (omega only (offset i m j w limit hj,before.0,sz))
+          ∙ (λ s. V.update (value s) (before.1 j hj s) (factor s)
+                 (sym ((eqb-eq-false_iff i r).1 ne) s) (V.active (factor s) cert)) in
+    (eliminate-size old (i * w) (r * w) e cert w ∙ before.0,pivot,
+      λ u j ne hj.
+       ((λ done.
+           let split : (u < i) ⊎ (i ≡ u) = omega only done in
+           elim split [
+             inl earlier ↦ eliminate-other old w i r e cert u j
+                       (λ eq. absurd (omega only (earlier,eq))) hj ∙ (before.2 u j ne hj).0 earlier
+           | inr same ↦ subst (λ z. cell now w z j ≡ V.cell t w e r cert z j) same
+                                 (current j (λ eq. ne (sym same ∙ eq)) hj) ]),
+        λ later. eliminate-other old w i r e cert u j (λ eq. absurd (omega only (later,eq))) hj
+                      ∙ (before.2 u j ne hj).1 (omega only later)))
+
+pub sweep : (t : Values) (m w e r : ℕ) (cert : Bool) →
+    length t ≡ m * w → e < w → r < m →
+    let output = T.sweep t w e (r * w) cert m in
+    (length output ≡ length t) × V.Tableau output m w (V.cell t w e r cert)
+sweep t m w e r cert sz he hr =
+    let log = prefix t m w e r cert m sz he hr omega in
+    (log.0,λ i j hi hj.
+       let split : (i ≡ r) ⊎ (i ≢ r) = omega in
+       elim split [
+         inl same ↦
+            let output = T.sweep t w e (r * w) cert m in
+            let factor = cell t w i e in
+            ap (λ u. cell output w u j) same ∙ log.1 j hj
+            ∙ ap (λ b. V.update (cell t w i j) (V.normalized t w e r j)
+                      factor b (V.active factor cert)) (sym ((eqb-eq-true_iff i r).1 same))
+       | inr ne ↦ (log.2 i j ne hj).0 hi ])
+
+-- Confirm that the staged byte for each column is the membership flag.
+-- It is set exactly by occurrences of the corresponding logical ID.
+abbrev Seen : Ids → ℕ → ℕ → Type 0
+Seen b j m = (i : ℕ) × (i < m) × (get_or b i 0 ≡ j)
+
+occurs : (b : Ids) (j m : ℕ) → (member b j m ≡ true) ↔ Seen b j m
+occurs b j zero =
+    ((λ bad. absurd (false≢true bad)),λ seen. absurd (omega only seen.1))
+occurs b j (suc i) =
+    let prev = occurs b j i in
+    let split : (get_or b i 0 ≡ j) ⊎ (get_or b i 0 ≢ j) = omega in
+    elim split [
+      inl hit ↦ ((λ _. (i,omega,hit)),λ _.
+          ap (λ flag. member b j i || flag) ((eqb-eq-true_iff _ _).1 hit)
+            ∙ or-true (member b j i))
+    | inr miss ↦
+       let prior = ap (λ flag. member b j i || flag) ((eqb-eq-false_iff _ _).1 miss) in
+       ((λ matched. let seen = prev.0 (sym (prior ∙ or-false (member b j i)) ∙ matched) in
+                      (seen.0,omega only seen.1,seen.2)),
+        λ seen. let older : seen.0 < i =
+                       let ne : seen.0 ≢ i = λ eq. miss (ap (λ k. get_or b k 0) (sym eq) ∙ seen.2) in
+                       omega only (ne,seen.1) in
+                prior ∙ or-false (member b j i) ∙ prev.1 (seen.0,older,seen.2)) ]
+
+abbrev pub Staged : Values → Ids → Values → ℕ → Type 0
+Staged t b c end =
+    let w = length c + 1 in let m = length b in
+    let tab = dense t w m end in let we = weights b c in let co = costs c end in
+    (length tab ≡ length we * length co) × (length we ≡ m) × (length co ≡ end) ×
+    (length (basic b end) ≡ length co) × (length we < 2 ^ 31) × (length co < 2 ^ 31) ×
+    ((j : ℕ) → j < end → (length (column t w m j) ≡ m) ×
+        (get_or (basic b end) j 0 ≡ cond (member b j m) 1 0) ×
+        ((member b j m ≡ true) ↔ Seen b j m)) ×
+    (length (column t w m (w - 1)) ≡ m)
+
+pub staging : (t : Values) (b : Ids) (c : Values) (end : ℕ) →
+    length b ≤ 16384 → end < 16384 → Staged t b c end
+staging t b c end bound small =
+    let m = length b in let w = length c + 1 in
+    let rows = size m (λ i. P.entry c (get_or b i 0)) in
+    let cols = size end (P.entry c) in
+    (size (m * end) (λ k. cell t w (k / end) (k % end)) ∙ sym (λ s. rows s * cols s),
+     rows,cols,size end (λ j. cond (member b j m) 1 0) ∙ sym cols,
+     omega only (rows,bound),omega only (cols,small),
+     (λ j h. (size m (λ i. cell t w i j),
+            read end (λ u. cond (member b u m) 1 0) 0 j h,occurs b j m)),
+     size m (λ i. cell t w i (w - 1)))
+
+abbrev pub Indices : Ids → Values → Type 0
+Indices b c = (i : ℕ) → i < length b → get_or b i 0 < length c
+
+abbrev pub Fit : Values → Ids → Values → ℕ → Ids → Type 0
+Fit t b c end start =
+    (length b ≡ length start) × (length t ≡ length b * (length c + 1)) ×
+    (length b ≤ 16384) × (length c < 16384) × (end ≤ length c) ×
+    (Indices start c → Indices b c)
+
+initial : (t : Values) (b h : Ids) (c : Values) (end budget : ℕ) →
+    T.Fits t b h c end budget → Fit t b c end b
+initial t b h c end budget room = (refl,room.4,room.0,room.1,room.2,λ x. x)
+
+abbrev pub Transition : Values → Ids → Values → Bool → ℕ → ℕ → Values → Ids → Type 0
+Transition t b c cert j r u d =
+    let m = length b in let w = length c + 1 in
+    (j < 2 ^ 32) × (r < m) × (length u ≡ length t) ×
+    V.Tableau u m w (V.cell t w j r cert) × (d ≡ set b r j)
+
+exchange : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (j r : ℕ) (u : Values) (d start : Ids) → Fit t b c end start →
+    j < end → r < length b →
+    u ≡ T.sweep t (length c + 1) j (r * (length c + 1)) cert (length b) →
+    d ≡ set b r j →
+    Fit u d c end start × Transition t b c cert j r u d
+exchange t b c end cert j r u d start ok enter leave run write =
+    let height = ap length write ∙ length-set b r j in
+    let cols : j < length c = omega only (ok.4,enter) in
+    let done = sweep t (length b) (length c + 1) j r cert ok.1 (omega only cols) leave in
+    let size-u = ap length run ∙ done.0 in
+    let valid : Indices start c → Indices d c =
+       λ base i hi.
+        let split : (r ≡ i) ⊎ (r ≢ i) = omega in
+        let readout = ap (λ a. get_or a i 0) write in
+        elim split [
+          inl hit ↦
+             let out = readout ∙ ap (λ z. get_or (set b r j) z 0) (sym hit)
+                               ∙ get_or-set_same b r j 0 leave in
+             omega only (out,cols)
+        | inr ne ↦
+             let out = readout ∙ get_or-set-ne b r i j 0 ne in
+             omega only (out,ok.5 base i (omega only (height,hi))) ] in
+    ((height ∙ ok.0,size-u ∙ ok.1 ∙ ap (λ m. m * (length c + 1)) (sym height),
+       omega only (height,ok.2),ok.3,ok.4,valid),
+     (omega only (cols,ok.3),leave,size-u,
+       (λ i k hi hk. ap (λ a. cell a (length c + 1) i k) run ∙ done.1 i k hi hk),write))
+
+-- The old coarse trace is retained as-is. Its exchanges preserve the
+-- shape, basic cost indices and number of rows used by the fine scan.
+coarse : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (credit steps : ℕ) (t : Values) (b h : Ids) (left : ℕ) →
+    Fit init start c end start →
+    T.Distinct init start original c end cert false (noise (length start))
+               credit steps t b h left →
+    Fit t b c end start
+coarse init start original c end cert credit zero t b h left room same =
+    let link : ◌≡◌ {A = Values × Ids} (t,b) (init,start) =
+        λ s. (same.0 s,same.1 s) in
+    subst (λ p. Fit p.0 p.1 c end start) (sym link) room
+coarse init start original c end cert credit (suc n) t b h left room log =
+    let before = coarse init start original c end cert credit n
+                       log.0 log.1 log.4 log.5 room log.6 in
+    let enter : log.2 < end = elim log.9.1 [
+          inl stop ↦ absurd (omega only (stop.1,log.10))
+        | inr found ↦ found.0 ] in
+    (exchange log.0 log.1 c end cert log.2 (log.3 - 2) t b start before enter
+       (omega only (log.10,log.11)) log.13 log.14).0
+
+ready : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b : Ids) (code budget credit : ℕ) →
+    T.Fits init start original c end budget →
+    T.Completed init start original c end cert false (noise (length start)) t b code budget credit →
+    Fit t b c end start
+ready init start original c end cert t b code budget credit room log =
+    coarse init start original c end cert credit log.0 t b log.3 log.4
+      (initial init start original c end budget room) log.5
+
+abbrev pub Choose : Values → Ids → Values → ℕ → Bool → ℕ → ℕ → Type 0
+Choose t b c end cert j code =
+    Staged t b c end × (j < end) × S.Selection (skip t b c end) 0 end (j + 1) ×
+    (¬ Seen b j (length b)) × (exit t b c cert j + 1 ≡ code) ×
+    (length t ≡ length b * (length c + 1))
+
+choose : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool) (j code : ℕ)
+    (start : Ids) → Fit t b c end start →
+    T.First (T.offer t b c cert (noise (length start))) end j code → 0 < code →
+    Choose t b c end cert j code
+choose t b c end cert j code start ok first gt =
+    let m = length b in
+    let log = subst (λ n. T.First (T.offer t b c cert (noise n)) end j code)
+                      (sym ok.0) first in
+    let picked = selected t b c end cert j code log gt in
+    let p = T.price t b c j m in
+    let enter : not (T.wanted p (noise m)) ≡ false =
+          elim log.1 [
+            inl stop ↦ absurd (omega only (stop.1,gt))
+          | inr found ↦ (offer-selected (T.wanted p (noise m))
+                (T.leave t b (length c + 1) j cert m).0 code found.2 gt).0 ] in
+    let marked = ap (λ z. z.2) (price t b c end j m picked.0 omega) in
+    (staging t b c end ok.2 (omega only (ok.3,ok.4)),picked.0,picked.1,
+     (λ seen. false≢true (sym enter ∙ ap (λ u. not (T.wanted (p.0,p.1,u) (noise m)))
+                (marked ∙ (occurs b j m).1 seen))),picked.2,ok.1)
+
+-- An independent certificate over refine_scan, leaving and pivot.cell.
+-- Every successful exchange has a positive leaving number. An unbounded
+-- or ambiguous first improving column cannot be passed over in this log.
+abbrev pub Steps : Values → Ids → Ids → Values → ℕ → Bool → ℕ →
+    Values → Ids → Ids → Type 0
+Steps init start original _ _ _ zero t b h =
+    (t ≡ init) × (b ≡ start) × (h ≡ original)
+Steps init start original c end cert (suc k) t b h =
+    (prev : Values) × (old : Ids) × (j code : ℕ) × (prior : Ids) ×
+    Steps init start original c end cert k prev old prior ×
+    T.Fresh prior old k × (h ≡ T.save prior (k * length old) old (length old)) ×
+    Choose prev old c end cert j code × (2 ≤ code) × (code ≤ length old + 1) ×
+    Transition prev old c cert j (code - 2) t b
+
+pub replay : (init : Values) (start original : Ids) (c : Values) (end : ℕ)
+    (cert : Bool) (k : ℕ) (t : Values) (b h src : Ids) →
+    Fit init start c end src →
+    T.Fine init start original c end cert (noise (length src)) k t b h →
+    Fit t b c end src × Steps init start original c end cert k t b h
+replay init start original c end cert zero t b h src room same =
+    let link : ◌≡◌ {A = Values × Ids} (t,b) (init,start) =
+        λ s. (same.0 s,same.1 s) in
+    (subst (λ p. Fit p.0 p.1 c end src) (sym link) room,same)
+replay init start original c end cert (suc k) t b h src room log =
+    let before = replay init start original c end cert k log.0 log.1 log.4 src room log.5 in
+    let pick = choose log.0 log.1 c end cert log.2 log.3 src before.0 log.8 (omega only log.9) in
+    let after = exchange log.0 log.1 c end cert log.2 (log.3 - 2) t b src before.0 pick.1
+                    (omega only (log.9,log.10)) log.11 log.12 in
+    (after.0,(log.0,log.1,log.2,log.3,log.4,before.1,log.6,log.7,pick,log.9,log.10,after.1))
+
+abbrev pub Stop : Values → Ids → Values → ℕ → ℕ → ℕ → Type 0
+Stop t b c end used limit =
+    (used ≡ limit) ⊎
+    ((used < limit) × Staged t b c end × S.Selection (skip t b c end) 0 end 0)
+
+-- If the allowance ran out, there is deliberately no claim that a
+-- final price scan took place. The history still includes its last block.
+abbrev pub Published : Values → Ids → Ids → Values → ℕ → Bool →
+    Values → Ids → Ids → ℕ → ℕ → ℕ → ℕ → Type 0
+Published init start original c end cert t b h status budget credit limit =
+    let eps = noise (length start) in
+    Fit t b c end start ×
+    (((status ≡ 1) × T.Completed init start original c end cert false eps t b 2 budget credit) ⊎
+     ((mid : Values) × (ids scratch : Ids) ×
+       T.Completed init start original c end cert false eps mid ids 1 budget credit ×
+       (used : ℕ) × (used ≤ limit) × (status ≡ used + 2) × (prior : Ids) ×
+       Steps mid ids scratch c end cert used t b prior ×
+       T.Fresh prior b used × (h ≡ T.save prior (used * length b) b (length b)) ×
+       Stop t b c end used limit))
+
+pub completed : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b h : Ids) (status budget credit limit : ℕ) →
+    T.PhaseTwo init start original c end cert (noise (length start))
+            t b h status budget credit limit →
+    Published init start original c end cert t b h status budget credit limit
+completed init start original c end cert t b h status budget credit limit result =
+    elim result.1 [
+      inl ray ↦
+        (ready init start original c end cert t b 2 budget credit result.0.0 ray.1,inl ray)
+    | inr done ↦
+        let ok = ready init start original c end cert done.0 done.1 1 budget credit
+                       result.0.0 done.3 in
+        let n = done.4 in let tail = done.7 in
+        let trace = replay done.0 done.1 done.2 c end cert n t b tail.0 start ok tail.1 in
+        let stop : Stop t b c end n limit =
+            elim tail.4 [
+              inl cap ↦ inl cap
+            | inr none ↦
+               let last = subst (λ k. T.Skipped (T.offer t b c cert (noise k)) end)
+                                (sym trace.0.0) none.1 in
+               inr (none.0,staging t b c end trace.0.2 (omega only (trace.0.3,trace.0.4)),
+                    inl (refl,skipped t b c end cert end omega last)) ] in
+        (trace.0,inr (done.0,done.1,done.2,done.3,n,done.5,done.6,tail.0,
+                       trace.1,tail.2,tail.3,stop)) ]
+
+-- With valid buffer sizes a rejected attempt can expose a fresh basis
+-- and a strictly improving first price with no leaving index. The prefix
+-- witnesses why the host must retry instead of skipping that column.
+abbrev pub Refusal : Values → Ids → Ids → Values → ℕ → Bool → ℕ → ℕ → ℕ → Type 0
+Refusal init start original c end cert budget credit limit =
+    let eps = noise (length start) in
+    T.Declined init start original c end cert false eps budget credit ⊎
+    ((mid : Values) × (ids scratch : Ids) ×
+       T.Completed init start original c end cert false eps mid ids 1 budget credit ×
+       (used : ℕ) × (used ≤ limit) × (t : Values) × (b prior : Ids) ×
+       Fit t b c end start × Steps mid ids scratch c end cert used t b prior ×
+       (T.Repeated prior b used ⊎ (T.Fresh prior b used × (used < limit) ×
+         (j : ℕ) × Choose t b c end cert j 1 × (exit t b c cert j ≡ 0))))
+
+pub refused : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (budget credit limit : ℕ) →
+    T.Room init start original c end budget limit →
+    T.Replay init start original c end cert (noise (length start)) budget credit limit →
+    Refusal init start original c end cert budget credit limit
+refused init start original c end cert budget credit limit room result =
+    elim result [
+      inl coarse-stop ↦ inl coarse-stop
+    | inr done ↦
+        let ok = ready init start original c end cert done.0 done.1 1 budget credit
+                       room.0 done.3 in
+        let tail = done.4 in let t = tail.2 in let b = tail.3 in
+        let trace = replay done.0 done.1 done.2 c end cert tail.0 t b tail.4 start ok tail.5 in
+        inr (done.0,done.1,done.2,done.3,tail.0,tail.1,t,b,tail.4,trace.0,trace.1,
+             elim tail.6 [
+               inl cycle ↦ inl cycle
+             | inr blocked ↦
+                let pick = choose t b c end cert blocked.2 1 start trace.0 blocked.3 omega in
+                inr (blocked.0,blocked.1,blocked.2,pick,omega only pick.4) ]) ]
+
+-- Uniqueness relates an independent successful call to the old functions
+-- to the same step in Steps. Both entering and leaving use one-based codes.
+pub first-eq : (test : ℕ → Bool) (end a b : ℕ) →
+    S.Selection test 0 end a → S.Selection test 0 end b → a ≡ b
+first-eq test end a b x y =
+    elim x [
+      inl none ↦ elim y [
+        inl other ↦ none.0 ∙ sym other.0
+      | inr found ↦ absurd (false≢true (sym found.4 ∙ none.1 found.0 found.2 found.3)) ]
+    | inr hit ↦ elim y [
+        inl none ↦ absurd (false≢true (sym hit.4 ∙ none.1 hit.0 hit.2 hit.3))
+      | inr other ↦
+        let split : (hit.0 < other.0) ⊎ (other.0 < hit.0) ⊎ (hit.0 ≡ other.0) = omega in
+        elim split [
+          inl before ↦ absurd (false≢true (sym hit.4 ∙ other.5 hit.0 hit.2 before))
+        | inr (inl after) ↦ absurd (false≢true (sym other.4 ∙ hit.5 other.0 other.2 after))
+        | inr (inr same) ↦ omega only (hit.1,other.1,same) ] ] ]
+
+-- The flat output includes RHS cells. Equality on the full rectangle
+-- therefore gives equality of the lists, not just some chosen window.
+table-eq : (u v : Values) (m w : ℕ) (f : ℕ → ℕ → Float) →
+    0 < w → length u ≡ m * w → length v ≡ m * w →
+    V.Tableau u m w f → V.Tableau v m w f → u ≡ v
+table-eq u v m w f positive su sv left right =
+    ext_get_or P.zero64 u v (su ∙ sym sv) (λ i hi.
+       let row : i / w < m = (div-lt_iff_lt-mul {k = w} {x = i} {y = m} positive).1
+                                       (omega only (hi,su)) in
+       let col = mod-lt i positive in let same = div-add-mod' i w in
+       ap (P.entry u) (sym same) ∙ left (i / w) (i % w) row col ∙
+       sym (right (i / w) (i % w) row col) ∙ ap (P.entry v) same)
+
+pub identical : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (j code : ℕ) (u : Values) (d : Ids) (old-j old-r : ℕ) (v : Values) (e : Ids) →
+    let w = length c + 1 in let m = length b in let co = costs c end in
+    let tab = dense t w m end in let col = column t w m old-j in
+    Choose t b c end cert j code → 2 ≤ code →
+    Transition t b c cert j (code - 2) u d →
+    S.Selection (B.bypass tab (weights b c) co (basic b end) false (length co))
+                0 (length co) (old-j + 1) →
+    old-r + 1 ≡ (P.scan col (column t w m (w - 1)) b cert (length col)).0 →
+    length v ≡ length t → V.Tableau v m w (V.cell t w old-j old-r cert) →
+    e ≡ set b old-r old-j →
+    (j ≡ old-j) × (code - 2 ≡ old-r) × (u ≡ v) × (d ≡ e)
+identical t b c end cert j code u d old-j old-r v e pick improved act enter leave size-v cells basis =
+    let m = length b in let w = length c + 1 in let tab = dense t w m end in
+    let old = subst (λ width. S.Selection
+                    (B.bypass tab (weights b c) (costs c end) (basic b end) false width)
+                    0 width (old-j + 1)) pick.0.2 enter in
+    let same = first-eq (skip t b c end) end (j + 1) (old-j + 1) pick.2 old in
+    let ej : j ≡ old-j = omega only same in
+    let len = (pick.0.6 old-j (omega only (ej,pick.1))).0 in
+    let row = leave ∙ ap (λ n. (P.scan (column t w m old-j) (column t w m (w - 1)) b cert n).0) len
+                    ∙ ap (exit t b c cert) (sym ej) in
+    let er : code - 2 ≡ old-r = omega only (improved,row,pick.4) in
+    let at-v : V.Tableau v m w (V.cell t w j (code - 2) cert) =
+        λ i k hi hk. cells i k hi hk ∙ sym (λ s. V.cell t w (ej s) (er s) cert i k) in
+    (ej,er,table-eq u v m w (V.cell t w j (code - 2) cert) omega
+                   (act.2 ∙ pick.5) (size-v ∙ pick.5) act.3 at-v,
+     act.4 ∙ (λ s. set b (er s) (ej s)) ∙ sym basis)
+
+-- A repetition stops before the next pivot. Decode the ordered comparison
+-- against the physical history, including the stride and the live slots.
+abbrev pub Block : Ids → Ids → ℕ → Type 0
+Block h b k =
+    (i : ℕ) → i < length b → get_or h (k * length b + i) 0 ≡ get_or b i 0
+
+same-at : (h b : Ids) (base n : ℕ) → T.same h base b n ≡ true →
+    (i : ℕ) → i < n → get_or h (base + i) 0 ≡ get_or b i 0
+same-at h b base zero agree i hi = absurd (omega only hi)
+same-at h b base (suc n) agree i hi =
+    let both = (and-eq-true_iff (T.same h base b n)
+                        (eqb (get_or b n 0) (get_or h (base + n) 0))).0 agree in
+    let split : (i < n) ⊎ (n ≡ i) = omega only hi in
+    elim split [
+      inl earlier ↦ same-at h b base n both.0 i earlier
+    | inr last ↦ subst (λ j. get_or h (base + j) 0 ≡ get_or b j 0) last
+               (sym ((eqb-eq-true_iff (get_or b n 0) (get_or h (base + n) 0)).0 both.1)) ]
+
+save-size : (p b : Ids) (base n : ℕ) → length (T.save p base b n) ≡ length p
+save-size p b base zero = refl
+save-size p b base (suc n) =
+    length-set (T.save p base b n) (base + n) (get_or b n 0) ∙ save-size p b base n
+
+save-before : (p b : Ids) (base n i : ℕ) → i < base →
+    get_or (T.save p base b n) i 0 ≡ get_or p i 0
+save-before p b base zero i hi = refl
+save-before p b base (suc n) i hi =
+    get_or-set-ne (T.save p base b n) (base + n) i (get_or b n 0) 0 (omega only hi)
+    ∙ save-before p b base n i hi
+
+save-here : (p b : Ids) (base n : ℕ) → base + n ≤ length p →
+    (i : ℕ) → i < n → get_or (T.save p base b n) (base + i) 0 ≡ get_or b i 0
+save-here p b base zero fit i hi = absurd (omega only hi)
+save-here p b base (suc n) fit i hi =
+    let old = T.save p base b n in
+    let split : (i < n) ⊎ (n ≡ i) = omega only hi in
+    elim split [
+      inl lt ↦ get_or-set-ne old (base + n) (base + i) (get_or b n 0) 0 (omega only lt)
+               ∙ save-here p b base n (omega only fit) i lt
+    | inr last ↦ subst (λ j. get_or (T.save p base b (suc n)) (base + j) 0 ≡ get_or b j 0)
+                     last (get_or-set_same old (base + n) (get_or b n 0) 0
+                            (omega only (fit,save-size p b base n))) ]
+
+-- A block must come from the basis actually reached at that step. An
+-- arbitrary initial scratch vector cannot supply an unwritten match.
+abbrev pub Reached : Values → Ids → Ids → Values → ℕ → Bool → ℕ → Ids → Type 0
+Reached init start scratch c end cert k b =
+    (t : Values) × (p : Ids) × Steps init start scratch c end cert k t b p
+
+earlier-block : (p b h d : Ids) (r k : ℕ) →
+    h ≡ T.save p (k * length b) b (length b) →
+    length d ≡ length b → r < k → Block h d r → Block p d r
+earlier-block p b h d r k write width earlier found =
+    λ i hi.
+       let valid = offset r k i (length d) earlier hi in
+       let bound = ap (λ m. k * m) width in
+       sym (ap (λ v. get_or v (r * length d + i) 0) write
+            ∙ save-before p b (k * length b) (length b) (r * length d + i)
+                        (omega only (valid,bound))) ∙ found i hi
+
+pub recorded : (init : Values) (start scratch : Ids) (c : Values) (end : ℕ)
+    (cert : Bool) (k : ℕ) (t : Values) (b h d : Ids) (r : ℕ) →
+    Steps init start scratch c end cert k t b h →
+    k * length b ≤ length h → length d ≡ length b →
+    r < k → Block h d r → Reached init start scratch c end cert r d
+recorded init start scratch c end cert zero t b h d r log room width earlier found =
+    absurd (omega only earlier)
+recorded init start scratch c end cert (suc k) t b h d r log room width earlier found =
+    let old = log.1 in let p = log.4 in let m = length old in
+    let shape = ap length log.11.4 ∙ length-set old (log.3 - 2) log.2 in
+    let size-h = ap length log.7 ∙ save-size p old (k * m) m in
+    let enough : k * m + m ≤ length p =
+           omega only (room,ap (λ n. suc k * n) shape,size-h,suc-mul k m) in
+    let split : (r < k) ⊎ (k ≡ r) = omega only earlier in
+    elim split [
+      inl before ↦ recorded init start scratch c end cert k log.0 old p d r log.5
+                     (omega only enough) (width ∙ shape) before
+                     (earlier-block p old h d r k log.7 (width ∙ shape) before found)
+    | inr last ↦
+       let eq = ext_get_or 0 old d (sym (width ∙ shape)) (λ i hi.
+          sym (save-here p old (k * m) m enough i hi)
+          ∙ sym (ap (λ v. get_or v (k * m + i) 0) log.7)
+          ∙ (λ s. get_or h (last s * sym (width ∙ shape) s + i) 0)
+          ∙ found i (omega only (hi,width,shape))) in
+       subst {A = ℕ × Ids} (λ pair. Reached init start scratch c end cert pair.0 pair.1)
+             (λ s. (last s,eq s)) (log.0,p,log.5) ]
+
+-- Recover the old call's observation even if it independently supplied a
+-- zero code for either scan. Such a code cannot pass these two contracts.
+-- Both results here are raw one-based return values.
+abbrev pub SameOffer : Values → Ids → Values → ℕ → Bool → Ids → ℕ → ℕ → ℕ → Type 0
+SameOffer t b c end cert h r j code =
+    let m = length b in let w = length c + 1 in let co = costs c end in
+    let tab = dense t w m end in
+    (enter leave : ℕ) →
+    let col = column t w m (enter - 1) in
+    S.Selection (B.bypass tab (weights b c) co (basic b end) false (length co))
+                0 (length co) enter →
+    leave ≡ (P.scan col (column t w m (w - 1)) b cert (length col)).0 →
+    (enter ≡ j + 1) × (leave + 1 ≡ code) × (0 < enter) × (0 < leave) ×
+    (leave ≤ m) × (get_or b (leave - 1) 0 ≢ enter - 1) ×
+    Block h (set b (leave - 1) (enter - 1)) r
+
+pub blocked : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (h : Ids) (r j code : ℕ) →
+    Choose t b c end cert j code → 2 ≤ code → code ≤ length b + 1 →
+    Block h (T.swap b (code - 2) j) r →
+    SameOffer t b c end cert h r j code
+blocked t b c end cert h r j code pick real bound hit enter leave selected-call leaving =
+    let m = length b in let w = length c + 1 in let tab = dense t w m end in
+    let old = subst (λ width. S.Selection
+                    (B.bypass tab (weights b c) (costs c end) (basic b end) false width)
+                    0 width enter) pick.0.2 selected-call in
+    let same = first-eq (skip t b c end) end enter (j + 1) old pick.2 in
+    let ej : enter - 1 ≡ j = omega only same in
+    let col = column t w m (enter - 1) in
+    let len = (pick.0.6 (enter - 1) (omega only (ej,pick.1))).0 in
+    let row = leaving ∙ ap (λ n. (P.scan col (column t w m (w - 1)) b cert n).0) len
+                      ∙ ap (exit t b c cert) ej in
+    let er : leave - 1 ≡ code - 2 = omega only (real,row,pick.4) in
+    let edit : set b (leave - 1) (enter - 1) ≡ T.swap b (code - 2) j =
+        λ s. set b (er s) (ej s) in
+    (same,omega only (row,pick.4),omega only same,omega only (row,real,pick.4),
+     omega only (row,bound,pick.4),
+     (λ same-id. pick.3 (leave - 1,omega only (er,bound,real),same-id ∙ ej)),
+     subst (λ d. Block h d r) (sym edit) hit)
+
+-- The published table and basis end at step used. The proposed update
+-- matches a strictly earlier step of that same fine trace, including the
+-- ordering of all its rows. There is no exchange on the stopping offer.
+abbrev pub Frozen : Values → Ids → Ids → Values → ℕ → Bool →
+    Values → Ids → Ids → ℕ → ℕ → ℕ → ℕ → Type 0
+Frozen init start original c end cert t b h status budget credit limit =
+    Fit t b c end start × (length h ≡ budget * length b) ×
+    (mid : Values) × (ids scratch : Ids) ×
+    T.Completed init start original c end cert false (noise (length start))
+                mid ids 1 budget credit ×
+    (used : ℕ) × (0 < used) × (used < limit) × (status ≡ used + 19) ×
+    (prior : Ids) × Steps mid ids scratch c end cert used t b prior ×
+    T.Fresh prior b used × (h ≡ T.save prior (used * length b) b (length b)) ×
+    Block h b used ×
+    (j code : ℕ) × Choose t b c end cert j code ×
+    (2 ≤ code) × (code ≤ length b + 1) ×
+    (r : ℕ) × (r < used) ×
+    let d = T.swap b (code - 2) j in
+    (d ≢ b) × Block h d r × Reached mid ids scratch c end cert r d ×
+    SameOffer t b c end cert h r j code
+
+pub repeated : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b h : Ids) (status budget credit limit : ℕ) →
+    T.Revisit init start original c end cert (noise (length start))
+              t b h status budget credit limit →
+    Frozen init start original c end cert t b h status budget credit limit
+repeated init start original c end cert t b h status budget credit limit result =
+    let ok = ready init start original c end cert result.1 result.2 1 budget credit
+                   result.0.0 result.4 in
+    let used = result.5 in let tail = result.7 in let prior = tail.2 in
+    let trace = replay result.1 result.2 result.3 c end cert used t b prior start ok tail.3 in
+    let j = tail.6 in let code = tail.7 in let m = length b in
+    let pick = choose t b c end cert j code start trace.0 tail.8 (omega only tail.9) in
+    let d = T.swap b (code - 2) j in let r = tail.11.0 in
+    let width = length-set b (code - 2) j in
+    let len = result.8 ∙ result.0.0.5 ∙ ap (λ n. budget * n) (sym trace.0.0) in
+    let prior-size = ap length tail.5 ∙ save-size prior b (used * m) m in
+    let room : suc used ≤ budget = omega only (tail.1,result.0.3) in
+    let cap = mul-le-mul_right m room in
+    let enough : used * m + m ≤ length prior =
+            omega only (cap,suc-mul used m,prior-size,len) in
+    let current : Block h b used =
+          λ i hi. ap (λ v. get_or v (used * m + i) 0) tail.5
+                  ∙ save-here prior b (used * m) m enough i hi in
+    let other = same-at h d (r * length d) (length d) tail.11.2 in
+    let observed = earlier-block prior b h d r used tail.5 width tail.11.1 other in
+    let arrived = recorded result.1 result.2 result.3 c end cert used t b prior d r
+                     trace.1 (omega only enough) width tail.11.1 observed in
+    let row : code - 2 < m = omega only (tail.9,tail.10) in
+    let different : d ≢ b = λ eq. pick.3 (code - 2,row,
+           ap (λ v. get_or v (code - 2) 0) (sym eq) ∙ get_or-set_same b (code - 2) j 0 row) in
+    (trace.0,len,result.1,result.2,result.3,result.4,used,tail.0,tail.1,result.6,
+     prior,trace.1,tail.4,tail.5,current,j,code,pick,tail.9,tail.10,r,tail.11.1,
+     (different,other,arrived,blocked t b c end cert h r j code pick tail.9 tail.10 other))
+
+-- In the previous trial protocol, performing this very exchange would
+-- cause rejection at the next history check, even on the last permitted
+-- step. This is a counterfactual trace, not part of the published Steps.
+pub former : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b h : Ids) (status budget credit limit : ℕ) →
+    T.Revisit init start original c end cert (noise (length start))
+              t b h status budget credit limit →
+    T.Replay init start original c end cert (noise (length start)) budget credit limit
+former init start original c end cert t b h status budget credit limit result =
+    let tail = result.7 in let used = result.5 in
+    let j = tail.6 in let code = tail.7 in let w = length c + 1 in
+    let next = T.sweep t w j ((code - 2) * w) cert (length b) in
+    let d = T.swap b (code - 2) j in
+    let log : T.Fine result.1 result.2 result.3 c end cert (noise (length start))
+                     (suc used) next d h =
+           (t,b,j,code,tail.2,tail.3,tail.4,tail.5,tail.8,tail.9,tail.10,refl,refl) in
+    inr (result.1,result.2,result.3,result.4,
+         (suc used,omega only tail.1,next,d,h,log,
+          inl (tail.11.0,omega only tail.11.1,tail.11.2)))
+
+-- Dispatch the two classes that settle the numerical phase. In particular, 19 has no
+-- interpretation, and a missing leaving row cannot justify the high tag.
+abbrev pub Settled : Values → Ids → Ids → Values → ℕ → Bool →
+    Values → Ids → Ids → ℕ → ℕ → ℕ → ℕ → Type 0
+Settled init start original c end cert t b h status budget credit limit =
+    ((0 < status) × (status ≤ 18) × (status ≤ limit + 2) ×
+      Published init start original c end cert t b h status budget credit limit) ⊎
+    ((20 ≤ status) × (status ≤ 34) × (status < limit + 19) ×
+      Frozen init start original c end cert t b h status budget credit limit ×
+      T.Replay init start original c end cert (noise (length start)) budget credit limit)
+
+pub settled : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b h : Ids) (status budget credit limit : ℕ) →
+    T.Settled init start original c end cert (noise (length start))
+               t b h status budget credit limit →
+    Settled init start original c end cert t b h status budget credit limit
+settled init start original c end cert t b h status budget credit limit result =
+    elim result [
+      inl old ↦
+        let log = completed init start original c end cert t b h status budget credit limit old in
+        inl (elim old.1 [
+            inl ray ↦ (omega only ray.0,omega only ray.0,omega only ray.0,log)
+          | inr done ↦ (omega only done.6,omega only (old.0.2,done.5,done.6),
+                        omega only (done.5,done.6),log) ])
+    | inr hit ↦
+        inr (omega only (hit.6,hit.7.0),omega only (hit.6,hit.7.1,hit.0.2),
+             omega only (hit.6,hit.7.1),
+             repeated init start original c end cert t b h status budget credit limit hit,
+             former init start original c end cert t b h status budget credit limit hit) ]
+
+-- No leaving row is a statement about the ratio test in the chosen mode.
+-- It is not a claim that every coefficient is nonpositive.
+abbrev pub initial-ratio : P.Choice
+initial-ratio = (0,inf false,0)
+
+abbrev pub candidate : Float → Float → ℕ → Bool → Bool
+candidate a y v cert =
+    (lt P.pivot_tol a && (cert || lt a (inf false))) &&
+    P.wins (div binary64 y a) initial-ratio v cert
+
+unchanged : (test win : Bool) (s : P.Choice) (i : ℕ) (q : Float) (v : ℕ) →
+    let t = cond test (cond win (suc i,q,v) s) s in
+    t.0 ≡ 0 → (t ≡ s) × ((test && win) ≡ false)
+unchanged false win s i q v h = (refl,refl)
+unchanged true false s i q v h = (refl,refl)
+unchanged true true s i q v h = absurd (omega only h)
+
+-- A row number is never reset. Thus a terminal zero entails every single
+-- comparison lost against the initial (+infinity, no incumbent) pair.
+pub absent : (x y : Values) (b : Ids) (cert : Bool) (n : ℕ) →
+    (P.scan x y b cert n).0 ≡ 0 →
+    (P.scan x y b cert n ≡ initial-ratio) ×
+    ((i : ℕ) → i < n → candidate (P.entry x i) (P.entry y i) (get_or b i 0) cert ≡ false)
+absent x y b cert zero h = (refl,λ i hi. absurd (omega only hi))
+absent x y b cert (suc n) h =
+    let s = P.scan x y b cert n in
+    let a = P.entry x n in let rhs = P.entry y n in let v = get_or b n 0 in
+    let test = lt P.pivot_tol a && (cert || lt a (inf false)) in
+    let ratio = div binary64 rhs a in
+    let stable = unchanged test (P.wins ratio s v cert) s n ratio v h in
+    let prev = absent x y b cert n (sym (ap (λ p. p.0) stable.0) ∙ h) in
+    let last : candidate a rhs v cert ≡ false =
+         sym (ap (λ old. test && P.wins ratio old v cert) prev.0) ∙ stable.1 in
+    (stable.0 ∙ prev.0,λ i hi.
+       let cases : (i < n) ⊎ (n ≡ i) = omega only hi in
+       elim cases [
+         inl earlier ↦ prev.1 i earlier
+       | inr same ↦ subst (λ j. candidate (P.entry x j) (P.entry y j)
+                                          (get_or b j 0) cert ≡ false) same last ])
+
+-- Both inputs are finite. Their binary64 quotient overflows. In exact
+-- tie mode +infinity ties the empty incumbent, while the tolerance-based
+-- certified comparison sees an unordered difference and keeps row zero.
+pub infinity : (v : ℕ) →
+    let a = of_bits binary64 4602678819172646912 in
+    let y = of_bits binary64 9214364837600034816 in
+    (div binary64 y a ≡ inf false) × (candidate a y v true ≡ false) ×
+    (candidate a y v false ≡ true) ×
+    ((P.scan (a ∷ []) (y ∷ []) (v ∷ []) true 1).0 ≡ 0) ×
+    ((P.scan (a ∷ []) (y ∷ []) (v ∷ []) false 1).0 ≡ 1)
+infinity v = (refl,refl,refl,refl,refl)
+
+abbrev pub Ray : ℕ → (ℕ → Float) → Type 0
+Ray m f = (i : ℕ) → i < m → le (f i) P.zero64 ≡ true
+
+abbrev pub Ambiguous : ℕ → ℕ → (ℕ → Float) → Type 0
+Ambiguous m end f =
+    (m ≤ 12) × (end ≤ 20) × (i : ℕ) × (i < m) ×
+    (eq (f i) P.zero64 ≡ false) × (le (with_sign false (f i)) P.pivot_tol ≡ true)
+
+ray-column : (t : Values) (b : Ids) (w j : ℕ) (cert : Bool) (n : ℕ) →
+    ((T.scan t b w j cert n).1 ≡ true) ↔ Ray n (λ i. cell t w i j)
+ray-column t b w j cert zero = (λ _ i hi. absurd (omega only hi),λ _. refl)
+ray-column t b w j cert (suc n) =
+    let previous = ray-column t b w j cert n in
+    let split = and-eq-true_iff (T.scan t b w j cert n).1 (le (cell t w n j) P.zero64) in
+    ((λ all i hi.
+       let cases : (i < n) ⊎ (n ≡ i) = omega only hi in
+       elim cases [
+         inl early ↦ previous.0 (split.0 all).0 i early
+       | inr last ↦ subst (λ k. le (cell t w k j) P.zero64 ≡ true) last (split.0 all).1 ]),
+     λ all. split.1 (previous.1 (λ i hi. all i (omega only hi)),all n omega))
+
+-- Two one-row columns exactly at opposite tolerance endpoints both
+-- lack a leaving row, but the host's ray tests disagree. The diagnostic
+-- threshold is inclusive in both directions and excludes signed zero.
+pub threshold : (cert : Bool) →
+    let x = P.pivot_tol in let z = P.zero64 in
+    ((P.scan (x ∷ []) (z ∷ []) (1 ∷ []) cert 1).0 ≡ 0) ×
+    ((P.scan (neg x ∷ []) (z ∷ []) (1 ∷ []) cert 1).0 ≡ 0) ×
+    (¬ Ray 1 (λ _. x)) × Ray 1 (λ _. neg x) ×
+    Ambiguous 1 1 (λ _. x) × Ambiguous 1 1 (λ _. neg x) ×
+    (¬ Ambiguous 1 1 (λ _. neg z))
+threshold cert =
+    (refl,refl,λ ray. false≢true (ray 0 omega),(λ _ _. refl),
+     (omega,omega,0,omega,refl,refl),(omega,omega,0,omega,refl,refl),
+     λ flag. false≢true (sym flag.4))
+
+diagnostics : (m end : ℕ) (f g : ℕ → Float) →
+    ((i : ℕ) → i < m → f i ≡ g i) →
+    (Ray m f ↔ Ray m g) × (Ambiguous m end f ↔ Ambiguous m end g)
+diagnostics m end f g points =
+    (((λ hit i hi. ap (λ x. le x P.zero64) (sym (points i hi)) ∙ hit i hi),
+      λ hit i hi. ap (λ x. le x P.zero64) (points i hi) ∙ hit i hi),
+     ((λ hit.
+        let e = sym (points hit.2 hit.3) in
+        (hit.0,hit.1,hit.2,hit.3,ap (λ x. eq x P.zero64) e ∙ hit.4,
+         ap (λ x. le (with_sign false x) P.pivot_tol) e ∙ hit.5)),
+      λ hit.
+        let e = points hit.2 hit.3 in
+        (hit.0,hit.1,hit.2,hit.3,ap (λ x. eq x P.zero64) e ∙ hit.4,
+         ap (λ x. le (with_sign false x) P.pivot_tol) e ∙ hit.5)))
+
+-- Certificate for the original refineNumerically loop's next iteration.
+-- The host reads the augmented table as a matrix plus a separate RHS.
+-- It must see the same first price and no leaving row, and it sees the
+-- same per-row inputs to both of its independent diagnostic branches.
+abbrev pub Recheck : Values → Ids → Values → ℕ → Bool → ℕ → Type 0
+Recheck t b c end cert j =
+    let m = length b in let w = length c + 1 in let co = costs c end in
+    let tab = dense t w m end in let f : ℕ → Float = λ i. cell t w i j in
+    (enter leave : ℕ) →
+    let col = column t w m (enter - 1) in let rhs = column t w m (w - 1) in
+    S.Selection (B.bypass tab (weights b c) co (basic b end) false (length co))
+                0 (length co) enter →
+    leave ≡ (P.scan col rhs b cert (length col)).0 →
+    (enter ≡ j + 1) × (0 < enter) × (leave ≡ 0) ×
+    (P.scan col rhs b cert (length col) ≡ initial-ratio) ×
+    ((i : ℕ) → i < m → candidate (f i) (cell t w i (w - 1)) (get_or b i 0) cert ≡ false) ×
+    (((T.leave t b w j cert m).1 ≡ true) ↔ Ray m (P.entry col)) ×
+    (Ray m f ↔ Ray m (P.entry col)) × (Ambiguous m end f ↔ Ambiguous m end (P.entry col))
+
+pub recheck : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool) (j : ℕ) →
+    Choose t b c end cert j 1 → Recheck t b c end cert j
+recheck t b c end cert j pick enter leave selected-call leaving-call =
+    let m = length b in let w = length c + 1 in let tab = dense t w m end in
+    let old = subst (λ width. S.Selection
+                    (B.bypass tab (weights b c) (costs c end) (basic b end) false width)
+                    0 width enter) pick.0.2 selected-call in
+    let same = first-eq (skip t b c end) end enter (j + 1) old pick.2 in
+    let ej : enter - 1 ≡ j = omega only same in
+    let col = column t w m (enter - 1) in let rhs = column t w m (w - 1) in
+    let len = (pick.0.6 (enter - 1) (omega only (ej,pick.1))).0 in
+    let row = leaving-call ∙ ap (λ n. (P.scan col rhs b cert n).0) len
+                      ∙ ap (exit t b c cert) ej in
+    let miss : leave ≡ 0 = omega only (row,pick.4) in
+    let no = absent col rhs b cert (length col) (sym leaving-call ∙ miss) in
+    let points : (i : ℕ) → i < m → cell t w i j ≡ P.entry col i =
+       λ i hi. ap (cell t w i) (sym ej)
+                ∙ sym (read m (λ r. cell t w r (enter - 1)) P.zero64 i hi) in
+    let obs = diagnostics m end (λ i. cell t w i j) (P.entry col) points in
+    let ray = ray-column t b w j cert m in
+    (same,omega only same,miss,no.0,
+     (λ i hi. let x = points i hi in
+               let y = sym (read m (λ r. cell t w r (w - 1)) P.zero64 i hi) in
+               (λ s. candidate (x s) (y s) (get_or b i 0) cert)
+                ∙ no.1 i (omega only (len,hi))),
+     ((λ all. obs.0.0 (ray.0 all)),λ all. ray.1 (obs.0.1 all)),obs.0,obs.1)
+
+-- The final buffer, rather than a list of mathematical snapshots supplied
+-- by the caller, contains precisely the live ordered blocks. The suffix
+-- beyond the last live block may still contain coarse-phase scratch.
+abbrev pub Journal : Values → Ids → Ids → Values → ℕ → Bool → ℕ → Ids → Ids → Type 0
+Journal init start scratch c end cert k b h =
+    (r : ℕ) → r ≤ k → (d : Ids) × (length d ≡ length b) ×
+    Reached init start scratch c end cert r d × Block h d r ×
+    ((i : ℕ) → i < r → ¬ Block h d i)
+
+same-if : (h b : Ids) (base n : ℕ) →
+    ((i : ℕ) → i < n → get_or h (base + i) 0 ≡ get_or b i 0) →
+    T.same h base b n ≡ true
+same-if h b base zero all = refl
+same-if h b base (suc n) all =
+    (and-eq-true_iff (T.same h base b n)
+                  (eqb (get_or b n 0) (get_or h (base + n) 0))).1
+    (same-if h b base n (λ i hi. all i (omega only hi)),
+     (eqb-eq-true_iff _ _).1 (sym (all n omega)))
+
+preserve : (p b h d : Ids) (r k : ℕ) →
+    h ≡ T.save p (k * length b) b (length b) →
+    length d ≡ length b → r < k → Block p d r → Block h d r
+preserve p b h d r k write width earlier found =
+    λ i hi.
+       let valid = offset r k i (length d) earlier hi in
+       let bound = ap (λ m. k * m) width in
+       ap (λ v. get_or v (r * length d + i) 0) write
+            ∙ save-before p b (k * length b) (length b) (r * length d + i)
+                        (omega only (valid,bound)) ∙ found i hi
+
+live : (p b h : Ids) (k : ℕ) → T.Fresh p b k →
+    h ≡ T.save p (k * length b) b (length b) → suc k * length b ≤ length h →
+    Block h b k × ((i : ℕ) → i < k → ¬ Block h b i)
+live p b h k fresh write room =
+    let m = length b in
+    let size-h = ap length write ∙ save-size p b (k * m) m in
+    let enough : k * m + m ≤ length p = omega only (room,suc-mul k m,size-h) in
+    ((λ i hi. ap (λ v. get_or v (k * m + i) 0) write
+              ∙ save-here p b (k * m) m enough i hi),
+     λ i hi block. false≢true (sym (fresh i hi)
+             ∙ same-if p b (i * m) m (earlier-block p b h b i k write refl hi block)))
+
+pub journal : (init : Values) (start scratch : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (k : ℕ) (t : Values) (b p h : Ids) →
+    Steps init start scratch c end cert k t b p →
+    T.Fresh p b k → h ≡ T.save p (k * length b) b (length b) →
+    suc k * length b ≤ length h →
+    Journal init start scratch c end cert k b h
+journal init start scratch c end cert zero t b p h log fresh write room r leq =
+    let last = live p b h 0 fresh write room in
+    let eqr : 0 ≡ r = omega only leq in
+    (b,refl,subst (λ i. Reached init start scratch c end cert i b) eqr (t,p,log),
+     subst (Block h b) eqr last.0,λ i hi. absurd (omega only (hi,leq)))
+journal init start scratch c end cert (suc k) t b p h log fresh write room r leq =
+    let old = log.1 in let m = length b in
+    let width = ap length log.11.4 ∙ length-set old (log.3 - 2) log.2 in
+    let cases : (r ≤ k) ⊎ (suc k ≡ r) = omega only leq in
+    elim cases [
+      inl before ↦
+        let size-h = ap length write ∙ save-size p b (suc k * m) m in
+        let cap : suc k * length old ≤ length p =
+             omega only (room,suc-mul (suc k) m,ap (λ n. suc k * n) width,size-h) in
+        let earlier = journal init start scratch c end cert k log.0 old log.4 p
+                              log.5 log.6 log.7 cap r before in
+        let shape = earlier.1 ∙ sym width in
+        (earlier.0,shape,earlier.2,preserve p b h earlier.0 r (suc k) write shape (omega only before) earlier.3,
+         λ i hi block. earlier.4 i hi
+                  (earlier-block p b h earlier.0 i (suc k) write shape (omega only (hi,before)) block))
+    | inr eqr ↦
+        let last = live p b h (suc k) fresh write room in
+        (b,refl,subst (λ i. Reached init start scratch c end cert i b) eqr (t,p,log),
+         subst (Block h b) eqr last.0,λ i hi. last.1 i (omega only (hi,eqr))) ]
+
+-- The same arithmetic also applies if the host prices directly after
+-- a disabled refine_scan. Unordered reduced costs never pass wanted.
+abbrev pub FirstPrice : Values → Ids → Values → ℕ → Type 0
+FirstPrice t b c j =
+    let wants : ℕ → Bool = λ i. T.wanted (T.price t b c i (length b)) (noise (length b)) in
+    (wants j ≡ true) × ((i : ℕ) → i < j → wants i ≡ false)
+
+wanted-hit : (x : Bool) (n : ℕ) → cond x (n + 1) 0 ≡ 1 → x ≡ true
+wanted-hit true _ h = refl
+wanted-hit false _ h = absurd (omega only h)
+
+wanted-miss : (x : Bool) (n : ℕ) → cond x (n + 1) 0 ≡ 0 → x ≡ false
+wanted-miss true n h = absurd (omega only h)
+wanted-miss false _ h = refl
+
+first-price : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert : Bool) (j : ℕ) →
+    T.First (T.offer t b c cert (noise (length b))) end j 1 → FirstPrice t b c j
+first-price t b c end cert j test =
+    let wants : ℕ → Bool = λ i. T.wanted (T.price t b c i (length b)) (noise (length b)) in
+    let row : ℕ → ℕ = λ i. (T.leave t b (length c + 1) i cert (length b)).0 in
+    elim test.1 [
+      inl none ↦ absurd (omega only none.1)
+    | inr hit ↦ (wanted-hit (wants j) (row j) hit.2,
+                λ i hi. wanted-miss (wants i) (row i) (test.0 i hi)) ]
+
+-- A resumption carries only the committed prefix, including when used=0.
+-- The original host loop has at least one opportunity left to reconsider
+-- the terminal column. No exchange, history append or ray claim is made.
+abbrev pub Pending : Values → Ids → Ids → Values → ℕ → Bool →
+    Values → Ids → Ids → ℕ → ℕ → ℕ → ℕ → Type 0
+Pending init start original c end cert t b h status budget credit limit =
+    Fit t b c end start × (length h ≡ budget * length b) ×
+    (mid : Values) × (ids scratch : Ids) ×
+    T.Completed init start original c end cert false (noise (length start))
+                mid ids 1 budget credit ×
+    (used : ℕ) × (used < limit) × (status ≡ used + 35) ×
+    (prior : Ids) × Steps mid ids scratch c end cert used t b prior ×
+    T.Fresh prior b used × (h ≡ T.save prior (used * length b) b (length b)) ×
+    Block h b used × Journal mid ids scratch c end cert used b h ×
+    (j : ℕ) × Choose t b c end cert j 1 × FirstPrice t b c j ×
+    (exit t b c cert j ≡ 0) × Recheck t b c end cert j
+
+pub resume : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b h : Ids) (status budget credit limit : ℕ) →
+    T.Resume init start original c end cert (noise (length start))
+             t b h status budget credit limit →
+    Pending init start original c end cert t b h status budget credit limit
+resume init start original c end cert t b h status budget credit limit result =
+    let ok = ready init start original c end cert result.1 result.2 1 budget credit
+                   result.0.0 result.4 in
+    let used = result.5 in let tail = result.7 in let prior = tail.1 in
+    let trace = replay result.1 result.2 result.3 c end cert used t b prior start ok tail.2 in
+    let j = tail.5 in let m = length b in
+    let pick = choose t b c end cert j 1 start trace.0 tail.6 omega in
+    let log = subst (λ n. T.First (T.offer t b c cert (noise n)) end j 1)
+                    (sym trace.0.0) tail.6 in
+    let len = result.8 ∙ result.0.0.5 ∙ ap (λ n. budget * n) (sym trace.0.0) in
+    let room : suc used ≤ budget = omega only (tail.0,result.0.3) in
+    let cap : suc used * m ≤ length h = omega only (len,mul-le-mul_right m room) in
+    let saved = journal result.1 result.2 result.3 c end cert used t b prior h
+                         trace.1 tail.3 tail.4 cap in
+    (trace.0,len,result.1,result.2,result.3,result.4,used,tail.0,result.6,
+     prior,trace.1,tail.3,tail.4,(live prior b h used tail.3 tail.4 cap).0,saved,
+     j,pick,first-price t b c end cert j log,omega only pick.4,
+     recheck t b c end cert j pick)
+
+-- The old fused trial would have requested a full retry here. The very
+-- same coarse completion and fine prefix witness the old refusal reason.
+pub retried : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b h : Ids) (status budget credit limit : ℕ) →
+    T.Resume init start original c end cert (noise (length start))
+             t b h status budget credit limit →
+    T.Replay init start original c end cert (noise (length start)) budget credit limit
+retried init start original c end cert t b h status budget credit limit result =
+    let tail = result.7 in
+    inr (result.1,result.2,result.3,result.4,
+         (result.5,omega only tail.0,t,b,tail.1,tail.2,
+          inr (tail.3,tail.0,tail.5,tail.6)))
+
+pub accepted : (init : Values) (start original : Ids) (c : Values) (end : ℕ) (cert : Bool)
+    (t : Values) (b h : Ids) (status budget credit limit : ℕ) →
+    T.Accepted init start original c end cert (noise (length start))
+               t b h status budget credit limit →
+    Settled init start original c end cert t b h status budget credit limit ⊎
+    ((35 ≤ status) × (status ≤ 50) × (status < limit + 35) ×
+      Pending init start original c end cert t b h status budget credit limit ×
+      T.Replay init start original c end cert (noise (length start)) budget credit limit)
+accepted init start original c end cert t b h status budget credit limit result =
+    elim result [
+      inl old ↦ inl (settled init start original c end cert t b h status budget credit limit old)
+    | inr missing ↦
+        inr (omega only missing.6,omega only (missing.6,missing.7.0,missing.0.2),
+             omega only (missing.6,missing.7.0),
+             resume init start original c end cert t b h status budget credit limit missing,
+             retried init start original c end cert t b h status budget credit limit missing) ]

@@ -1,0 +1,511 @@
+-- The scalar rationalGcd loop checks the iteration limit BEFORE testing
+-- b == 0. This is the same Option-valued loop used by StepGapChecked.
+-- By contrast EuclidPlanChecked.run charges divisions and permits a
+-- terminal read even at fuel zero. One check is reserved for that read.
+use Flow.StepGapChecked as X
+use Flow.EuclidPlanChecked as E
+use Flow.EuclidBlockChecked as B
+use EuclidBlockSpec as S
+from Flow.MultiDivision use Words, value
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, nat_abs
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌*◌, ◌∣◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right
+from native.List use length, take
+from std.Bool use Bool, true, false, cond
+from std.List use List
+from std.Logic use ◌↔◌, inl, inr, ite, if_neg, if_pos
+from std.Option use Option, none, some, none-ne-some, some_inj
+from std.Path use ap, ap₂, subst, sym, refl, ◌≡◌, ◌∙◌
+
+abbrev pub output : Option (ℕ × ℕ) → Option ℕ
+output none = none
+output (some p) = some p.0
+
+pub reference : (n a b : ℕ) → X.euclid (suc n) a b ≡ output (E.run n a b)
+reference n a zero = refl
+reference zero a (suc b) = refl
+reference (suc n) a (suc b) = reference n (suc b) (a % suc b)
+
+-- Prefix receipts may spend more than the remaining budget. In this
+-- case natural subtraction saturates at zero and even a zero remainder
+-- must be refused. The proof covers arbitrary intermediate remainders.
+pub replay : {a b k x y : ℕ} → E.Steps a b k x y →
+    (checks : ℕ) → X.euclid checks a b ≡ X.euclid (checks - k) x y
+replay {a} {b} {k} {x} {y} h zero =
+    sym (ap (λ n. X.euclid n x y) (N.zero-sub k))
+replay {a} {b} {k} {x} {y} h (suc n) = elim (dec_lt n k) [
+    yes short ↦
+      reference n a b ∙ ap output (E.exhausted h n short)
+        ∙ sym (ap (λ r. X.euclid r x y) {x = suc n - k} {y = 0} omega)
+  | no enough ↦
+      let t = n - k in
+      let e : n ≡ k + t = omega only enough in
+      reference n a b ∙ ap output (ap (λ r. E.run r a b) e ∙ E.budget h t)
+        ∙ sym (reference t x y) ∙ ap (λ r. X.euclid r x y) {x = suc t} {y = suc n - k} omega
+  ]
+
+pub overrun : {a b k x y : ℕ} → E.Steps a b k x y →
+    (checks : ℕ) → checks ≤ k → X.euclid checks a b ≡ none
+overrun {k = k} {x = x} {y = y} h checks le =
+    replay h checks ∙ ap (λ r. X.euclid r x y) {x = checks - k} {y = 0} omega
+
+pub finished : {a b k x : ℕ} → E.Steps a b k x 0 →
+    (checks : ℕ) → k < checks → X.euclid checks a b ≡ some x
+finished {k = k} {x = x} h checks lt =
+    replay h checks ∙ ap (λ r. X.euclid r x 0) {x = checks - k} {y = suc (checks - k - 1)} omega
+
+pub boundary : {a b k x : ℕ} → E.Steps a b k x 0 →
+    (X.euclid k a b ≡ none) × (X.euclid (suc k) a b ≡ some x)
+boundary {k = k} h = (overrun h k omega,finished h (suc k) omega)
+
+-- A result tuple stores next, rest and the exact count of ordinary
+-- divisions. The successful case is tied to the Rattle Done contract on
+-- concrete u32 buffers. The adapter exposes only the reported prefix.
+abbrev pub Hit : Type 0
+Hit = ℕ × ℕ × ℕ
+
+abbrev pub reply : List ℕ → List ℕ → ℕ → ℕ → Hit
+reply x y width k = (value (take width x),value (take width y),k)
+
+pub data Receipt (a b : ℕ) : Option Hit → Type 0 where
+  absent : Receipt a b none
+  raw : {u v x y : List ℕ} {k w tag check : ℕ} →
+      value u ≡ a → value v ≡ b → S.Done u v x y k w tag check →
+      w ≤ length x → w ≤ length y → Receipt a b (some (reply x y w k))
+
+pub decoded : {a b : ℕ} {r : Hit} → Receipt a b (some r) →
+    (0 < r.2) × (r.2 ≤ 20576) × E.Steps a b r.2 r.0 r.1
+decoded (raw {u} {v} {x} {y} {k} {w} eu ev ok lx ly) =
+    (ok.1,ok.2,subst (λ (p : ℕ × ℕ). E.Steps p.0 p.1 k (value (take w x)) (value (take w y)))
+        (λ z. (eu z,ev z)) (B.packed ok lx ly).0)
+
+-- Checks performed on the returned natively encoded steps, tag,
+-- checksum and decoded remainder pair all hold for this receipt.
+pub validated : {u v x y : List ℕ} {k w tag check : ℕ} →
+    S.Done u v x y k w tag check → Words v → Words x → Words y →
+    w ≤ length x → w ≤ length y →
+    (k ≤ 64 * length u) × (tag / 1024 ≡ k) × (tag % 1024 ≡ w)
+    × (check ≡ S.sum x y w % S.radix)
+    × B.Remainders (value u) (value v) k (value (take w x)) (value (take w y))
+validated h dv dx dy lx ly =
+    ((B.adapter h dv dx dy).2,(B.decode h).0,(B.decode h).1,h.6,
+     B.remainders (B.packed h lx ly) h.1)
+
+-- The dispatcher obtains one outcome at most. Refusal, trap and
+-- disabled/reentrant kernels do not expose modified operand buffers.
+pub data Outcome : Type 0 where
+  declined : Outcome
+  trapped : Outcome
+  returned : Hit → Outcome
+
+abbrev pub observed : Outcome → Option Hit
+observed declined = none
+observed trapped = none
+observed (returned r) = some r
+
+abbrev pub Device : Type 0
+Device = ℕ → ℕ → Outcome
+
+abbrev pub Ready : ℕ → ℕ → Type 0
+Ready a b = (2 ^ 95 ≤ b) × (b < a) × (a < 2 ^ 16384)
+
+abbrev pub Valid : Device → Type 0
+Valid f = (a b : ℕ) → Ready a b → Receipt a b (observed (f a b))
+
+abbrev pub attempt : Bool → Device → ℕ → ℕ → Option Hit
+attempt false f a b = none
+attempt true f a b = ite (dec_lt b (2 ^ 95)) none
+    (ite (dec_lt a (2 ^ 16384))
+      (ite (dec_lt b a) (observed (f a b)) none) none)
+
+pub available : (f : Device) (a b : ℕ) → Ready a b → attempt true f a b ≡ observed (f a b)
+available f a b h =
+    if_neg {C = Option Hit} (dec_lt b (2 ^ 95)) (λ lt. omega only (lt,h.0)) _ _
+      ∙ if_pos {C = Option Hit} (dec_lt a (2 ^ 16384)) h.2 _ _
+      ∙ if_pos {C = Option Hit} (dec_lt b a) h.1 _ _
+
+pub narrow : (f : Device) (a b : ℕ) → b < 2 ^ 95 → attempt true f a b ≡ none
+narrow f a b h = if_pos {C = Option Hit} (dec_lt b (2 ^ 95)) h _ _
+
+pub too-wide : (f : Device) (a b : ℕ) → 2 ^ 16384 ≤ a → attempt true f a b ≡ none
+too-wide f a b h = elim (dec_lt b (2 ^ 95)) [
+    yes lt ↦ narrow f a b lt
+  | no ge ↦ if_neg {C = Option Hit} (dec_lt b (2 ^ 95)) ge _ _
+       ∙ if_neg {C = Option Hit} (dec_lt a (2 ^ 16384)) (λ lt. omega only (lt,h)) _ _
+  ]
+
+pub submitted : (enabled : Bool) (f : Device) → Valid f →
+    (a b : ℕ) → Receipt a b (attempt enabled f a b)
+submitted false f valid a b = absent
+submitted true f valid a b = elim (dec_lt b (2 ^ 95)) [
+    yes lt ↦ rw (narrow f a b lt) absent
+  | no ge ↦ elim (dec_lt a (2 ^ 16384)) [
+      no large ↦ rw (too-wide f a b omega) absent
+    | yes fit ↦ elim (dec_lt b a) [
+        yes desc ↦ rw (available f a b (omega,desc,fit)) (valid a b (omega,desc,fit))
+      | no bad ↦ rw (if_neg {C = Option Hit} (dec_lt b (2 ^ 95)) ge _ _,
+                   if_pos {C = Option Hit} (dec_lt a (2 ^ 16384)) fit _ _,
+                   if_neg {C = Option Hit} (dec_lt b a) bad _ _) absent
+      ]
+    ]
+  ]
+
+-- After a declined call do not charge even one additional check.
+-- On success advance by exactly the reported count. There is no
+-- shortcut for rest = 0 here: the scalar loop checks its guard first.
+abbrev pub resume : ℕ → ℕ → ℕ → ℕ → Option Hit → Option ℕ
+resume limit paid a b none = X.euclid (limit - paid) a b
+resume limit paid a b (some r) = X.euclid (limit - (paid + r.2)) r.0 r.1
+
+pub charged : (limit paid a b : ℕ) (response : Option Hit) → Receipt a b response →
+    resume limit paid a b response ≡ X.euclid (limit - paid) a b
+charged limit paid a b none h = refl
+charged limit paid a b (some r) h =
+    ap (λ n. X.euclid n r.0 r.1) {x = limit - (paid + r.2)}
+        {y = limit - paid - r.2} omega ∙ sym (replay (decoded h).2 (limit - paid))
+
+pub machine : {u v x y : List ℕ} {k w tag check : ℕ} →
+    S.Done u v x y k w tag check → w ≤ length x → w ≤ length y →
+    (limit paid : ℕ) →
+    X.euclid (limit - (paid + k)) (value (take w x)) (value (take w y)) ≡
+       X.euclid (limit - paid) (value u) (value v)
+machine {u} {v} {x} {y} {k} {w} h lx ly limit paid =
+    charged limit paid (value u) (value v) (some (reply x y w k))
+       (raw refl refl h lx ly)
+
+pub refused : (a b : ℕ) →
+    (resume 4096 4 a b (observed declined) ≡ X.euclid 4092 a b) ×
+    (resume 4096 4 a b (observed trapped) ≡ X.euclid 4092 a b)
+refused a b = (refl,refl)
+
+pub disabled : (f : Device) (a b : ℕ) →
+    resume 4096 4 a b (attempt false f a b) ≡ X.euclid 4092 a b
+disabled f a b = refl
+
+pub too-late : (a b : ℕ) (r : Hit) → Receipt a b (some r) → 4092 ≤ r.2 →
+    (resume 4096 4 a b (some r) ≡ none) × (X.euclid 4092 a b ≡ none)
+too-late a b r h cost =
+    let old = overrun (decoded h).2 4092 cost in
+    (charged 4096 4 a b (some r) h ∙ old,old)
+
+pub in-time : (a b : ℕ) (r : Hit) → Receipt a b (some r) → r.2 < 4092 → r.1 ≡ 0 →
+    (resume 4096 4 a b (some r) ≡ some r.0) × (X.euclid 4092 a b ≡ some r.0)
+in-time a b r h cost stop =
+    let old = finished (subst (E.Steps a b r.2 r.0) stop (decoded h).2) 4092 cost in
+    (charged 4096 4 a b (some r) h ∙ old,old)
+
+-- For a nonterminal receipt the remaining complete scalar suffix is
+-- run. Exactly one remaining check cannot pay for another division and
+-- also observe its result.
+pub partial : (a b : ℕ) (r : Hit) → Receipt a b (some r) → r.2 < 4092 → 0 < r.1 →
+    X.euclid 4092 a b ≡ X.euclid (4091 - r.2) r.1 (r.0 % r.1)
+partial a b r h cost pos =
+    replay (E.divide (decoded h).2 pos) 4092
+      ∙ ap (λ n. X.euclid n r.1 (r.0 % r.1))
+          {x = 4092 - suc r.2} {y = 4091 - r.2} omega
+
+-- Guard before each of the four unrolled remainders, including the
+-- initial check. next receives only the overwritten register. Do not
+-- sort the operands: a first quotient of zero also consumes a check.
+abbrev pub gate : ℕ → ℕ → (ℕ → Option ℕ) → Option ℕ
+gate a zero next = some a
+gate a (suc b) next = next (a % suc b)
+
+pub unwind : (a b n : ℕ) (next : ℕ → Option ℕ) →
+    ((r : ℕ) → next r ≡ X.euclid n b r) → gate a b next ≡ X.euclid (suc n) a b
+unwind a zero n next agree = refl
+unwind a (suc b) n next agree = agree (a % suc b)
+
+abbrev pub after-four : Bool → Device → ℕ → ℕ → Option ℕ
+after-four enabled f a zero = some a
+after-four enabled f a (suc b) =
+    resume 4096 4 a (suc b) (attempt enabled f a (suc b))
+
+pub fourth : (enabled : Bool) (f : Device) → Valid f → (a b : ℕ) →
+    after-four enabled f a b ≡ X.euclid 4092 a b
+fourth enabled f valid a zero = refl
+fourth enabled f valid a (suc b) =
+    charged 4096 4 a (suc b) _ (submitted enabled f valid a (suc b))
+
+abbrev pub unrolled : Bool → Device → ℕ → ℕ → Option ℕ
+unrolled enabled f a b =
+    gate a b (λ a₁. gate b a₁ (λ b₁. gate a₁ b₁ (λ a₂. gate b₁ a₂
+        (λ b₂. after-four enabled f a₂ b₂))))
+
+four-using : (enabled : Bool) (f : Device) →
+    ((a b : ℕ) → after-four enabled f a b ≡ X.euclid 4092 a b) →
+    (a b : ℕ) → unrolled enabled f a b ≡ X.euclid 4096 a b
+four-using enabled f tail a b =
+    unwind a b 4095 _ (λ a₁. unwind b a₁ 4094 _ (λ b₁. unwind a₁ b₁ 4093 _
+      (λ a₂. unwind b₁ a₂ 4092 _ (tail a₂))))
+
+pub four : (enabled : Bool) (f : Device) → Valid f → (a b : ℕ) →
+    unrolled enabled f a b ≡ X.euclid 4096 a b
+four enabled f valid = four-using enabled f (fourth enabled f valid)
+
+-- An unavailable kernel gives exact equivalence with no assumptions
+-- on what the device would have returned.
+pub unavailable : (f : Device) (a b : ℕ) →
+    unrolled false f a b ≡ X.euclid 4096 a b
+unavailable f = four-using false f off
+  where
+    off : (x y : ℕ) → after-four false f x y ≡ X.euclid 4092 x y
+    off x zero = refl
+    off x (suc y) = refl
+
+pub absolute : (z : ℤ) →
+    cond (Z.ltb z Z.𝟘) (Z.neg z) z ≡ Z.of_nat (nat_abs z)
+absolute z = elim (Z.≤-or-< Z.𝟘 z) [
+    inl ge ↦ rw ((Z.ltb-eq-false_iff z Z.𝟘).1 ge) (sym (Z.abs_of_nonneg ge))
+  | inr lt ↦ rw ((Z.ltb-eq-true_iff z Z.𝟘).1 lt) (sym (Z.abs_of_nonpos (omega Z.linear)))
+  ]
+
+pub remainder : (a b : ℕ) → Z.of_nat a Z.% Z.of_nat b ≡ Z.of_nat (a % b)
+remainder a b = sym (Z.of_nat-mod a b)
+
+-- Host abs handles either sign, including a zero numerator or a zero
+-- denominator. Results are positive magnitudes except gcd(0,0) = 0.
+abbrev pub old : ℤ → ℤ → Option ℕ
+old left right = X.euclid 4096 (nat_abs left) (nat_abs right)
+
+abbrev pub rationalGcd : Bool → Device → ℤ → ℤ → Option ℕ
+rationalGcd enabled f left right = unrolled enabled f (nat_abs left) (nat_abs right)
+
+pub exact : (enabled : Bool) (f : Device) → Valid f → (left right : ℤ) →
+    rationalGcd enabled f left right ≡ old left right
+exact enabled f valid left right =
+    four enabled f valid (nat_abs left) (nat_abs right)
+
+pub iff-result : (enabled : Bool) (f : Device) → Valid f → (left right : ℤ) (z : Option ℕ) →
+    (rationalGcd enabled f left right ≡ z) ↔ (old left right ≡ z)
+iff-result enabled f valid left right z =
+    let eq = exact enabled f valid left right in
+    ((λ p. sym eq ∙ p),(λ q. eq ∙ q))
+
+pub signed : (enabled : Bool) (f : Device) (x y : ℤ) →
+    (rationalGcd enabled f (Z.neg x) y ≡ rationalGcd enabled f x y) ×
+    (rationalGcd enabled f x (Z.neg y) ≡ rationalGcd enabled f x y)
+signed enabled f x y =
+    (ap (λ a. unrolled enabled f a (nat_abs y)) (Z.nat_abs-neg x),
+     ap (unrolled enabled f (nat_abs x)) (Z.nat_abs-neg y))
+
+pub zero-left : (enabled : Bool) (f : Device) (b : ℕ) →
+    unrolled enabled f 0 b ≡ some b
+zero-left enabled f zero = refl
+zero-left enabled f (suc b) = rw (N.zero-mod (suc b)) refl
+
+pub zeros : (enabled : Bool) (f : Device) (x : ℤ) →
+    (rationalGcd enabled f x Z.𝟘 ≡ some (nat_abs x)) ×
+    (rationalGcd enabled f Z.𝟘 x ≡ some (nat_abs x)) ×
+    (rationalGcd enabled f Z.𝟘 Z.𝟘 ≡ some 0)
+zeros enabled f x =
+    (ap (unrolled enabled f (nat_abs x)) (Z.nat_abs-of_nat 0),
+     ap (λ a. unrolled enabled f a (nat_abs x)) (Z.nat_abs-of_nat 0)
+       ∙ zero-left enabled f (nat_abs x),
+     ap₂ (unrolled enabled f) (Z.nat_abs-of_nat 0) (Z.nat_abs-of_nat 0))
+
+pub unordered : (a b checks : ℕ) → a < b →
+    X.euclid (suc checks) a b ≡ X.euclid checks b a
+unordered a zero checks lt = absurd (omega only lt)
+unordered a (suc b) checks lt = ap (X.euclid checks (suc b)) (N.mod-eq_of_lt lt)
+
+-- Expose the converse, too. A successful lookup witnesses a whole
+-- terminal prefix strictly shorter than the number of checks. A miss
+-- witnesses exactly that many divisions, possibly ending in zero.
+abbrev pub Reached : ℕ → ℕ → ℕ → ℕ → Type 0
+Reached checks a b g = (k : ℕ) × (k < checks) × E.Steps a b k g 0
+
+abbrev pub Spent : ℕ → ℕ → ℕ → Type 0
+Spent checks a b = (x : ℕ) × (y : ℕ) × E.Steps a b checks x y
+
+certified : {a b n x y : ℕ} → E.Steps a b n x y → E.Correct a b n x y
+certified h = (h,E.invariant h,E.budget h,E.exhausted h,(E.descent h).1)
+
+prepend : (a b k x y : ℕ) → 0 < b → E.Steps b (a % b) k x y →
+    E.Steps a b (suc k) x y
+prepend a b k x y h p = subst (λ n. E.Steps a b n x y)
+    (N.suc-add 0 k ∙ ap suc (N.zero-add k)) (E.compose (E.scalar a b h) (certified p)).0
+
+pub reached : (checks a b g : ℕ) → X.euclid checks a b ≡ some g → Reached checks a b g
+reached zero a b g hit = absurd (none-ne-some g hit)
+reached (suc n) a zero g hit =
+    (0,omega,subst (λ x. E.Steps a 0 0 x 0) (some_inj.0 hit) E.begin)
+reached (suc n) a (suc b) g hit =
+    let h = reached n (suc b) (a % suc b) g hit in
+    (suc h.0,omega only h.1,prepend a (suc b) h.0 g 0 omega h.2)
+
+pub spent : (checks a b : ℕ) → X.euclid checks a b ≡ none → Spent checks a b
+spent zero a b h = (a,b,E.begin)
+spent (suc n) a zero h = absurd (none-ne-some a (sym h))
+spent (suc n) a (suc b) h =
+    let t = spent n (suc b) (a % suc b) h in
+    (t.0,t.1,prepend a (suc b) n t.0 t.1 omega t.2)
+
+pub accepts : (enabled : Bool) (f : Device) → Valid f → (x y : ℤ) (g : ℕ) →
+    (rationalGcd enabled f x y ≡ some g) ↔ Reached 4096 (nat_abs x) (nat_abs y) g
+accepts enabled f valid x y g =
+    let eq = exact enabled f valid x y in
+    ((λ h. reached 4096 (nat_abs x) (nat_abs y) g (sym eq ∙ h)),
+     (λ h. eq ∙ finished h.2 4096 h.1))
+
+pub rejects : (enabled : Bool) (f : Device) → Valid f → (x y : ℤ) →
+    (rationalGcd enabled f x y ≡ none) ↔ Spent 4096 (nat_abs x) (nat_abs y)
+rejects enabled f valid x y =
+    let eq = exact enabled f valid x y in
+    ((λ h. spent 4096 (nat_abs x) (nat_abs y) (sym eq ∙ h)),
+     (λ h. eq ∙ overrun h.2 4096 omega))
+
+pub result : (enabled : Bool) (f : Device) → Valid f → (x y : ℤ) (g : ℕ) →
+    rationalGcd enabled f x y ≡ some g → g ≡ gcd (nat_abs x) (nat_abs y)
+result enabled f valid x y g h =
+    (E.complete (certified ((accepts enabled f valid x y g).0 h).2)).0
+
+pub permitted : (enabled : Bool) (f : Device) → Valid f → (x y : ℤ) →
+    rationalGcd enabled f x y ≡
+    cond (X.enough 4096 (nat_abs x) (nat_abs y)) (some (gcd (nat_abs x) (nat_abs y))) none
+permitted enabled f valid x y =
+    exact enabled f valid x y ∙ X.computed 4096 (nat_abs x) (nat_abs y)
+
+-- Every terminal prefix for the same input has this exact length, so
+-- the outcome cannot be changed by substituting a shorter block.
+pub necessary : {a b k g : ℕ} → E.Steps a b k g 0 →
+    (enabled : Bool) (f : Device) → Valid f →
+    (unrolled enabled f a b ≡ some g) ↔ (k < 4096)
+necessary {a} {b} {k} {g} p enabled f valid =
+    let eq = four enabled f valid a b in
+    ((λ h. let r = reached 4096 a b g (sym eq ∙ h) in omega only (r.1,(B.position p r.2).0)),
+     (λ lt. eq ∙ finished p 4096 lt))
+
+-- A caller using rationalGcd(x,y) ?? 1, as in sparse basis scaling,
+-- never gets an inexact factor, even on exhaustion.
+abbrev pub or-one : Option ℕ → ℕ
+or-one none = 1
+or-one (some g) = g
+
+pub fallback : (enabled : Bool) (f : Device) → Valid f → (x y : ℤ) →
+    let g = or-one (rationalGcd enabled f x y) in
+    (g ∣ nat_abs x) × (g ∣ nat_abs y)
+fallback enabled f valid x y =
+    by-value (rationalGcd enabled f x y) refl
+  where
+    by-value : (r : Option ℕ) → rationalGcd enabled f x y ≡ r →
+        (or-one r ∣ nat_abs x) × (or-one r ∣ nat_abs y)
+    by-value none h = (N.one-dvd _,N.one-dvd _)
+    by-value (some g) h = rw (result enabled f valid x y g h)
+        (gcd-dvd_left _ _,gcd-dvd_right _ _)
+
+-- Construct exact boundary inputs without expanding thousands of
+-- digits. Each new adjacent pair adds one leading quotient of one;
+-- the final division is 2 % 1. All values fit in the source guard.
+abbrev pub pair : ℕ → ℕ × ℕ
+pair zero = (2,1)
+pair (suc n) = let p = pair n in (p.0 + p.1,p.0)
+
+pub shape : (n : ℕ) →
+    let p = pair n in
+    (0 < p.1) × (p.1 < p.0) × (p.0 ≤ 2 ^ suc n)
+shape zero = (omega,omega,omega)
+shape (suc n) =
+    let h = shape n in
+    (omega only (h.0,h.1),omega only h.0,omega only (h.1,h.2,N.two-pow-succ (suc n)))
+
+pub below : (n : ℕ) → (pair (suc n)).0 < 2 ^ suc (suc n)
+below n = let h = shape n in omega only (h.1,h.2,N.two-pow-succ (suc n))
+
+pub previous : (n : ℕ) →
+    (pair (suc n)).0 % (pair (suc n)).1 ≡ (pair n).1
+previous n = N.add-mod_left (pair n).0 (pair n).1 ∙ N.mod-eq_of_lt (shape n).1
+
+pub longer : (n k x y : ℕ) → E.Steps (pair n).0 (pair n).1 k x y →
+    E.Steps (pair (suc n)).0 (pair (suc n)).1 (suc k) x y
+longer n k x y h =
+    let p = pair (suc n) in
+    prepend p.0 p.1 k x y (shape (suc n)).0
+       (subst (λ b. E.Steps p.1 b k x y) (sym (previous n)) h)
+
+pub divisions : (n : ℕ) → E.Steps (pair n).0 (pair n).1 (suc n) 1 0
+divisions zero = E.divide {X = 2} {Y = 1} E.begin omega
+divisions (suc n) = longer n (suc n) 1 0 (divisions n)
+
+abbrev plus-four : ℕ → ℕ
+plus-four n = suc (suc (suc (suc n)))
+
+pub initial-four : (n : ℕ) →
+    E.Steps (pair (plus-four n)).0 (pair (plus-four n)).1 4 (pair n).0 (pair n).1
+initial-four n =
+    longer (suc (suc (suc n))) 3 _ _
+      (longer (suc (suc n)) 2 _ _ (longer (suc n) 1 _ _ (longer n 0 _ _ E.begin)))
+
+pub reaches-device : (n : ℕ) → 190 ≤ n → n ≤ 4091 → Ready (pair n).0 (pair n).1
+reaches-device n lo hi =
+    let p = shape n in
+    let not-small : (pair n).1 < 2 ^ 95 → ⊥ =
+        λ h. omega only (lo,B.bit-limit (divisions n) 95 h) in
+    let lim : 2 ^ suc n ≤ 2 ^ 4096 = N.pow-le-pow_right {n = 2} omega {i = suc n} {j = 4096} omega in
+    (omega only not-small,p.1,omega only (p.2,lim))
+
+gate-at : (n : ℕ) (next : ℕ → Option ℕ) →
+    gate (pair (suc n)).0 (pair (suc n)).1 next ≡ next (pair n).1
+gate-at n next =
+    let e = (shape (suc n)).0 in
+    at _ _ e ∙ ap next (previous n)
+  where
+    at : (a b : ℕ) → 0 < b → gate a b next ≡ next (a % b)
+    at a zero pos = absurd (omega only pos)
+    at a (suc b) pos = refl
+
+pub dispatched : (n : ℕ) (enabled : Bool) (f : Device) →
+    let p = pair (plus-four n) in
+    let q = pair n in
+    unrolled enabled f p.0 p.1 ≡ after-four enabled f q.0 q.1
+dispatched n enabled f =
+    let a = (pair (plus-four n)).1 in
+    let b = (pair (suc (suc (suc n)))).1 in
+    let c = (pair (suc (suc n))).1 in
+    gate-at (suc (suc (suc n))) (λ u. gate a u (λ v. gate u v
+        (λ w. gate v w (after-four enabled f w))))
+      ∙ gate-at (suc (suc n)) (λ v. gate b v (λ w. gate v w (after-four enabled f w)))
+      ∙ gate-at (suc n) (λ w. gate c w (after-four enabled f w))
+      ∙ gate-at n (after-four enabled f (pair n).0)
+
+-- Both witnesses below pass the width test at the actual handoff.
+-- The contrast between their return values is entirely due to the
+-- order of the counter guard and the final b == 0 test.
+abbrev pub Example : ℕ → Option ℕ → Type 0
+Example k out =
+    (a : ℕ) × (b : ℕ) × (x : ℕ) × (y : ℕ) ×
+    (0 < b) × (b < a) × (a < 2 ^ 4096) × E.Steps a b 4 x y × Ready x y ×
+    E.Steps x y (k - 4) 1 0 × E.Steps a b k 1 0 × (X.euclid 4096 a b ≡ out) ×
+    ((f : Device) → Valid f →
+       (unrolled true f a b ≡ after-four true f x y) ×
+       (after-four true f x y ≡ out) × (unrolled false f a b ≡ out))
+
+case-of : (n k : ℕ) (out : Option ℕ) → 190 ≤ n → n ≤ 4091 → suc (plus-four n) ≡ k →
+    ((a b : ℕ) → E.Steps a b k 1 0 → X.euclid 4096 a b ≡ out) →
+    Example k out
+case-of n k out lo hi ek accept =
+    let p = pair (plus-four n) in
+    let q = pair n in
+    let h = shape (plus-four n) in
+    let fit = below (suc (suc (suc n))) in
+    let bound : 2 ^ suc (plus-four n) ≤ 2 ^ 4096 =
+        N.pow-le-pow_right {n = 2} omega {i = suc (plus-four n)} {j = 4096} omega in
+    let full = subst (λ i. E.Steps p.0 p.1 i 1 0) ek (divisions (plus-four n)) in
+    let len : suc n ≡ k - 4 = omega only ek in
+    let ok = accept p.0 p.1 full in
+    (p.0,p.1,q.0,q.1,h.0,h.1,omega only (fit,bound),initial-four n,reaches-device n lo hi,
+     subst (λ i. E.Steps q.0 q.1 i 1 0) len (divisions n),full,ok,
+     λ f valid. (dispatched n true f,
+       sym (dispatched n true f) ∙ four true f valid p.0 p.1 ∙ ok,
+       four false f valid p.0 p.1 ∙ ok))
+
+pub last-ok : Example 4095 (some 1)
+last-ok = case-of 4090 4095 (some 1) omega omega refl
+    (λ a b h. finished h 4096 omega)
+
+pub first-miss : Example 4096 none
+first-miss = case-of 4091 4096 none omega omega refl
+    (λ a b h. overrun h 4096 omega)

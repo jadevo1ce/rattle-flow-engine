@@ -1,0 +1,190 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Score = (u32,u32);
+type State = (u32,u32,u16,u16,u16);
+
+// For a contiguous low-bit target, every positive value at most the
+// target is a nonempty subset of it. Check the whole input before writing.
+fn valid(masks: &[u8], t: u32) -> bool
+    ensures accepts { specs.Valid masks.now t (length masks.now) → result ≡ true }
+    ensures checked { result ≡ true → specs.Valid masks.now t (length masks.now) }
+{
+    let mut i = 0usize;
+    while i < masks.len() {
+        let x = masks[i] as u32;
+        if x == 0 || x > t { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn limit(n: usize) -> u32
+    requires { n ≤ 12 }
+    ensures { result ≡ 2 ^ n × result ≤ 4096 }
+{
+    1u32 << (n as u32)
+}
+
+fn score(masks: &[u8], pick: u16) -> Score
+    requires { length masks.now ≤ 12 }
+    ensures { result ≡ specs.score masks.now pick (length masks.now) }
+{
+    let mut p = (0u32,0u32);
+    let mut j = 0usize;
+    while j < masks.len() {
+        // Multiplication by the selection bit avoids a data-dependent
+        // branch on each column of every candidate.
+        let bit = (pick as u32 >> (j as u32)) % 2;
+        p = (p.0 | ((masks[j] as u32)*bit),p.1+bit);
+        j += 1;
+    }
+    p
+}
+
+// A smaller cardinality resets the whole list, even if it was full.
+// Numeric enumeration puts all ties in unsigned mask order.
+fn offer(s: State, pick: u16, cost: u32) -> State
+    requires { s.1 ≤ 3 }
+    ensures { result.1 ≤ 3 × result ≡ specs.offer s pick cost }
+{
+    if cost < s.0 { return (cost,1,pick,0,0); }
+    if cost == s.0 {
+        if s.1 == 1 { return (cost,2,s.2,pick,0); }
+        if s.1 == 2 { return (cost,3,s.2,s.3,pick); }
+    }
+    s
+}
+
+fn best(masks: &[u8], t: u32) -> State
+    requires { length masks.now ≤ 12 }
+    ensures { result.1 ≤ 3 × result ≡ specs.best masks.now t }
+{
+    let end = limit(masks.len());
+    let mut pick = 0u32;
+    let mut s = (13u32,0u32,0u16,0u16,0u16);
+    while pick < end {
+        let p = score(masks,pick as u16);
+        if p.0 == t { s = offer(s,pick as u16,p.1); }
+        pick += 1;
+    }
+    s
+}
+
+// Return count+1, so 1 is a legitimate empty result. The output always
+// has three slots, with zeroes after the last selected subset. Zero as
+// a return code indicates an invalid batch and leaves all slots intact.
+pub fn cut_cover(masks: &[u8], target: u32, out: &mut [u16]) -> u32
+    ensures accepts { specs.shape masks.now target out.old → result ≢ 0 }
+    ensures shape { result ≢ 0 → specs.shape masks.now target out.old }
+    ensures exact {
+        result ≢ 0 → result ≡ (specs.best masks.now target).1 + 1
+          × out.new ≡ specs.answer masks.now target
+    }
+    ensures rejected { result ≡ 0 → out.new ≡ out.old }
+{
+    if masks.len() < 1 || masks.len() > 12 || out.len() != 3 { return 0; }
+    if target != 1 && target != 3 && target != 7 && target != 15 { return 0; }
+    if !valid(masks,target) { return 0; }
+    let s = best(masks,target);
+    out[0] = s.2;
+    out[1] = s.3;
+    out[2] = s.4;
+    s.1+1
+}
+
+// The verifier uses a table over the at most four requested groups.
+// Its transitions never enumerate supply subsets or call score/offer.
+// A cell holds (cost, count, first, second, third), with zero padding.
+type Table = [State;16];
+
+fn merge(a: State, b: State, high: u16) -> State
+    ensures { result ≡ specs.merge a b high }
+{
+    if b.0 >= a.0 || b.1 == 0 { return a; }
+    let cost = b.0 + 1;
+    let x = b.2 | high;
+    let y = b.3 | high;
+    // A tie appends a later bitmap. The new high bit strictly exceeds
+    // every previously retained bitmap, including identical supports.
+    if cost == a.0 && a.1 != 0 {
+        if a.1 == 1 {
+            if b.1 == 1 { return (cost,2,a.2,x,0); }
+            return (cost,3,a.2,x,y);
+        }
+        if a.1 == 2 { return (cost,3,a.2,a.3,x); }
+        return a;
+    }
+    if b.1 == 1 { return (cost,1,x,0,0); }
+    if b.1 == 2 { return (cost,2,x,y,0); }
+    (cost,3,x,y,b.4 | high)
+}
+
+// Process groups in descending order. A strict submask is always
+// smaller, so no update can use the same column twice.
+fn place(table: &mut Table, dst: usize, mask: usize, high: u16)
+    requires { dst < 16 }
+    ensures { table.new ≡ specs.place table.old dst mask high }
+{
+    let src = dst & (mask ^ 15);
+    if src < dst {
+        let next = merge(table[dst],table[src],high);
+        table[dst] = next;
+    }
+}
+
+fn sweep(table: &mut Table, t: usize, mask: usize, high: u16)
+    requires { t < 16 }
+    ensures { table.new ≡ specs.sweep table.old t mask high t }
+{
+    let mut j = 0usize;
+    while j < t {
+        place(table,t-j,mask,high);
+        j += 1;
+    }
+}
+
+fn replay(masks: &[u8], t: usize) -> State
+    requires { length masks.now ≤ 12 × t < 16 }
+    ensures { result ≡ specs.replay masks.now t }
+{
+    let mut table = [(13u32,0u32,0u16,0u16,0u16);16];
+    table[0] = (0,1,0,0,0);
+    let mut k = 0usize;
+    while k < masks.len() {
+        sweep(&mut table,t,masks[k] as usize,limit(k) as u16);
+        k += 1;
+    }
+    table[t]
+}
+
+// Read only the frozen inputs and the proposed answer. Even a suffix
+// beyond the count is part of the contract and must be exactly zero.
+pub fn review_cut_cover(masks: &[u8], target: u32, code: u32, out: &[u16]) -> bool
+    ensures accepts { specs.Matches masks.now target code out.now → result ≡ true }
+    ensures checked { result ≡ true → specs.Matches masks.now target code out.now }
+{
+    if masks.len() < 1 || masks.len() > 12 || out.len() != 3 { return false; }
+    if target != 1 && target != 3 && target != 7 && target != 15 { return false; }
+    if !valid(masks,target) || code == 0 { return false; }
+    let s = replay(masks,target as usize);
+    code-1 == s.1 && out[0] == s.2 && out[1] == s.3 && out[2] == s.4
+}
+
+fn main() -> u8 {
+    let mut out = [99u16;3];
+    if cut_cover(&[1,2,1,2],3,&mut out) != 4 { return 1; }
+    if out[0] != 3 || out[1] != 6 || out[2] != 9 { return 2; }
+    if cut_cover(&[1,2,1,2,3],3,&mut out) != 2 { return 3; }
+    if out[0] != 16 || out[1] != 0 || out[2] != 0 { return 4; }
+    if cut_cover(&[3,4],3,&mut out) != 0 || out[0] != 16 { return 5; }
+    if cut_cover(&[3,4],15,&mut out) != 1 { return 6; }
+    if out[0] != 0 || out[1] != 0 || out[2] != 0 { return 7; }
+    if cut_cover(&[1,1,1,1,1,1,1,1,1,1,1,15],15,&mut out) != 2 || out[0] != 2048 { return 8; }
+    if !review_cut_cover(&[1,2,1,2],3,4,&[3,6,9]) { return 9; }
+    if review_cut_cover(&[1,2,1,2],3,4,&[3,6,12]) { return 10; }
+    if !review_cut_cover(&[1,2,4],15,1,&[0,0,0]) { return 11; }
+    if review_cut_cover(&[1,2,1,2,3],3,4,&[3,6,9]) { return 12; }
+    if !review_cut_cover(&[1,1,1,1,1,1,1,1,1,1,1,15],15,2,&out) { return 13; }
+    0
+}

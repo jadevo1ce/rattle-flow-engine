@@ -1,0 +1,553 @@
+#![total]
+#![targets("x86_64-linux")]
+
+mod bulk;
+mod incidence;
+mod prices;
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+// A lower branch leaves excess output, an upper branch unused input.
+pub fn branch(lower: bool, vent: bool, rate: Scalar) -> bool
+    ensures { result ≡ specs.adds lower vent rate }
+{
+    vent & ((lower & (rate > 1e-9)) | (!lower & (rate < -1e-9)))
+}
+
+// One byte per occurrence: 1 opens the lower branch, 2 the upper.
+// Reuse the scalar spill test, including its strict 1e-9 threshold.
+fn opening(r: (Scalar, u32)) -> u8
+    ensures { result ≡ specs.mask r }
+{
+    let eligible = (r.1 / 2) % 2 == 1;
+    if branch(true, eligible, r.0) { return 1; }
+    if branch(false, eligible, r.0) { 2 } else { 0 }
+}
+
+// Classify the driver across all recipes. Tiny nonzero rates still
+// participate here, even if they would not open a spill.
+fn gather(a: (bool, bool, bool, bool), r: (Scalar, u32)) -> (bool, bool, bool, bool)
+    ensures { result ≡ specs.gather a r }
+{
+    let input = r.0 < 0.0;
+    let output = r.0 > 0.0;
+    (a.0 | (input & ((r.1 / 1) % 2 == 1)),
+     a.1 | (input & ((r.1 / 2) % 2 == 1)),
+     a.2 | (output & ((r.1 / 4) % 2 == 1)),
+     a.3 | (output & ((r.1 / 8) % 2 == 1)))
+}
+
+fn preference(bp: u32, a: (bool, bool, bool, bool)) -> u32
+    ensures { result ≡ specs.action bp a }
+    ensures accepted { result ≢ 0 }
+{
+    if (bp == 1) | a.0 | (a.1 & !a.2 & !a.3) { 2 } else { 1 }
+}
+
+// 0 rejects the entire batch (ignore any partially written mask).
+// 1 prefers the lower bound (ceil), 2 the upper bound (floor).
+pub fn directions(rows: &[(Scalar, u32)], breakpoint: u32, masks: &mut [u8]) -> u32
+    ensures { specs.Result rows.now breakpoint masks.new result }
+{
+    if masks.len() != rows.len() || breakpoint > 1 { return 0; }
+    let mut state = (false, false, false, false);
+    let mut i = 0;
+    while i < rows.len() {
+        let r = rows[i];
+        if r.1 > 15 { return 0; }
+        masks[i] = opening(r);
+        state = gather(state, r);
+        i += 1;
+    }
+    preference(breakpoint, state)
+}
+
+pub fn vent(boundary: bool, closed: bool, rate: Scalar) -> bool
+    ensures { result ≡ (not boundary && not closed && specs.adds true true rate) }
+{
+    !boundary & !closed & (rate > 1e-9)
+}
+
+pub fn domain(rows: &[(Scalar, Scalar, Scalar)]) -> bool
+    ensures { result ≡ specs.stable rows.now }
+{
+    for &r in rows {
+        let fixed = (r.0 - r.1).abs() <= 1e-9;
+        if !fixed & (r.2.abs() > 1e-9) { return false; }
+    }
+    true
+}
+
+pub fn better(fair: Scalar, total: Scalar, other: Scalar, sum: Scalar) -> bool
+    ensures { result ≡ specs.improves fair total other sum }
+{
+    (fair > other + 1e-7) | (((fair - other).abs() <= 1e-7) & (total > sum + 1e-7))
+}
+
+fn larger(x: Scalar, y: Scalar) -> Scalar
+    ensures { result ≡ specs.larger x y }
+{
+    if x < y { y } else { x }
+}
+
+pub fn pareto(leaves: &[(Scalar, Scalar)]) -> bool
+    ensures { result ≡ specs.dominates false leaves.now }
+{
+    let mut strict = false;
+    for &r in leaves {
+        let tol = larger(1e-7, larger(r.0, r.1) * 1e-6);
+        if r.0 < r.1 - tol { return false; }
+        strict = strict | (r.0 > r.1 + tol);
+    }
+    strict
+}
+
+// A conflicting probe can still need additional candidate ports.
+pub fn reopen(conflict: bool, ordinary: bool, active: u32, possible: u32) -> bool
+    ensures { result ≡ true ↔ (conflict ≡ true × ordinary ≡ true × active < possible) }
+{
+    conflict && ordinary && active < possible
+}
+
+// Publication only. A selected point, even one at exactly zero, cannot
+// certify zero throughout the optimal face or restrict a later solve.
+pub fn visible(temporary: bool, certified: bool, determined: bool, zeroed: bool) -> bool
+    ensures { result ≡ specs.visible temporary certified determined zeroed }
+    ensures hidden {
+        result ≡ false ↔ (temporary ≡ true × certified ≡ true × determined ≡ true × zeroed ≡ true)
+    }
+{
+    !(temporary & certified & determined & zeroed)
+}
+
+// The host supplies exact rational signs after validating source provenance.
+// A missing limit certificate never removes the structural zero cap.
+pub fn contradicts(deficit: bool, negative: bool, positive: bool, export_only: bool,
+                   import_only: bool, closed: bool) -> bool
+    ensures { result ≡ (deficit || (export_only && negative) || ((closed || import_only) && positive)) }
+{
+    deficit | (negative & export_only) | (positive & (closed | import_only))
+}
+
+fn main() -> u8 {
+    let cleanup = [(0u32, 4u32, 1u32), (1, 1, 1), (0, 2, 3), (0, 3, 0)];
+    assert!(review_spill_next(&cleanup, 0, 0).1 == 4);
+    assert!(spill_next(&cleanup, 0, 4).1 == 1);
+    assert!(spill_next(&cleanup, 1, 1).1 == 0);
+    assert!(review_spill_limit(true, false, -8.0).1 == 0.0);
+    assert!(!spill_limit(true, true, 3.0).0);
+    assert!(review_spill_probe(0, 43, 0, false, false) == 1);
+    assert!(spill_probe(0, 1, 0, false, true) == 0);
+    assert!(spill_probe(1, 13, 0, false, true) == 0);
+    assert!(spill_probe(1, 12, 11, false, true) == 2);
+    assert!(spill_probe(1, 12, 12, false, false) == 0);
+    assert!(spill_probe(1, 12, 12, false, true) == 5);
+    assert!(spill_probe(2, 1, 0, true, true) == 0);
+    assert!(spill_probe(2, 1, 0, false, true) == 3);
+    assert!(spill_probe(3, 1, 0, false, true) == 4);
+    let mut masks = [9u8; 4];
+    let ports: [(Scalar, u32); 4] = [(-1e-12, 2u32), (1.0, 6), (-2.0, 2), (-1e-9, 3)];
+    assert!(review_directions(&ports, 0, &mut masks) == 2);
+    assert!(masks[0] == 0 && masks[1] == 1 && masks[2] == 2 && masks[3] == 0);
+    assert!(directions(&ports[..2], 0, &mut masks[..2]) == 1);
+    assert!(directions(&ports[..1], 0, &mut masks[..1]) == 2);
+    assert!(directions(&ports[..2], 1, &mut masks[..2]) == 2);
+    assert!(directions(&[], 1, &mut []) == 2);
+    assert!(directions(&[], 0, &mut []) == 1);
+    assert!(directions(&[], 2, &mut []) == 0);
+    assert!(directions(&[(0.0, 16)], 1, &mut masks[..1]) == 0);
+    assert!(directions(&ports, 1, &mut masks[..2]) == 0);
+    assert!(review_branch(true, true, 1.0));
+    assert!(!branch(false, true, 1.0));
+    assert!(!review_vent(false, true, 1.0));
+    assert!(review_domain(&[]));
+    assert!(domain(&[(1.0, 1.0, 2.0)]));
+    assert!(!domain(&[(0.0, 1.0, -2.0)]));
+    assert!(!review_pareto(&[]));
+    assert!(pareto(&[(2.0, 1.0)]));
+    assert!(review_better(0.5, 2.0, 0.5, 1.0));
+    assert!(review_reopen(true, true, 0, 2));
+    assert!(!reopen(true, false, 1, 2));
+    assert!(review_visible(false, true, true, true));
+    assert!(visible(true, false, true, true));
+    assert!(visible(true, true, false, true));
+    assert!(visible(true, true, true, false));
+    assert!(!visible(true, true, true, true));
+    assert!(review_contradicts(false, true, false, true, false, false));
+    assert!(!contradicts(false, false, true, true, false, false));
+    let mut depths = [1u32, 0, 0];
+    let mut queue = [0u32, 0, 0];
+    let tail = enqueue(&[1, 0, 1, 2], &mut depths, &mut queue, 1, 2);
+    assert!(tail == 3 && depths[0] == 1 && depths[1] == 2 && queue[2] == 2);
+    assert!(deepest(&[3, 1, 3]) == 0);
+    assert!(deepest(&[1, 1, 3]) == 3);
+    let mut distances = [1u32, 0, 0, 0];
+    let mut fifo = [0u32, 0, 0, 0];
+    let count = review_reach(&[(0, 1), (1, 3), (3, 3), (3, 3)], &[1, 0, 2], &mut distances, &mut fifo, 1);
+    assert!(count == 3 && fifo[2] == 2 && distances[2] == 3 && distances[3] == 0);
+    let winner = review_choose(&[(1, 0, 3), (2, 1, 2)], &[(0.5, 1.0), (0.5, 1.0)], &[-1.0, -2.0], 1);
+    assert!(winner == 2);
+    assert!(choose(&[(1, 0, 3), (2, 1, 2)], &[(0.5, 1.0), (0.5, 1.0)], &[2.0, -1.0], 1) == 2);
+    let batch = [(5u32,1u32,1u32),(1,2,1),(1,3,1),(0,4,3)];
+    let mut ord = [0u32;4];
+    let mut pos = [0u32;4];
+    let chosen = bulk::spill_many(&batch,&mut ord,&mut pos);
+    if !chosen.0 || chosen.1 != 3 || ord[0] != 1 || ord[1] != 2 || ord[2] != 0 { return 1; }
+    if !bulk::spill_verify(&batch,&ord[0..3],&pos) { return 2; }
+    if !incidence::smoke() { return 3; }
+    if !prices::smoke() { return 4; }
+    0
+}
+
+fn append_new(depth: &mut [u32], queue: &mut [u32], end: u32, rank: u32, v: u32) -> u32
+    ensures { (result, depth.new, queue.new) ≡ specs.append_new rank v (end, depth.old, queue.old) }
+{
+    let i = v as usize;
+    if i >= depth.len() { return end; }
+    if (end as usize) >= queue.len() { return end; }
+    if end == 4294967295 { return end; }
+    if depth[i] != 0 { return end; }
+    depth[i] = rank;
+    queue[end as usize] = v;
+    end + 1
+}
+
+// One adjacency list, in original insertion order. Already visited entries,
+// including parallel edges and feedback into the source, keep their distance.
+pub fn enqueue(targets: &[u32], depth: &mut [u32], queue: &mut [u32],
+               used: u32, rank: u32) -> u32
+    ensures { (result, depth.new, queue.new) ≡ specs.visit rank targets.now (used, depth.old, queue.old) }
+{
+    let mut end = used;
+    for &v in targets {
+        end = append_new(depth, queue, end, rank, v);
+    }
+    end
+}
+
+fn pick(peak: u32, tied: bool, x: u32) -> (u32, bool)
+    ensures { result.0 ≡ cond (ltb peak x) x peak }
+    ensures { result.1 ≡ cond (ltb peak x) false (tied || eqb x peak) }
+{
+    if x > peak { return (x, false); }
+    (peak, tied | (x == peak))
+}
+
+pub fn deepest(values: &[u32]) -> u32
+    ensures { result ≡ specs.best 0 false values.now }
+{
+    let mut peak = 0u32;
+    let mut tied = false;
+    for &x in values {
+        let chosen = pick(peak, tied, x);
+        peak = chosen.0;
+        tied = chosen.1;
+    }
+    if tied { 0 } else { peak }
+}
+
+fn neighbors(row: (u32, u32), edges: &[u32], rank: u32,
+             depth: &mut [u32], queue: &mut [u32], used: u32) -> u32
+    ensures {
+        (result, depth.new, queue.new) ≡ specs.neighbors row edges.now rank (used, depth.old, queue.old)
+    }
+{
+    let start = row.0 as usize;
+    let end = row.1 as usize;
+    if start > end { return used; }
+    if end > edges.len() { return used; }
+    if rank == 4294967295 { return used; }
+    enqueue(&edges[start..end], depth, queue, used, rank + 1)
+}
+
+fn expand(rows: &[(u32, u32)], edges: &[u32], depth: &mut [u32],
+          queue: &mut [u32], used: u32, i: usize) -> u32
+    requires { i < length queue.old }
+    ensures {
+        (result, depth.new, queue.new) ≡ specs.expand rows.now edges.now i (used, depth.old, queue.old)
+    }
+{
+    let v = queue[i] as usize;
+    if v >= rows.len() { return used; }
+    if v >= depth.len() { return used; }
+    let rank = depth[v];
+    neighbors(rows[v], edges, rank, depth, queue, used)
+}
+
+// Complete multi-source FIFO traversal, preserving the input order within
+// each adjacency list. No queue or depth array allocation in the inner loop.
+pub fn reach(rows: &[(u32, u32)], edges: &[u32], depth: &mut [u32],
+             queue: &mut [u32], seeds: u32) -> u32
+    ensures {
+        (result, depth.new, queue.new) ≡
+        specs.traverse (length queue.old) 0 rows.now edges.now (seeds, depth.old, queue.old)
+    }
+{
+    let mut end = seeds;
+    let mut i = 0usize;
+    while i < queue.len() {
+        if i >= end as usize { return end; }
+        end = expand(rows, edges, depth, queue, end, i);
+        i += 1;
+    }
+    end
+}
+
+type Probe = (u32, u32, u32);
+type Score = (Scalar, Scalar);
+
+fn first(m: Score, scores: &[Score]) -> bool
+    ensures { result ≡ specs.first m scores.now }
+{
+    for &x in scores {
+        if better(x.0, x.1, m.0, m.1) { return false; }
+    }
+    true
+}
+
+fn qualified(id: u32, scores: &[Score]) -> bool
+    ensures { result ≡ specs.qualified id scores.now }
+{
+    if id == 0 { return false; }
+    if (id as usize) > scores.len() { return false; }
+    first(scores[(id - 1) as usize], scores)
+}
+
+fn output(x: Scalar) -> Scalar
+    ensures { result ≡ specs.output x }
+{
+    if x < 0.0 { x.abs() } else { 0.0 }
+}
+
+// Even a discarded probe used to have all its leaf outputs checked.
+fn acceptable(values: &[Scalar]) -> bool
+    ensures { result ≡ specs.acceptable values.now }
+{
+    for &x in values {
+        if !(x >= -1.7976931348623157e308) { return false; }
+    }
+    true
+}
+
+fn stronger(a: u32, b: u32, values: &[Scalar], width: u32) -> bool
+    ensures { result ≡ specs.stronger a b values.now width }
+{
+    if (a as usize) + (width as usize) > values.len() { return false; }
+    if (b as usize) + (width as usize) > values.len() { return false; }
+    let mut i = 0u32;
+    let mut strict = false;
+    while i < width {
+        let x = output(values[(a as usize) + (i as usize)]);
+        let y = output(values[(b as usize) + (i as usize)]);
+        let tol = larger(1e-7, larger(x, y) * 1e-6);
+        if x < y - tol { return false; }
+        strict = strict | (x > y + tol);
+        i += 1;
+    }
+    strict
+}
+
+fn survives(p: Probe, rows: &[Probe], scores: &[Score], values: &[Scalar], width: u32) -> bool
+    ensures { result ≡ specs.survives p rows.now scores.now values.now width }
+{
+    for &q in rows {
+        if p.0 != q.0 && qualified(q.0, scores) && stronger(q.1, p.1, values, width) {
+            return false;
+        }
+    }
+    true
+}
+
+fn promote(prev: (u32, u32), p: Probe) -> (u32, u32)
+    ensures { result ≡ specs.promote prev p }
+{
+    if p.2 > prev.0 { return (p.2, p.0); }
+    if p.2 == prev.0 { return (prev.0, 0); }
+    prev
+}
+
+// The public solver admits at most twelve probes. Keep the entire score
+// frontier available while comparing leaf flows. A deepest tie returns zero.
+fn frontier(rows: &[Probe], scores: &[Score], values: &[Scalar], width: u32) -> u32
+    ensures { result ≡ specs.choose rows.now rows.now scores.now values.now width (0, 0) }
+{
+    let mut best = (0u32, 0u32);
+    for &p in rows {
+        if qualified(p.0, scores) && survives(p, rows, scores, values, width) {
+            best = promote(best, p);
+        }
+    }
+    best.1
+}
+
+// Read the original signed exchanges in both passes. The host accepts
+// only zero (a tie) or one of the one-based probe identifiers.
+pub fn choose(rows: &[Probe], scores: &[Score], values: &[Scalar], width: u32) -> u32
+    ensures { result ≡ specs.checked_choose rows.now scores.now values.now width }
+{
+    if !acceptable(values) { return 4294967295; }
+    frontier(rows, scores, values, width)
+}
+
+// Supply-only probes. 1 builds the chain, 2 probes the next outlet,
+// 3 requests an improvement witness, 4 retains it, 5 ranks the full
+// retained set. 0 never authorizes a partial ranking.
+pub fn spill_probe(mode: u32, total: u32, cursor: u32, conflict: bool, passed: bool) -> u32
+    ensures command { result ≡ specs.probe mode total cursor conflict passed }
+    ensures start { result ≡ 1 → mode ≡ 0 × cursor ≡ 0 × conflict ≡ false × passed ≡ false × 0 < total }
+    ensures next { result ≡ 2 → mode ≡ 1 × cursor < total × total ≤ 12 × conflict ≡ false }
+    ensures keep { result ≡ 4 → mode ≡ 3 × cursor < total × total ≤ 12 × conflict ≡ false × passed ≡ true }
+    ensures rank { result ≡ 5 → mode ≡ 1 × cursor ≡ total × 0 < total × total ≤ 12 × conflict ≡ false × passed ≡ true }
+{
+    if conflict || total == 0 { return 0; }
+    if mode == 0 {
+        if cursor == 0 && !passed { return 1; }
+        return 0;
+    }
+    if total > 12 { return 0; }
+    if mode == 1 {
+        if cursor < total { return 2; }
+        if cursor == total && passed { return 5; }
+        return 0;
+    }
+    if cursor >= total || !passed { return 0; }
+    if mode == 2 { return 3; }
+    if mode == 3 { return 4; }
+    0
+}
+
+// The selected supply outlet and names unreachable from the fixed supply
+// are never eligible. A zero name rank denotes the empty cursor/result.
+fn earlier(a: (u32, u32), b: (u32, u32)) -> bool
+    ensures { result ≡ specs.ahead a b }
+{
+    (a.0 < b.0) | ((a.0 == b.0) & (a.1 < b.1))
+}
+
+fn offer(cursor: (u32, u32), best: (u32, u32), r: (u32, u32, u32)) -> (u32, u32)
+    ensures { result ≡ specs.offer cursor best r }
+{
+    let key = (r.0, r.1);
+    if (r.2 == 1) & (r.1 != 0) & earlier(cursor, key) & ((best.1 == 0) | earlier(key, best)) {
+        return key;
+    }
+    best
+}
+
+pub fn spill_next(rows: &[(u32, u32, u32)], depth: u32, rank: u32) -> (u32, u32)
+    ensures { result ≡ specs.follow (depth, rank) (0, 0) rows.now }
+{
+    let mut best = (0u32, 0u32);
+    for &r in rows {
+        best = offer((depth, rank), best, r);
+    }
+    best
+}
+
+// Use the most recent accepted LP, including a zero ceiling for net exports.
+pub fn spill_limit(importable: bool, target: bool, value: Scalar) -> (bool, Scalar)
+    ensures { result ≡ specs.cap importable target value }
+{
+    let include = importable & !target;
+    if value <= 0.0 { return (include, 0.0); }
+    (include, value)
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_branch(lower: bool, vent: bool, rate: Scalar) -> bool
+    ensures { result ≡ specs.adds lower vent rate }
+{
+    branch(lower,vent,rate)
+}
+
+pub fn review_directions(rows: &[(Scalar, u32)], breakpoint: u32, masks: &mut [u8]) -> u32
+    ensures { specs.Result rows.now breakpoint masks.new result }
+{
+    directions(rows,breakpoint,masks)
+}
+
+pub fn review_vent(boundary: bool, closed: bool, rate: Scalar) -> bool
+    ensures { result ≡ (not boundary && not closed && specs.adds true true rate) }
+{
+    vent(boundary,closed,rate)
+}
+
+pub fn review_domain(rows: &[(Scalar, Scalar, Scalar)]) -> bool
+    ensures { result ≡ specs.stable rows.now }
+{
+    domain(rows)
+}
+
+pub fn review_better(fair: Scalar, total: Scalar, other: Scalar, sum: Scalar) -> bool
+    ensures { result ≡ specs.improves fair total other sum }
+{
+    better(fair,total,other,sum)
+}
+
+pub fn review_pareto(leaves: &[(Scalar, Scalar)]) -> bool
+    ensures { result ≡ specs.dominates false leaves.now }
+{
+    pareto(leaves)
+}
+
+pub fn review_reopen(conflict: bool, ordinary: bool, active: u32, possible: u32) -> bool
+    ensures { result ≡ true ↔ (conflict ≡ true × ordinary ≡ true × active < possible) }
+{
+    reopen(conflict,ordinary,active,possible)
+}
+
+pub fn review_visible(temporary: bool, certified: bool, determined: bool, zeroed: bool) -> bool
+    ensures { result ≡ specs.visible temporary certified determined zeroed }
+    ensures hidden {
+        result ≡ false ↔ (temporary ≡ true × certified ≡ true × determined ≡ true × zeroed ≡ true)
+    }
+{
+    visible(temporary,certified,determined,zeroed)
+}
+
+pub fn review_contradicts(deficit: bool, negative: bool, positive: bool, export_only: bool,
+                   import_only: bool, closed: bool) -> bool
+    ensures { result ≡ (deficit || (export_only && negative) || ((closed || import_only) && positive)) }
+{
+    contradicts(deficit,negative,positive,export_only,import_only,closed)
+}
+
+pub fn review_reach(rows: &[(u32, u32)], edges: &[u32], depth: &mut [u32],
+             queue: &mut [u32], seeds: u32) -> u32
+    ensures {
+        (result, depth.new, queue.new) ≡
+        specs.traverse (length queue.old) 0 rows.now edges.now (seeds, depth.old, queue.old)
+    }
+{
+    reach(rows,edges,depth,queue,seeds)
+}
+
+pub fn review_choose(rows: &[Probe], scores: &[Score], values: &[Scalar], width: u32) -> u32
+    ensures { result ≡ specs.checked_choose rows.now scores.now values.now width }
+{
+    if acceptable(values) { return frontier(rows, scores, values, width); }
+    4294967295
+}
+
+pub fn review_spill_probe(mode: u32, total: u32, cursor: u32, conflict: bool, passed: bool) -> u32
+    ensures command { result ≡ specs.probe mode total cursor conflict passed }
+    ensures start { result ≡ 1 → mode ≡ 0 × cursor ≡ 0 × conflict ≡ false × passed ≡ false × 0 < total }
+    ensures next { result ≡ 2 → mode ≡ 1 × cursor < total × total ≤ 12 × conflict ≡ false }
+    ensures keep { result ≡ 4 → mode ≡ 3 × cursor < total × total ≤ 12 × conflict ≡ false × passed ≡ true }
+    ensures rank { result ≡ 5 → mode ≡ 1 × cursor ≡ total × 0 < total × total ≤ 12 × conflict ≡ false × passed ≡ true }
+{
+    spill_probe(mode,total,cursor,conflict,passed)
+}
+
+pub fn review_spill_next(rows: &[(u32, u32, u32)], depth: u32, rank: u32) -> (u32, u32)
+    ensures { result ≡ specs.follow (depth, rank) (0, 0) rows.now }
+{
+    spill_next(rows,depth,rank)
+}
+
+pub fn review_spill_limit(importable: bool, target: bool, value: Scalar) -> (bool, Scalar)
+    ensures { result ≡ specs.cap importable target value }
+{
+    spill_limit(importable,target,value)
+}

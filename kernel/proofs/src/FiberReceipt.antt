@@ -1,0 +1,314 @@
+-- The host verifies fiber_single against a private input copy. Its
+-- convolution reads two previous vectors, never a slot of a vector being
+-- filled. In contrast, FiberHorner.execute runs the descending in-place
+-- loop with arbitrary stale scratch. No success theorem for Wasm is a
+-- premise of the host check.
+use Flow.FiberHorner as H
+use Flow.FiberAssembly as A
+use Flow.FiberNorm as F
+use Flow.Interpolation as I
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌<◌, ◌≤◌, ◌-◌
+from native.List use length, ext_get_or, drop
+use native.Int as Z
+from native.Int use ℤ, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌
+from native.Bool use leb, ltb
+from std.Bool use true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, ap, ap₂, refl, sym, subst, ◌∙◌
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘, 𝟙
+
+abbrev pub Fits : ℤ → Type 0
+Fits = H.Inside 9223372036854775808
+
+-- A zero operand skips both checks and leaves the accumulator alone.
+-- Otherwise the product must fit even if the following sum cancels it.
+abbrev pub Add : ℤ → ℤ → ℤ → ℤ → Type 0
+Add x y old now =
+    (((x ≡ Z.𝟘) ⊎ (y ≡ Z.𝟘)) × (now ≡ old)) ⊎
+    ((x ≢ Z.𝟘) × (y ≢ Z.𝟘) × Fits (x *ᶻ y) × Fits now × (now ≡ old +ᶻ x *ᶻ y))
+
+added : (x y old now : ℤ) → Add x y old now → now ≡ old +ᶻ x *ᶻ y
+added x y old now (inl (inl left, same)) =
+    same ∙ sym (ap (old +ᶻ◌) (ap (◌*ᶻ y) left ∙ Z.zero-mul y) ∙ Z.add-zero old)
+added x y old now (inl (inr right, same)) =
+    same ∙ sym (ap (old +ᶻ◌) (ap (x *ᶻ◌) right ∙ Z.mul-zero x) ∙ Z.add-zero old)
+added x y old now (inr checked) = checked.4
+
+-- Run is in ascending j order, starting at lo and stopping before hi.
+abbrev pub Run : I.Poly → I.Poly → ℕ → ℕ → ℕ → ℤ → Type 0
+Run x y k lo zero sum = sum ≡ Z.𝟘
+Run x y k lo (suc count) sum =
+    let j = lo + count in
+    (old : ℤ) × Run x y k lo count old × Add (H.at x (k - j)) (H.at y j) old sum
+
+abbrev pub Dot : I.Poly → I.Poly → ℕ → ℤ → Type 0
+Dot x y k sum =
+    let lo = suc k - length x in
+    let hi = min (suc k) (length y) in
+    Run x y k lo (hi - lo) sum
+
+pub partial : (x y : I.Poly) (k lo count : ℕ) (sum : ℤ) →
+    suc k - length x ≤ lo → lo + count ≤ min (suc k) (length y) →
+    Run x y k lo count sum →
+    sum ≡ H.span (H.at x) y (length x) k lo count
+partial x y k lo zero sum first last run = run
+partial x y k lo (suc count) sum first last run =
+    let j = lo + count in
+    let range = (H.overlap (length x) (length y) k j).1 (omega, omega) in
+    let on : (leb j k && ltb (k - j) (length x)) ≡ true = grind only (range.0, range.1) in
+    let product : H.term (H.at x) y (length x) k j ≡ H.at x (k - j) *ᶻ H.at y j =
+        rw (H.term, on) refl in
+    let previous = partial x y k lo count run.0 first omega run.1 in
+    added _ _ _ _ run.2 ∙ ap₂ ◌+ᶻ◌ previous (sym product)
+
+pub coefficient : (x y : I.Poly) (k : ℕ) (sum : ℤ) →
+    0 < length x → suc k < length x + length y → Dot x y k sum →
+    sum ≡ H.at (A.convolution y x) k
+coefficient x y k sum pos bound run =
+    let lo = suc k - length x in
+    let hi = min (suc k) (length y) in
+    let ok = (H.overlap-bounds (length x) (length y) k pos bound).0 in
+    partial x y k lo (hi - lo) sum omega (omega only ok) run ∙
+       H.clipped (H.at x) x y (λ i lt. refl) k pos bound
+
+-- The new power is used by the outer multiply. The two inner sums
+-- always refer to the old pair, including when the coefficient is zero.
+abbrev pub Slot : I.Poly → I.Poly → ℤ → H.State → H.State → ℕ → Type 0
+Slot a b c old now k =
+    let v = H.at now.1 k in
+    let h = H.at now.0 k in
+    Dot old.1 b k v × ((w : ℤ) × Dot old.0 a k w ×
+        Fits (c *ᶻ v) × Fits h × (h ≡ c *ᶻ v -ᶻ w))
+
+abbrev pub Step : I.Poly → I.Poly → ℤ → H.State → H.State → Type 0
+Step a b c old now =
+    let end = length old.0 + length a - 1 in
+    H.Sized end now × ((k : ℕ) → k < end → Slot a b c old now k)
+
+pub step : (a b : I.Poly) (c : ℤ) (d live : ℕ) (old now : H.State) →
+    length a ≡ suc d → length b ≡ suc d → 0 < live → H.Sized live old →
+    Step a b c old now → now ≡ H.next a b c old
+step a b c d live old now ha hb pos shape run =
+    let end = length old.0 + length a - 1 in
+    let size = H.next-size d live a b c old ha hb pos shape in
+    let v = A.convolution b old.1 in
+    let w = A.convolution a old.0 in
+    let same : length v ≡ length w = omega only (size.1, ha, shape.0,
+        H.width a old.0 (omega only ha) (omega only (pos, shape.0))) in
+    let match : H.Match end now (H.next a b c old) = λ k lt.
+       let slot = run.1 k lt in
+       let ev = coefficient old.1 b k (H.at now.1 k) (omega only (shape.1, pos))
+                  (omega only (lt, ha, hb, shape.0, shape.1)) slot.0 in
+       let ew = coefficient old.0 a k slot.1.0 (omega only (shape.0, pos))
+                  (omega only lt) slot.1.1 in
+       (slot.1.4 ∙ ap₂ (λ p q. c *ᶻ p -ᶻ q) ev ew ∙ sym (H.mix-slot c v w same k), ev) in
+    let out = H.next a b c old in
+    let width : end ≡ live + d = omega only (shape.0, ha) in
+    let h = ext_get_or Z.𝟘 now.0 out.0 (run.0.0 ∙ width ∙ sym size.0)
+        (λ k lt. (match k (omega only (lt, run.0.0))).0) in
+    let p = ext_get_or Z.𝟘 now.1 out.1 (run.0.1 ∙ width ∙ sym size.1)
+        (λ k lt. (match k (omega only (lt, run.0.1))).1) in
+    λ i. (h i, p i)
+
+-- The list cs is low-first, so the tail supplies the coefficients
+-- already visited when the verification loop reaches its head.
+abbrev pub Replay : I.Poly → I.Poly → I.Poly → ℤ → H.State → Type 0
+Replay a b [] lead now = now ≡ ([ lead ], [ Z.𝟙 ])
+Replay a b (c ∷ cs) lead now =
+    (old : H.State) × Replay a b cs lead old × Step a b c old now
+
+pub replay : (a b cs : I.Poly) (lead : ℤ) (d : ℕ) (now : H.State) →
+    length a ≡ suc d → length b ≡ suc d → Replay a b cs lead now →
+    now ≡ H.build a b cs lead
+replay a b [] lead d now ha hb run = run
+replay a b (c ∷ cs) lead d now ha hb run =
+    let prev = replay a b cs lead d run.0 ha hb run.1 in
+    let size = H.degree a b cs lead d ha hb in
+    let checked = subst (λ s. Step a b c s now) prev run.2 in
+    step a b c d _ (H.build a b cs lead) now ha hb omega size checked
+
+-- At every prefix the private vectors agree with the coefficient
+-- series from the specification, including the top padded zero slots.
+pub prefix : (a b cs : I.Poly) (lead : ℤ) (d t : ℕ) (now : H.State) →
+    length a ≡ suc d → length b ≡ suc d → t ≤ length cs →
+    Replay a b (drop (length cs - t) cs) lead now →
+    H.Correspond a b (H.row cs lead) t now
+prefix a b cs lead d t now ha hb count run =
+    let eq = replay a b (drop (length cs - t) cs) lead d now ha hb run in
+    subst (H.Correspond a b (H.row cs lead) t) (sym eq)
+        (H.stage a b cs lead d t ha hb count)
+
+-- Each pair of signed words in the receipt is compared with the
+-- corresponding fresh pair. No comparison stops at the actual degree.
+abbrev pub Compared : I.Poly → I.Poly → H.State → H.State → Type 0
+Compared a cs out fresh =
+    let n = H.size a (length cs) in H.Sized n out × H.Match n out fresh
+
+pub exact : (a b cs : I.Poly) (lead : ℤ) (d : ℕ) (out fresh : H.State) →
+    length a ≡ suc d → length b ≡ suc d →
+    Replay a b cs lead fresh → Compared a cs out fresh →
+    H.Exact a b (H.row cs lead) out
+exact a b cs lead d out fresh ha hb run check =
+    let eq = replay a b cs lead d fresh ha hb run in
+    let pair = subst (H.Match (H.size a (length cs)) out) eq check.1 in
+    let ref = H.final-stage a b cs lead d ha hb in
+    (check.0.0 ∙ ap (H.size a) (sym (H.top cs lead).0),
+     check.0.1 ∙ sym check.0.0,
+     (λ i lt. (pair i (omega only (lt, check.0.0))).0 ∙ sym (ref.1 i)),
+     λ i lt. (pair i (omega only (lt, check.0.0))).1 ∙ sym (ref.2 i))
+
+-- A comparison succeeds iff BOTH polynomials are right, provided
+-- the checked arithmetic itself finished. In particular Exact alone
+-- never licenses a missing intermediate i64 check.
+pub comparison : (a b cs : I.Poly) (lead : ℤ) (d : ℕ) (out fresh : H.State) →
+    length a ≡ suc d → length b ≡ suc d → Replay a b cs lead fresh →
+    Compared a cs out fresh ↔ H.Exact a b (H.row cs lead) out
+comparison a b cs lead d out fresh ha hb run =
+    (exact a b cs lead d out fresh ha hb run, λ cert.
+        let eq = H.exact a b cs lead d out ha hb cert in
+        let same = replay a b cs lead d fresh ha hb run in
+        let width = cert.0 ∙ ap (H.size a) (H.top cs lead).0 in
+        ((width, cert.1 ∙ width),
+          λ k lt. (ap (λ xs. H.at xs k) eq.0 ∙ sym (ap (λ s. H.at s.0 k) same),
+                    ap (λ xs. H.at xs k) eq.1 ∙ sym (ap (λ s. H.at s.1 k) same))))
+
+-- Snapshot is the host copy, seen is the input prefix of the Wasm
+-- memory view reacquired after the call. out is read only from that
+-- same returned view. The two slices can never be certified separately.
+abbrev pub snapshot : I.Poly → I.Poly → I.Poly → ℤ → I.Poly
+snapshot a b cs lead = (a ++ b) ++ H.row cs lead
+
+abbrev pub Accepted : I.Poly → I.Poly → I.Poly → ℤ → ℕ → I.Poly → H.State → Type 0
+Accepted a b cs lead code seen out =
+    let input = snapshot a b cs lead in
+    (code ≡ 1) × (length seen ≡ length input) ×
+    H.Same (H.at seen) (H.at input) (length input) ×
+    ((fresh : H.State) × Replay a b cs lead fresh × Compared a cs out fresh)
+
+-- This identification is independent of the original scratch contents;
+-- in particular a stale successful status cannot justify different data.
+pub receipt : (a b cs : I.Poly) (lead : ℤ) (d code : ℕ)
+    (seen : I.Poly) (out : H.State) →
+    length a ≡ suc d → length b ≡ suc d →
+    Accepted a b cs lead code seen out →
+    (code ≡ 1) × (seen ≡ snapshot a b cs lead) × H.Exact a b (H.row cs lead) out ×
+    ((scratch : H.State) → H.Sized (H.size a (length cs)) scratch →
+        out ≡ H.passes a b cs lead scratch)
+receipt a b cs lead d code seen out ha hb checked =
+    let cert = exact a b cs lead d out checked.3.0 ha hb checked.3.1 checked.3.2 in
+    let same = ext_get_or Z.𝟘 seen (snapshot a b cs lead) checked.1
+        (λ j lt. checked.2 j (omega only (lt, checked.1))) in
+    let x = H.exact a b cs lead d out ha hb cert in
+    (checked.0, same, cert, λ scratch room.
+        let y = H.exact a b cs lead d _ ha hb (H.execute a b cs lead d scratch ha hb room) in
+        λ i. ((x.0 ∙ sym y.0) i, (x.1 ∙ sym y.1) i))
+
+-- The root implication survives taking the primitive part and restoring
+-- previously removed low powers of X. Its contrapositive is what allows
+-- a checked empty target section to exclude a source root. Extraneous
+-- target roots do not imply source roots.
+pub cover : (a b cs : I.Poly) (lead : ℤ) (d code : ℕ) (seen : I.Poly) (out : H.State) →
+    length a ≡ suc d → length b ≡ suc d → Accepted a b cs lead code seen out →
+    (z : ℝ) → F.horner (F.row cs lead) z ≡ 𝟘 →
+    (k : ℕ) (original output : List ℝ) (scale content : ℝ) → content ≢ 𝟘 →
+    A.Scaled scale (H.section a b z) original →
+    A.Scaled content (A.lifted 𝟙 out.0) output →
+    (x : ℝ) →
+    let left = F.horner (F.prefix k original) x in
+    let right = F.horner (F.prefix k output) x in
+    ((left ≡ 𝟘) → right ≡ 𝟘) × ((right ≢ 𝟘) → left ≢ 𝟘)
+cover a b cs lead d code seen out ha hb ok z selected k original output scale content nz inputs outputs x =
+    let exact-row = (receipt a b cs lead d code seen out ha hb ok).2 in
+    let keep = H.primitive-cover a b cs lead d out ha hb exact-row z selected
+         k original output scale content nz inputs outputs x in
+    (keep, λ away root. away (keep root))
+
+-- These are rejection criteria on the raw words. A changed slot in
+-- either vector is fatal even when every word of the other agrees.
+pub reject : (a b cs : I.Poly) (lead : ℤ) (d code : ℕ)
+    (seen : I.Poly) (out : H.State) (i : ℕ) →
+    length a ≡ suc d → length b ≡ suc d →
+    let ref = H.build a b cs lead in
+    ((H.at seen i ≢ H.at (snapshot a b cs lead) i) ⊎
+        ((H.at out.0 i ≢ H.at ref.0 i) ⊎ (H.at out.1 i ≢ H.at ref.1 i))) →
+    ¬ Accepted a b cs lead code seen out
+reject a b cs lead d code seen out i ha hb bad ok =
+    let h = receipt a b cs lead d code seen out ha hb ok in
+    let match = H.exact a b cs lead d out ha hb h.2 in
+    let read = λ (xs : I.Poly). H.at xs i in
+    elim bad [
+      inl changed ↦ changed (ap read h.1)
+    | inr branch ↦ elim branch [
+         inl lhs ↦ lhs (ap read match.0)
+       | inr rhs ↦ rhs (ap read match.1) ] ]
+
+-- y² - x over x² - 2. A forged positive constant would remove
+-- the positive y-section. The workspace constant must separately be 1.
+pub quartic : (code : ℕ) (seen : I.Poly) (out : H.State) →
+    let o = Z.𝟘 in let i = Z.𝟙 in let t = Z.neg (Z.of_nat 2) in
+    Accepted [ o, o, i ] [ Z.neg i, o, o ] [ t, o ] i code seen out →
+    (out.0 ≡ [ t, o, o, o, i ]) × (out.1 ≡ [ i, o, o, o, o ])
+unfolding Z.computes
+quartic code seen out ok =
+    let a = [ Z.𝟘, Z.𝟘, Z.𝟙 ] in
+    let b = [ Z.neg Z.𝟙, Z.𝟘, Z.𝟘 ] in
+    let cs = [ Z.neg (Z.of_nat 2), Z.𝟘 ] in
+    let h = receipt a b cs Z.𝟙 2 code seen out refl refl ok in
+    H.exact a b cs Z.𝟙 2 out refl refl h.2
+
+-- The checked product (-1) * MIN would be +2^63, while the exact
+-- subtraction 0 - (+2^63) is representable. Even an Exact receipt in
+-- this case must be discarded, as in fiber-receipt-check.mjs.
+abbrev pub bottom : ℤ
+bottom = Z.neg (Z.of_nat 9223372036854775808)
+
+overflow : (old now : ℤ) → ¬ Add (Z.neg Z.𝟙) bottom old now
+unfolding Z.computes
+overflow old now (inl (inl lhs, eq)) = absurd (omega Z.linear)
+overflow old now (inl (inr rhs, eq)) = absurd (omega Z.linear)
+overflow old now (inr ok) =
+    let big : Z.neg Z.𝟙 *ᶻ bottom ≡ Z.of_nat 9223372036854775808 = refl in
+    let high = ok.2.1 in
+    absurd (omega Z.linear)
+
+pub cancellation : (code : ℕ) (seen : I.Poly) (out : H.State) →
+    let a = [ bottom ] in let b = [ Z.𝟘 ] in let cs = [ Z.𝟘 ] in let lead = Z.neg Z.𝟙 in
+    H.Exact a b (H.row cs lead) ([ bottom ], [ Z.𝟘 ]) ×
+    ¬ Accepted a b cs lead code seen out
+unfolding Z.computes native.Decide.dec_lt
+cancellation code seen out =
+    let a = [ bottom ] in
+    let b = [ Z.𝟘 ] in
+    let actual : H.State = ([ bottom ], [ Z.𝟘 ]) in
+    let pass = H.execute a b b (Z.neg Z.𝟙) 0 actual refl refl (refl, refl) in
+    (pass, λ ok.
+        let run = ok.3.1 in
+        let step0 = subst (λ prev. Step a b Z.𝟘 prev ok.3.0)
+            run.1 run.2 in
+        let w = (step0.1 0 omega).1 in
+        overflow w.1.0 w.0 w.1.2)
+
+-- Actual successful cancellation is allowed. The zero output slot
+-- and the nonzero power slot are both present and checked.
+pub constant :
+    let a = [ Z.𝟙 ] in
+    Accepted a a a Z.𝟙 1 (snapshot a a a Z.𝟙) ([ Z.𝟘 ], a)
+unfolding Z.computes
+constant =
+    let a = [ Z.𝟙 ] in
+    let old : H.State = (a, a) in
+    let out : H.State = ([ Z.𝟘 ], a) in
+    let unit : Fits Z.𝟙 = (omega Z.linear, omega Z.linear) in
+    let zero-fit : Fits Z.𝟘 = (omega Z.linear, omega Z.linear) in
+    let pos : Z.𝟙 ≢ Z.𝟘 = λ bad. absurd (omega Z.linear) in
+    let dot : Dot a a 0 Z.𝟙 = (Z.𝟘, refl, inr (pos, pos, unit, unit, refl)) in
+    let one : Step a a Z.𝟙 old out =
+        ((refl, refl), λ k hk. subst (Slot a a Z.𝟙 old out)
+             (show k hk) (dot, (Z.𝟙, dot, unit, zero-fit, refl))) in
+    (refl, refl, (λ i lt. refl), (out, (old, refl, one), ((refl, refl), λ i lt. (refl, refl))))
+  where
+    show : (k : ℕ) → k < 1 → 0 ≡ k
+    show k lt = omega

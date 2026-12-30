@@ -1,0 +1,755 @@
+-- Strict rational box search for one minimizer. QueueSearch supplies
+-- the coverage invariant. This module connects it to the checked host
+-- commands, including the final (unpaid) scan of the entire frontier.
+-- Scope starts after ABI snapshot and integer/Boolean format validation.
+-- Option.none models a trap, omission or failed input check. The trace
+-- supplies the actual row tests, exact interval bounds, point checks,
+-- and coverage of each split. Earlier direct solvers and arithmetic
+-- capacity exits do not go through this queue.
+use Flow.QueueSearch as Q
+from Flow.QueueSearch use Key, Le
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, leb, eqb
+from native.List use length, get_or
+from native.Rat use ℚ, 𝟘, 𝟙, ◌≤◌ as ◌≤ᵣ◌, ◌<◌ as ◌<ᵣ◌, ≤_of_≡, ≤_trans, zero-lt-one
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, false≢true
+from std.List use List, map, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr, ⊎_elim, if_pos, if_neg
+from std.Option use Option, some, none, none-ne-some, some_inj
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+abbrev pub plan : Bool → Bool → Bool → ℕ
+plan empty dominated canSplit = cond empty 0 (cond dominated 1 (cond canSplit 2 3))
+
+abbrev pub finish : Bool → Bool → ℕ
+finish openBox witness = cond openBox 0 (cond witness 1 2)
+
+-- These are the disjuncts checked at the ABI after normalizing words.
+-- A value in the command range alone is insufficient.
+pub legal : (empty dominated split : Bool) (a : ℕ) →
+    (a ≡ plan empty dominated split) ↔
+    (((a ≡ 0) × (empty ≡ true)) ⊎
+     (((a ≡ 1) × (empty ≡ false) × (dominated ≡ true)) ⊎
+      (((a ≡ 2) × (empty ≡ false) × (dominated ≡ false) × (split ≡ true)) ⊎
+       ((a ≡ 3) × (empty ≡ false) × (dominated ≡ false) × (split ≡ false)))))
+legal empty dominated split a = grind_qf
+
+pub final-code : (openBox witness : Bool) (a : ℕ) →
+    (a ≡ finish openBox witness) ↔
+    (((a ≡ 0) × (openBox ≡ true)) ⊎
+      (((a ≡ 1) × (openBox ≡ false) × (witness ≡ true)) ⊎
+       ((a ≡ 2) × (openBox ≡ false) × (witness ≡ false))))
+final-code openBox witness a = grind_qf
+
+-- lexplan.decide and axisplan.right_first use the same exact comparisons.
+-- The vector is offered vs. incumbent, or right vs. left. Strictly smaller
+-- is code 1. Sign validity includes *all* components after a decision.
+abbrev pub Signs : Key → Key → List ℕ → Type 0
+Signs [] [] [] = Unit
+Signs (x ∷ xs) (y ∷ ys) (d ∷ ds) =
+    (((x ≡ y) × (d ≡ 0)) ⊎ (((x <ᵣ y) × (d ≡ 1)) ⊎ ((y <ᵣ x) × (d ≡ 2)))) × Signs xs ys ds
+Signs _ _ _ = ⊥
+
+abbrev pub first : List ℕ → ℕ
+first [] = 0
+first (d ∷ ds) = cond (eqb d 0) (first ds) d
+
+abbrev pub Valid : List ℕ → Type 0
+Valid [] = Unit
+Valid (d ∷ ds) = (d ≤ 2) × Valid ds
+
+abbrev pub direction : Key → Key → ℕ
+direction a b = cond (Q.right-first b a) 1 (cond (Q.right-first a b) 2 0)
+
+tie : (x y : ℚ) (xs ys : Key) → x ≡ y → Dec (Le ys xs) →
+    Q.right-first ys xs ≡ Q.right-first (y ∷ ys) (x ∷ xs)
+tie x y xs ys eq (yes le) = Q.left-order _ _ le ∙ sym (Q.left-order _ _ (≤_of_≡ _ _ (sym eq),λ _. le))
+tie x y xs ys eq (no gt) = Q.right-order _ _ gt ∙ sym (Q.right-order _ _ (λ h. gt (h.1 (sym eq))))
+
+pub compared : (a b : Key) (ds : List ℕ) → Signs a b ds →
+    Valid ds × (first ds ≡ direction a b)
+compared [] [] [] ok = (tt,rw (Q.tie-left []) refl)
+compared (x ∷ xs) (y ∷ ys) (d ∷ ds) ok =
+    let tail = compared xs ys ds ok.1 in
+    elim ok.0 [
+      inl eq ↦ ((omega only eq.1,tail.0),
+        rw (eq.1, ← tie x y xs ys eq.0 (Q.compare ys xs),
+            ← tie y x ys xs (sym eq.0) (Q.compare xs ys)) tail.1)
+    | inr diff ↦ elim diff [
+        inl lt ↦ ((omega only lt.1,tail.0),rw (lt.1,
+             Q.right-order (y ∷ ys) (x ∷ xs) (λ h. lt.0 h.0)) refl)
+      | inr gt ↦ let strict : ¬ Le (x ∷ xs) (y ∷ ys) = λ h. gt.0 h.0 in
+         ((omega only gt.1,tail.0),rw (gt.1,Q.left-order (y ∷ ys) (x ∷ xs) (Q.reverse (x ∷ xs) (y ∷ ys) strict),
+                    Q.right-order (x ∷ xs) (y ∷ ys) strict) refl) ] ]
+compared _ _ _ bad = absurd bad
+
+-- "first" uses the leftmost nonzero code. The physical axisplan scan
+-- instead updates a running code from the front of the array.
+abbrev advance : ℕ → ℕ → ℕ
+advance a d = cond (ltb 2 d) 3 (cond (eqb a 0) d a)
+
+abbrev sweep : List ℕ → ℕ → ℕ
+sweep ds zero = 0
+sweep ds (suc i) = advance (sweep ds i) (get_or ds i 0)
+
+at-most : (ds : List ℕ) → Valid ds → (i : ℕ) → get_or ds i 0 ≤ 2
+at-most [] h i = omega
+at-most (d ∷ ds) h zero = h.0
+at-most (d ∷ ds) h (suc i) = at-most ds h.1 i
+
+prepend : (d : ℕ) (ds : List ℕ) → d ≤ 2 → Valid ds → (i : ℕ) →
+    sweep (d ∷ ds) (suc i) ≡ cond (eqb d 0) (sweep ds i) d
+prepend d ds small ok zero = grind_qf
+prepend d ds small ok (suc i) =
+    rw (prepend d ds small ok i) (grind_qf (at-most ds ok i))
+
+fold : (ds : List ℕ) → Valid ds → sweep ds (length ds) ≡ first ds
+fold [] ok = refl
+fold (d ∷ ds) ok = prepend d ds ok.0 ok.1 (length ds)
+    ∙ ap (λ a. cond (eqb d 0) a d) (fold ds ok.1)
+
+pub children-order : (r l : Key) (ds : List ℕ) → Signs r l ds → length ds ≤ 16 →
+    let s = sweep ds (length ds) in
+    let answer : ℕ = cond (ltb 16 (length ds) || eqb s 3) 2 (cond (eqb s 1) 1 0)
+    in answer ≡ cond (Q.right-first l r) 1 0
+children-order r l ds h cap =
+    let p = compared r l ds h in
+    rw (fold ds p.0, p.1) (grind_qf only cap)
+abbrev pub Triple : Type 0
+Triple = ℕ × ℕ × ℕ
+
+-- Independent readback of the physical arrays. QueueSearch uses a
+-- reversed stack, so pop and both child addresses need translation.
+abbrev pub pop : ℕ → ℕ → ℕ → Triple
+pop size used limit = cond (eqb size 0) (0,size,used)
+    (cond (ltb used limit) (2,size - 1,used + 1) (1,size,used))
+
+abbrev pub slots : ℕ → ℕ → ℕ → Bool → Triple
+slots size used limit right = cond (ltb size used && leb used limit && leb limit 65536)
+    (cond right (size + 2,size,size + 1) (size + 2,size + 1,size)) (0,0,0)
+
+pub dequeue : (size used limit : ℕ) → pop size used limit ≡ Q.pop-slot size used limit
+dequeue size used limit = grind_qf
+
+pub enqueue : (size used limit : ℕ) (right : Bool) →
+    slots size used limit right ≡ Q.child-slots size used limit right
+enqueue size used limit true = grind_qf
+enqueue size used limit false = grind_qf
+
+-- The host checks shape and words before converting to these naturals.
+-- A zero or cutoff tag cannot impersonate a paid visit and vice versa.
+pub pop-checked : (size used limit : ℕ) (r : Triple) →
+    (r ≡ pop size used limit) ↔
+    (((r.0 ≡ 2) × (r.1 + 1 ≡ size) × (r.2 ≡ used + 1) × (r.2 ≤ limit)) ⊎
+      ((r.1 ≡ size) × (r.2 ≡ used) ×
+        (((r.0 ≡ 0) × (size ≡ 0)) ⊎ ((r.0 ≡ 1) × (0 < size) × (limit ≤ used)))))
+pop-checked size used limit r = grind_qf
+
+pub slots-checked : (size used limit : ℕ) (right : Bool) (r : Triple) →
+    size < used → used ≤ limit → limit ≤ 65536 →
+    (r ≡ slots size used limit right) ↔
+    ((r.0 ≡ size + 2) × (ltb r.1 r.2 ≡ right) ×
+      (((r.1 ≡ size) × (r.2 + 1 ≡ r.0)) ⊎ ((r.2 ≡ size) × (r.1 + 1 ≡ r.0))))
+slots-checked size used limit true r shape ok cap = grind_qf
+slots-checked size used limit false r shape ok cap = grind_qf
+
+-- A requested tuple is normalized to three words. A single result only
+-- contributes the first word. A missing, short or disagreeing receipt
+-- terminates at the number of paid visits before *that* call.
+abbrev pub Call : Type 0
+Call = ℕ × Triple
+abbrev pub Log : Type 0
+Log = List Call
+abbrev pub Wire : Type 0
+Wire = List (Option Triple)
+abbrev one : ℕ → ℕ → Call
+one n v = (n,(v,0,0))
+
+abbrev same : Triple → Triple → Bool
+same a b = eqb a.0 b.0 && eqb a.1 b.1 && eqb a.2 b.2
+
+abbrev pub audit : Log → Wire → Option ℕ
+audit [] _ = none
+audit (r ∷ rs) [] = some r.0
+audit (r ∷ rs) (none ∷ ys) = some r.0
+audit (r ∷ rs) (some y ∷ ys) = cond (same r.1 y) (audit rs ys) (some r.0)
+
+abbrev pub Exact : Log → Wire → Type 0
+Exact [] _ = Unit
+Exact (r ∷ rs) [] = ⊥
+Exact (r ∷ rs) (y ∷ ys) = (y ≡ some r.1) × Exact rs ys
+
+pub audited : (rs : Log) (ys : Wire) → (audit rs ys ≡ none) ↔ Exact rs ys
+audited [] ys = ((λ _. tt),λ _. refl)
+audited (r ∷ rs) [] = ((λ h. none-ne-some _ (sym h)),absurd)
+audited (r ∷ rs) (none ∷ ys) = ((λ h. absurd (none-ne-some _ (sym h))),λ h. absurd (none-ne-some _ h.0))
+audited (r ∷ rs) (some y ∷ ys) =
+    let law : (same r.1 y ≡ true) ↔ (y ≡ r.1) = grind_qf in
+    let next = audited rs ys in
+    (λ h. let pass : same r.1 y ≡ true = grind_qf (none-ne-some r.0) in
+          (ap some (law.0 pass),next.0 (sym (ap (λ val. cond val (audit rs ys) (some r.0)) pass) ∙ h)),
+     λ ok. rw (law.1 (some_inj.0 ok.0)) (next.1 ok.1))
+
+pub interrupted : (rs : Log) (ys : Wire) (n : ℕ) (expected : Triple) (rest : Log) (later : Wire) →
+    Exact rs ys → length rs ≡ length ys →
+    audit (rs ++ (n,expected) ∷ rest) (ys ++ none ∷ later) ≡ some n
+interrupted [] [] n expected rest later _ _ = refl
+interrupted [] (y ∷ ys) n expected rest later _ bad = absurd (omega only bad)
+interrupted (r ∷ rs) [] n expected rest later bad _ = absurd bad
+interrupted (r ∷ rs) (y ∷ ys) n expected rest later ok size =
+    let match : same r.1 r.1 ≡ true = grind_qf in
+    rw (ok.0,match) (interrupted rs ys n expected rest later ok.1 (omega only size))
+
+abbrev exists : {A : Type 0} → Option A → Bool
+exists none = false
+exists (some _) = true
+
+abbrev bit : Bool → ℕ
+bit t = cond t 1 0
+
+-- lexBetter compares the new vector against the retained one. No
+-- reference means a feasible offer is taken even for zero objectives.
+abbrev pub better : Option Key → Key → Bool
+better none k = true
+better (some l) k = Q.right-first l k
+
+abbrev pub comparison : Option Key → Key → Triple
+comparison none k = (1,0,1)
+comparison (some old) k = (1,direction k old,bit (better (some old) k))
+
+pub take : (a b : Key) (ds : List ℕ) → Signs a b ds →
+    (1,first ds,bit (eqb (first ds) 1)) ≡ comparison (some b) a
+take a b ds signs = rw ((compared a b ds signs).1) (grind_qf)
+
+-- A signed endpoint code is warranted by the exact interval endpoints.
+-- For a point, failure of this test also rules out a successful probe.
+abbrev pub Endpoint : ℚ → ℕ → Type 0
+Endpoint x s = (s ≤ 2) × ((s ≤ 1) ↔ (x ≤ᵣ 𝟘)) × ((1 ≤ s) ↔ (𝟘 ≤ᵣ x))
+
+abbrev pub possible : ℕ → ℕ → ℕ → Bool
+possible op lo hi = (eqb op 2 || leb lo 1) && (eqb op 1 || leb 1 hi)
+
+abbrev pub screen : ℕ → ℕ → ℕ → Triple
+screen op lo hi = (bit (possible op lo hi),0,bit (possible op lo hi))
+
+pub reject : (op lo hi : ℕ) (l h : ℚ) → Endpoint l lo → Endpoint h hi →
+    possible op lo hi ≡ false →
+    (x : ℚ) → l ≤ᵣ x → x ≤ᵣ h →
+    ((op ≡ 2) ⊎ (x ≤ᵣ 𝟘)) → ((op ≡ 1) ⊎ (𝟘 ≤ᵣ x)) → ⊥
+reject op lo hi l h left right fail x low high le ge =
+    let a : (op ≡ 2) ⊎ (lo ≤ 1) =
+        ⊎_elim inl (λ t. inr (left.1.1 (≤_trans _ _ _ low t))) le in
+    let b : (op ≡ 1) ⊎ (1 ≤ hi) =
+        ⊎_elim inl (λ t. inr (right.2.1 (≤_trans _ _ _ t high))) ge in
+    grind_qf only (a,b,fail)
+
+abbrev pub save : Option Key → Key → Option Key
+save prev k = cond (better prev k) (some k) prev
+
+pub recorded : (p : Option Key) (k : Key) → save p k ≡ Q.record-bound p k
+recorded none k = refl
+recorded (some l) k = elim (Q.compare l k) [
+    yes h ↦ rw (Q.left-order l k h) (sym (if_pos (Q.compare l k) h (some l) (some k)))
+  | no h ↦ rw (Q.right-order l k h) (sym (if_neg (Q.compare l k) h (some l) (some k))) ]
+
+-- The last scan compares every pending lower bound, bottom to top.
+-- No reference short-circuits the final strict comparison, but does
+-- not bypass the first lexBetter call in record().
+abbrev pub scan : {B : Type 0} → (B → Key) → List B → Option Key → Option Key
+scan bound [] p = p
+scan bound (b ∷ bs) p = save (scan bound bs p) (bound b)
+
+abbrev pub scan-calls : {B : Type 0} → ℕ → (B → Key) → List B → Option Key → Log
+scan-calls n bound [] p = []
+scan-calls n bound (b ∷ bs) p = scan-calls n bound bs p ++
+    [ (n,comparison (scan bound bs p) (bound b)) ]
+
+abbrev pub one-of : {B : Type 0} → (B → Key) → List B → Option Key → Key → Type 0
+one-of bound [] p k = p ≡ some k
+one-of bound (b ∷ bs) p k = (k ≡ bound b) ⊎ one-of bound bs p k
+
+pub minimum : {B : Type 0} (bound : B → Key) (bs : List B) (p : Option Key) (k : Key) →
+    (one-of bound bs p k → Q.Protects (scan bound bs p) k) ×
+    (scan bound bs p ≡ some k → one-of bound bs p k)
+minimum bound [] p k = ((λ h. rw h (Q.reflexive k)),λ h. h)
+minimum bound (b ∷ bs) p k =
+    let ih = minimum bound bs p k in
+    let t = scan bound bs p in
+    let move = Q.record-sound t (bound b) k in
+    ((λ h. rw (recorded t (bound b))
+        (move (⊎_elim (λ e. inr (rw e (Q.reflexive (bound b)))) (λ old. inl (ih.0 old)) h))),
+     arrive (better t (bound b)) ih.1)
+  where
+    arrive : (take : Bool) → (scan bound bs p ≡ some k → one-of bound bs p k) →
+        cond take (some (bound b)) (scan bound bs p) ≡ some k → one-of bound (b ∷ bs) p k
+    arrive true ih h = inl (sym (some_inj.0 h))
+    arrive false ih h = inr (ih h)
+
+-- The host consumes axisplan.Policy.selected_first's Maximum. It uses
+-- the one-based column code, never a positive score as a column index.
+abbrev pub Selected : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Selected w n code = (r : ℕ) × ((i : ℕ) → i < n → w i ≤ r) ×
+    (((r ≡ 0) × (code ≡ 0)) ⊎
+     ((j : ℕ) × (j < n) × (code ≡ suc j) × (0 < r) × (w j ≡ r) ×
+        ((i : ℕ) → i < j → w i < r)))
+
+pub selected : (w : ℕ → ℕ) (n code : ℕ) → Selected w n code →
+    ((code ≡ 0) ↔ ((i : ℕ) → i < n → w i ≡ 0)) ×
+    ((j : ℕ) → code ≡ suc j → (j < n) × (0 < w j) ×
+       ((i : ℕ) → i < n → w i ≤ w j) × ((i : ℕ) → i < j → w i < w j))
+selected w n code h = elim h.2 [
+    inl z ↦ (((λ _ i hi. omega only (z.0,h.1 i hi)),λ _. z.1),
+              λ j he. absurd (omega only (z.1,he)))
+  | inr k ↦ (((λ bad. absurd (omega only (bad,k.2))),
+               λ all. absurd (omega only (k.3,k.4,all k.0 k.1))),
+             λ j he. rw (let eq : j ≡ k.0 = omega only (k.2,he) in eq)
+               (k.1,omega only (k.3,k.4),λ i hi. omega only (k.4,h.1 i hi),
+                 λ i hi. omega only (k.4,k.5 i hi))) ]
+
+-- Host-side select_axis validation. The raw code is one based. The
+-- equal-score check excludes earlier positions only, not later ties.
+abbrev chosen : (ℕ → ℕ) → ℕ → ℕ
+chosen w zero = 0
+chosen w (suc j) = w j
+
+abbrev pub AxisCheck : (ℕ → ℕ) → ℕ → ℕ → Type 0
+AxisCheck w n code = (code ≤ n) × (0 < code → 0 < chosen w code) ×
+    ((i : ℕ) → i < n → (w i ≤ chosen w code) × (w i ≡ chosen w code → code ≤ suc i))
+
+pub axis : (w : ℕ → ℕ) (n code : ℕ) → AxisCheck w n code ↔ Selected w n code
+axis w n zero =
+    ((λ checked. (0,(λ i lt. (checked.2 i lt).0),inl (refl,refl))),λ ok.
+        let zeros = (selected w n 0 ok).0.0 refl in
+        (omega,(λ bad. absurd (omega only bad)),
+           λ i hi. (omega only (zeros i hi),λ _. omega)))
+axis w n (suc j) =
+    ((λ checked. (w j,(λ i hi. (checked.2 i hi).0),
+        inr (j,checked.0,refl,checked.1 omega,refl,λ i h.
+          let hi : i < n = omega only (h,checked.0) in
+          let ord = checked.2 i hi in
+          grind_qf only (h,ord.0,ord.1)))),
+     λ ok. let top = (selected w n (suc j) ok).1 j refl in
+        (top.0,(λ _. top.1),λ i hi. (top.2 i hi,λ e.
+           let cases : (i < j) ⊎ (j ≤ i) = omega in
+           elim cases [ inl lt ↦ absurd (omega only (top.3 i lt,e)) | inr le ↦ omega only le ])))
+
+abbrev prior : {X : Type 0} → (X → Key) → Option X → Option Key
+prior score none = none
+prior score (some w) = some (score w)
+
+abbrev compare-call : ℕ → Key → Option Key → Log
+compare-call n key none = []
+compare-call n key (some old) = [ (n,comparison (some old) key) ]
+
+mod _ {X : Type 0} (P : X → Type 0) (score : X → Key) where
+  pub defeated : (best : Option X) (lower : Key) →
+      better (prior score best) lower ≡ false ↔ Q.Beats P score best lower
+  defeated none lower = ((λ bad. absurd (false≢true (sym bad))),absurd)
+  defeated (some w) lower = ((λ h. elim (Q.compare (score w) lower) [
+          yes le ↦ le
+        | no lt ↦ absurd (false≢true (sym h ∙ Q.right-order _ _ lt)) ]),
+        Q.left-order _ _)
+
+  abbrev pub update : Option X → X → Option X
+  update w x = cond (better (prior score w) (score x)) (some x) w
+
+  pub offered : (w : Option X) (x : X) → update w x ≡ Q.probe P score w x
+  offered none x = refl
+  offered (some y) x = elim (Q.compare (score y) (score x)) [
+      yes h ↦ rw (Q.left-order _ _ h)
+          (sym (if_pos (Q.compare (score y) (score x)) h (some y) (some x)))
+    | no h ↦ rw (Q.right-order _ _ h)
+          (sym (if_neg (Q.compare (score y) (score x)) h (some y) (some x))) ]
+
+  -- Only successfully scored probes can create a witness. Screening
+  -- and bound tests do not change it but still require their receipts.
+  pub data Offers (n : ℕ) (old : Option X) : Option X → Log → Type 0 where
+    keep : Offers n old old []
+    screen-row : {w : Option X} {calls : Log} → Offers n old w calls →
+        (op lo hi : ℕ) → op ≤ 2 → lo ≤ hi → hi ≤ 2 →
+        Offers n old w (calls ++ [ (n,screen op lo hi) ])
+    test-bound : {w : Option X} {calls : Log} → Offers n old w calls →
+        (k : Key) → Offers n old w (calls ++ compare-call n k (prior score w))
+    offer : {w : Option X} {calls : Log} → Offers n old w calls →
+        (x : X) → P x → Offers n old (update w x)
+            (calls ++ [ (n,comparison (prior score w) (score x)) ])
+
+  pub improves : {n : ℕ} {u w : Option X} {calls : Log} → Offers n u w calls →
+      Q.Valid P score u → Q.Improves P score u w
+  improves keep valid = (valid,λ v h. h)
+  improves (screen-row before op lo hi valid low high) ok = improves before ok
+  improves (test-bound before k) ok = improves before ok
+  improves (offer {w} before x ok) valid =
+      let prev = improves before valid in
+      rw (offered w x) (Q.chain P score _ w _ prev (Q.checked-probe P score w x prev.0 ok))
+
+mod _ {B X : Type 0} (P : X → Type 0) (score : X → Key)
+    (inside : B → X → Type 0) (bound : B → Key) where
+  -- globalplan after the contraction and probes. Each case must carry
+  -- its own evidence about the entire pre-contraction region.
+  pub data Action (n limit : ℕ) (b : B) (tail : List B) (best : Option X) (p : Option Key) :
+      Log → List B → Option Key → Type 0 where
+    empty : ((x : X) → P x → inside b x → ⊥) →
+        Action n limit b tail best p [ one n (plan true false false) ] tail p
+    local-empty : ((x : X) → P x → inside b x → ⊥) →
+        Action n limit b tail best p [] tail p
+    local-best : (k : Key) → Q.Lower P score inside bound b k → Q.Beats P score best k →
+        Action n limit b tail best p [] tail p
+    prune : (k : Key) → Q.Lower P score inside bound b k →
+        better (prior score best) k ≡ false →
+        Action n limit b tail best p
+          (compare-call n k (prior score best) ++ [ one n (plan false true false) ]) tail p
+    pending : (k : Key) → Q.Lower P score inside bound b k →
+        better (prior score best) k ≡ true →
+        (w : ℕ → ℕ) (count : ℕ) → Selected w count 0 →
+        Action n limit b tail best p
+          (compare-call n k (prior score best) ++
+             [ one n 0,one n (plan false false false),(n,comparison p k) ]) tail (save p k)
+    split : (k : Key) → better (prior score best) k ≡ true →
+        (w : ℕ → ℕ) (count j : ℕ) → Selected w count (suc j) →
+        (l r : B) → ((x : X) → P x → inside b x → inside l x ⊎ inside r x) →
+        Action n limit b tail best p
+          (compare-call n k (prior score best) ++
+             [ one n (suc j),one n (plan false false true),one n (bit (Q.right-first (bound l) (bound r))),
+               (n,slots (length tail) n limit (Q.right-first (bound l) (bound r))) ]) (Q.push (Q.right-first (bound l) (bound r)) l r tail) p
+
+  move : {n limit : ℕ} {b : B} {tail next : List B} {w : Option X} {p q : Option Key} {cs : Log} →
+      Action n limit b tail w p cs next q → Q.Move P score inside bound b tail w p next q
+  move (empty bad) = Q.exclude bad
+  move (local-empty bad) = Q.exclude bad
+  move (local-best k low win) = Q.discard k low win
+  move {w = w} (prune k low test) = Q.discard k low ((defeated P score w k).0 test)
+  move {b = b} {tail} {w = w} {p} (pending k low openBox a n noAxis) =
+      subst (Q.Move P score inside bound b tail w p tail)
+          (sym (recorded p k)) (Q.defer k low)
+  move (split k openBox a n j axis l r h) = Q.fork l r h
+
+  -- Interval tests and comparisons interleave with probes before the
+  -- disposition. A separately certified local solve is optional.
+  pub data Trace (root : B) (limit : ℕ) :
+      ℕ → List B → Option X → Option Key → Log → Type 0 where
+    begin : {w : Option X} {calls : Log} → limit ≤ 65536 →
+        Offers P score 0 none w calls → ((x : X) → P x → inside root x) →
+        Trace root limit 0 [ root ] w none calls
+    step : {u : ℕ} {b : B} {tail next : List B} {old best : Option X} {p q : Option Key}
+        {past probes final : Log} →
+        Trace root limit u (b ∷ tail) old p past →
+        (pop (length (b ∷ tail)) u limit).0 ≡ 2 →
+        Offers P score (suc u) old best probes →
+        Action (suc u) limit b tail best p final next q →
+        Trace root limit (suc u) next best q
+          (past ++ ((u,pop (length (b ∷ tail)) u limit) ∷
+            (probes ++ final)))
+
+  pub replay : {root : B} {limit n : ℕ} {bs : List B} {w : Option X} {p : Option Key} {cs : Log} →
+      Trace root limit n bs w p cs → Q.Run P score inside bound root limit n bs w p
+  replay (begin cap seed covers) = Q.start cap (improves P score seed tt).0 covers
+  replay {root} {limit} (step {u} {b} {tail} prev charge probes act) =
+      let old = replay prev in
+      let valid = (Q.invariant P score inside bound root limit old).3 in
+      let s = length (b ∷ tail) in
+      let can = (Q.pop-visit s u limit).0
+           (sym (ap (λ t. t.0) (dequeue s u limit)) ∙ charge) in
+      Q.visit old can.1 (improves P score probes valid) (move act)
+
+  pub layout : {root : B} {limit u : ℕ} {b : B} {tail : List B} {w : Option X}
+      {p : Option Key} {cs : Log} →
+      Trace root limit u (b ∷ tail) w p cs → u < limit → (l r : B) →
+      let order = Q.right-first (bound l) (bound r) in
+      let take = pop (length (b ∷ tail)) u limit in
+      let writes = slots take.1 take.2 limit order in
+      let after = Q.push order l r tail in
+      (take.0 ≡ 2) × (take.1 ≡ length tail) × (take.2 ≡ suc u) ×
+      (writes.0 ≡ length after) × (writes.0 ≤ 65537) ×
+      (Q.slot after writes.1 b ≡ l) × (Q.slot after writes.2 b ≡ r) ×
+      ((i : ℕ) → i < length tail → Q.slot after i b ≡ Q.slot tail i b)
+  layout {root} {limit} {u} {b} {tail} trace room l r =
+      let v = Q.pop-slot (length (b ∷ tail)) u limit in
+      rw (dequeue (length (b ∷ tail)) u limit,
+         enqueue v.1 v.2 limit (Q.right-first (bound l) (bound r)))
+         (Q.dispatch P score inside bound root limit (replay trace) room l r)
+
+  pub scanned : (bs : List B) (p : Option Key) →
+      scan bound bs p ≡ Q.flush P score inside bound bs p
+  scanned [] p = refl
+  scanned (b ∷ bs) p =
+      recorded (scan bound bs p) (bound b)
+       ∙ ap (λ k. Q.record-bound k (bound b)) (scanned bs p)
+
+-- No payload fields exist on the strict missing-receipt exit. In
+-- contrast a normal unknown retains a pending lower and any witness.
+pub data Answer (X : Type 0) : Type 0 where
+  unavailable : ℕ → Answer X
+  returned : ℕ → Q.Report X → Answer X
+
+abbrev pub status : {X : Type 0} → Answer X → ℕ
+status (unavailable _) = 0
+status (returned _ r) = Q.code r
+
+abbrev pub deliver : {X : Type 0} → Option ℕ → ℕ → Q.Report X → Answer X
+deliver (some paid) _ _ = unavailable paid
+deliver none n r = returned n r
+
+pub missing : {X : Type 0} (calls : Log) (wire : Wire) (n : ℕ) (r : Q.Report X) →
+    ¬ Exact calls wire → (paid : ℕ) × (deliver (audit calls wire) n r ≡ unavailable paid)
+missing calls wire n r gap = stop (audit calls wire) refl
+  where
+    stop : (k : Option ℕ) → audit calls wire ≡ k → (paid : ℕ) × (deliver k n r ≡ unavailable paid)
+    stop none h = absurd (gap ((audited calls wire).0 h))
+    stop (some paid) h = (paid,refl)
+
+abbrev pub unresolved : Option Key → Option Key → Bool
+unresolved a none = false
+unresolved a (some l) = better a l
+
+abbrev close-test : ℕ → Option Key → Option Key → Log
+close-test n a none = []
+close-test n a (some l) = compare-call n l a
+
+mod _ {X : Type 0} (P : X → Type 0) (score : X → Key) where
+  pub finished : (w : Option X) (p : Option Key) →
+      finish (unresolved (prior score w) p) (exists w) ≡ Q.code (Q.conclude P score w p)
+  finished none none = refl
+  finished (some x) none = refl
+  finished none (some l) = refl
+  finished (some x) (some l) = elim (Q.compare (score x) l) [
+     yes settled ↦ rw (Q.left-order _ _ settled,Q.cutoff-optimum P score x l settled) refl
+   | no potential ↦ rw (Q.right-order _ _ potential,Q.still-open P score x l potential) refl ]
+
+  -- Independently characterize all three legal conclude codes, including
+  -- losses of service before the last comparison or final verdict.
+  pub verdict : (w : Option X) (p : Option Key) (calls : Log) (wire : Wire) (n : ℕ) →
+      let openBox = unresolved (prior score w) p in
+      let code = status (deliver (audit calls wire) n (Q.conclude P score w p)) in
+      ((code ≡ 1) ↔ (Exact calls wire × (openBox ≡ false) × (exists w ≡ true))) ×
+      ((code ≡ 2) ↔ (Exact calls wire × (openBox ≡ false) × (exists w ≡ false))) ×
+      ((code ≡ 0) ↔ ((¬ Exact calls wire) ⊎ (openBox ≡ true)))
+  verdict w p calls wire n = table (audit calls wire) (audited calls wire)
+    where
+      table : (gap : Option ℕ) → (gap ≡ none ↔ Exact calls wire) →
+          let openBox = unresolved (prior score w) p in
+          let code = status (deliver gap n (Q.conclude P score w p)) in
+          ((code ≡ 1) ↔ (Exact calls wire × (openBox ≡ false) × (exists w ≡ true))) ×
+          ((code ≡ 2) ↔ (Exact calls wire × (openBox ≡ false) × (exists w ≡ false))) ×
+          ((code ≡ 0) ↔ ((¬ Exact calls wire) ⊎ (openBox ≡ true)))
+      table none check =
+          let ok = check.0 refl in
+          rw (← finished w p) (grind_qf only ok)
+      table (some k) check =
+          let fail : ¬ Exact calls wire = λ ok. none-ne-some _ (sym (check.1 ok)) in
+          grind_qf only fail
+
+mod _ {B X : Type 0} (P : X → Type 0) (score : X → Key)
+    (inside : B → X → Type 0) (bound : B → Key) where
+  abbrev pub calls : ℕ → ℕ → List B → Option X → Option Key → Log → Log
+  calls limit n bs w p past =
+      let pending = scan bound bs p in
+      let best = prior score w in
+      past ++ ((n,pop (length bs) n limit) ∷
+        (scan-calls n bound bs p ++ close-test n best pending ++
+            [ one n (finish (unresolved best pending) (exists w)) ]))
+
+  abbrev pub strict : ℕ → ℕ → List B → Option X → Option Key → Log → Wire → Answer X
+  strict limit n bs w p past wire =
+      deliver (audit (calls limit n bs w p past) wire) n
+          (Q.conclude P score w (scan bound bs p))
+
+  -- A legal final pop is either drained (including exactly at the cap)
+  -- or cutoff with every survivor still present. It is never a visit.
+  pub stopped : {root : B} {limit n : ℕ} {bs : List B} {w : Option X} {p : Option Key} {cs : Log} →
+      Trace P score inside bound root limit n bs w p cs → (pop (length bs) n limit).0 < 2 →
+      (n ≤ limit) × ((0 < length bs) → n ≡ limit) ×
+      ((pop (length bs) n limit).1 ≡ length bs) × ((pop (length bs) n limit).2 ≡ n)
+  stopped {root} {limit} {n} {bs} trace stop =
+      let h = (Q.invariant P score inside bound root limit (replay P score inside bound trace)).0 in
+      grind_qf only (h,stop)
+
+  -- Successful receipt replay supplies the full universal claim:
+  -- optimal has a feasible minimizing point, infeasible excludes every
+  -- candidate, and unknown has a lower bound for every feasible point.
+  pub checked : {root : B} {limit n : ℕ} {bs : List B} {w : Option X} {p : Option Key} {cs : Log} →
+      Trace P score inside bound root limit n bs w p cs → (pop (length bs) n limit).0 < 2 →
+      Q.Enclosed P score inside bound bs →
+      (wire : Wire) →
+      let requests = calls limit n bs w p cs in
+      let answer = strict limit n bs w p cs wire in
+      let result = Q.conclude P score w (scan bound bs p) in
+      (n ≤ limit) × ((0 < length bs) → n ≡ limit) ×
+      (((¬ Exact requests wire) × ((paid : ℕ) × (answer ≡ unavailable paid))) ⊎
+       (Exact requests wire × (answer ≡ returned n result) × Q.Claim P score result))
+  checked {root} {limit} {n} {bs} {w} {p} {cs} trace stop low wire =
+      let requests = calls limit n bs w p cs in
+      let q = scan bound bs p in
+      let result = Q.conclude P score w q in
+      let proof = subst (λ v. Q.Claim P score (Q.conclude P score w v))
+             (sym (scanned P score inside bound bs p)) (Q.certified P score inside bound (replay P score inside bound trace) low) in
+      let h = stopped trace stop in
+      (h.0,h.1,aux requests result proof (audit requests wire) (audited requests wire))
+    where
+      aux : (rs : Log) (r : Q.Report X) → Q.Claim P score r →
+          (gap : Option ℕ) → (gap ≡ none ↔ Exact rs wire) →
+          let out = deliver gap n r in
+          ((¬ Exact rs wire) × ((paid : ℕ) × (out ≡ unavailable paid))) ⊎
+          (Exact rs wire × (out ≡ returned n r) × Q.Claim P score r)
+      aux rs r proof none ok = inr (ok.0 refl,refl,proof)
+      aux rs r proof (some paid) ok =
+          inl ((λ h. none-ne-some _ (sym (ok.1 h))),(paid,refl))
+
+  pub cutoff : {root : B} {limit n : ℕ} {b : B} {bs : List B}
+      {w : Option X} {p : Option Key} {cs : Log} →
+      Trace P score inside bound root limit n (b ∷ bs) w p cs →
+      (pop (length (b ∷ bs)) n limit).0 ≡ 1 →
+      (wire : Wire) →
+      let q = scan bound (b ∷ bs) p in
+      let out = strict limit n (b ∷ bs) w p cs wire in
+      (n ≡ limit) × ((l : Key) × (q ≡ some l) ×
+        ((k : Key) → one-of bound (b ∷ bs) p k → Le l k) ×
+        ((status out ≡ 1) ↔
+          (Exact (calls limit n (b ∷ bs) w p cs) wire × Q.Beats P score w l)) ×
+        (status out ≢ 2))
+  cutoff {root} {limit} {n} {b} {bs} {w} {p} {cs} trace stop wire =
+      let boxes = b ∷ bs in
+      let h = dequeue (length boxes) n limit in
+      let paid = Q.cutoff P score inside bound root limit (replay P score inside bound trace)
+          (sym (ap (λ t. t.0) h) ∙ stop) in
+      let q = scan bound boxes p in
+      let pending = (Q.pending-exact P score inside bound boxes p).1 (inl omega) in
+      let present = subst Q.Present (sym (scanned P score inside bound boxes p)) pending in
+      let requests = calls limit n boxes w p cs in
+      (paid,at-end requests q present (λ k. (minimum bound boxes p k).0))
+    where
+      at-end : (rs : Log) (q : Option Key) → Q.Present q →
+          ((k : Key) → one-of bound (b ∷ bs) p k → Q.Protects q k) →
+          let out = deliver (audit rs wire) n (Q.conclude P score w q) in
+          (l : Key) × (q ≡ some l) ×
+          ((k : Key) → one-of bound (b ∷ bs) p k → Le l k) ×
+          ((status out ≡ 1) ↔ (Exact rs wire × Q.Beats P score w l)) × (status out ≢ 2)
+      at-end rs none bad _ = absurd bad
+      at-end rs (some l) _ lower =
+          let flags = verdict P score w (some l) rs wire n in
+          let test = defeated P score w l in
+          let witness : better (prior score w) l ≡ false → exists w ≡ true = needed w l in
+          (l,refl,lower,
+             ((λ h. ((flags.0.0 h).0,test.0 (flags.0.0 h).1)),λ ok.
+                flags.0.1 (ok.0,test.1 ok.1,witness (test.1 ok.1))),
+             λ h. let bad = flags.1.0 h in false≢true (sym bad.2 ∙ witness bad.1))
+        where
+          needed : (x : Option X) (k : Key) → better (prior score x) k ≡ false → exists x ≡ true
+          needed none k bad = sym bad
+          needed (some _) k _ = refl
+
+mod _ {B X : Type 0} (P : X → Type 0) (score : X → Key)
+    (inside : B → X → Type 0) (bound : B → Key) where
+  -- Unlike an optimum, an infeasibility report requires exhaustion of
+  -- both the saved lower and the live stack. It cannot use a lower-bound
+  -- proof of an unresolved region as if it were an exclusion.
+  drained : (bs : List B) (w : Option X) (p : Option Key) →
+      unresolved (prior score w) (scan bound bs p) ≡ false → exists w ≡ false →
+      (bs ≡ []) × (w ≡ none) × (p ≡ none)
+  drained [] none none _ _ = (refl,refl,refl)
+  drained [] none (some l) bad _ = absurd (false≢true (sym bad))
+  drained (b ∷ bs) none p bad _ =
+      let h = (Q.pending-exact P score inside bound (b ∷ bs) p).1 (inl omega) in
+      absurd (open-box (scan bound (b ∷ bs) p)
+             (subst Q.Present (sym (scanned P score inside bound (b ∷ bs) p)) h) bad)
+    where
+      open-box : (q : Option Key) → Q.Present q → unresolved none q ≡ false → ⊥
+      open-box none h _ = h
+      open-box (some l) h err = false≢true (sym err)
+  drained bs (some x) p _ bad = absurd (false≢true (sym bad))
+
+  pub excluded : {root : B} {limit n : ℕ} {bs : List B} {w : Option X} {p : Option Key} {cs : Log} →
+      Trace P score inside bound root limit n bs w p cs → (wire : Wire) →
+      let out = strict P score inside bound limit n bs w p cs wire in
+      status out ≡ 2 →
+      Exact (calls P score inside bound limit n bs w p cs) wire ×
+      (bs ≡ []) × (w ≡ none) × (p ≡ none) × ((x : X) → P x → ⊥)
+  excluded {root} {limit} {n} {bs} {w} {p} {cs} trace wire hit =
+      let rs = calls P score inside bound limit n bs w p cs in
+      let flags = (verdict P score w (scan bound bs p) rs wire n).1.0 hit in
+      let end = drained bs w p flags.1 flags.2 in
+      let cover = (Q.invariant P score inside bound root limit
+                  (replay P score inside bound trace)).4 in
+      (flags.0,end.0,end.1,end.2,λ x px.
+         let empty : Q.Covered P score inside bound [] none none x =
+             subst (λ a. Q.Covered P score inside bound [] none a x) end.2
+              (subst (λ a. Q.Covered P score inside bound [] a p x) end.1
+                (subst (λ a. Q.Covered P score inside bound a w p x) end.0 (cover x px))) in
+         ⊎_elim absurd (⊎_elim absurd absurd) empty)
+
+-- One paid split. A feasible witness ties both untouched children. The
+-- first bound comparison at the cutoff is mandatory even though no
+-- pending minimum has been recorded yet.
+mod _ where
+  abbrev feasible : Bool → Type 0
+  feasible _ = Unit
+  abbrev value : Bool → Key
+  value _ = [ 𝟙 ]
+  abbrev member : Option Bool → Bool → Type 0
+  member none _ = Unit
+  member (some y) x = x ≡ y
+  abbrev lower : Option Bool → Key
+  lower none = [ 𝟘 ]
+  lower (some _) = [ 𝟙 ]
+
+  abbrev frontier : List (Option Bool)
+  frontier = [ some false,some true ]
+  abbrev visits : Log
+  visits = [ (0,(1,0,1)),(0,(2,0,1)),(1,(1,1,1)),(1,(1,0,0)),(1,(1,1,1)),
+             (1,(1,1,1)),(1,(1,0,0)),(1,(2,0,0)),(1,(0,0,0)),(1,(2,1,0)) ]
+
+  below : Q.right-first [ 𝟙 ] [ 𝟘 ] ≡ true
+  below = Q.right-order [ 𝟙 ] [ 𝟘 ] (λ h. zero-lt-one h.0)
+
+  probes : Offers feasible value 1 (some true) (some true)
+        [ (1,(1,1,1)),(1,(1,0,0)),(1,(1,1,1)) ]
+  probes =
+      let t = update feasible value (some true) false in
+      let log = compare-call 1 [ 𝟘 ] (some [ 𝟙 ]) ++
+                [ (1,comparison (some [ 𝟙 ]) [ 𝟙 ]) ] ++ compare-call 1 [ 𝟘 ] (prior value t) in
+      let h : Offers feasible value 1 (some true) t log =
+          test-bound (offer (test-bound keep [ 𝟘 ]) false tt) [ 𝟘 ] in
+      let same : t ≡ some true = rw (Q.tie-left [ 𝟙 ]) refl in
+      let paper : log ≡ [ (1,(1,1,1)),(1,(1,0,0)),(1,(1,1,1)) ] =
+          rw (same,below,Q.tie-left [ 𝟙 ]) refl in
+      subst (Offers feasible value 1 (some true) (some true)) paper
+         (subst (λ a. Offers feasible value 1 (some true) a log) same h)
+
+  pub last : Trace feasible value member lower none 1 1 frontier (some true) none visits
+  last =
+      let right = Q.right-first [ 𝟙 ] [ 𝟙 ] in
+      let act = [ (1,comparison (some [ 𝟙 ]) [ 𝟘 ]),one 1 1,one 1 2,one 1 (bit right),
+                  (1,slots 0 1 1 right) ] in
+      let next = Q.push right (some false) (some true) [] in
+      let run : Action feasible value member lower 1 1 none [] (some true) none act next none =
+         split [ 𝟘 ] below (λ _. 1) 1 0
+          (1,(λ i hi. omega),inr (0,omega,refl,omega,refl,λ i hi. omega))
+          (some false) (some true) cases in
+      let arr : next ≡ frontier = rw (Q.tie-left [ 𝟙 ]) refl in
+      let log : act ≡ [ (1,(1,1,1)),(1,(1,0,0)),(1,(2,0,0)),(1,(0,0,0)),(1,(2,1,0)) ] =
+          rw (below,Q.tie-left [ 𝟙 ]) refl in
+      step {u = 0} {b = none} {tail = []} {old = some true}
+        {past = [ (0,(1,0,1)) ]} {probes = [ (1,(1,1,1)),(1,(1,0,0)),(1,(1,1,1)) ]}
+        {final = [ (1,(1,1,1)),(1,(1,0,0)),(1,(2,0,0)),(1,(0,0,0)),(1,(2,1,0)) ]}
+        (begin omega (offer keep true tt) (λ _ _. tt)) refl probes (rw (← arr,← log) run)
+    where
+      cases : (x : Bool) → feasible x → member none x →
+              member (some false) x ⊎ member (some true) x
+      cases true ok h = inr refl
+      cases false ok h = inl refl
+
+  abbrev through-cutoff : Wire
+  through-cutoff = map (λ c. some c.1) visits ++ [ some (1,2,1) ]
+
+  abbrev run : Wire → Answer Bool
+  run suffix = strict feasible value member lower 1 1 frontier (some true) none visits
+                    (through-cutoff ++ suffix)
+
+  pub at-limit :
+      (run [ some (1,0,1),some (1,0,0),some (1,0,0),some (1,0,0) ] ≡ returned 1 (Q.optimal true)) ×
+      (run [ none,some (1,0,0),some (1,0,0),some (1,0,0) ] ≡ unavailable 1) ×
+      (run [ some (1,0,1),some (1,0,0),some (1,0,0),some (2,0,0) ] ≡ unavailable 1)
+  at-limit =
+      let pending : scan lower frontier none ≡ some [ 𝟙 ] = rw (Q.tie-left [ 𝟙 ]) refl in
+      let answer = Q.cutoff-optimum feasible value true [ 𝟙 ] (Q.reflexive [ 𝟙 ]) in
+      rw (pending,answer,Q.tie-left [ 𝟙 ]) (refl,refl,refl)

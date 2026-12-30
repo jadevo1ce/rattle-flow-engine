@@ -1,0 +1,212 @@
+use crate::{Scalar, stable};
+
+ghost { from Rattle.refactor.specs.Refine use terms, floor_one, maximum, value, update, prefix, Written, result_at };
+
+// Residual scoring needs both sums. Read and multiply each pair once,
+// preserving the public order of all three accumulators and signed zeros.
+fn residual_dense(left: &[Scalar], right: &[Scalar]) -> (Scalar, Scalar)
+    requires { length left.now ≡ length right.now }
+    ensures dot { result.0 ≡ specs.stable left.now right.now }
+    ensures absolute { result.1 ≡ terms left.now right.now (length left.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut compensation: Scalar = 0.0;
+    let mut total: Scalar = 0.0;
+    let mut j = 0;
+    while j < left.len() {
+        let product = left[j] * right[j];
+        let next = sum + product;
+        let magnitude = product.abs();
+        let delta = if sum.abs() >= magnitude {
+            (sum - next) + product
+        } else {
+            (product - next) + sum
+        };
+        prove! { delta ≡ specs.correction sum product next };
+        compensation += delta;
+        sum = next;
+        total += magnitude;
+        j += 1;
+    }
+    (sum + compensation, total)
+}
+
+// Test the rounded product: a zero operand alone does not rule out NaN.
+fn residual_dot(left: &[Scalar], right: &[Scalar]) -> (Scalar, Scalar)
+    requires { length left.now ≡ length right.now }
+    ensures dot { result.0 ≡ specs.stable left.now right.now }
+    ensures absolute { result.1 ≡ terms left.now right.now (length left.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut compensation: Scalar = 0.0;
+    let mut total: Scalar = 0.0;
+    let mut j = 0;
+    while j < left.len() {
+        let product = left[j] * right[j];
+        if product == 0.0 {
+            // The lookahead only tests rounded products. A failed probe
+            // leaves the next term for the ordinary compensated step.
+            if left.len() - j >= 4
+                && left[j + 1] * right[j + 1] == 0.0
+                && left[j + 2] * right[j + 2] == 0.0
+                && left[j + 3] * right[j + 3] == 0.0 {
+                j += 4;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        let next = sum + product;
+        let magnitude = product.abs();
+        let delta = if sum.abs() >= magnitude {
+            (sum - next) + product
+        } else {
+            (product - next) + sum
+        };
+        prove! { delta ≡ specs.correction sum product next };
+        compensation += delta;
+        sum = next;
+        if !crate::intact(sum, compensation) { return residual_dense(left, right); }
+        total += magnitude;
+        j += 1;
+    }
+    (sum + compensation, total)
+}
+
+fn denominator(raw: Scalar) -> Scalar
+    ensures { result ≡ floor_one raw }
+{
+    if raw < 1.0 { 1.0 } else { raw }
+}
+
+// Previous scores start at +0 and the ratios are nonnegative. Keep a NaN
+// once seen, including when the new ratio is finite.
+fn larger(previous: Scalar, ratio: Scalar) -> Scalar
+    ensures { result ≡ maximum previous ratio }
+{
+    if previous != previous { return previous; }
+    if previous >= ratio { previous } else { ratio }
+}
+
+fn step(left: &[Scalar], right: &[Scalar], base: Scalar, previous: Scalar,
+        residual: bool) -> (Scalar, Scalar)
+    requires { length left.now ≡ length right.now }
+    ensures exact { result.0 ≡ value left.now right.now base residual }
+    ensures score { result.1 ≡ update left.now right.now base previous residual }
+{
+    if residual {
+        let (dot, absolute) = residual_dot(left, right);
+        let difference = base - dot;
+        let scale = denominator(base.abs() + absolute);
+        let ratio = difference.abs() / scale;
+        return (difference, larger(previous, ratio));
+    }
+    (base + stable(left, right), 0.0)
+}
+
+// One square matrix-vector operation. Only the first rows entries of
+// output are written. The inactive columns and rows never enter a dot.
+pub fn refine(matrix: &[Scalar], vector: &[Scalar], base: &[Scalar], output: &mut [Scalar],
+              rows: usize, residual: bool) -> Scalar
+    requires {
+        (rows ≤ 1024) × (rows * 1032 ≤ length matrix.now) × (rows ≤ length vector.now) ×
+        (rows ≤ length base.now) × (rows ≤ length output.old)
+    }
+    ensures values { Written output.old output.new rows (result_at matrix.now vector.now base.now rows residual) }
+    ensures score { result ≡ prefix matrix.now vector.now base.now rows residual rows }
+{
+    // Every row uses the same right-hand prefix.
+    let right = &vector[..rows];
+    let mut score: Scalar = 0.0;
+    let mut i = 0usize;
+    while i < rows {
+        let start = i * 1032;
+        let left = &matrix[start..start + rows];
+        let pair = step(left, right, base[i], score, residual);
+        output[i] = pair.0;
+        score = pair.1;
+        i += 1;
+    }
+    score
+}
+
+// A finite vector makes all omitted products exact signed zeros. Advance
+// through the original row in order. A nonfinite accumulator requires the
+// full computation, even if the next omitted entries are zeros.
+ghost { from Rattle.refactor.specs.Packing use Guide, Packed, at };
+ghost { from Rattle.refactor.specs.Improve use Finite };
+
+fn compact(left: &[Scalar], right: &[Scalar], ids: &[u32], start: usize, end: usize) -> (Scalar, Scalar)
+    requires same { length left.now ≡ length right.now }
+    requires good { Finite right.now (length right.now) }
+    requires guide { Guide left.now ids.now start end }
+    ensures dot { result.0 ≡ specs.stable left.now right.now }
+    ensures absolute { result.1 ≡ terms left.now right.now (length left.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut compensation: Scalar = 0.0;
+    let mut total: Scalar = 0.0;
+    let mut slot = start;
+    while slot < end {
+        let j = ids[slot] as usize;
+        prove! { (j ≡ at ids.now slot) × (j < length left.now) };
+        let product = left[j] * right[j];
+        let next = sum + product;
+        let magnitude = product.abs();
+        let delta = if sum.abs() >= magnitude {
+            (sum - next) + product
+        } else {
+            (product - next) + sum
+        };
+        prove! { delta ≡ specs.correction sum product next };
+        compensation += delta;
+        sum = next;
+        if !crate::intact(sum, compensation) { return residual_dense(left, right); }
+        total += magnitude;
+        slot += 1;
+    }
+    (sum + compensation, total)
+}
+
+fn packed_step(left: &[Scalar], right: &[Scalar], base: Scalar, previous: Scalar,
+               ids: &[u32], start: usize, end: usize) -> (Scalar, Scalar)
+    requires same { length left.now ≡ length right.now }
+    requires good { Finite right.now (length right.now) }
+    requires guide { Guide left.now ids.now start end }
+    ensures exact { result.0 ≡ value left.now right.now base true }
+    ensures score { result.1 ≡ update left.now right.now base previous true }
+{
+    let (dot, absolute) = compact(left, right, ids, start, end);
+    let difference = base - dot;
+    let scale = denominator(base.abs() + absolute);
+    let ratio = difference.abs() / scale;
+    (difference, larger(previous, ratio))
+}
+
+pub fn assess(matrix: &[Scalar], vector: &[Scalar], base: &[Scalar], output: &mut [Scalar],
+              rows: usize, offsets: &[u32], ids: &[u32], active: bool) -> Scalar
+    requires dimensions {
+        (rows ≤ 1024) × (rows * 1032 ≤ length matrix.now) × (rows ≡ length vector.now) ×
+        (rows ≤ length base.now) × (rows ≤ length output.old)
+    }
+    requires packed { active ≡ true → Packed matrix.now rows offsets.now ids.now }
+    requires good { active ≡ true → Finite vector.now (length vector.now) }
+    ensures values { Written output.old output.new rows (result_at matrix.now vector.now base.now rows true) }
+    ensures score { result ≡ prefix matrix.now vector.now base.now rows true rows }
+{
+    if !active { return refine(matrix, vector, base, output, rows, true); }
+    prove! { Packed matrix.now rows offsets.now ids.now };
+    let mut score: Scalar = 0.0;
+    let mut i = 0usize;
+    while i < rows {
+        let start = i * 1032;
+        let left = &matrix[start..start + rows];
+        let lo = offsets[i] as usize;
+        let hi = offsets[i + 1] as usize;
+        let pair = packed_step(left, vector, base[i], score, ids, lo, hi);
+        output[i] = pair.0;
+        score = pair.1;
+        i += 1;
+    }
+    score
+}

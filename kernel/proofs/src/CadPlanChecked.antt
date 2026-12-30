@@ -1,0 +1,619 @@
+-- The scheduler stores the path from the root, not an explicit work
+-- list. Expand it to the exact DFS frontier: child indices increase within
+-- each level, and the deepest unfinished level is processed first.
+use CadPlanSpec as S
+use Flow.CadBudget as B
+use Flow.CadReplay as R
+use Flow.CadSections as C
+use Flow.CadOrientation as O
+use Flow.CadBox as Box
+use Flow.CadSpecialization as P
+use Flow.CadIntegerBoxes as I
+use Flow.MachineInt as M
+use native.Int as Z
+use RattleIntegers.Integer as T
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb, leb
+from native.Decide use dec_lt
+from native.List use length, get_or, take, length-append, length-take_of_le,
+    get_or-append, get_or-append_right, get_or-take
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use ◌≤◌ as ◌≤ᵣ◌, ◌<◌ as ◌<ᵣ◌, ◌+◌ as ◌+ᵣ◌, ◌*◌ as ◌*ᵣ◌, 𝟘, rat
+from reals.Field.FieldLaws use rat-lt, <_irrefl, zero-mul, zero-add
+from native.Rat use of_int-<, of_int-of_nat
+from native.Int use ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, linear
+from RattleIntegers.Integer use pos, ◌≤ℤ◌, ◌<ℤ◌
+from Flow.QuadraticSign use polynomial, axis
+from Flow.CadObjectiveBounds use rev
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ap, ap₂, refl, sym, subst, subst₂, ◌∙◌, ◌≡◌
+
+abbrev pub Queue : Type 0
+Queue = List (ℕ × ℕ)
+
+abbrev pub siblings : ℕ → ℕ → ℕ → Queue
+siblings i j zero = []
+siblings i j (suc n) = (i, j) ∷ siblings i (suc j) n
+
+pub size : (i j n : ℕ) → length (siblings i j n) ≡ n
+size i j zero = refl
+size i j (suc n) = ap suc (size i (suc j) n)
+
+pub at : (i j n k : ℕ) → k < n → get_or (siblings i j n) k (0, 0) ≡ (i, j + k)
+at i j zero k h = absurd omega
+at i j (suc n) zero h = ap (λ z. (i, z)) omega
+at i j (suc n) (suc k) h = at i (suc j) n k omega ∙ ap (λ z. (i, z)) omega
+
+abbrev pub stack : List ℕ → List ℕ → ℕ → Queue
+stack ss p zero = []
+stack ss p (suc d) =
+    let j = suc (get_or p d 0) in
+    siblings d j (get_or ss d 0 - j) ++ stack ss p d
+
+abbrev pub Valid : List ℕ → List ℕ → ℕ → Type 0
+Valid ss p d = (i : ℕ) → i < d → (get_or p i 0 < get_or ss i 0) × (get_or ss i 0 ≤ 2147483647)
+
+abbrev pub front : Queue → S.Plan
+front [] = (2, 0, 0)
+front (x ∷ xs) = (1, x.0, x.1)
+
+prior : (q : Queue) → eqb (front q).0 0 ≡ false
+prior [] = refl
+prior (x ∷ xs) = refl
+
+-- The extension loop is a compressed representation of prepending a
+-- range. An exhausted frame preserves the entire earlier frontier.
+extend : (q : Queue) (i n k : ℕ) → k < n → n ≤ 2147483647 →
+    S.extend (front q) i n k ≡ front (siblings i (suc k) (n - suc k) ++ q)
+extend q i n k h b =
+    let g : (eqb (front q).0 0 || ltb 2147483647 n || leb n k) ≡ false = grind (prior q) in
+    rw g (elim (dec_lt (suc k) n) [
+        yes z ↦ let u : ltb (suc k) n ≡ true = grind in
+                let v : n - suc k ≡ suc (n - suc (suc k)) = omega in rw u (rw v refl)
+      | no z ↦ let u : ltb (suc k) n ≡ false = grind in
+               let v : n - suc k ≡ 0 = omega in rw u (rw v refl) ])
+
+pub pending : (ss p : List ℕ) (d : ℕ) → Valid ss p d →
+    S.pending ss p d ≡ front (stack ss p d)
+pending ss p zero v = refl
+pending ss p (suc d) v =
+    let h = v d omega in
+    ap (λ t. S.extend t d (get_or ss d 0) (get_or p d 0))
+       (pending ss p d (λ i k. v i omega)) ∙
+    extend (stack ss p d) d (get_or ss d 0) (get_or p d 0) h.0 h.1
+
+-- Accept is an explicit stop after replay. Otherwise, a nonempty queue
+-- charges one visit, and an empty queue terminates even at the budget.
+abbrev pub dispatch : Queue → ℕ → ℕ → S.Plan
+dispatch [] used cap = (2, 0, 0)
+dispatch (x ∷ xs) used cap = cond (leb cap used) (3, 0, 0) (1, x.0, x.1)
+
+abbrev pub children : List ℕ → ℕ → ℕ → ℕ
+children ss d action = cond (eqb action 0) (get_or ss d 0) 0
+
+abbrev pub frontier : List ℕ → List ℕ → ℕ → Queue
+frontier ss p a =
+    let d = length p in siblings d 0 (children ss d a) ++ stack ss p d
+
+finish : (q : Queue) (d n u c a : ℕ) → n ≤ 2147483647 →
+    S.finish (front q) d n u c a ≡ cond (eqb a 2) (4, 0, 0)
+      (dispatch (siblings d 0 n ++ q) u c)
+finish q d n u c a b =
+    let g : (eqb (front q).0 0 || ltb 2147483647 n) ≡ false = grind (prior q) in
+    rw g (ap (cond (eqb a 2) (4, 0, 0)) (step q d n u c))
+  where
+    step : (q : Queue) (d n u c : ℕ) →
+      cond (eqb n 0 && eqb (front q).0 2) (2, 0, 0)
+        (cond (leb c u) (3, 0, 0) (cond (ltb 0 n) (1, d, 0) (front q))) ≡
+      dispatch (siblings d 0 n ++ q) u c
+    step [] d zero u c = refl
+    step (x ∷ xs) d zero u c = refl
+    step q d (suc n) u c =
+        let t : eqb (suc n) 0 ≡ false = grind in
+        let j : ltb 0 (suc n) ≡ true = grind in rw t (rw j refl)
+
+abbrev pub Ready : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Ready ss p lim u c a =
+    (S.shape (length ss) (length p) lim u c a ≡ true) ×
+    Valid ss p (length p) × (children ss (length p) a ≤ 2147483647)
+
+pub schedule : (ss p : List ℕ) (lim u c a : ℕ) → Ready ss p lim u c a →
+    S.schedule ss p lim u c a ≡
+      cond (eqb a 2) (4, 0, 0) (dispatch (frontier ss p a) u c)
+schedule ss p lim u c a h =
+    let d = length p in
+    let n = children ss d a in
+    rw h.0 (ap (λ t. S.finish t d n u c a) (pending ss p d h.1) ∙
+             finish (stack ss p d) d n u c a h.2)
+
+-- Exactly the two array updates in continuousCad. On a backtrack all
+-- deeper frames disappear, and the earlier coordinates are unchanged.
+abbrev pub push : List ℕ → ℕ → ℕ → List ℕ
+push p i j = take i p ++ (j ∷ [])
+
+pub pushed : (p : List ℕ) (i j : ℕ) → i ≤ length p →
+    (length (push p i j) ≡ suc i) × (get_or (push p i j) i 0 ≡ j) ×
+    ((k : ℕ) → k < i → get_or (push p i j) k 0 ≡ get_or p k 0)
+pushed p i j b =
+    let l = length-take_of_le i p b in
+    let z : i - length (take i p) ≡ 0 = omega in
+    (length-append (take i p) (j ∷ []) ∙ rw l omega,
+     get_or-append_right (take i p) (j ∷ []) 0 i omega ∙ rw z refl,
+     λ k h. get_or-append (take i p) (j ∷ []) 0 k omega ∙ get_or-take i p k 0 h)
+
+abbrev Same : List ℕ → List ℕ → ℕ → Type 0
+Same xs ys d = (i : ℕ) → i < d → get_or xs i 0 ≡ get_or ys i 0
+
+prefix : (ss p tt r : List ℕ) (d : ℕ) → Same ss tt d → Same p r d →
+    stack ss p d ≡ stack tt r d
+prefix ss p tt r zero s t = refl
+prefix ss p tt r (suc d) s t =
+    ap₂ ◌++◌
+      (ap₂ (λ n k. siblings d (suc k) (n - suc k)) (s d omega) (t d omega))
+      (prefix ss p tt r d (λ i h. s i omega) (λ i h. t i omega))
+
+-- Characterize a queue by what must hold for its first dispatch.
+-- The new tail is the unchosen siblings followed by all older levels.
+abbrev After : List ℕ → List ℕ → ℕ → Queue → Type 0
+After ss p d [] = Unit {0}
+After ss p d ((i, j) ∷ qs) =
+    (i < d) × (j < get_or ss i 0) × (get_or ss i 0 ≤ 2147483647) ×
+    (qs ≡ siblings i (suc j) (get_or ss i 0 - suc j) ++ stack ss p i)
+
+widen : (ss p : List ℕ) (d : ℕ) (q : Queue) → After ss p d q → After ss p (suc d) q
+widen ss p d [] z = z
+widen ss p d ((i, j) ∷ qs) z = (omega z.0, z.1, z.2, z.3)
+
+old : (ss p : List ℕ) (d : ℕ) → Valid ss p d → After ss p d (stack ss p d)
+old ss p zero v = tt
+old ss p (suc d) v =
+    let n = get_or ss d 0 in
+    let j = suc (get_or p d 0) in
+    let b = v d omega in
+    elim (dec_lt j n) [
+      yes h ↦ let e : n - j ≡ suc (n - suc j) = omega in rw e (omega, h, b.1, refl)
+    | no h ↦ let e : n - j ≡ 0 = omega in rw e
+        (widen ss p d (stack ss p d) (old ss p d (λ i k. v i omega))) ]
+
+new : (ss p : List ℕ) (d n : ℕ) → Valid ss p d → n ≤ 2147483647 →
+    (n ≡ 0 ⊎ n ≡ get_or ss d 0) →
+    After ss p (suc d) (siblings d 0 n ++ stack ss p d)
+new ss p d zero v b h = widen ss p d (stack ss p d) (old ss p d v)
+new ss p d (suc k) v b h = elim h [
+    inl e ↦ absurd omega
+  | inr e ↦ let l : get_or ss d 0 - 1 ≡ k = omega in (omega, omega, omega, rw l refl) ]
+
+layout : (ss p : List ℕ) (lim u c a : ℕ) → Ready ss p lim u c a →
+    (length ss ≤ lim) × (length p ≤ u) × (u ≤ c) ×
+    After ss p (length ss) (frontier ss p a)
+layout ss p lim u c a h =
+    let d = length p in
+    let s = h.0 in
+    let r : (length ss ≤ lim) × (length p ≤ u) × (u ≤ c) = grind in
+    (r.0, r.1, r.2, elim (dec_lt 0 a) [
+      yes z ↦ let t : eqb a 0 ≡ false = grind in
+               let l : length ss ≡ d = grind in rw l (rw t (old ss p d h.1))
+    | no z ↦ let t : eqb a 0 ≡ true = grind in
+              let l : length ss ≡ suc d = grind in rw l (rw t
+                (new ss p d (get_or ss d 0) h.1 (subst (λ k. cond k (get_or ss d 0) 0 ≤ 2147483647) t h.2) (inr refl))) ])
+
+pop : (q : Queue) (u c i j : ℕ) → dispatch q u c ≡ (1, i, j) →
+    (u < c) × ((qs : Queue) × (q ≡ (i, j) ∷ qs))
+pop [] u c i j h = absurd (omega (ap (λ (z : S.Plan). z.0) h))
+pop ((x, y) ∷ qs) u c i j h =
+    elim (dec_lt u c) [
+      no p ↦ let e : leb c u ≡ true = grind in
+             let m : ◌≡◌ {A = S.Plan} (3, 0, 0) (1, i, j) = subst (λ k. ◌≡◌ {A = S.Plan} (cond k (3, 0, 0) (1, x, y)) (1, i, j)) e h in
+             absurd (omega (ap (λ (z : S.Plan). z.0) m))
+    | yes p ↦ let e : leb c u ≡ false = grind in
+              let m : ◌≡◌ {A = S.Plan} (1, x, y) (1, i, j) = subst (λ k. ◌≡◌ {A = S.Plan} (cond k (3, 0, 0) (1, x, y)) (1, i, j)) e h in
+              (p, (qs, ap (λ z. (z.1, z.2) ∷ qs) m)) ]
+
+-- Dispatch can never select a deeper level than the current path.
+shallow : (ss p : List ℕ) (lim u c a : ℕ) → Ready ss p lim u c a →
+    length ss ≤ suc (length p)
+shallow ss p lim u c a h = grind h.0
+
+-- No well-formedness hypothesis is needed to consume a nonzero
+-- return code. Every earlier frame passed its checks as well.
+guard : (b : Bool) (r : S.Plan) → 0 < (cond b (0, 0, 0) r).0 → b ≡ false
+guard true r h = absurd omega
+guard false r h = refl
+
+legal : (ss p : List ℕ) (d : ℕ) → 0 < (S.pending ss p d).0 → Valid ss p d
+legal ss p zero h i k = absurd omega
+legal ss p (suc d) h i k =
+    let q = S.pending ss p d in
+    let n = get_or ss d 0 in
+    let j = get_or p d 0 in
+    let b = guard (eqb q.0 0 || ltb 2147483647 n || leb n j)
+       (cond (ltb (suc j) n) (1, d, suc j) q) h in
+    elim (dec_lt i d) [
+      yes l ↦ legal ss p d (grind b) i l
+    | no l ↦ let e : i ≡ d = omega in rw e (grind b) ]
+
+shape : (b : Bool) (r : S.Plan) → 0 < (cond b r (0, 0, 0)).0 → (b ≡ true) × (0 < r.0)
+shape true r h = (refl, h)
+shape false r h = absurd omega
+
+pub ready : (ss p : List ℕ) (lim u c a : ℕ) →
+    0 < (S.schedule ss p lim u c a).0 → Ready ss p lim u c a
+ready ss p lim u c a h =
+    let d = length p in
+    let n = children ss d a in
+    let q = S.pending ss p d in
+    let t = shape (S.shape (length ss) d lim u c a) (S.finish q d n u c a) h in
+    let ok = guard (eqb q.0 0 || ltb 2147483647 n)
+      (cond (eqb a 2) (4, 0, 0) (cond (eqb n 0 && eqb q.0 2) (2, 0, 0)
+        (cond (leb c u) (3, 0, 0) (cond (ltb 0 n) (1, d, 0) q)))) t.1 in
+    (t.0, legal ss p d (grind ok), grind ok)
+
+-- Theorem for the exact return triple from cad_next, with no premise
+-- identifying the selected frame. The queue equality is ordered, so it
+-- preserves multiplicity even when two roots have equal values.
+pub advance : (ss p : List ℕ) (lim u c a i j : ℕ) →
+    S.schedule ss p lim u c a ≡ (1, i, j) →
+    let tt = take (suc i) ss in
+    let r = push p i j in
+    (suc u ≤ c) × (suc i ≤ suc u) × (suc i ≤ lim) ×
+    (length tt ≡ suc i) × (length r ≡ suc i) × (get_or r i 0 ≡ j) ×
+    (j < get_or ss i 0) × Valid tt r (suc i) ×
+    (frontier ss p a ≡ (i, j) ∷ stack tt r (suc i))
+advance ss p lim u c a i j actual =
+    let h = ready ss p lim u c a (rw actual omega) in
+    let plan = sym (schedule ss p lim u c a h) ∙ actual in
+    let step : dispatch (frontier ss p a) u c ≡ (1, i, j) =
+        elim (eqb a 2) as (λ b. ◌≡◌ {A = S.Plan} (cond b (4, 0, 0) (dispatch (frontier ss p a) u c)) (1, i, j) → dispatch (frontier ss p a) u c ≡ (1, i, j)) [
+          true ↦ λ no-step. absurd (omega (ap (λ (z : S.Plan). z.0) no-step))
+        | false ↦ λ taken. taken ] plan in
+    let hit = pop (frontier ss p a) u c i j step in
+    let f = layout ss p lim u c a h in
+    let z = subst (After ss p (length ss)) hit.1.1 f.3 in
+    let ix : i ≤ length p = omega (z.0, shallow ss p lim u c a h) in
+    let v = pushed p i j ix in
+    let tt = take (suc i) ss in
+    let r = push p i j in
+    let t : Same tt ss (suc i) = λ k w. get_or-take (suc i) ss k 0 w in
+    let ok : Valid tt r (suc i) = λ k w. elim (dec_lt k i) [
+        yes l ↦ let prev = h.1 k omega in rw (t k w) (rw (v.2 k l) prev)
+      | no l ↦ let eq : k ≡ i = omega in rw eq (rw (t i omega) (rw v.1 (z.1, z.2))) ] in
+    let e = prefix tt r ss p i (λ k w. t k omega) v.2 in
+    let back : stack tt r (suc i) ≡ hit.1.0 = rw (t i omega) (rw v.1 (rw e (sym z.3))) in
+    (hit.0, omega f.1, omega (f.0, z.0), length-take_of_le (suc i) ss z.0, v.0, v.1,
+     z.1, ok, hit.1.1 ∙ ap ((i, j) ∷◌) (sym back))
+
+-- If the selected root opens another level, the section count appended
+-- by the caller prepends precisely those children before the old tail.
+pub descend : (ss p : List ℕ) (lim u c a i j n : ℕ) →
+    S.schedule ss p lim u c a ≡ (1, i, j) → suc i < lim → n ≤ 2147483647 →
+    let t = take (suc i) ss in
+    let r = push p i j in
+    let next = t ++ (n ∷ []) in
+    Ready next r lim (suc u) c 0 ×
+    (frontier next r 0 ≡ siblings (suc i) 0 n ++ stack t r (suc i))
+descend ss p lim u c a i j n step depth width =
+    let h = ready ss p lim u c a (rw step omega) in
+    let w = advance ss p lim u c a i j step in
+    let t = take (suc i) ss in
+    let r = push p i j in
+    let next = t ++ (n ∷ []) in
+    let same : Same next t (suc i) = λ k b. get_or-append t (n ∷ []) 0 k (omega w.3) in
+    let last : get_or next (suc i) 0 ≡ n =
+        let z : suc i - length t ≡ 0 = omega w.3 in
+        get_or-append_right t (n ∷ []) 0 (suc i) (omega w.3) ∙ rw z refl in
+    let form : S.shape (length next) (suc i) lim (suc u) c 0 ≡ true =
+        grind (h.0, w.0, w.1, w.3, length-append t (n ∷ [])) in
+    let prior = prefix next r t r (suc i) same (λ k b. refl) in
+    ((rw w.4 form, rw w.4 (λ k b. rw (same k b) (w.7 k b)), rw w.4 (rw last width)),
+     rw w.4 (rw last (rw prior refl)))
+
+-- The scheduler cannot itself certify a point. The terminal action
+-- comes from a successful replay, and is legal only at the last level.
+pub accepted : (ss p : List ℕ) (lim u c a : ℕ) →
+    S.schedule ss p lim u c a ≡ (4, 0, 0) →
+    (a ≡ 2) × (length p ≡ lim) × (length ss ≡ lim) × (u ≤ c)
+accepted ss p lim u c a step =
+    let h = ready ss p lim u c a (rw step omega) in
+    let rule = schedule ss p lim u c a h in
+    let z = test (eqb a 2) (frontier ss p a) (sym rule ∙ step) in
+    grind (h.0, z)
+  where
+    test : (b : Bool) (q : Queue) → cond b (4, 0, 0) (dispatch q u c) ≡ (4, 0, 0) → b ≡ true
+    test true q r = refl
+    test false [] r = absurd (omega (ap (λ (z : S.Plan). z.0) r))
+    test false (x ∷ xs) r =
+        let t = ap (λ (z : S.Plan). z.0) r in absurd (grind t)
+
+-- A section lookup is fixed on the *current* frontier only. A child
+-- callback owns its entire subtree. Its siblings are resumed at the
+-- truncated frame exactly when this callback has justified a refutation.
+abbrev pub roots : (ℕ → ℕ → ℝ) → Queue → List ℝ
+roots read [] = []
+roots read ((i, j) ∷ qs) = read i j ∷ roots read qs
+
+abbrev pub Active : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Queue → Type 0
+Active ss p lim u c a f q = Ready ss p lim u c a ×
+    (a < 2) × (u + f ≡ c) × (frontier ss p a ≡ q)
+
+actual : (ss p : List ℕ) (lim u c a f : ℕ) (q : Queue) → Active ss p lim u c a f q →
+    S.schedule ss p lim u c a ≡ dispatch q u c
+actual ss p lim u c a f q h =
+    let no-hit : eqb a 2 ≡ false = grind h.1 in
+    schedule ss p lim u c a h.0 ∙ rw no-hit (rw h.3 refl)
+
+resume : (ss p : List ℕ) (lim u c a f i j k : ℕ) (qs : Queue) →
+    Active ss p lim u c a (suc f) ((i, j) ∷ qs) →
+    S.schedule ss p lim u c a ≡ (1, i, j) → k ≤ f →
+    Active (take (suc i) ss) (push p i j) lim (suc u + (f - k)) c 1 k qs
+resume ss p lim u c a f i j k qs h step hk =
+    let w = advance ss p lim u c a i j step in
+    let lim-ok : lim ≤ 80 = grind h.0.0 in
+    let cap-ok : c ≤ 65536 = grind h.0.0 in
+    let eq : S.shape (suc i) (suc i) lim (suc u + (f - k)) c 1 ≡ true =
+        grind (w.1, w.2, h.2) in
+    let t = take (suc i) ss in
+    let r = push p i j in
+    let uncons : Queue → Queue = λ q. elim q [ [] ↦ [] | x ∷ xs ↦ xs ] in
+    ((rw w.3 (rw w.4 eq), rw w.4 w.7, omega), omega, omega h.2,
+     rw w.4 (ap uncons (sym w.8 ∙ h.3)))
+
+-- The counter in each conclusion is the *remaining* credit. Even a
+-- capacity stop after dispatch records the paid ticket. A budget stop
+-- is only possible with unfinished work and no credit.
+abbrev pub final : R.Status → Type 0
+final R.exhausted = ⊥
+final _ = Unit {0}
+
+mod _ (W V : ℝ → Type 1) (read : ℕ → ℕ → ℝ) (lim cap : ℕ) where
+  pub data Trace : Queue → List ℕ → List ℕ → ℕ → ℕ → R.Status → ℕ → Type 1 where
+    done : {ss p : List ℕ} {u a k : ℕ} →
+      S.schedule ss p lim u cap a ≡ (2, 0, 0) → u + k ≡ cap →
+      Trace [] ss p u a R.exhausted k
+    paused : {ss p : List ℕ} {u a i j : ℕ} {qs : Queue} →
+      S.schedule ss p lim u cap a ≡ (3, 0, 0) → u ≡ cap →
+      Trace ((i, j) ∷ qs) ss p u a R.out-of-fuel 0
+    stop : {ss p : List ℕ} {u a i j f : ℕ} {qs : Queue} →
+      S.schedule ss p lim u cap a ≡ (1, i, j) → u + suc f ≡ cap →
+      (trial : R.Result (V (read i j)) (¬ W (read i j)) f) →
+      final (R.status trial) →
+      Trace ((i, j) ∷ qs) ss p u a (R.status trial) (R.remaining trial)
+    again : {ss p : List ℕ} {u a i j f k left : ℕ} {qs : Queue} {s : R.Status} →
+      S.schedule ss p lim u cap a ≡ (1, i, j) → u + suc f ≡ cap →
+      k ≤ f → ¬ W (read i j) →
+      Trace qs (take (suc i) ss) (push p i j) (suc u + (f - k)) 1 s left →
+      Trace ((i, j) ∷ qs) ss p u a s left
+
+  -- Compute the charged visits by summing a ticket and the actual
+  -- child spend at each dispatch. Refuted children contribute too.
+  abbrev pub visits : {q : Queue} {ss p : List ℕ} {u a : ℕ} {s : R.Status} {k : ℕ} →
+      Trace q ss p u a s k → ℕ
+  visits (done _ _) = 0
+  visits (paused _ _) = 0
+  visits (stop _ _ x _) = suc (R.used x)
+  visits (again {f = f} {k = k} _ _ _ _ t) = suc ((f - k) + visits t)
+
+  pub accounted : {q : Queue} {ss p : List ℕ} {u a : ℕ} {s : R.Status} {k : ℕ} →
+      (t : Trace q ss p u a s k) → u + visits t + k ≡ cap
+  accounted (done _ b) = omega
+  accounted (paused _ b) = omega
+  accounted (stop _ b x _) = omega (R.accounting x).0
+  accounted (again _ b l bad t) = omega (accounted t)
+
+  -- Even without a sufficient-budget hypothesis, an exhausted trace
+  -- has paid for and refuted every entry, including duplicate values.
+  pub exhausted : {q : Queue} {ss p : List ℕ} {u a : ℕ} {s : R.Status} {k : ℕ} →
+      (t : Trace q ss p u a s k) → s ≡ R.exhausted →
+      (length q ≤ visits t) × R.Excluded W V (roots read q)
+  exhausted (done _ b) e = (omega, λ r hit. absurd hit.1)
+  exhausted (paused _ b) e = absurd (subst final e tt)
+  exhausted (stop _ b x g) e = absurd (subst final e g)
+  exhausted (again _ b l bad t) e =
+      let tail = exhausted t e in
+      (omega tail.0, λ r hit w. elim hit [
+          inl eq ↦ bad (subst W eq w)
+        | inr later ↦ tail.1 r later w ])
+
+  preserve : (i j f k : ℕ) (qs : Queue) (bad : ¬ W (read i j)) (hk : k ≤ f)
+      (t : R.Forest W V (roots read qs) k) →
+      let r = R.prepend W V (read i j) (roots read qs) bad f k hk t in
+      (R.status r ≡ R.status t) × (R.remaining r ≡ R.remaining t)
+  unfolding R.prepend
+  preserve i j f k qs bad hk (R.found left small ok) = (refl, refl)
+  preserve i j f k qs bad hk (R.ruled-out left small empty) = (refl, refl)
+  preserve i j f k qs bad hk (R.blocked why left small) = (refl, refl)
+  preserve i j f k qs bad hk R.budget = (refl, refl)
+
+  mod _ (ss p : List ℕ) (u a i j f : ℕ) (qs : Queue)
+      (e : S.schedule ss p lim u cap a ≡ (1, i, j)) (b : u + suc f ≡ cap) where
+    trial : (x : R.Result (V (read i j)) (¬ W (read i j)) f)
+        (tail : (k : ℕ) → R.Forest W V (roots read qs) k) →
+        ((k : ℕ) → k ≤ f → Trace qs (take (suc i) ss) (push p i j) (suc u + (f - k))
+            1 (R.status (tail k)) (R.remaining (tail k))) →
+        let r = R.resume W V (read i j) (roots read qs) f x tail in
+        Trace ((i, j) ∷ qs) ss p u a (R.status r) (R.remaining r)
+    trial (R.found k hk v) tail rec = stop e b (R.found k hk v) tt
+    trial (R.blocked why k hk) tail rec = stop e b (R.blocked why k hk) tt
+    trial R.budget tail rec = stop e b R.budget tt
+    trial (R.ruled-out k hk bad) tail rec =
+        let h = preserve i j f k qs bad hk (tail k) in
+        rw h.0 (rw h.1 (again e b hk bad (rec k hk)))
+
+  pub walk : (q : Queue) (ss p : List ℕ) (u a f : ℕ) →
+      Active ss p lim u cap a f q → (visit : R.Callback W V (roots read q)) →
+      let t = R.walk W V (roots read q) f visit in
+      Trace q ss p u a (R.status t) (R.remaining t)
+  unfolding R.walk
+  walk [] ss p u a f h visit = done (actual ss p lim u cap a f [] h) h.2
+  walk ((i, j) ∷ qs) ss p u a zero h visit =
+      let k : leb cap u ≡ true = grind h.2 in
+      paused (actual ss p lim u cap a 0 ((i, j) ∷ qs) h ∙ rw k refl) (omega h.2)
+  walk ((i, j) ∷ qs) ss p u a (suc f) h visit =
+      let k : leb cap u ≡ false = grind h.2 in
+      let e : S.schedule ss p lim u cap a ≡ (1, i, j) =
+          actual ss p lim u cap a (suc f) ((i, j) ∷ qs) h ∙ rw k refl in
+      let tail : R.Callback W V (roots read qs) = λ r hit. visit r (inr hit) in
+      trial ss p u a i j f qs e h.2 (visit (read i j) (inl refl) f)
+        (λ rest. R.walk W V (roots read qs) rest tail)
+        (λ rest small. walk qs (take (suc i) ss) (push p i j) (suc u + (f - rest)) 1 rest
+             (resume ss p lim u cap a f i j rest qs h e small) tail)
+
+  -- With the mathematical subtree bounds the same traced run supplies
+  -- either the earliest viable section or a refutation of every section.
+  pub covered : (ss p : List ℕ) (u a : ℕ) → Ready ss p lim u cap a → a < 2 →
+      let q = frontier ss p a in
+      let rs = roots read q in
+      (cost : ℝ → ℕ) (visit : R.Callback W V rs) →
+      ((r : ℝ) (hit : C.Hit rs r) (k : ℕ) → cost r ≤ k → B.Finished (cost r) (visit r hit k)) →
+      B.sum cost rs ≤ cap - u → C.Ascending rs →
+      let t = R.walk W V rs (cap - u) visit in
+      ((path : Trace q ss p u a (R.status t) (R.remaining t)) × (visits path ≡ R.used t)) ×
+        (u + R.used t + R.remaining t ≡ cap) × B.Finished (B.sum cost rs) t ×
+        (((r : ℝ) × C.Hit rs r × V r × ((s : ℝ) → C.Hit rs s → W s → r ≤ᵣ s))
+          ⊎ R.Excluded W V rs)
+  covered ss p u a h started cost visit cert bound sorted =
+      let q = frontier ss p a in
+      let rs = roots read q in
+      let b = (layout ss p lim u cap a h).2 in
+      let f = cap - u in
+      let t = R.walk W V rs f visit in
+      let end = B.forest W V cost rs f visit cert bound in
+      let path = walk q ss p u a f (h, started, omega, refl) visit in
+      ((path, omega (accounted path, (R.accounting t).0)), omega (R.accounting t).0, end,
+       elim (B.extract (B.sum cost rs) t end) [
+         inr bad ↦ inr bad
+       | inl hit ↦ let e = R.ordered W V rs sorted hit in inl (hit.0, e.0, hit.2, e.1) ])
+
+-- In particular the mathematical callback at depth zero sees exactly
+-- the supplied section list. The default never appears in the result.
+pub initial : (rs : List ℝ) (z : ℝ) →
+    roots (λ i j. get_or rs j z) (frontier (length rs ∷ []) [] 0) ≡ rs
+initial rs z = copy (λ i j. get_or rs j z) rs 0 (λ k h. ap (λ j. get_or rs j z) omega)
+  where
+    copy : (read : ℕ → ℕ → ℝ) (xs : List ℝ) (j : ℕ) →
+        ((k : ℕ) → k < length xs → read 0 (j + k) ≡ get_or xs k z) →
+        roots read (siblings 0 j (length xs) ++ []) ≡ xs
+    copy read [] j h = refl
+    copy read (x ∷ xs) j h =
+        let t : j ≡ j + 0 = omega in
+        ap₂ ◌∷◌ (ap (read 0) t ∙ h 0 omega)
+          (copy read xs (suc j) (λ k e. let p : suc j + k ≡ j + suc k = omega in
+             ap (read 0) p ∙ h (suc k) omega))
+
+-- Retry conserves the original global budget. Only the two capacity
+-- reasons can start the next stage. Replay failure, a normal answer and
+-- budget failure all stop, even when the pass spent no credit.
+abbrev pub Retry : ℕ → ℕ → ℕ → ℕ → Type 0
+Retry stage reason u cap =
+    (stage < 4) × ((reason ≡ 1) ⊎ (reason ≡ 2)) × (u < cap)
+
+pub retry : (stage reason u cap : ℕ) → 1 ≤ stage → stage ≤ 4 → reason ≤ 4 →
+    u ≤ cap → cap ≤ 65536 →
+    let t = S.retry stage reason u cap in
+    ((t.0 ≡ 5) ↔ ¬ Retry stage reason u cap) ×
+    ((t.0 < 5) ↔ Retry stage reason u cap) ×
+    (t.0 < 5 → (t.0 ≡ suc stage) × (0 < t.1) × (u + t.1 ≡ cap) ×
+      ((spent : ℕ) → spent ≤ t.1 → (u + spent ≤ cap) × (t.1 - spent ≡ cap - (u + spent)))) ×
+    (t.0 ≡ 5 → t.1 ≡ 0)
+retry stage reason u cap lo hi why b limit =
+    let g : (eqb stage 0 || ltb 4 stage || ltb 4 reason || ltb 65536 cap || ltb cap u) ≡ false =
+        grind in
+    rw g grind
+
+-- Relate slope = (a*x)*2+b in the actual checked specification to
+-- derivative = (2*a)*x+b on mathematical integers, then to real axes.
+pub derivative : (a b x : T.ℤ) →
+    M.value (S.slope a b x) ≡ O.derivative (M.value a) (M.value b) (M.value x)
+derivative a b x = M.add _ b ∙ ap (◌+ᶻ M.value b)
+    (M.mul _ (pos 2) ∙ Z.mul_comm _ _ ∙ ap (Z.of_nat 2 *ᶻ◌) (M.mul a x)
+        ∙ sym (Z.mul_assoc _ _ _))
+
+abbrev real : T.ℤ → ℝ
+real n = P.embed (M.value n)
+
+origin : real (pos 0) ≡ 𝟘
+origin = ap rat (of_int-of_nat 0)
+
+weak : (x y : T.ℤ) → x ≤ℤ y → real x ≤ᵣ real y
+weak x y h = (I.embedding (M.value x) (M.value y)).1 ((M.le x y).0 h)
+
+strict : (x y : T.ℤ) → x <ℤ y → real x <ᵣ real y
+strict x y h = (rat-lt ℝ _ _).0 (of_int-<.1 ((M.lt x y).0 h))
+
+mod _ (a b : T.ℤ) where
+  line : (x : T.ℤ) → real (S.slope a b x) ≡ axis (real a) (real b) (real x)
+  line x = ap P.embed (derivative a b x) ∙ O.derivative-law (M.value a) (M.value b) (M.value x)
+
+  upward : (x : T.ℤ) → pos 0 ≤ℤ S.slope a b x → 𝟘 ≤ᵣ axis (real a) (real b) (real x)
+  upward x h = subst₂ ◌≤ᵣ◌ origin (line x) (weak _ _ h)
+
+  downward : (x : T.ℤ) → S.slope a b x ≤ℤ pos 0 → axis (real a) (real b) (real x) ≤ᵣ 𝟘
+  downward x h = subst₂ ◌≤ᵣ◌ (line x) origin (weak _ _ h)
+
+  positive : (x : T.ℤ) → pos 0 <ℤ S.slope a b x → ¬ (axis (real a) (real b) (real x) ≡ 𝟘)
+  positive x h e = <_irrefl _ (subst₂ ◌<ᵣ◌ origin (line x ∙ e) (strict _ _ h))
+
+  negative : (x : T.ℤ) → S.slope a b x <ℤ pos 0 → ¬ (axis (real a) (real b) (real x) ≡ 𝟘)
+  negative x h e = <_irrefl _ (subst₂ ◌<ᵣ◌ (line x ∙ e) origin (strict _ _ h))
+
+  pub slopes : (l h : T.ℤ) → l <ℤ h → (code : ℕ) →
+      S.direction (S.slope a b l) (S.slope a b h) code →
+      (code ≡ 1 → O.Rising (real a) (real b) (real l) (real h)) ×
+      (code ≡ 2 → O.Falling (real a) (real b) (real l) (real h))
+  slopes l h lt code cert =
+      ((λ e. let v = cert.0.0 e in
+         (strict l h lt, upward l v.0, upward h v.1,
+           λ k. elim v.2 [ inl u ↦ positive l u k.0 | inr u ↦ positive h u k.1 ])),
+       λ e. let v = cert.1.0 e in
+         (strict l h lt, downward l v.0, downward h v.1,
+           λ k. elim v.2 [ inl u ↦ negative l u k.0 | inr u ↦ negative h u k.1 ]))
+
+  -- If both distinct endpoints have zero derivative, cancellation
+  -- forces both nonconstant coefficients to vanish.
+  constant : (l h : T.ℤ) → l <ℤ h →
+      S.slope a b l ≡ pos 0 → S.slope a b h ≡ pos 0 →
+      (M.value a ≡ Z.𝟘) × (M.value b ≡ Z.𝟘)
+  constant l h e u v =
+      let m = M.value a in
+      let n = M.value b in
+      let t = Z.of_nat 2 *ᶻ m in
+      let d : O.derivative m n (M.value l) ≡ Z.𝟘 =
+          sym (derivative a b l) ∙ ap M.value u in
+      let y : O.derivative m n (M.value h) ≡ Z.𝟘 =
+          sym (derivative a b h) ∙ ap M.value v in
+      let eq = Z.add_right_cancel n (d ∙ sym y) in
+      let s : t ≡ Z.𝟘 = elim (Z.ℤ_discrete t Z.𝟘) [
+          yes r ↦ r
+        | no r ↦ absurd (omega (linear, (M.lt l h).0 e, Z.eq_of_mul-eq-mul_left r eq)) ] in
+      let z : ¬ (Z.of_nat 2 ≡ Z.𝟘) = λ k. omega (linear, k) in
+      (Z.eq-zero_of_mul-eq-zero z s, sym (Z.zero-add n) ∙
+       ap (◌+ᶻ n) (sym (Z.zero-mul (M.value l)) ∙ ap (◌*ᶻ M.value l) (sym s)) ∙ d)
+
+  pub direction : {bs : Box.Boxes} {i : ℕ} {p : P.Sparse}
+      (c : Z.ℤ) (l h : T.ℤ) → O.Slot bs i (M.value l, M.value h) → l <ℤ h →
+      O.Agree bs p (O.quadratic i (M.value a) (M.value b) c) →
+      (code : ℕ) → S.direction (S.slope a b l) (S.slope a b h) code →
+      {ps qs : List P.Sparse} → O.Checked bs ps qs →
+      (code ≡ 1 → O.Checked bs (p ∷ ps) (O.coordinate i ∷ qs)) ×
+      (code ≡ 2 → O.Checked bs (p ∷ ps) (O.reversed i ∷ qs)) ×
+      (code ≡ 3 → O.Checked bs (p ∷ ps) qs) ×
+      (code ≡ 4 → O.Checked bs (p ∷ ps) (p ∷ qs))
+  direction {bs} {i} {p} c l h slot lt same code cert tail =
+      let sides = slopes l h lt code cert in
+      ((λ e. O.retain (O.rewrite same (O.rise slot (sides.0 e))) tail),
+       (λ e. O.retain (O.rewrite same (O.fall slot (sides.1 e))) tail),
+       (λ e. O.erase (flat (cert.2.0 e)) tail),
+       λ e. O.retain O.unchanged tail)
+    where
+      flat : (S.slope a b l ≡ pos 0) × (S.slope a b h ≡ pos 0) → O.Constant bs p (P.embed c)
+      flat w rs xs allowed =
+          let z = constant l h lt w.0 w.1 in
+          let x = O.get i (rev xs) in
+          same rs xs allowed ∙ O.value-quadratic i (M.value a) (M.value b) c (rev xs) ∙
+          ap₂ (λ u v. polynomial u v (P.embed c) x) (ap P.embed z.0 ∙ origin)
+              (ap P.embed z.1 ∙ origin) ∙
+          ap (◌+ᵣ P.embed c)
+             (ap₂ ◌+ᵣ◌ (ap (◌*ᵣ x) (zero-mul x) ∙ zero-mul x) (zero-mul x) ∙ zero-add 𝟘)
+          ∙ zero-add _

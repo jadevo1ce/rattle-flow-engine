@@ -1,0 +1,676 @@
+#![total]
+#![targets("x86_64-linux")]
+
+fn first(tags: &[u8]) -> (usize, u32)
+    ensures { result ≡ specs.first tags.now 0 }
+{
+    let mut i = 0usize;
+    for &x in tags {
+        if x != 0 { return (i, x as u32); }
+        i += 1;
+    }
+    (i, 0)
+}
+
+// Reduced homogeneous row. 1 inserts as given, 2 flips before insertion,
+// 3 is dependent. A disallowed nonzero column cannot be a new pivot.
+// For a query the same orientation indexes the two extrema without insertion.
+pub fn face_insert(tags: &[u8]) -> (usize, u32)
+    ensures { result ≡ specs.insert tags.now }
+{
+    let (i, mark) = first(tags);
+    if mark > 2 { return (i, 0); }
+    if mark == 0 { return (i, 3); }
+    (i, mark)
+}
+
+// Stop on full rank. A line requires one unbound coordinate.
+pub fn face_rank(live: u32, rank: u32) -> u32
+    ensures { result ≡ specs.rank live rank }
+{
+    if rank > live { return 0; }
+    if rank == live { return 1; }
+    if live - rank == 1 { 2 } else { 3 }
+}
+
+// Read the next unpinned axis in column order from the unconsumed suffix.
+// One free coordinate is required. Detect a second one even across calls.
+pub fn face_axis(tags: &[u8], seen: bool) -> (usize, u32)
+    ensures { result ≡ specs.axis tags.now seen }
+{
+    let (i, mark) = first(tags);
+    if mark == 1 { return (i, 1); }
+    if mark == 2 && !seen { return (i, 2); }
+    if mark == 0 && seen { return (i, 3); }
+    (i, 0)
+}
+
+// Recover from the right. Only a two-axis system uses the perpendicular.
+// The final prefix of a larger system still has a solved suffix.
+pub fn face_block(width: u32, end: u32) -> (u32, u32)
+    ensures { result ≡ specs.block width end }
+{
+    if end == 0 || end > width { return (0, 0); }
+    if width <= 96 {
+        if end != width { return (0, 0); }
+        if width == 2 { return (0, 1); }
+        return (0, 2);
+    }
+    if end > 96 { (end - 96, 3) } else { (0, 3) }
+}
+
+// Row r can add at most r eliminations. Compare twice the triangular
+// bound so that the prefix contains every row up to the first refusal.
+pub fn face_batch(n: u32, live: u32, rows: u32, required: bool) -> u32
+    ensures prefix { specs.Batch n live rows required result }
+{
+    let count = if live < rows { live } else { rows };
+    if n == 0 || n > 4096 || live > n || count == 0 { return 0; }
+    if !required && (n < 16 || count < 8) { return 0; }
+    let mut r = 1u32;
+    while r < count {
+        if (n as u64) * (r as u64) * ((r as u64) + 1) > 10000000 { return r; }
+        r += 1;
+    }
+    r
+}
+
+// A required proposal pays through its first refused step. An optional
+// proposal leaves the caller's meter untouched on refusal. A zero-step
+// primitive reduction remains free even after the budget is exhausted.
+pub fn face_meter(n: u32, before: u64, width: u32, units: u32, required: bool) -> (u32,u32,u32,u64)
+    ensures exact { result ≡ specs.meter n before width units required }
+    ensures free { result.0 ≡ 1 → result.1 ≡ 0 → result.3 ≡ before }
+    ensures charge { result.0 ≡ 1 → result.3 ≡ before + n * result.1 }
+    ensures refused {
+        result.0 ≡ 2 → required ≡ true × result.2 < result.1 ×
+            result.3 ≡ before + n * (result.2 + 1)
+    }
+    ensures retry { result.0 ≡ 3 → required ≡ false × result.3 ≡ before }
+{
+    if n == 0 || width == 0 || before > 9007199254740991 || units % width != 0 {
+        return (0,0,0,0);
+    }
+    let steps = units / width;
+    let left = if before < 5000000 { 5000000u32 - (before as u32) } else { 0u32 };
+    let quota = left / n;
+    if steps <= quota {
+        return (1,steps,quota,before + (n as u64) * (steps as u64));
+    }
+    if required {
+        return (2,steps,quota,before + (n as u64) * ((quota as u64) + 1));
+    }
+    (3,steps,quota,before)
+}
+
+// Recompute the prefix on the untouched request. The consumer does not
+// have to multiply three potentially large JS numbers to validate it.
+pub fn confirm_batch(n: u32, live: u32, rows: u32, required: bool, claimed: u32) -> bool
+    ensures { result ≡ true → specs.Batch n live rows required claimed }
+{
+    face_batch(n,live,rows,required) == claimed
+}
+
+// Never let an altered quota authorize a retry or erase a charged step.
+// Check all four words, even when the result is a refusal.
+pub fn confirm_meter(n: u32, before: u64, width: u32, units: u32, required: bool,
+                     action: u32, steps: u32, quota: u32, total: u64) -> bool
+    ensures { result ≡ true ↔ (action,steps,quota,total) ≡ specs.meter n before width units required }
+    ensures charge { result ≡ true → action ≡ 1 → total ≡ before + n * steps }
+    ensures refused { result ≡ true → action ≡ 2 → required ≡ true × quota < steps × total ≡ before + n * (quota + 1) }
+    ensures retry { result ≡ true → action ≡ 3 → required ≡ false × total ≡ before }
+{
+    let p = face_meter(n,before,width,units,required);
+    total == p.3 && quota == p.2 && steps == p.1 && action == p.0
+}
+
+// A reported endpoint and a normalized ray use different evidence. Stage 1
+// tests feasibility of A*d = 0, d >= 0, c*d = -1. Re-entering it from its
+// own unbounded or uncertified reply would lose the original constraint.
+// Stage 3 handles a composed result. Its evidence flag denotes a nonempty
+// set of unverified columns, while at stage 0 it denotes a verified ray.
+pub fn face_reply(stage: u32, status: u32, point: bool, evidence: bool, values: bool) -> u32
+    ensures exact { result ≡ specs.answer stage status point evidence values }
+    ensures retry { result ≡ 3 → (stage ≡ 0) × (status ≡ 2) × (evidence ≡ false) }
+    ensures partial { result ≡ 4 → (stage ≡ 3) × (point ≡ false) × (values ≡ true) × (evidence ≡ true) }
+    ensures primal { result ≡ 1 → (point ≡ true) × (values ≡ true) × (status ≡ 1) }
+{
+    if stage == 1 {
+        if status == 1 && point { return 2; }
+        return 0;
+    }
+    if stage == 0 && status == 2 {
+        if evidence { return 2; }
+        return 3;
+    }
+    if stage <= 3 && status == 1 && values {
+        if point { return 1; }
+        if stage == 3 && evidence { return 4; }
+    }
+    0
+}
+
+pub fn confirm_reply(stage: u32, status: u32, point: bool, evidence: bool, values: bool, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.answer stage status point evidence values }
+{
+    // Invert each positive command before testing the refusal.
+    if code == 1 { return (stage == 0 || stage == 2 || stage == 3) && status == 1 && point && values; }
+    if code == 2 { return (stage == 0 && status == 2 && evidence) || (stage == 1 && status == 1 && point); }
+    if code == 3 { return stage == 0 && status == 2 && !evidence; }
+    if code == 4 { return stage == 3 && status == 1 && !point && evidence && values; }
+    code == 0 && face_reply(stage,status,point,evidence,values) == 0
+}
+
+// The comparison is on exact rationals, before conversion to binary64.
+// Order 4 means at least one endpoint is certified unbounded.
+pub fn face_report(order: u32, flexible: bool) -> u32
+    ensures { result ≡ specs.report order flexible }
+    ensures { result ≡ 2 ↔ order ≡ 2 }
+    ensures { result ≡ 3 → flexible ≡ true }
+{
+    if order == 1 || order == 4 { return 1; }
+    if order == 2 { return 2; }
+    if order == 3 && flexible { return 3; }
+    0
+}
+
+pub fn confirm_report(order: u32, flexible: bool, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.report order flexible }
+{
+    if order == 2 { return code == 2; }
+    if order == 3 && flexible { return code == 3; }
+    if order == 1 || order == 4 { return code == 1; }
+    code == 0
+}
+
+// Reduction stages 0 start, 1 primitive declined, 2 wide declined.
+// Commands 1 limb, 2 wide and 0 no remaining authorized route.
+pub fn face_reduction(stage: u32, initial: bool, paid: bool) -> u32
+    ensures { result ≡ specs.reduction stage initial paid }
+    ensures { stage ≡ 2 → paid ≡ true → result ≡ 0 }
+{
+    if stage == 0 {
+        if initial { return 1; }
+        return 2;
+    }
+    if stage == 1 && initial { return 2; }
+    if stage == 2 && !initial && !paid { return 1; }
+    0
+}
+
+pub fn confirm_reduction(stage: u32, initial: bool, paid: bool, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.reduction stage initial paid }
+{
+    if code == 2 { return (stage == 0 && !initial) || (stage == 1 && initial); }
+    if code == 1 { return (stage == 0 && initial) || (stage == 2 && !initial && !paid); }
+    code == 0 && face_reduction(stage,initial,paid) == 0
+}
+
+pub fn face_line(n: u32, live: u32, rank: u32) -> bool
+    ensures { result ≡ specs.line n live rank }
+{
+    live <= n && (live as u64) == (rank as u64) + 1 && (n as u64) * (live as u64) <= 100000
+}
+
+pub fn confirm_line(n: u32, live: u32, rank: u32, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ cond (specs.line n live rank) 1 0 }
+{
+    if live > n || rank >= live || (live as u64) * (n as u64) > 100000 { return code == 0; }
+    if live-rank == 1 { return code == 1; }
+    code == 0
+}
+
+fn small(values: &[u64]) -> bool
+    ensures { result ≡ specs.narrow values.now }
+{
+    for &x in values {
+        if x >= 9007199254740992 { return false; }
+    }
+    true
+}
+
+pub fn face_objective(values: &[u64], wide: bool) -> u32
+    ensures { result ≡ specs.objective values.now wide }
+    ensures { result ≡ 2 → specs.narrow values.now ≡ true }
+{
+    if !wide { return 1; }
+    if small(values) { 2 } else { 3 }
+}
+
+pub fn confirm_objective(values: &[u64], wide: bool, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.objective values.now wide }
+{
+    if !wide { return code == 1; }
+    if !small(values) { return code == 3; }
+    code == 2
+}
+
+// Each accepted coordinate supplies one additional nonnegative ratio.
+// At the first zero the travel distance is fixed, even when a later
+// coefficient is too wide to multiply within the original work limit.
+pub fn face_travel(tags: &[u8], positive: bool) -> (usize,u32)
+    ensures { result ≡ specs.travel tags.now positive 0 }
+{
+    let mut i = 0usize;
+    let side = if positive { 1u8 } else { 2u8 };
+    for &x in tags {
+        if x == side { return (i,2); }
+        if x == side+4 { return (i,3); }
+        i += 1;
+    }
+    (i,1)
+}
+
+pub fn confirm_travel(tags: &[u8], positive: bool, offset: usize, code: u32) -> bool
+    ensures { result ≡ true ↔ (offset,code) ≡ specs.travel tags.now positive 0 }
+{
+    let p = face_travel(tags,positive);
+    code == p.1 && offset == p.0
+}
+
+pub fn face_coordinate(still: bool, zero: bool, negative: bool) -> u32
+    ensures { result ≡ specs.coordinate still zero negative }
+    ensures { result ≡ 1 ↔ (still ≡ true) ⊎ (zero ≡ true) }
+{
+    if still || zero { return 1; }
+    if negative { 2 } else { 3 }
+}
+
+pub fn confirm_coordinate(still: bool, zero: bool, negative: bool, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.coordinate still zero negative }
+{
+    if code == 1 { return still || zero; }
+    !still && !zero && ((code == 2 && negative) || (code == 3 && !negative))
+}
+
+pub fn face_support(tags: &[u8]) -> u32
+    ensures { result ≡ specs.support tags.now false false }
+{
+    let mut a = false;
+    let mut b = false;
+    for &x in tags {
+        a = a || x == 1;
+        b = b || x == 2;
+    }
+    if a {
+        if b { return 3; }
+        return 1;
+    }
+    if b { return 2; }
+    0
+}
+
+pub fn confirm_support(tags: &[u8], code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.support tags.now false false }
+{
+    code == face_support(tags)
+}
+
+pub fn confirm_rank(live: u32, rank: u32, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.rank live rank }
+{
+    if rank > live { return code == 0; }
+    if live == rank { return code == 1; }
+    if live - rank > 1 { return code == 3; }
+    code == 2
+}
+
+pub fn confirm_block(width: u32, end: u32, start: u32, code: u32) -> bool
+    ensures { result ≡ true ↔ (start,code) ≡ specs.block width end }
+{
+    let r = face_block(width,end);
+    code == r.1 && start == r.0
+}
+
+pub fn confirm_prefix(tags: &[u8], axis: bool, seen: bool, offset: usize, code: u32) -> bool
+    ensures { result ≡ true ↔ (offset,code) ≡ cond axis (specs.axis tags.now seen) (specs.insert tags.now) }
+{
+    let r = if axis { face_axis(tags,seen) } else { face_insert(tags) };
+    offset == r.0 && code == r.1
+}
+
+// Wide replay is a transcript of the independent row, not a second
+// meter. Read the pivot only after an effective step has been admitted.
+pub fn face_replay(stage: u32, a: u32, b: u32, c: u32) -> (u32,u32)
+    ensures { result ≡ specs.replay stage a b c }
+    ensures { result.0 ≡ 3 → result.1 + 1 ≡ a }
+{
+    if stage == 0 {
+        if a > b || b != c { return (0,0); }
+        return (1,a);
+    }
+    if stage == 1 {
+        return if b == 0 { (1,a) } else { (2,a) };
+    }
+    if stage == 2 {
+        if b == 0 { return (1,a); }
+        if a == 0 { return (0,0); }
+        return (3,a-1);
+    }
+    if stage == 3 {
+        if a == 0 || b != 0 { return (0,0); }
+        if c != 0 { return if a == 1 { (6,0) } else { (7,0) }; }
+        return if a == 1 { (4,0) } else { (5,0) };
+    }
+    if stage == 4 {
+        if a > b { return (0,0); }
+        if a == b { return (1,a); }
+        if b-a > 96 { return (8,a+96); }
+        return (8,b);
+    }
+    if stage == 5 && b == 0 { return (1,a); }
+    if stage == 6 && a == 0 { return (9,0); }
+    (0,0)
+}
+
+// Check the claimed transition directly against the original arguments.
+// In particular a block may end early only at the support's own end.
+pub fn confirm_replay(stage: u32, a: u32, b: u32, c: u32, code: u32, next: u32) -> bool
+    ensures { result ≡ true ↔ (code,next) ≡ specs.replay stage a b c }
+{
+    if stage == 4 && a < b {
+        return code == 8 && next > a && next <= b && next-a <= 96 && (next == b || next-a == 96);
+    }
+    if stage == 3 && b == 0 && a != 0 {
+        if next != 0 { return false; }
+        if a > 1 { return (code == 5 && c == 0) || (code == 7 && c != 0); }
+        return (code == 4 && c == 0) || (code == 6 && c != 0);
+    }
+    if stage == 2 && b != 0 && a != 0 { return code == 3 && next == a-1; }
+    if stage == 1 && b != 0 { return code == 2 && next == a; }
+    if stage == 6 && a == 0 { return code == 9 && next == 0; }
+    if (stage == 0 && a <= b && b == c) || (stage == 4 && a == b)
+        || ((stage == 1 || stage == 2 || stage == 5) && b == 0) {
+        return code == 1 && next == a;
+    }
+    code == 0 && next == 0
+}
+
+// One tag per signed result of faceDifference. A trim request is sticky
+// across blocks but does not interrupt the current elimination.
+pub fn face_width(bits: &[u32], wide: bool) -> (usize,u32)
+    ensures { result ≡ specs.width bits.now wide 0 }
+{
+    let mut i = 0usize;
+    let mut trim = wide;
+    for &x in bits {
+        if x > 2047 { return (i,0); }
+        if x > 1700 { trim = true; }
+        i += 1;
+    }
+    (i,if trim { 2 } else { 1 })
+}
+
+pub fn confirm_width(bits: &[u32], wide: bool, offset: usize, code: u32) -> bool
+    ensures { result ≡ true ↔ (offset,code) ≡ specs.width bits.now wide 0 }
+{
+    let mut i = 0usize;
+    let mut trim = wide;
+    for &x in bits {
+        if x >= 2048 { return code == 0 && i == offset; }
+        trim = trim || x >= 1701;
+        i += 1;
+    }
+    offset == i && ((code == 1 && !trim) || (code == 2 && trim))
+}
+
+// Canonical sign, length and magnitude records. No single coefficient
+// can establish agreement for any of the others.
+pub fn face_match(a: &[u32], b: &[u32]) -> bool
+    ensures { result ≡ true ↔ specs.SameRow a.now b.now }
+{
+    if a.len() != b.len() { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn reverse_match(a: &[u32], b: &[u32]) -> bool
+    ensures { result ≡ true ↔ specs.SameRow a.now b.now }
+{
+    if a.len() != b.len() { return false; }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if b[i] != a[i] { return false; }
+    }
+    true
+}
+
+pub fn confirm_match(a: &[u32], b: &[u32], code: u32) -> bool
+    ensures {
+        result ≡ true ↔ (code ≡ 1 × specs.SameRow a.now b.now) ⊎ (code ≡ 0 × a.now ≢ b.now)
+    }
+{
+    if reverse_match(a,b) { code == 1 } else { code == 0 }
+}
+
+// A travel denominator q*s spans two words. A product p*(q*s) spans
+// three. The low two words stay together for comparisons and carries.
+fn parts(x: u128) -> (u64,u64)
+    ensures { specs.join result.0 result.1 ≡ x }
+{
+    let high = x >> 64;
+    ((x - high * 18446744073709551616) as u64,high as u64)
+}
+
+fn join(lo: u64, hi: u64) -> u128
+    ensures { result ≡ specs.join lo hi }
+{
+    lo as u128 + 18446744073709551616 * hi as u128
+}
+
+fn product(x: u64, y: u128) -> (u128,u64)
+    ensures { specs.full result.0 result.1 ≡ x * y }
+{
+    if y <= 18446744073709551615 { return (x as u128 * y,0); }
+    let b = parts(y);
+    let first = parts(x as u128 * b.0 as u128);
+    let second = parts(x as u128 * b.1 as u128 + first.1 as u128);
+    (join(first.0,second.0),second.1)
+}
+
+fn below(x: (u128,u64), y: (u128,u64)) -> bool
+    ensures { result ≡ ltb (specs.full x.0 x.1) (specs.full y.0 y.1) }
+{
+    x.1 < y.1 || (x.1 == y.1 && x.0 < y.0)
+}
+
+// Decreasing coordinates only, in the original live order. Keep the
+// original (unreduced) pair on ties, even beyond two-word products.
+pub fn face_span(rows: &[(u64,u64,u64)]) -> (u64,u64,u64)
+    ensures { (result.0,specs.join result.1 result.2) ≡ specs.span rows.now 1 0 }
+{
+    let mut n = 1u64;
+    let mut d = 0u128;
+    for &x in rows {
+        let e = x.1 as u128 * x.2 as u128;
+        if e == 0 { return (0,0,0); }
+        if below(product(x.0,d),product(n,e)) {
+            n = x.0;
+            d = e;
+        }
+    }
+    let w = parts(d);
+    (n,w.0,w.1)
+}
+
+// The caller stages at least one strictly decreasing coordinate. No
+// infinite or malformed answer is accepted by this finite-bound check.
+pub fn confirm_span(rows: &[(u64,u64,u64)], n: u64, dl: u64, dh: u64) -> bool
+    ensures {
+        result ≡ true ↔ (0 < specs.join dl dh × specs.Tight rows.now n (specs.join dl dh) false)
+    }
+{
+    let d = join(dl,dh);
+    if d == 0 { return false; }
+    let mut seen = false;
+    for &x in rows {
+        let e = x.2 as u128 * x.1 as u128;
+        if e == 0 { return false; }
+        let limit = product(x.0,d);
+        let used = product(n,e);
+        if below(limit,used) { return false; }
+        if !seen && !below(used,limit) {
+            if d != e || n != x.0 { return false; }
+            seen = true;
+        }
+    }
+    seen
+}
+
+// The sum may use a 193rd bit. Do not reduce or discard that bit.
+fn increase(x: (u128,u64), y: (u128,u64)) -> (u128,u128)
+    ensures { specs.full result.0 result.1 ≡ specs.full x.0 x.1 + specs.full y.0 y.1 }
+{
+    let hi = x.1 as u128 + y.1 as u128;
+    if let Some(lo) = x.0.checked_add(y.0) { return (lo,hi); }
+    (x.0 - (u128::MAX - y.0) - 1,hi + 1)
+}
+
+fn decrease(x: (u128,u64), y: (u128,u64)) -> (u128,u128)
+    requires { specs.full y.0 y.1 ≤ specs.full x.0 x.1 }
+    ensures { specs.full result.0 result.1 + specs.full y.0 y.1 ≡ specs.full x.0 x.1 }
+{
+    let hi = x.1 - y.1;
+    if x.0 >= y.0 { return (x.0-y.0,hi as u128); }
+    (u128::MAX - (y.0-x.0) + 1,(hi-1) as u128)
+}
+
+// Keep the denominator in LP space. Premature normalization would
+// change the independent reduction and ordered source-domain checks.
+pub fn face_advance(p: u64, q: u64, s: u64, n: u64, dl: u64, dh: u64, back: bool, reverse: bool)
+    -> (u64,u64,u64,u64,u64,u64,u64)
+    ensures {
+        (specs.full (specs.join result.0 result.1) (specs.join result.2 result.3),
+         specs.full (specs.join result.4 result.5) result.6) ≡
+            specs.advance p q s n (specs.join dl dh) back reverse
+    }
+{
+    let d = join(dl,dh);
+    if q == 0 || d == 0 { return (0,0,0,0,0,0,0); }
+    let base = product(p,d);
+    let delta = product(s,n as u128 * q as u128);
+    let a = if back != reverse {
+        if below(base,delta) { return (0,0,0,0,0,0,0); }
+        decrease(base,delta)
+    } else { increase(base,delta) };
+    let b = product(q,d);
+    let first = parts(a.0);
+    let second = parts(a.1);
+    let third = parts(b.0);
+    (first.0,first.1,second.0,second.1,third.0,third.1,b.1)
+}
+
+// Invert the move on the claimed numerator. Use a comparison with the
+// original base to infer the carry or borrow without adding to the claim.
+fn inverse(x: (u128,u64), y: (u128,u64), lo: u128, hi: u128, minus: bool) -> bool
+    ensures {
+        result ≡ true ↔ ((minus ≡ true → specs.full lo hi + specs.full y.0 y.1 ≡ specs.full x.0 x.1) ×
+          (minus ≡ false → specs.full lo hi ≡ specs.full x.0 x.1 + specs.full y.0 y.1))
+    }
+{
+    if minus {
+        if hi > x.1 as u128 { return false; }
+        let gap = x.1 as u128 - hi;
+        if lo <= x.0 { return x.0 - lo == y.0 && gap == y.1 as u128; }
+        return gap == y.1 as u128 + 1 && lo - x.0 - 1 == u128::MAX - y.0;
+    }
+    let top = x.1 as u128 + y.1 as u128;
+    if lo >= x.0 { return lo - x.0 == y.0 && hi == top; }
+    hi == top + 1 && x.0 - lo - 1 == u128::MAX - y.0
+}
+
+pub fn confirm_advance(p: u64, q: u64, s: u64, n: u64, dl: u64, dh: u64, back: bool, reverse: bool,
+                       a0: u64, a1: u64, a2: u64, a3: u64, b0: u64, b1: u64, b2: u64) -> bool
+    ensures {
+        result ≡ true ↔ specs.Moved p q s n (specs.join dl dh) back reverse
+            (specs.full (specs.join a0 a1) (specs.join a2 a3)) (specs.full (specs.join b0 b1) b2)
+    }
+{
+    let d = join(dl,dh);
+    if q == 0 || d == 0 { return false; }
+    let den = product(q,d);
+    if b2 != den.1 || join(b0,b1) != den.0 { return false; }
+    let start = product(p,d);
+    let step = product(n,q as u128 * s as u128);
+    inverse(start,step,join(a0,a1),join(a2,a3),reverse != back)
+}
+
+fn check_segment() {
+    let span = face_span(&[(5,2,3),(2,2,2),(1,1,2)]);
+    assert!(span.0 == 2 && span.1 == 4 && span.2 == 0);
+    assert!(confirm_span(&[(5,2,3),(2,2,2),(1,1,2)],2,4,0));
+    assert!(!confirm_span(&[(5,2,3),(2,2,2),(1,1,2)],1,2,0));
+    assert!(!confirm_span(&[],1,0,0));
+    let at = face_advance(5,2,3,2,4,0,true,false);
+    assert!(at.0 == 8 && at.1 == 0 && at.4 == 8 && at.5 == 0);
+    assert!(confirm_advance(5,2,3,2,4,0,true,false,8,0,0,0,8,0,0));
+    assert!(!confirm_advance(5,2,3,2,4,0,true,true,8,0,0,0,8,0,0));
+}
+
+fn main() {
+    assert!(face_batch(4096,4096,4096,true) == 49);
+    assert!(face_batch(16,7,8,false) == 0);
+    assert!(face_batch(16,7,8,true) == 7);
+    let accepted = face_meter(4,4999992,3,6,true);
+    assert!(accepted.0 == 1 && accepted.1 == 2 && accepted.2 == 2 && accepted.3 == 5000000);
+    let declined = face_meter(4,4999993,3,6,true);
+    assert!(declined.0 == 2 && declined.1 == 2 && declined.2 == 1 && declined.3 == 5000001);
+    assert!(face_meter(4,4999993,3,6,false).3 == 4999993);
+    assert!(face_meter(4,5000001,3,0,true).3 == 5000001);
+    assert!(face_meter(4,5000001,3,3,true).3 == 5000005);
+    assert!(face_meter(4,0,3,4,true).0 == 0);
+
+    let p = face_insert(&[0, 0, 2, 1]);
+    assert!(p.0 == 2 && p.1 == 2);
+    assert!(face_insert(&[0, 3, 2]).1 == 0);
+    assert!(face_insert(&[]).1 == 3);
+    assert!(face_rank(0, 0) == 1);
+    assert!(face_rank(3, 2) == 2);
+    assert!(face_axis(&[0, 2, 1], false).1 == 2);
+    assert!(face_axis(&[2], true).1 == 0);
+    assert!(face_axis(&[], true).1 == 3);
+    assert!(face_block(2, 2).1 == 1);
+    assert!(face_block(98, 98).0 == 2);
+    assert!(face_block(98, 2).1 == 3);
+    let _ok = confirm_batch(4,4,4,true,4);
+    assert!(confirm_meter(4,5000001,3,3,true,2,1,0,5000005));
+    assert!(!confirm_meter(4,5000001,3,3,true,2,1,0,5000001));
+    assert!(face_reply(0,2,false,false,false) == 3);
+    assert!(confirm_reply(1,1,true,false,false,2));
+    assert!(face_reply(3,1,false,true,true) == 4);
+    assert!(confirm_reply(3,1,true,true,true,1));
+    assert!(confirm_reply(3,1,false,true,false,0));
+    assert!(!confirm_reply(1,2,false,true,false,2));
+    assert!(face_report(3,true) == 3);
+    assert!(confirm_report(3,false,0));
+    assert!(face_reduction(2,false,true) == 0);
+    assert!(confirm_reduction(2,false,false,1));
+    assert!(face_line(316,316,315));
+    assert!(confirm_line(317,317,316,0));
+    assert!(face_objective(&[1,9007199254740991],true) == 2);
+    assert!(confirm_objective(&[1,9007199254740992],true,3));
+    assert!(face_travel(&[0,2,5,1],true).0 == 2);
+    assert!(confirm_travel(&[0,2,5,1],true,2,3));
+    assert!(face_coordinate(false,true,true) == 1);
+    assert!(confirm_coordinate(false,false,true,2));
+    assert!(face_support(&[0,1,2]) == 3);
+    assert!(confirm_support(&[0,1,1],1));
+    assert!(confirm_rank(3,1,3));
+    assert!(confirm_block(97,97,1,3));
+    assert!(confirm_prefix(&[0,1,2],true,false,1,1));
+    assert!(face_replay(0,4,3,3).0 == 0);
+    assert!(face_replay(2,2,1,0).1 == 1);
+    assert!(face_replay(3,1,0,1).0 == 6);
+    assert!(confirm_replay(4,96,193,0,8,192));
+    assert!(!confirm_replay(4,0,100,0,8,95));
+    assert!(face_width(&[1700,1701,2047],false).1 == 2);
+    assert!(confirm_width(&[1700,2048,1701],true,1,0));
+    assert!(face_match(&[2,1,4],&[2,1,4]));
+    assert!(confirm_match(&[2,1,4],&[1,1,4],0));
+    check_segment();
+}

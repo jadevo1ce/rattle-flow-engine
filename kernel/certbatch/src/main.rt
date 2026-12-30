@@ -1,0 +1,238 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Pair = (i64,i64);
+
+// Each signed product fits in i128, including i64::MIN squared.
+// A later cancellation cannot rescue an overflowing prefix.
+fn residual(terms: &[Pair], base: usize, n: usize, z: i128) -> (bool,i128)
+    requires { base + n ≤ length terms.now }
+    ensures shape { result.0 ≡ true ↔ specs.Valid terms.now base z n }
+    ensures exact { result.0 ≡ true → result.1 ≡ specs.fold terms.now base z n }
+{
+    let mut acc = z;
+    let mut j = 0usize;
+    while j < n {
+        let (a,x) = terms[base+j];
+        let product = a as i128 * x as i128;
+        let Some(next) = acc.checked_sub(product) else { return (false,0); };
+        acc = next;
+        j += 1;
+    }
+    (true,acc)
+}
+
+// Use machine words for small coefficients. Any larger operand or
+// partial sum restarts just this row with the full 128-bit accumulator.
+fn narrow(terms: &[Pair], base: usize, n: usize, z: i128) -> Option<i64>
+    requires { base + n ≤ length terms.now }
+    ensures {
+        (v : ℤ) → result ≡ Some v →
+            specs.Valid terms.now base z n × v ≡ specs.fold terms.now base z n
+    }
+{
+    if z < i64::MIN as i128 || z > i64::MAX as i128 { return None; }
+    let mut acc = z as i64;
+    let mut j = 0usize;
+    while j < n {
+        let (a,x) = terms[base+j];
+        if a < i32::MIN as i64 || a > i32::MAX as i64 { return None; }
+        if x < i32::MIN as i64 || x > i32::MAX as i64 { return None; }
+        let Some(next) = acc.checked_sub(a*x) else { return None; };
+        acc = next;
+        j += 1;
+    }
+    Some(acc)
+}
+
+fn batch(ends: &[u32], costs: &[Pair], terms: &[Pair], out: &mut [i128]) -> bool
+    requires size { length costs.now ≡ length ends.now }
+    requires space { length out.old ≡ length ends.now }
+    ensures shape {
+        result ≡ true ↔ (specs.Rows ends.now costs.now terms.now (length ends.now)
+            × specs.start ends.now (length ends.now) ≡ length terms.now)
+    }
+    ensures exact { result ≡ true → specs.Accepted ends.now costs.now terms.now out.new }
+{
+    let mut i = 0usize;
+    let mut base = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end < base || end > terms.len() { return false; }
+        let (cost,den) = costs[i];
+        let z = cost as i128 * den as i128;
+        if base == end {
+            out[i] = z;
+        } else if end == base+1 {
+            // The difference of two i64 products always fits in i128.
+            let (a,x) = terms[base];
+            let value = z - a as i128 * x as i128;
+            out[i] = value;
+        } else if let Some(small) = narrow(terms,base,end-base,z) {
+            out[i] = small as i128;
+        } else {
+            let (ok,value) = residual(terms,base,end-base,z);
+            if !ok { return false; }
+            out[i] = value;
+        }
+        base = end;
+        i += 1;
+    }
+    base == terms.len()
+}
+
+// For Bx=b use (b[i],den) and products from row i. For reduced costs
+// use (cost[j],den) and products from column j. Ends are cumulative,
+// so an empty segment contributes just the initial signed product.
+// Only a successful batch makes any part of out usable by the caller.
+pub fn cert_batch(ends: &[u32], costs: &[Pair], terms: &[Pair], out: &mut [i128]) -> bool
+    ensures shape { result ≡ true ↔ specs.Shape ends.now costs.now terms.now out.old }
+    ensures exact { result ≡ true → specs.Accepted ends.now costs.now terms.now out.new }
+{
+    if ends.len() == 0 || ends.len() > 4096 || terms.len() > 100000 { return false; }
+    if costs.len() != ends.len() || out.len() != ends.len() { return false; }
+    batch(ends,costs,terms,out)
+}
+
+
+// An independent check of the immutable packet. Use full-width signed
+// addition throughout, including for short segments and unit coefficients.
+fn audit_terms(terms: &[Pair], base: usize, n: usize, z: i128) -> (bool,i128)
+    requires { base + n ≤ length terms.now }
+    ensures shape { result.0 ≡ true ↔ specs.Valid terms.now base z n }
+    ensures exact { result.0 ≡ true → result.1 ≡ specs.fold terms.now base z n }
+{
+    let mut acc = z;
+    let mut j = 0usize;
+    while j < n {
+        let (a,x) = terms[base+j];
+        let correction = -(a as i128 * x as i128);
+        let Some(next) = acc.checked_add(correction) else { return (false,0); };
+        acc = next;
+        j += 1;
+    }
+    (true,acc)
+}
+
+fn audit_rows(ends: &[u32], costs: &[Pair], terms: &[Pair], out: &mut [i128]) -> bool
+    requires size { length costs.now ≡ length ends.now }
+    requires space { length out.old ≡ length ends.now }
+    ensures shape {
+        result ≡ true ↔ (specs.Rows ends.now costs.now terms.now (length ends.now)
+            × specs.start ends.now (length ends.now) ≡ length terms.now)
+    }
+    ensures exact { result ≡ true → specs.Accepted ends.now costs.now terms.now out.new }
+{
+    let mut i = 0usize;
+    let mut base = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end < base || end > terms.len() { return false; }
+        let (cost,den) = costs[i];
+        let (ok,value) = audit_terms(terms,base,end-base,cost as i128 * den as i128);
+        if !ok { return false; }
+        out[i] = value;
+        base = end;
+        i += 1;
+    }
+    base == terms.len()
+}
+
+pub fn slab_rows(ends: &[u32], costs: &[Pair], terms: &[Pair], out: &mut [i128]) -> bool
+    ensures shape { result ≡ true ↔ specs.Shape ends.now costs.now terms.now out.old }
+    ensures exact { result ≡ true → specs.Accepted ends.now costs.now terms.now out.new }
+{
+    if ends.len() == 0 || ends.len() > 4096 || terms.len() > 100000 { return false; }
+    if costs.len() != ends.len() || out.len() != ends.len() { return false; }
+    audit_rows(ends,costs,terms,out)
+}
+
+pub fn zero_rows(values: &[i128]) -> bool
+    ensures { result ≡ specs.zeroRows values.now (length values.now) }
+{
+    let mut clean = true;
+    let mut i = 0usize;
+    while i < values.len() {
+        clean = clean & (values[i] == 0);
+        i += 1;
+    }
+    clean
+}
+
+pub fn sample_rows(n: u32) -> (u32,u32,u32,u32)
+    ensures { result ≡ specs.sample n }
+{
+    if n < 24 || n > 192 { return (0,0,0,0); }
+    (n,n/4,(n*2)/4,(n*3)/4)
+}
+
+pub fn prefer_batch(cells: &[u32], n: u32) -> bool
+    ensures { result ≡ specs.prefer cells.now n }
+{
+    if n < 24 || n > 192 { return false; }
+    if cells.len() != (n * 4) as usize { return false; }
+    let mut i = 0usize;
+    let mut live = 0usize;
+    while i < cells.len() {
+        live += if cells[i] == 3 { 1 } else { 0 };
+        i += 1;
+    }
+    live <= n as usize
+}
+
+fn smoke_selection() {
+    assert!(review_zero_rows(&[0,0]));
+    assert!(!zero_rows(&[0,-1]));
+    assert!(review_sample_rows(25).3 == 18);
+    assert!(!review_prefer_batch(&[0,3],24));
+}
+
+fn main() -> u8 {
+    smoke_selection();
+    let mut out = [99i128;4];
+    let terms = [(2i64,5i64),(-1,4),(4,5),(-9,-3),(-3,3)];
+    let costs = [(3i64,2i64),(-1,3),(1,2),(0,1)];
+    if !cert_batch(&[2,2,4,5],&costs,&terms,&mut out) { return 1; }
+    if out[0] != 0 || out[1] != -3 || out[2] != -45 || out[3] != 9 { return 2; }
+    let mut audit = [99i128;4];
+    if !slab_rows(&[2,2,4,5],&costs,&terms,&mut audit) { return 13; }
+    if audit[0] != 0 || audit[1] != -3 || audit[2] != -45 || audit[3] != 9 { return 15; }
+    if cert_batch(&[2,1,4,5],&costs,&terms,&mut out) { return 3; }
+    if cert_batch(&[2,2,4,4],&costs,&terms,&mut out) { return 4; }
+    if cert_batch(&[2,2,4,6],&costs,&terms,&mut out) { return 5; }
+    if cert_batch(&[2,2,5],&costs,&terms,&mut out) { return 6; }
+    let mut one = [0i128;1];
+    let m = i64::MIN;
+    let p = i64::MAX;
+    let square = (m,m);
+    if !cert_batch(&[2],&[(0,0)],&[square,square],&mut one) || one[0] != i128::MIN { return 7; }
+    if !cert_batch(&[2],&[square],&[(m,p),(-1,p)],&mut one) || one[0] != i128::MAX { return 8; }
+    if cert_batch(&[4],&[(0,0)],&[square,square,(1,1),(-1,1)],&mut one) { return 9; }
+    if cert_batch(&[3],&[square],&[(m,p),(m,1),(1,1)],&mut one) { return 10; }
+    if slab_rows(&[4],&[(0,0)],&[square,square,(1,1),(-1,1)],&mut one) { return 14; }
+    // The first subtraction crosses the i64 boundary. The wide row
+    // still gives the exact answer after the second term cancels it.
+    if !cert_batch(&[2],&[(m,1)],&[(1,1),(-1,1)],&mut one) { return 11; }
+    if one[0] != m as i128 { return 12; }
+    0
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_zero_rows(values: &[i128]) -> bool
+    ensures { result ≡ specs.zeroRows values.now (length values.now) }
+{
+    zero_rows(values)
+}
+
+pub fn review_sample_rows(n: u32) -> (u32,u32,u32,u32)
+    ensures { result ≡ specs.sample n }
+{
+    sample_rows(n)
+}
+
+pub fn review_prefer_batch(cells: &[u32], n: u32) -> bool
+    ensures { result ≡ specs.prefer cells.now n }
+{
+    prefer_batch(cells,n)
+}

@@ -1,0 +1,673 @@
+-- The machine processes source equations in order. A row kept in the
+-- display LP is its original rational equation. Only the homogeneous
+-- elimination basis is allowed to reverse orientation.
+use Flow.Simplex as S
+use Flow.FaceElimination as E
+use Flow.FaceSource as F
+use Flow.FacePublication as B
+use Flow.FaceExtrema as X
+use Flow.SpillOptimalFace as O
+from Flow.Certificates use On, dot
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Decide use ℕ_discrete, dec_lt
+use native.Int as Z
+from native.Int use ℤ
+use native.Rat as Q
+from native.Rat use ℚ
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌, ◌↔◌
+from std.Option use Option
+from std.Bool use Bool, false, true, cond, false≢true, true≢false
+from native.Nat use suc-mul
+from native.List use length, set, get_or-set-ne, length-set, length-append
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+use RattleIntegers.Integer as T
+from RattleIntegers.Integer use pos, ltb_ℤ
+use Flow.FaceBasisStep as D
+use Flow.FaceBasisChecked as C
+use Flow.MachineInt as M
+use FaceBasisSpec as P
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌, fun_ext
+
+abbrev pub Point : Type 0
+Point = ℕ → ℚ
+
+abbrev pub Basis : Type 0
+Basis = List (ℕ → ℤ)
+
+abbrev pub Log : Type 0
+Log = List (E.Event ℕ ℕ)
+
+abbrev pub block : ℕ → ℕ → List ℕ
+block i zero = []
+block i (suc n) = i ∷ block (suc i) n
+
+all : (js : List ℕ) (P : ℕ → Type 0) → ((j : ℕ) → S.Present j js → P j) → On js P
+all [] P f = tt
+all (j ∷ js) P f = (f j (inl refl),all js P (λ k hk. f k (inr hk)))
+
+get : (js : List ℕ) (P : ℕ → Type 0) (j : ℕ) → S.Present j js → On js P → P j
+get [] P j h p = absurd h
+get (k ∷ js) P j (inl e) p = subst P e p.0
+get (k ∷ js) P j (inr h) p = get js P j h p.1
+
+bounds : (i n j : ℕ) → S.Present j (block i n) → (i ≤ j) × (j < i + n)
+bounds i zero j h = absurd h
+bounds i (suc n) j (inl e) = (omega,omega)
+bounds i (suc n) j (inr h) = let p = bounds (suc i) n j h in (omega p.0,omega p.1)
+
+member : (i n j : ℕ) → i ≤ j → j < i + n → S.Present j (block i n)
+member i zero j h k = absurd omega
+member i (suc n) j h k = elim (ℕ_discrete i j) [
+    yes eq ↦ inl eq
+  | no ne ↦ inr (member (suc i) n j omega omega) ]
+
+unique : (i n : ℕ) → S.Distinct (block i n)
+unique i zero = tt
+unique i (suc n) =
+    (all (block (suc i) n) (λ j. j ≢ i) (λ j h e. omega (bounds (suc i) n j h).0),
+     unique (suc i) n)
+
+last : (i n : ℕ) → block i n ++ ((i + n) ∷ []) ≡ block i (suc n)
+last i zero = ap (λ j. j ∷ []) (let e : i + 0 ≡ i = omega in e)
+last i (suc n) = let e : i + suc n ≡ suc i + n = omega in ap (i ∷◌) (rw e (last (suc i) n))
+
+-- A pivot need not arrive in column order. Its first nonzero entry
+-- certifies the suffix needed by backward substitution.
+abbrev pub Leading : ℕ → (ℕ → ℤ) → Type 0
+Leading j r = (Z.𝟘 Z.< r j) × ((k : ℕ) → k < j → r k ≡ Z.𝟘)
+
+abbrev pub Occupied : Basis → ℕ → Type 0
+Occupied basis j = (r : ℕ → ℤ) × S.Present r basis × Leading j r
+
+triangular : (n : ℕ) (pins : List ℕ) (basis : Basis) (i m : ℕ) → i + m ≡ n →
+    ((j : ℕ) → j < n → S.Present j pins ⊎ Occupied basis j) →
+    E.Triangular (block 0 n) pins basis (block i m)
+triangular n pins basis i zero len h = tt
+triangular n pins basis i (suc m) len h =
+    (elim (h i omega) [
+       inl pin ↦ inl pin
+     | inr r ↦ inr (r.0,r.1,r.2.0,
+         all (block 0 n) (λ k. (r.0 k ≡ Z.𝟘) ⊎ S.Present k (block i (suc m)))
+           (λ k hk. elim (dec_lt k i) [
+               yes lt ↦ inl (r.2.1 k lt)
+             | no ge ↦ inr (member i (suc m) k omega (omega (bounds 0 n k hk).1)) ])) ],
+     triangular n pins basis (suc i) m omega h)
+
+-- Extend the inductive source trace at its right end. The new reduction
+-- can only use the previously completed basis.
+mod _ (js : List ℕ) (A : ℕ → Point) (D : Point → Type 0) where
+  join : (bs : Basis) (es fs : Log) → E.Trace js A D bs es →
+      E.Trace js A D (E.finish bs es) fs → E.Trace js A D bs (es ++ fs)
+  join bs [] fs h w = w
+  join bs (E.keep i r flip ∷ es) fs h w =
+      (h.0,join (E.orient flip (E.result r) ∷ bs) es fs h.1 w)
+  join bs (E.omit i r ∷ es) fs h w = (h.0,h.1,join bs es fs h.2 w)
+
+finish : (bs : Basis) (es fs : Log) →
+    E.finish bs (es ++ fs) ≡ E.finish (E.finish bs es) fs
+finish bs [] fs = refl
+finish bs (E.keep i r flip ∷ es) fs = finish (E.orient flip (E.result r) ∷ bs) es fs
+finish bs (E.omit i r ∷ es) fs = finish bs es fs
+
+sources : (es fs : Log) → E.originals (es ++ fs) ≡ E.originals es ++ E.originals fs
+sources [] fs = refl
+sources (E.keep i r flip ∷ es) fs = ap (i ∷◌) (sources es fs)
+sources (E.omit i r ∷ es) fs = ap (i ∷◌) (sources es fs)
+
+abbrev pub js : ℕ → List ℕ
+js n = block 0 n
+
+within : (n : ℕ) → D.Within (js n) n
+within n k m = omega (bounds 0 n k m).1
+
+here : (n j : ℕ) → j < n → S.Present j (js n)
+here n j h = member 0 n j omega omega
+
+-- The source model supplies positive denominator clearings for live
+-- columns only. The pin mask is used in exactly the same domain.
+abbrev pub Pins : P.Ids → List ℕ → Type 0
+Pins mask pins = (j : ℕ) → j < length mask → P.id mask j ≢ 0 → S.Present j pins
+
+abbrev pub Inputs : ℕ → List ℕ → (ℕ → Point) → P.Vec → ℕ → Type 0
+Inputs n pins A xs m = (i : ℕ) → i < m →
+    E.Encoding (js n) (E.Pinned pins) (A i) (D.row xs (i * n))
+
+pins-at : (mask : P.Ids) (pins : List ℕ) → Pins mask pins →
+    (j : ℕ) → j < length mask → P.id mask j ≢ 0 → (x : Point) → E.Pinned pins x → x j ≡ Q.𝟘
+pins-at mask pins h j hj nz x = get pins (λ k. x k ≡ Q.𝟘) j (h j hj nz)
+
+-- Change a row buffer on columns outside js, and restrict the domain.
+transport : (n : ℕ) (pins : List ℕ) (U : Point → Type 0) (q : Point)
+    (a b : ℕ → ℤ) → ((x : Point) → U x → E.Pinned pins x) →
+    ((j : ℕ) → j < n → b j ≡ a j) →
+    E.Encoding (js n) (E.Pinned pins) q a → E.Encoding (js n) U q b
+transport n pins U q a b closed same h =
+    (h.0,h.1,all (js n) (λ j. (Q.of_int (b j) ≡ h.0 Q.* q j) ⊎
+      ((x : Point) → U x → x j ≡ Q.𝟘))
+      (λ j m. elim (get (js n) (λ k. (Q.of_int (a k) ≡ h.0 Q.* q k) ⊎
+         ((x : Point) → E.Pinned pins x → x k ≡ Q.𝟘)) j m h.2) [
+           inl eq ↦ inl (ap Q.of_int (same j (within n j m)) ∙ eq)
+         | inr pin ↦ inr (λ x ok. pin x (closed x ok)) ]))
+
+narrow : (n : ℕ) (pins : List ℕ) (U : Point → Type 0) (A : ℕ → Point) →
+    ((x : Point) → U x → E.Pinned pins x) → (bs : Basis) (es : Log) →
+    E.Trace (js n) A (E.Pinned pins) bs es → E.Trace (js n) A U bs es
+narrow n pins U A c bs [] h = tt
+narrow n pins U A c bs (E.keep i r f ∷ es) h =
+    ((transport n pins U (A i) r.start r.start c (λ _ _. refl) h.0.0,h.0.1,h.0.2),
+     narrow n pins U A c (E.orient f (E.result r) ∷ bs) es h.1)
+narrow n pins U A c bs (E.omit i r ∷ es) h =
+    ((transport n pins U (A i) r.start r.start c (λ _ _. refl) h.0.0,h.0.1,h.0.2),
+     h.1,narrow n pins U A c bs es h.2)
+
+zero-at : (xs : P.Vec) (base n j : ℕ) → P.Zero xs base n → j < n → D.row xs base j ≡ Z.𝟘
+zero-at xs base zero j h hj = absurd omega
+zero-at xs base (suc n) j h hj = elim (ℕ_discrete j n) [
+    yes eq ↦ rw eq (ap M.value h.1)
+  | no ne ↦ zero-at xs base n j h.0 omega ]
+
+
+orient : (xs : P.Vec) (base : ℕ) (r : D.Row) (flip : Bool) (k : ℕ) →
+    (z : T.ℤ) → P.Signed xs base flip k z →
+    D.row xs base k ≡ r k → M.value z ≡ E.orient flip r k
+orient xs base r false k z sign h = ap M.value sign ∙ h
+orient xs base r true k z sign h =
+    ap M.value sign ∙ M.sub (pos 0) (P.at xs (base + k)) ∙
+      (omega only (Z.linear,h))
+
+flip-zero : (r : D.Row) (f : Bool) (k : ℕ) → r k ≡ Z.𝟘 → E.orient f r k ≡ Z.𝟘
+flip-zero r false k h = h
+flip-zero r true k h = omega (Z.linear,h)
+
+
+-- Show both directions of the source-selection test. In particular a
+-- zero residual can never be promoted via an unrelated column slot.
+selected : (es fs : Log) → E.selected (es ++ fs) ≡ E.selected es ++ E.selected fs
+selected [] fs = refl
+selected (E.keep i r flip ∷ es) fs = ap (i ∷◌) (selected es fs)
+selected (E.omit i r ∷ es) fs = selected es fs
+
+snoc : (xs : List ℕ) (i k : ℕ) →
+    S.Present k (xs ++ (i ∷ [])) ↔ S.Present k xs ⊎ (i ≡ k)
+snoc [] i k =
+    (λ h. elim h [ inl e ↦ inr e | inr bad ↦ absurd bad ],
+     λ h. elim h [ inl bad ↦ absurd bad | inr e ↦ inl e ])
+snoc (a ∷ xs) i k =
+    (λ h. elim h [
+        inl e ↦ inl (inl e)
+      | inr t ↦ elim ((snoc xs i k).0 t) [ inl p ↦ inl (inr p) | inr e ↦ inr e ] ],
+     λ h. elim h [
+        inl t ↦ elim t [ inl e ↦ inl e | inr p ↦ inr ((snoc xs i k).1 (inl p)) ]
+      | inr e ↦ inr ((snoc xs i k).1 (inr e)) ])
+
+nil-right : (xs : List ℕ) → xs ++ [] ≡ xs
+nil-right [] = refl
+nil-right (x ∷ xs) = ap (x ∷◌) (nil-right xs)
+
+abbrev pub Recorded : ℕ → P.Ids → List ℕ → Type 0
+Recorded n cols rs = (i : ℕ) → S.Present i rs ↔
+    ((j : ℕ) × (j < n) × (P.id cols j ≡ suc i))
+
+insert : (n : ℕ) (cols : P.Ids) (rs : List ℕ) (i j : ℕ) →
+    length cols ≡ n → j < n → P.id cols j ≡ 0 → Recorded n cols rs →
+    Recorded n (set cols j (suc i)) (rs ++ (i ∷ []))
+insert n cols rs i j len hj vacant h k =
+    (λ mem. elim ((snoc rs i k).0 mem) [
+       inl old ↦
+         let p = (h k).0 old in
+         let ne : j ≢ p.0 = λ e. omega only (sym (ap (P.id cols) e) ∙ vacant,p.2) in
+         (p.0,p.1,(C.read-tag cols i j p.0 (omega only (len,hj))).1 ne ∙ p.2)
+     | inr e ↦ (j,hj,(C.read-tag cols i j j (omega only (len,hj))).0 ∙ ap suc e) ],
+     λ slot. (snoc rs i k).1
+       (elim (ℕ_discrete j slot.0) [
+          yes eq ↦ inr (omega only ((C.read-tag cols i j j (omega only (len,hj))).0,
+                       ap (P.id (set cols j (suc i))) eq ∙ slot.2))
+        | no ne ↦ inl ((h k).1 (slot.0,slot.1,
+            sym ((C.read-tag cols i j slot.0 (omega only (len,hj))).1 ne) ∙ slot.2)) ]))
+
+abbrev pub Contents : ℕ → List ℕ → (ℕ → Point) → ℕ → P.Vec → P.Ids → Log → Type 0
+Contents n pins A i xs cols es =
+    (E.originals es ≡ js i) × E.Trace (js n) A (E.Pinned pins) [] es ×
+    (length cols ≡ n) × D.Placed (js n) (E.finish [] es) xs cols (i * n) n ×
+    ((j : ℕ) → j < n → P.id cols j ≢ 0 → Occupied (E.finish [] es) j) ×
+    Recorded n cols (E.selected es) × (length (E.selected es) ≡ P.Count cols n)
+
+empty-count : (cols : P.Ids) (n : ℕ) → ((j : ℕ) → j < n → P.id cols j ≡ 0) →
+    P.Count cols n ≡ 0
+empty-count cols zero h = refl
+empty-count cols (suc n) h =
+    rw ((eqb-eq-true_iff _ _).1 (h n omega)) (empty-count cols n (λ j hj. h j omega))
+
+before : (cols : P.Ids) (i j n : ℕ) → n ≤ j →
+    P.Count (set cols j (suc i)) n ≡ P.Count cols n
+before cols i j zero h = refl
+before cols i j (suc n) h =
+    rw ((get_or-set-ne cols j n (suc i) 0 (λ e. omega)),before cols i j n omega) refl
+
+count : (cols : P.Ids) (i j n : ℕ) → j < length cols → P.id cols j ≡ 0 → j < n →
+    P.Count (set cols j (suc i)) n ≡ P.Count cols n + 1
+count cols i j zero len open-slot h = absurd omega
+count cols i j (suc n) len open-slot h =
+    let tag = C.read-tag cols i j n len in
+    elim (ℕ_discrete j n) [
+      yes eq ↦
+        let empty = sym (ap (P.id cols) eq) ∙ open-slot in
+        let filled = sym (ap (P.id (set cols j (suc i))) eq) ∙ tag.0 in
+        let diff : P.id (set cols j (suc i)) n ≢ 0 = λ e. omega only (e,filled) in
+        rw ((eqb-eq-true_iff _ _).1 empty,(eqb-eq-false_iff _ _).1 diff,before cols i j n omega) refl
+    | no ne ↦
+        let step = count cols i j n len open-slot omega in
+        let tick : (b : Bool) →
+             cond b (P.Count (set cols j (suc i)) n) (P.Count (set cols j (suc i)) n + 1) ≡
+             cond b (P.Count cols n) (P.Count cols n + 1) + 1 =
+             λ b. rw step (same b (P.Count cols n)) in
+        rw (tag.1 ne) (tick (eqb (P.id cols n) 0)) ]
+  where
+    same : (b : Bool) (r : ℕ) → cond b (r + 1) (r + 1 + 1) ≡ cond b r (r + 1) + 1
+    same false r = refl
+    same true r = refl
+
+-- The old slots continue to designate the very same equations after
+-- extending the model. The new pivot is written in row i, never rank i.
+placed : (n i j : ℕ) (cols : P.Ids) (ys : P.Vec) (bs : Basis) (p : D.Row) →
+    length cols ≡ n → j < n →
+    D.Placed (js n) bs ys cols (i * n) n → D.Fits (js n) ys (i * n) p →
+    D.Placed (js n) (p ∷ bs) ys (set cols j (suc i)) (suc i * n) n
+placed n i j cols ys bs p len hj old fit t ht k hit =
+    let tag = C.read-tag cols i j t (omega only (len,hj)) in
+    elim (ℕ_discrete j t) [
+      yes eq ↦ let same : i ≡ k = omega only (tag.0,ap (P.id (set cols j (suc i))) eq ∙ hit) in
+        rw (sym same) (omega only (suc-mul i n),p,inl refl,fit)
+    | no ne ↦ let a = old t ht k (sym (tag.1 ne) ∙ hit) in
+        (omega only (a.0,suc-mul i n),a.1,inr a.2,a.3) ]
+
+occupied : (n i j : ℕ) (cols : P.Ids) (bs : Basis) (p : D.Row) →
+    ((t : ℕ) → t < n → P.id cols t ≢ 0 → Occupied bs t) →
+    Leading j p →
+    (t : ℕ) → t < n → P.id (set cols j (suc i)) t ≢ 0 → Occupied (p ∷ bs) t
+occupied n i j cols bs p old lead t ht nz = elim (ℕ_discrete j t) [
+    yes eq ↦ rw (sym eq) (p,inl refl,lead)
+  | no ne ↦ let a = old t ht (λ bad. nz (get_or-set-ne cols j t (suc i) 0 ne ∙ bad)) in
+      (a.0,inr a.1,a.2) ]
+
+origin : (es fs : Log) (i : ℕ) → E.originals es ≡ js i → E.originals fs ≡ i ∷ [] →
+    E.originals (es ++ fs) ≡ js (suc i)
+origin es fs i src one =
+    let eq : i ≡ 0 + i = omega in
+    sources es fs ∙ ap (◌++ E.originals fs) src ∙ ap (js i ++◌) (one ∙ ap (λ j. j ∷ []) eq)
+      ∙ last 0 i
+
+
+-- Consume exactly one source equation. The omission branch requires
+-- all n cells to vanish. A retained equation has an oriented positive
+-- pivot, an unused slot and zeros to its left.
+mod _ (mask : P.Ids) (pins : List ℕ) (A : ℕ → Point) where
+  abbrev n : ℕ
+  n = length mask
+
+  advance : (i work paid : ℕ) (xs ys : P.Vec) (cols out : P.Ids) (es : Log) →
+      Pins mask pins → Contents n pins A i xs cols es →
+      E.Encoding (js n) (E.Pinned pins) (A i) (D.row xs (i * n)) →
+      P.Step xs cols mask false i work ys out paid →
+      (fs : Log) × Contents n pins A (suc i) ys out fs
+  advance i work paid xs ys cols out es pin h enc step =
+      let bs = E.finish [] es in
+      let stay = C.step-frame xs cols mask false i work ys out paid step in
+      let old = D.retained (js n) bs xs ys cols (i * n) n (within n) h.3
+          (λ k lt. stay k (inl lt)) in
+      let z = D.reduction (js n) bs xs step.1 cols mask (i * n) work paid step.2
+          (within n) (here n) h.3 (E.Pinned pins) (A i) enc (pins-at mask pins pin) in
+      let r = z.0 in
+      elim step.3 [
+        inl query ↦ absurd (false≢true query.0)
+      | inr act ↦ elim act.1 [
+          inl skip ↦
+            let fs : Log = E.omit i r ∷ [] in
+            let zero = all (js n) (λ k. E.result r k ≡ Z.𝟘)
+              (λ k mem. sym (z.2 k mem) ∙ zero-at step.1 (i * n) n k skip.2 (within n k mem)) in
+            let keep : D.Placed (js n) bs ys cols (suc i * n) n = λ j hj t hit.
+              let p = old j hj t hit in (omega only (suc-mul i n,p.0),p.1,p.2,p.3) in
+            (es ++ fs,(origin es fs i h.0 refl,
+              join (js n) A (E.Pinned pins) [] es fs h.1 (z.1,zero,tt),
+              ap length skip.1 ∙ h.2,
+              rw (finish [] es fs,skip.1) keep,
+              rw (finish [] es fs,skip.1) h.4,
+              rw (selected es fs ∙ nil-right (E.selected es),skip.1) h.5,
+              rw (selected es fs ∙ nil-right (E.selected es),skip.1) h.6))
+        | inr add ↦
+            let j = add.0 in
+            let flip = ltb_ℤ (P.at step.1 (i * n + j)) (pos 0) in
+            let p = E.orient flip (E.result r) in
+            let fs : Log = E.keep i r flip ∷ [] in
+            let fits : D.Fits (js n) ys (i * n) p = λ k mem.
+              orient step.1 (i * n) (E.result r) flip k (P.at ys (i * n + k))
+                (add.7.2 k (within n k mem)) (z.2 k mem) in
+            let lead : Leading j p =
+              (subst (λ u. Z.𝟘 Z.< u) (fits j (here n j add.1)) ((M.lt _ _).0 add.8),
+               λ k hk. flip-zero (E.result r) flip k
+                 (sym (z.2 k (here n k (omega only (hk,add.1)))) ∙
+                  zero-at step.1 (i * n) j k add.2 hk)) in
+            let e : i + 1 ≡ suc i = omega in
+            let write = add.6 ∙ ap (set cols j) e in
+            (es ++ fs,(origin es fs i h.0 refl,
+             join (js n) A (E.Pinned pins) [] es fs h.1 (z.1,tt),
+             ap length write ∙ length-set cols j (suc i) ∙ h.2,
+             rw (finish [] es fs,write) (placed n i j cols ys bs p h.2 add.1 old fits),
+             rw (finish [] es fs,write) (occupied n i j cols bs p h.4 lead),
+             rw (selected es fs,write) (insert n cols (E.selected es) i j h.2 add.1 add.5 h.5),
+             rw (selected es fs,write)
+               (length-append (E.selected es) (i ∷ []) ∙ ap (◌+ 1) h.6 ∙
+                sym (count cols i j n (omega only (h.2,add.1)) add.5 add.1)))) ] ]
+
+  pub build : (xs : P.Vec) (cols : P.Ids) (work k : ℕ) (ys : P.Vec) (out : P.Ids) (paid : ℕ) →
+      Pins mask pins → length cols ≡ n → P.Prefix xs cols mask 0 n →
+      Inputs n pins A xs k → P.Trace xs cols mask 0 false work k ys out paid →
+      (es : Log) × Contents n pins A k ys out es
+  build xs cols work zero ys out paid pin len prefix inp log =
+      let vacant : (j : ℕ) → j < n → P.id out j ≡ 0 =
+           λ j hj. ap (λ a. P.id a j) log.1 ∙ C.empty-at xs cols mask n j prefix hj in
+      ([],(refl,tt,ap length log.1 ∙ len,
+       (λ j hj i hit. absurd (omega only (vacant j hj,hit))),
+       (λ j hj nz. absurd (nz (vacant j hj))),
+       (λ i. ((λ mem. absurd mem),λ p. absurd (omega only (vacant p.0 p.1,p.2)))),
+       sym (empty-count out n vacant)))
+  build xs cols work (suc k) ys out paid pin len prefix inp log =
+      let prior = build xs cols work k log.0 log.1 log.2 pin len prefix (λ i hi. inp i omega) log.3 in
+      let frame = C.frame xs cols mask 0 false work k log.0 log.1 log.2 log.3 in
+      let idx : 0 + k ≡ k = omega in
+      let fresh : (j : ℕ) → j < n → D.row log.0 (k * n) j ≡ D.row xs (k * n) j =
+           λ j hj. ap M.value (frame (k * n + j) (inr (rw idx omega))) in
+      let enc = transport n pins (E.Pinned pins) (A k) (D.row xs (k * n)) (D.row log.0 (k * n))
+           (λ _ p. p) fresh (inp k omega) in
+      advance k log.2 paid log.0 ys log.1 out prior.0 pin prior.1 enc
+           (subst (λ i. P.Step log.0 log.1 mask false i log.2 ys out paid) idx log.4)
+
+
+  -- Raw buffer validity and a positive return code already determine
+  -- the processed prefix. Unreadable rows beyond it need no integer
+  -- representation when full rank was reached earlier.
+  pub basis : (xs : P.Vec) (cols : P.Ids) (work : ℕ) (ys : P.Vec) (out : P.Ids)
+      (code : ℕ) (ok : P.Accepted xs cols mask 0 false work ys out code) →
+      Pins mask pins → Inputs n pins A xs ok.6 →
+      (es : Log) × Contents n pins A ok.6 ys out es
+  basis xs cols work ys out code ok pin inp =
+      build xs cols work ok.6 ys out ok.7 pin ok.1.5 ok.2 inp ok.11
+
+  pub complete : (k : ℕ) (ys : P.Vec) (out : P.Ids) (es : Log) →
+      Pins mask pins → Contents n pins A k ys out es → P.Full out mask n →
+      E.Triangular (js n) pins (E.finish [] es) (js n)
+  complete k ys out es pin h full =
+      triangular n pins (E.finish [] es) 0 n omega
+        (λ j hj. elim (C.full out mask n full j hj) [
+            inl e ↦ inl (pin j hj (λ z. omega only (z,e)))
+          | inr nz ↦ inr (h.4 j hj nz) ])
+
+-- The anchor belongs to all source rows, including omitted rows and
+-- those never visited after full rank. It fixes the RHS constants.
+abbrev pub Domain : ℕ → List ℕ → (ℕ → Point) → Point → ℕ → Point → Type 0
+Domain n pins A b m x = S.Equalities (js m) (js n) A b x × E.Pinned pins x
+
+mod _ (n : ℕ) (pins : List ℕ) (A : ℕ → Point) (b : Point) (k m : ℕ)
+    (es : Log) (src : E.originals es ≡ js k) (le : k ≤ m) where
+  abbrev U : Point → Type 0
+  U = E.kept (js n) A b pins es
+
+  pub prefix : (x : Point) → Domain n pins A b m x → E.full (js n) A b pins es x
+  prefix x hx =
+      ((hx.0.0,rw src (all (js k) (λ i. dot (js n) x (A i) ≡ b i)
+          (λ i hi. get (js m) (λ j. dot (js n) x (A j) ≡ b j) i
+            (here m i (omega only (within k i hi,le))) hx.0.1))),hx.1)
+
+  mod _ (w : Point) (base : Domain n pins A b m w)
+      (log : E.Trace (js n) A (E.Pinned pins) [] es) where
+    abbrev history : E.Trace (js n) A U [] es
+    history = narrow n pins U A (λ x h. h.1) [] es log
+
+    pub early : E.Triangular (js n) pins (E.finish [] es) (js n) →
+        (q : Point) → O.Determined U (X.value (js n) q) (dot (js n) w q)
+    early form = E.early ℕ_discrete (js n) (unique 0 n) A b pins es w (prefix w base) history form
+
+    pub equivalent : (k ≡ m) ⊎ E.Triangular (js n) pins (E.finish [] es) (js n) →
+        O.Same (Domain n pins A b m) U
+    equivalent stop x =
+        let law = E.original-face (js n) A b pins es w (prefix w base) history in
+        ((λ hx. (law.0 x).0 (prefix x hx)),λ hx. elim stop [
+           inl eq ↦ let full = (law.0 x).1 hx in
+             ((full.0.0,subst (λ rs. On rs (λ i. dot (js n) x (A i) ≡ b i))
+              (src ∙ ap js eq) full.0.1),full.1)
+         | inr form ↦
+             ((hx.0.0,all (js m) (λ i. dot (js n) x (A i) ≡ b i)
+               (λ i hi. early form (A i) x hx ∙ get (js m)
+                  (λ j. dot (js n) w (A j) ≡ b j) i hi base.0.1)),hx.1) ])
+
+mod _ (mask : P.Ids) (pins : List ℕ) (A : ℕ → Point) (b : Point) where
+  abbrev width : ℕ
+  width = length mask
+
+  pub accepted : (xs : P.Vec) (cols : P.Ids) (work : ℕ) (ys : P.Vec) (out : P.Ids)
+      (code : ℕ) (ok : P.Accepted xs cols mask 0 false work ys out code) →
+      Pins mask pins → Inputs width pins A xs ok.6 →
+      (w : Point) → Domain width pins A b ok.0 w →
+      (es : Log) × Contents width pins A ok.6 ys out es ×
+      O.Same (Domain width pins A b ok.0) (E.kept (js width) A b pins es) ×
+      (P.Full out mask width → (q : Point) →
+        O.Determined (Domain width pins A b ok.0) (X.value (js width) q) (dot (js width) w q))
+  accepted xs cols work ys out code ok pin inp w hw =
+      let v = basis mask pins A xs cols work ys out code ok pin inp in
+      let form = complete mask pins A ok.6 ys out v.0 pin v.1 in
+      let le : ok.6 ≤ ok.0 = omega only ok.10 in
+      let same = equivalent width pins A b ok.6 ok.0 v.0 v.1.0 le w hw v.1.1
+          (elim ok.12 [ inl eq ↦ inl (omega only eq) | inr full ↦ inr (form full.1) ]) in
+      (v.0,v.1,same,λ full q x hx. early width pins A b ok.6 ok.0 v.0 v.1.0 le w hw v.1.1
+         (form full) q x ((same x).0 hx))
+
+
+-- A bounded first batch may be followed by the host's wide path.
+-- Concatenate the two verified traces in source order, retaining the
+-- same original indices and allowing either part to stop at full rank.
+blocks : (i k t : ℕ) → block i k ++ block (i + k) t ≡ block i (k + t)
+blocks i zero t =
+    let a : i + 0 ≡ i = omega in
+    let b : 0 + t ≡ t = omega in
+    rw (a,b) refl
+blocks i (suc k) t =
+    let a : i + suc k ≡ suc i + k = omega in
+    let b : suc k + t ≡ suc (k + t) = omega in
+    rw (a,b) (ap (i ∷◌) (blocks (suc i) k t))
+
+pub continued : (n : ℕ) (pins : List ℕ) (A : ℕ → Point) (b : Point) (k t m : ℕ)
+    (ys : P.Vec) (out : P.Ids) (es fs : Log) →
+    Contents n pins A k ys out es → E.originals fs ≡ block k t →
+    E.Trace (js n) A (E.Pinned pins) (E.finish [] es) fs →
+    k + t ≤ m → (k + t ≡ m) ⊎ E.Triangular (js n) pins (E.finish (E.finish [] es) fs) (js n) →
+    (w : Point) → Domain n pins A b m w →
+    (E.selected (es ++ fs) ≡ E.selected es ++ E.selected fs) ×
+    E.Trace (js n) A (E.Pinned pins) [] (es ++ fs) ×
+    O.Same (Domain n pins A b m) (E.kept (js n) A b pins (es ++ fs))
+continued n pins A b k t m ys out es fs first tail next le stop w base =
+    let done = join (js n) A (E.Pinned pins) [] es fs first.1 next in
+    let idx : k ≡ 0 + k = omega in
+    let src = sources es fs ∙ ap (◌++ E.originals fs) first.0 ∙
+        ap (js k ++◌) (tail ∙ ap (λ j. block j t) idx) ∙ blocks 0 k t in
+    (selected es fs,done,
+     equivalent n pins A b (k + t) m (es ++ fs) src le w base done
+        (rw (finish [] es fs) stop))
+
+-- The private query snapshot can compact skipped input rows, in any
+-- order. Each column tag it actually uses must still point to the same
+-- signed row as in the certified build. A tag alone is insufficient.
+abbrev pub Snapshot : ℕ → Basis → P.Vec → P.Ids → Type 0
+Snapshot n bs xs cols =
+    (j : ℕ) → j < n → (i : ℕ) → P.id cols j ≡ suc i →
+    (p : D.Row) × S.Present p bs × D.Fits (js n) xs (i * n) p
+
+abbrev pub Copied : ℕ → P.Vec → P.Ids → P.Vec → P.Ids → Type 0
+Copied n ys out xs cols = (j : ℕ) → j < n → (i : ℕ) → P.id cols j ≡ suc i →
+    (r : ℕ) × (P.id out j ≡ suc r) ×
+    ((k : ℕ) → k < n → P.at xs (i * n + k) ≡ P.at ys (r * n + k))
+
+pub compact : (n : ℕ) (pins : List ℕ) (A : ℕ → Point) (m : ℕ)
+    (ys : P.Vec) (out : P.Ids) (es : Log) (xs : P.Vec) (cols : P.Ids) →
+    Contents n pins A m ys out es → Copied n ys out xs cols →
+    Snapshot n (E.finish [] es) xs cols
+compact n pins A m ys out es xs cols h copy j hj i hit =
+    let source = copy j hj i hit in
+    let p = h.3 j hj source.0 source.1 in
+    (p.1,p.2,λ k mem. ap M.value (source.2 k (within n k mem)) ∙ p.3 k mem)
+
+-- Query rows do not use each other as pivots. The current row retains
+-- its own source value at entry and its complete signed value at exit.
+mod _ (mask : P.Ids) (pins : List ℕ) (bs : Basis)
+    (xs : P.Vec) (cols : P.Ids) (start work : ℕ) (ys : P.Vec) (out : P.Ids)
+    (code : ℕ) (ok : P.Accepted xs cols mask start true work ys out code) where
+  abbrev size : ℕ
+  size = length mask
+
+  pub processed : (start + ok.6 ≡ ok.0) × (out ≡ cols)
+  processed = (elim ok.12 [ inl same ↦ same | inr bad ↦ absurd (true≢false bad.0) ],
+    C.query-map xs cols mask start work ok.6 ys out ok.7 ok.11)
+
+  pub query : Pins mask pins → Snapshot size bs xs cols →
+      (i : ℕ) → start + i < ok.0 → (q : Point) →
+      E.Encoding (js size) (E.Pinned pins) q (D.row xs ((start + i) * size)) →
+      (r : E.Reduction ℕ) × E.Valid (js size) (E.Pinned pins) bs q r ×
+      D.Fits (js size) ys ((start + i) * size) (E.result r)
+  query pin snapshot i hi q enc =
+      let offset = (start + i) * size in
+      let entry = C.query-row xs cols mask start work ok.6 ys out ok.7 ok.11 i
+          (omega only (processed.0,hi)) in
+      let prefix = C.prefix xs cols mask start size ok.2 in
+      let stored : D.Placed (js size) bs entry.0 cols offset size =
+        λ j hj r tag.
+          let earlier : r < start = omega only (tag,(prefix j hj).1) in
+          let p = snapshot j hj r tag in
+          (C.extent size (start + i) r (omega only earlier),p.0,p.1,
+           λ k mem. ap M.value (entry.7 r earlier k (within size k mem)) ∙ p.2 k mem) in
+      let input = transport size pins (E.Pinned pins) q (D.row xs offset) (D.row entry.0 offset)
+          (λ _ h. h) (λ j hj. ap M.value (entry.4 j hj)) enc in
+      let red = D.reduction (js size) bs entry.0 entry.1 cols mask offset entry.2 entry.3 entry.6
+          (within size) (here size) stored (E.Pinned pins) q input (pins-at mask pins pin) in
+      (red.0,red.1,λ j mem. ap M.value (entry.5 j (within size j mem)) ∙ red.2 j mem)
+
+
+-- State the conclusion on the values actually read from the output
+-- buffer. Fits is only columnwise, since adjacent rows may be unrelated.
+mod _ (n : ℕ) (p : D.Row) (xs : P.Vec) (base : ℕ) where
+  values : D.Fits (js n) xs base p →
+      X.value (js n) (E.embed (D.row xs base)) ≡ X.value (js n) (E.embed p)
+  values h = fun_ext λ x. E.congruent (js n) x (E.embed (D.row xs base)) (E.embed p)
+      (all (js n) (λ j. E.embed (D.row xs base) j ≡ E.embed p j)
+       (λ j m. ap Q.of_int (h j m)))
+
+  transfer : (U : Point → Type 0) (q : Point) → D.Fits (js n) xs base p →
+      E.Residue (js n) U q p → E.Residue (js n) U q (D.row xs base)
+  transfer U q fit res =
+      let e = values fit in
+      (res.0,(res.1.0,λ x y a b.
+        ap (λ f. f x Q.- f y) e ∙ res.1.1 x y a b))
+
+mod _ (mask : P.Ids) (pins : List ℕ) (A : ℕ → Point) (b : Point) (es : Log)
+    (w : Point) (anchor : E.full (js (length mask)) A b pins es w)
+    (trace : E.Trace (js (length mask)) A (E.Pinned pins) [] es) where
+  abbrev d : ℕ
+  d = length mask
+
+  abbrev selected-face : Point → Type 0
+  selected-face = E.kept (js d) A b pins es
+
+  abbrev source-face : Point → Type 0
+  source-face = E.full (js d) A b pins es
+
+  abbrev log : E.Trace (js d) A selected-face [] es
+  log = narrow d pins selected-face A (λ _ h. h.1) [] es trace
+
+  -- A zero row proves constancy at the original anchor. A nonzero row
+  -- supplies the same extremizers (and the same signs of unboundedness)
+  -- as the original rational functional. Report in the original units.
+  pub report : (xs : P.Vec) (cols : P.Ids) (start work : ℕ) (ys : P.Vec) (out : P.Ids)
+      (code : ℕ) (ok : P.Accepted xs cols mask start true work ys out code) →
+      Pins mask pins → Snapshot d (E.finish [] es) xs cols →
+      (i : ℕ) → start + i < ok.0 → (q : Point) →
+      let base = (start + i) * d in
+      E.Encoding (js d) (E.Pinned pins) q (D.row xs base) →
+      E.Residue (js d) selected-face q (D.row ys base) ×
+      (P.Zero ys base d → O.Determined source-face (X.value (js d) q) (dot (js d) w q)) ×
+      ((l h : Option Point) →
+        X.Pair selected-face (X.value (js d) (E.embed (D.row ys base))) l h →
+        B.Result source-face (X.value (js d) q) l h)
+  report xs cols start work ys out code ok pin snap i hi q enc =
+      let base = (start + i) * d in
+      let info = query mask pins (E.finish [] es) xs cols start work ys out code ok pin snap i hi q enc in
+      let r = info.0 in
+      let good : E.Valid (js d) selected-face (E.finish [] es) q r =
+          (transport d pins selected-face q r.start r.start (λ _ h. h.1) (λ _ _. refl) info.1.0,
+           info.1.1,info.1.2) in
+      let answer = E.query (js d) A b pins es w anchor log q r good in
+      (transfer d (E.result r) ys base selected-face q info.2 answer.0,
+       λ zero. answer.1 (all (js d) (λ j. E.result r j ≡ Z.𝟘)
+         (λ j m. sym (info.2 j m) ∙ zero-at ys base d j zero (within d j m))),
+       λ l h pair. F.small (js d) A b pins es w anchor log q r good l h
+         (subst (λ f. X.Pair selected-face f l h) (values d (E.result r) ys base info.2) pair))
+
+  -- Independent calls may reuse endpoints only on the same certified
+  -- face and after signed-key equality. A reversed key swaps endpoints.
+  pub cached : (q p : Point) (r s : D.Row) →
+      E.Residue (js d) selected-face q r → E.Residue (js d) selected-face p s →
+      (flip turn : Bool) → X.SameKey (js d) flip r turn s →
+      (l h : Option Point) → X.Pair selected-face (X.value (js d) q) l h →
+      let lo = X.first flip l h in
+      let hi = X.first flip h l in
+      B.Result source-face (X.value (js d) p) (X.first turn lo hi) (X.first turn hi lo)
+  cached q p r s a c flip turn key l h pair =
+      let lo = X.first flip l h in
+      let hi = X.first flip h l in
+      F.answer (js d) A b pins es w anchor log p (X.first turn lo hi) (X.first turn hi lo)
+         (X.cache (js d) selected-face q p r s a c flip turn key l h pair)
+
+
+-- The host tests basis.size === live.length. Count a live column once,
+-- even if several source rows reduce to that same pivot.
+abbrev pub live : P.Ids → ℕ → ℕ
+live mask zero = 0
+live mask (suc k) = cond (eqb (P.id mask k) 0) (live mask k + 1) (live mask k)
+
+mod _ (ys : P.Vec) (out mask : P.Ids) (r : ℕ) (valid : C.Table ys out mask r) where
+  pub rank : (k : ℕ) → k ≤ length mask →
+      (P.Count out k ≤ live mask k) × ((P.Count out k ≡ live mask k) ↔ P.Full out mask k)
+  rank zero len = (omega,((λ _. refl),λ _. refl))
+  rank (suc k) len =
+      let prev = rank k (omega only len) in
+      let v = valid.1 k len in
+      elim (ℕ_discrete (P.id out k) 0) [
+        yes vacant ↦ elim (ℕ_discrete (P.id mask k) 0) [
+          yes free ↦ rw ((eqb-eq-true_iff _ _).1 vacant,(eqb-eq-true_iff _ _).1 free)
+            (omega only prev.0,
+             (λ e. absurd (omega only (prev.0,e)),
+             λ f. elim f.1 [ inl e ↦ absurd (omega only (e,free)) | inr nz ↦ absurd (nz vacant) ]))
+        | no fixed ↦ rw ((eqb-eq-true_iff _ _).1 vacant,(eqb-eq-false_iff _ _).1 fixed)
+            (prev.0,(λ eq. (prev.1.0 eq,inl (omega only (fixed,v.0))),λ f. prev.1.1 f.0)) ]
+      | no hit ↦ rw ((eqb-eq-false_iff _ _).1 hit,(eqb-eq-true_iff _ _).1 (v.2 hit).0)
+            (omega only prev.0,(λ eq. (prev.1.0 (omega only eq),inr hit),
+             λ f. omega only (prev.1.1 f.0))) ]
+
+-- This conclusion also covers a shorter initial batch. Once its rank
+-- is saturated, no assumption on how the remaining rows are encoded
+-- is needed. Their RHS values are checked at the anchor.
+pub saturated : (mask : P.Ids) (pins : List ℕ) (A : ℕ → Point) (b : Point)
+    (xs : P.Vec) (cols : P.Ids) (work : ℕ) (ys : P.Vec) (out : P.Ids)
+    (code : ℕ) (ok : P.Accepted xs cols mask 0 false work ys out code) →
+    Pins mask pins → Inputs (length mask) pins A xs ok.6 →
+    P.Count out (length mask) ≡ live mask (length mask) →
+    (m : ℕ) → ok.6 ≤ m → (w : Point) → Domain (length mask) pins A b m w →
+    (q : Point) → O.Determined (Domain (length mask) pins A b m)
+       (X.value (js (length mask)) q) (dot (js (length mask)) w q)
+saturated mask pins A b xs cols work ys out code ok pin inp size m le w hw q x hx =
+    let n = length mask in
+    let v = basis mask pins A xs cols work ys out code ok pin inp in
+    let read = C.packet xs cols mask 0 false work ys out code ok in
+    let full = (rank ys out mask (0 + read.2.1) read.2.11 n omega).1.0 size in
+    let form = complete mask pins A ok.6 ys out v.0 pin v.1 full in
+    let pre = prefix n pins A b ok.6 m v.0 v.1.0 le x hx in
+    early n pins A b ok.6 m v.0 v.1.0 le w hw v.1.1 form q x
+      (E.restrict (js n) A b pins v.0 x pre)

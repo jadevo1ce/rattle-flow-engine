@@ -1,0 +1,499 @@
+-- lp.ts phaseSeparation. Neither the proposed basis nor the integer
+-- system solver is trusted. The numerator vector alone must separate
+-- the ORIGINAL equations, after undoing row units and forced zeros.
+use Flow.ProbeRetry as P
+from Flow.ExactRetry use empty
+use Flow.ExactPivotResult as E
+use Flow.Simplex as S
+use Flow.SpillOptimalFace as O
+use Flow.UnitRows.Dyadic as D
+from Flow.Certificates use check_le, On, dot, transpose_rows, dot_along
+from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌ as ◌<ₙ◌, ◌≤◌ as ◌≤ₙ◌
+from native.Decide use ℕ_discrete
+from native.Bool use eqb, eqb-eq-false_iff
+use native.Int as Z
+from native.Int use ℤ, of_nat, ◌*◌ as ◌*ᶻ◌
+use native.Rat as Q
+from native.Rat use ℚ, 𝟘, 𝟙, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, neg, inv, fraction, nat, of_int,
+    mul_assoc, mul_comm, mul-zero, mul-one, mul-add, zero-mul, mul_nonneg, mul-pos,
+    inv-pos, mul-inv_of_pos, add_comm, add-neg, add-zero, add_mono,
+    ≤_of_≡, ≤_trans, ≤_dec, total, computes, sound
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, ◌&&◌, and-eq-true_iff, not, decide, decide_iff
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, fun_ext, subst, subst₂, ◌∙◌
+
+-- Use the original labels throughout. An input value p/2^e may
+-- already have absorbed a nonnegative binary exponent into p.
+-- Rows are oriented by phaseInitial before encoding. A wide row is
+-- indivisible: all its exact coefficients replace all numeric hints,
+-- with zero RHS and denominator 1, as in attachSourceBalance.
+abbrev pub Vec : Type 0
+Vec = ℕ → ℤ
+
+pub data Row : Type 0 where
+  ordinary : Vec → (ℕ → ℕ) → ℤ → ℕ → Row
+  mixed : Vec → (ℕ → ℕ) → ℤ → (d : ℕ) → 0 <ₙ d → Row
+  wide : Vec → Row
+
+abbrev pub entry : Row → ℕ → ℚ
+entry (ordinary p e z k) j = D.value (p j) (e j)
+entry (mixed p e z d h) j = D.value (p j) (e j)
+entry (wide a) j = of_int (a j)
+
+abbrev pub rhs : Row → ℚ
+rhs (ordinary p e z k) = D.value z k
+rhs (mixed p e z d h) = fraction z d
+rhs (wide a) = 𝟘
+
+-- Last two slots are b and the diagonal of the artificial block.
+abbrev pub Packed : Type 0
+Packed = Vec × ℤ × ℤ
+
+abbrev pub pack : List ℕ → Row → Packed
+pack js (ordinary p e z k) =
+    let m = D.largest p e z k js in
+    ((λ j. D.shifted (p j) (e j) m),D.shifted z k m,of_nat (2 ^ m))
+pack js (mixed p e z d h) =
+    let m = D.largest p e Z.𝟘 0 js in
+    ((λ j. D.shifted (p j) (e j) m *ᶻ of_nat d),of_nat (2 ^ m) *ᶻ z,of_nat (2 ^ m) *ᶻ of_nat d)
+pack js (wide a) = (a,Z.𝟘,Z.𝟙)
+
+abbrev pub Scaled : List ℕ → Row → Packed → Type 0
+Scaled js r z =
+    let u = of_int z.2 in
+    (𝟘 < u) × (of_int z.1 ≡ u * rhs r) × On js (λ j. of_int (z.0 j) ≡ u * entry r j)
+
+one : (x : ℚ) → 𝟙 * x ≡ x
+one x = mul_comm _ _ ∙ mul-one _
+
+swap : (a b c : ℚ) → a * b * c ≡ a * c * b
+swap a b c = mul_assoc a b c ∙ ap (a *◌) (mul_comm _ _) ∙ sym (mul_assoc _ _ _)
+
+power : (m : ℕ) → 𝟘 < of_int (of_nat (2 ^ m))
+power m = subst (𝟘 <◌) (sym (Q.of_int-of_nat _)) (D.positive m)
+
+shift : (p : ℤ) (k m : ℕ) → k ≤ₙ m →
+    of_int (D.shifted p k m) ≡ of_int (of_nat (2 ^ m)) * D.value p k
+shift p k m hk = D.shift-law p k m hk ∙ ap (◌* D.value p k) (sym (Q.of_int-of_nat _))
+
+depth : (js : List ℕ) (p : Vec) (e : ℕ → ℕ) (z : ℤ) (k m : ℕ) →
+    D.largest p e z k js ≤ₙ m → (k ≤ₙ m) × On js (λ j. e j ≤ₙ m)
+depth [] p e z k m le = (le,tt)
+depth (j ∷ js) p e z k m le =
+    let h = depth js p e z k m omega in (h.0,(omega,h.1))
+
+each : {I : Type 0} (js : List I) (A B : I → Type 0) →
+    ((j : I) → A j → B j) → On js A → On js B
+each [] A B f h = tt
+each (j ∷ js) A B f h = (f j h.0,each js A B f h.1)
+
+all : {I : Type 0} (js : List I) (A : I → Type 0) → ((j : I) → A j) → On js A
+all [] A f = tt
+all (j ∷ js) A f = (f j,all js A f)
+
+pub scaled : (js : List ℕ) (r : Row) → Scaled js r (pack js r)
+scaled js (ordinary p e z k) =
+    let m = D.largest p e z k js in
+    let h = depth js p e z k m omega in
+    (power m,shift z k m h.0,
+     each js (λ j. e j ≤ₙ m)
+       (λ j. of_int (D.shifted (p j) (e j) m) ≡ of_int (of_nat (2 ^ m)) * D.value (p j) (e j))
+       (λ j. shift (p j) (e j) m) h.1)
+scaled js (mixed p e z d hd) =
+    let m = D.largest p e Z.𝟘 0 js in
+    let a = of_nat (2 ^ m) in
+    let u = a *ᶻ of_nat d in
+    let pos : 𝟘 < nat d = λ bad. omega only (hd,Q.nat_reflects d 0 bad) in
+    let posd = subst (𝟘 <◌) (sym (Q.of_int-of_nat d)) pos in
+    let cancel = mul_comm (of_int (of_nat d)) (fraction z d) ∙ Q.fraction-mul_cancel z hd in
+    (subst (𝟘 <◌) (sym (Q.of_int-mul a (of_nat d))) (mul-pos _ _ (power m) posd),
+     Q.of_int-mul a z ∙ ap (of_int a *◌) (sym cancel) ∙ sym (mul_assoc _ _ _)
+       ∙ ap (◌* fraction z d) (sym (Q.of_int-mul _ _)),
+     each js (λ j. e j ≤ₙ m)
+       (λ j. of_int (D.shifted (p j) (e j) m *ᶻ of_nat d) ≡ of_int u * D.value (p j) (e j))
+       (λ j le. Q.of_int-mul _ _ ∙ ap (◌* of_int (of_nat d)) (shift (p j) (e j) m le)
+          ∙ swap _ _ _ ∙ ap (◌* D.value (p j) (e j)) (sym (Q.of_int-mul _ _)))
+       (depth js p e Z.𝟘 0 m omega).1)
+scaled js (wide a) =
+    (subst (𝟘 <◌) (sym (Q.of_int-of_nat 1)) Q.zero-lt-one,
+     Q.of_int-of_nat 0 ∙ sym (mul-zero _),
+     all js (λ j. of_int (a j) ≡ of_int Z.𝟙 * of_int (a j))
+       (λ j. sym (ap (◌* of_int (a j)) (Q.of_int-of_nat 1) ∙ one _)))
+-- The artificial selector (inr k) reads only row k. These columns
+-- propose a multiplier. They are not constraints on a Farkas proof.
+abbrev pub select : List ℕ → (ℕ → Row) → ℕ → ℕ ⊎ ℕ → ℤ
+select js rows i (inl j) = (pack js (rows i)).0 j
+select js rows i (inr k) = elim (ℕ_discrete i k) [ yes _ ↦ (pack js (rows i)).2 | no _ ↦ Z.𝟘 ]
+
+pub artificial : (js : List ℕ) (rows : ℕ → Row) (i k : ℕ) →
+    let u = of_int (pack js (rows i)).2 in
+    (𝟘 < u) × (of_int (select js rows i (inr k)) ≡ u * S.identity ℕ_discrete k i)
+artificial js rows i k = ((scaled js (rows i)).0,apply (ℕ_discrete i k))
+  where
+    apply : (v : Dec (i ≡ k)) →
+        of_int (elim v [ yes _ ↦ (pack js (rows i)).2 | no _ ↦ Z.𝟘 ]) ≡
+        of_int (pack js (rows i)).2 * S.unit-entry v
+    apply (yes _) = sym (mul-one _)
+    apply (no _) = Q.of_int-of_nat 0 ∙ sym (mul-zero _)
+
+-- Undo the orientation of the exact RHS as well as the row. This also
+-- covers rechecking on the source matrix after a balanced basis proposal.
+abbrev pub sign : Bool → ℚ
+sign f = cond f (neg 𝟙) 𝟙
+
+square : (f : Bool) → sign f * sign f ≡ 𝟙
+unfolding computes
+square true = sound refl
+square false = mul-one _
+
+abbrev pub raw : (ℕ → Row) → (ℕ → Bool) → ℕ → ℕ → ℚ
+raw rows flip i j = sign (flip i) * entry (rows i) j
+
+abbrev pub original : (ℕ → Row) → (ℕ → Bool) → ℕ → ℚ
+original rows flip i = sign (flip i) * rhs (rows i)
+
+abbrev pub adjusted : List ℕ → (ℕ → Row) → (ℕ → Bool) → Vec → ℕ → ℚ
+adjusted js rows flip y i = of_int (y i) * of_int (pack js (rows i)).2 * sign (flip i)
+
+term : (y u z : ℤ) (f : Bool) (a : ℚ) → of_int z ≡ of_int u * a →
+    of_int y * of_int u * sign f * (sign f * a) ≡ of_int (y *ᶻ z)
+term y u z f a eq =
+    mul_assoc _ (sign f) (sign f * a)
+    ∙ ap (of_int y * of_int u *◌) (sym (mul_assoc _ _ _) ∙ ap (◌* a) (square f) ∙ one a)
+    ∙ mul_assoc _ _ _ ∙ ap (of_int y *◌) (sym eq) ∙ sym (Q.of_int-mul _ _)
+
+mod _ (js : List ℕ) (rows : ℕ → Row) (flip : ℕ → Bool) (y : Vec) where
+  pub exact-dot : (rs : List ℕ) (v : Vec) (a : ℕ → ℚ) →
+      ((i : ℕ) → S.Present i rs → of_int (v i) ≡ of_int (pack js (rows i)).2 * a i) →
+      dot rs (adjusted js rows flip y) (λ i. sign (flip i) * a i) ≡ of_int (E.idot rs y v)
+  unfolding dot
+  exact-dot [] v a h = sym (Q.of_int-of_nat 0)
+  exact-dot (i ∷ rs) v a h =
+      ap₂ ◌+◌ (term (y i) _ (v i) (flip i) (a i) (h i (inl refl)))
+        (exact-dot rs v a (λ j p. h j (inr p))) ∙ sym (Q.of_int-add _ _)
+
+-- Exactly the last backwards scan over the touched ordinary columns,
+-- skipping zero products being extensionally the same integer dot.
+abbrev pub scan : List ℕ → (ℕ → ℤ) → Bool
+scan [] d = true
+scan (j ∷ js) d = Z.leb (d j) Z.𝟘 && scan js d
+
+scan-ok : (js : List ℕ) (d : ℕ → ℤ) → scan js d ≡ true → On js (λ j. d j Z.≤ Z.𝟘)
+scan-ok [] d ok = tt
+scan-ok (j ∷ js) d ok =
+    let h = (and-eq-true_iff _ _).0 ok in
+    ((Z.leb-eq-true_iff _ _).0 h.0,scan-ok js d h.1)
+
+all-present : (ks : List ℕ) → On ks (λ j. S.Present j ks)
+all-present [] = tt
+all-present (j ∷ ks) =
+    (inl refl,each ks (λ k. S.Present k ks) (λ k. S.Present k (j ∷ ks))
+      (λ k. inr) (all-present ks))
+
+mod _ (rs js : List ℕ) (rows : ℕ → Row) (y : Vec) where
+  abbrev pub sums : ℕ → ℤ
+  sums j = E.idot rs y (λ i. (pack js (rows i)).0 j)
+
+  abbrev pub separation : Bool
+  separation = Z.ltb Z.𝟘 (E.idot rs y (λ i. (pack js (rows i)).1)) && scan js sums
+
+  pub refutes : (flip : ℕ → Bool) → separation ≡ true →
+      P.Refutes rs js (raw rows flip) (original rows flip) (adjusted js rows flip y)
+  refutes flip ok =
+      let h = (and-eq-true_iff _ _).0 ok in
+      let pos = (Z.ltb-eq-true_iff _ _).0 h.0 in
+      let val = exact-dot js rows flip y rs (λ i. (pack js (rows i)).1)
+          (λ i. rhs (rows i)) (λ i _. (scaled js (rows i)).1) in
+      (convert js (scan-ok js sums h.1) (all-present js),
+       subst₂ ◌<◌ (Q.of_int-of_nat 0) (sym val) (Q.of_int-<.1 pos))
+    where
+      convert : (ks : List ℕ) → On ks (λ j. sums j Z.≤ Z.𝟘) → On ks (λ j. S.Present j js) →
+          On ks (λ j. transpose_rows rs (raw rows flip) (adjusted js rows flip y) j ≤ 𝟘)
+      convert [] le mem = tt
+      convert (j ∷ ks) le mem =
+          let val = exact-dot js rows flip y rs (λ i. (pack js (rows i)).0 j)
+            (λ i. entry (rows i) j) (λ i _. O.member j js
+             (λ k. of_int ((pack js (rows i)).0 k) ≡ of_int (pack js (rows i)).2 * entry (rows i) k)
+             mem.0 (scaled js (rows i)).2) in
+          (subst₂ ◌≤◌ (sym val) (Q.of_int-of_nat 0) (Q.of_int-≤.1 le.0),convert ks le.1 mem.1)
+-- Zero padding is sound for dropped ROWS. It is not sound for a
+-- dropped COLUMN: its dot may be positive despite all other checks.
+pub pad : (rs js : List ℕ) (A : ℕ → ℕ → ℚ) (b y : ℕ → ℚ) (keep : ℕ → Bool) →
+    P.Refutes (O.pending keep rs) js A b y →
+    P.Refutes rs js A b (O.restore keep y)
+pad rs js A b y keep h =
+    (each js (λ j. transpose_rows (O.pending keep rs) A y j ≤ 𝟘)
+       (λ j. transpose_rows rs A (O.restore keep y) j ≤ 𝟘)
+       (λ j le. subst (◌≤ 𝟘) (sym (O.expand keep rs y (λ i. A i j))) le) h.0,
+     subst (𝟘 <◌) (sym (O.expand keep rs y b)) h.1)
+
+-- If the column's old dot is positive, subtract a multiple of
+-- the zero-RHS pinning row. Orient this row so its live entries
+-- are nonnegative. The newly restored dot is then exactly zero.
+amount : (w p : ℚ) → 𝟘 < p → (t : ℚ) × (𝟘 ≤ t) × (w ≤ t * p)
+amount w p pos = elim (≤_dec w 𝟘) [
+    inl le ↦ (𝟘,Q.≤_refl _,subst (w ≤◌) (sym (zero-mul p)) le)
+  | inr gt ↦
+    let eq = mul_assoc w (inv p) p ∙ ap (w *◌) (mul_comm _ _ ∙ mul-inv_of_pos _ pos) ∙ mul-one w in
+    (w * inv p,mul_nonneg _ _ (total _ _ gt) (total _ _ (inv-pos _ pos)),≤_of_≡ _ _ (sym eq)) ]
+
+subtract : (t a w : ℚ) → w ≤ t * a → neg t * a + w ≤ 𝟘
+subtract t a w h =
+    let le = add_mono w (t * a) (neg t * a) h in
+    let zero = ap₂ ◌+◌ (mul_comm t a) (mul_comm (neg t) a)
+         ∙ sym (mul-add a t (neg t)) ∙ ap (a *◌) (add-neg t) ∙ mul-zero a in
+    subst₂ ◌≤◌ (add_comm _ _) zero le
+
+sym-dot : (rs : List ℕ) (v a : ℕ → ℚ) → dot rs v a ≡ dot rs a v
+unfolding dot
+sym-dot [] v a = refl
+sym-dot (i ∷ rs) v a = ap₂ ◌+◌ (mul_comm _ _) (sym-dot rs v a)
+
+abbrev pub update : (ℕ → ℚ) → ℕ → ℚ → ℕ → ℚ
+update y i k r = k * S.identity ℕ_discrete i r + y r
+
+adjustment : (rs : List ℕ) (i : ℕ) (k : ℚ) (y a : ℕ → ℚ) →
+    S.Distinct rs → S.Present i rs → dot rs (update y i k) a ≡ k * a i + dot rs y a
+adjustment rs i k y a dist ri =
+    let v = S.identity ℕ_discrete i in
+    dot_along rs a y v k ∙ ap (λ q. k * q + dot rs y a)
+      (sym-dot rs v a ∙ S.identity-dot ℕ_discrete rs a i dist ri)
+
+abbrev pub drop : ℕ → List ℕ → List ℕ
+drop j = O.pending (λ k. not (eqb k j))
+
+-- A single same-sign row may be repeated in the log, one nonzero
+-- live column at a time. The sign condition is needed only before
+-- this step, never on columns removed earlier by propagation.
+abbrev pub Pin : Type 0
+Pin = ℕ × ℕ × Bool
+
+abbrev pub Valid : List ℕ → List ℕ → (ℕ → ℕ → ℚ) → (ℕ → ℚ) → Pin → Type 0
+Valid rs js A b p =
+    S.Present p.0 rs × (b p.0 ≡ 𝟘) × S.Present p.1 js ×
+    (𝟘 < sign p.2 * A p.0 p.1) × On js (λ k. 𝟘 ≤ sign p.2 * A p.0 k)
+
+mod _ (rs js : List ℕ) (A : ℕ → ℕ → ℚ) (b : ℕ → ℚ) (p : Pin)
+    (dist : S.Distinct rs) (valid : Valid rs js A b p)
+    (y : ℕ → ℚ) (h : P.Refutes rs (drop p.1 js) A b y) where
+  abbrev w : ℕ → ℚ
+  w = transpose_rows rs A y
+
+  abbrev a : ℕ → ℚ
+  a k = sign p.2 * A p.0 k
+
+  abbrev t : ℚ
+  t = (amount (w p.1) (a p.1) valid.3).0
+
+  bound : (k : ℕ) → S.Present k js → w k ≤ t * a k
+  bound k hit = elim (ℕ_discrete k p.1) [
+      yes eq ↦ subst (λ j. w j ≤ t * a j) (sym eq) (amount (w p.1) (a p.1) valid.3).2
+    | no ne ↦
+      let live : not (eqb k p.1) ≡ true = rw ((eqb-eq-false_iff k p.1).1 ne) refl in
+      let mem = O.selected (λ j. not (eqb j p.1)) k js hit live in
+      let lo = O.member k (drop p.1 js) (λ j. w j ≤ 𝟘) mem h.0 in
+      let ht = (amount (w p.1) (a p.1) valid.3).1 in
+      ≤_trans _ _ _ lo (mul_nonneg t (a k) ht (O.member k js (λ j. 𝟘 ≤ a j) hit valid.4)) ]
+
+  abbrev z : ℕ → ℚ
+  z = update y p.0 (neg t * sign p.2)
+
+  col : (k : ℕ) → S.Present k js → transpose_rows rs A z k ≤ 𝟘
+  col k hit =
+      let eq = adjustment rs p.0 (neg t * sign p.2) y (λ i. A i k) dist valid.0
+          ∙ ap (◌+ w k) (mul_assoc _ _ _) in
+      subst (◌≤ 𝟘) (sym eq) (subtract t (a k) (w k) (bound k hit))
+
+  pub restore : (v : ℕ → ℚ) × P.Refutes rs js A b v
+  restore =
+      let eq = adjustment rs p.0 (neg t * sign p.2) y b dist valid.0
+          ∙ ap (λ r. r + dot rs y b) (ap (neg t * sign p.2 *◌) valid.1 ∙ mul-zero _)
+          ∙ add_comm _ _ ∙ add-zero _ in
+      (z,(each js (λ j. S.Present j js) (λ j. transpose_rows rs A z j ≤ 𝟘)
+         col (all-present js),subst (𝟘 <◌) (sym eq) h.1))
+abbrev pub live : List ℕ → List Pin → List ℕ
+live js [] = js
+live js (p ∷ ps) = live (drop p.1 js) ps
+
+mod _ (rs : List ℕ) (A : ℕ → ℕ → ℚ) (b : ℕ → ℚ) where
+  abbrev pub Propagated : List ℕ → List Pin → Type 0
+  Propagated js [] = Unit
+  Propagated js (p ∷ ps) = Valid rs js A b p × Propagated (drop p.1 js) ps
+
+  pub lift : (js : List ℕ) (ps : List Pin) → S.Distinct rs → Propagated js ps →
+      (y : ℕ → ℚ) → P.Refutes rs (live js ps) A b y → (v : ℕ → ℚ) × P.Refutes rs js A b v
+  lift js [] dist log y h = (y,h)
+  lift js (p ∷ ps) dist log y h =
+      let k = lift (drop p.1 js) ps dist log.1 y h in
+      restore rs js A b p dist log.0 k.0 k.1
+
+  -- attachSourceBalance checks sign and support at every position.
+  -- A zero hint on a locked RHS must also mean an exact zero.
+  -- No agreement of magnitudes or cancellation is assumed here.
+  abbrev pub Support : (ℕ → ℕ → ℚ) → (ℕ → ℚ) → Type 0
+  Support H d = ((i : ℕ) → S.Present i rs → d i ≡ 𝟘 → b i ≡ 𝟘) ×
+      ((i : ℕ) → S.Present i rs → (j : ℕ) (f : Bool) →
+        ((𝟘 ≤ sign f * H i j) → (𝟘 ≤ sign f * A i j)) ×
+        ((𝟘 < sign f * H i j) → (𝟘 < sign f * A i j)))
+
+mod _ (rs : List ℕ) (A : ℕ → ℕ → ℚ) (b : ℕ → ℚ) where
+  pub supported : (H : ℕ → ℕ → ℚ) (d : ℕ → ℚ) → Support rs A b H d →
+      (js : List ℕ) (ps : List Pin) → Propagated rs H d js ps → Propagated rs A b js ps
+  supported H d h js [] log = tt
+  supported H d h js (p ∷ ps) log =
+      let q = log.0 in
+      let at = h.1 p.0 q.0 in
+      ((q.0,h.0 p.0 q.0 q.1,q.2,(at p.1 p.2).1 q.3,
+        each js (λ k. 𝟘 ≤ sign p.2 * H p.0 k) (λ k. 𝟘 ≤ sign p.2 * A p.0 k)
+         (λ k. (at k p.2).0) q.4),
+       supported H d h (drop p.1 js) ps log.1)
+
+-- Even if presolve has removed every ordinary column, the RHS
+-- must be strictly separated. Restore the actual full multiplier
+-- before submitting it to the independent ProbeRetry checker.
+mod _ (rs js : List ℕ) (rows : ℕ → Row) (flip : ℕ → Bool)
+    (keep : ℕ → Bool) (ps : List Pin) (y : Vec) where
+  abbrev A : ℕ → ℕ → ℚ
+  A = raw rows flip
+
+  abbrev b : ℕ → ℚ
+  b = original rows flip
+
+  abbrev pub Passed : Type 0
+  Passed = separation (O.pending keep rs) (live js ps) rows y ≡ true
+
+  pub full : S.Distinct rs → Propagated rs A b js ps → Passed →
+      (v : ℕ → ℚ) × P.Refutes rs js A b v
+  full dist log h =
+      let checked = refutes (O.pending keep rs) (live js ps) rows y flip h in
+      let z = adjusted (live js ps) rows flip y in
+      lift rs A b js ps dist log (O.restore keep z) (pad rs (live js ps) A b z keep checked)
+
+  pub publish : (H : ℕ → ℕ → ℚ) (d : ℕ → ℚ) → Support rs A b H d →
+      S.Distinct rs → Propagated rs H d js ps → Passed →
+      (v : ℕ → ℚ) × (P.retry rs js A b [ P.negative v ] ≡ empty) ×
+      ((x : ℕ → ℚ) → ¬ P.Domain rs js A b x)
+  publish H d support dist log h =
+      let k = full dist (supported rs A b H d support js ps log) h in
+      let ok = (decide_iff (P.check rs js A b k.0)).1 k.1 in
+      (k.0,rw ok refl,P.contradiction rs js A b k.0 k.1)
+-- Pre-orientation interface. On a negative mixed RHS the stored
+-- *numerator* is negated, never replaced by the rounded hint. Wide
+-- rows have RHS 0 and do not undergo a sign change.
+abbrev pub reversed : Row → Bool → Bool
+reversed (wide a) f = false
+reversed (ordinary p e z k) f = f
+reversed (mixed p e z d h) f = f
+
+abbrev pub phase : Row → Bool → Row
+phase r false = r
+phase (wide a) true = wide a
+phase (ordinary p e z k) true = ordinary (λ j. Z.neg (p j)) e (Z.neg z) k
+phase (mixed p e z d h) true = mixed (λ j. Z.neg (p j)) e (Z.neg z) d h
+
+undo : (p : ℤ) (d : ℕ) → neg 𝟙 * fraction (Z.neg p) d ≡ fraction p d
+undo p d =
+    let x = fraction p d in
+    let v = neg 𝟙 * neg x in
+    let z = sym (mul-add (neg x) 𝟙 (neg 𝟙)) ∙ ap (neg x *◌) (add-neg 𝟙) ∙ mul-zero _ in
+    let cancel = ap₂ ◌+◌ (sym (mul-one (neg x))) (mul_comm _ _) ∙ z in
+    ap (neg 𝟙 *◌) (sym (Q.neg-fraction p d)) ∙ sym (add-zero v)
+      ∙ ap (v +◌) (sym (add-neg x) ∙ add_comm _ _)
+      ∙ sym (Q.add_assoc v (neg x) x)
+      ∙ ap (◌+ x) (add_comm _ _ ∙ cancel) ∙ add_comm _ _ ∙ add-zero _
+
+pub orientation : (r : Row) (f : Bool) →
+    ((j : ℕ) → sign (reversed r f) * entry (phase r f) j ≡ entry r j) ×
+    (sign (reversed r f) * rhs (phase r f) ≡ rhs r)
+orientation (wide a) true = (λ j. one _,one _)
+orientation (wide a) false = (λ j. one _,one _)
+orientation (ordinary p e z k) true = (λ j. undo (p j) (2 ^ e j),undo z (2 ^ k))
+orientation (ordinary p e z k) false = (λ j. one _,one _)
+orientation (mixed p e z d h) true = (λ j. undo (p j) (2 ^ e j),undo z d)
+orientation (mixed p e z d h) false = (λ j. one _,one _)
+
+mod _ (src : ℕ → Row) (negRhs : ℕ → Bool) where
+  abbrev pub matrix : ℕ → ℕ → ℚ
+  matrix i = entry (src i)
+
+  abbrev pub right : ℕ → ℚ
+  right i = rhs (src i)
+
+  abbrev pub oriented : ℕ → Row
+  oriented i = phase (src i) (negRhs i)
+
+  abbrev flips : ℕ → Bool
+  flips i = reversed (src i) (negRhs i)
+
+  pub sourced : (rs js : List ℕ) (keep : ℕ → Bool) (ps : List Pin) (y : Vec) →
+      S.Distinct rs → Propagated rs matrix right js ps →
+      separation (O.pending keep rs) (live js ps) oriented y ≡ true →
+      (v : ℕ → ℚ) × P.Refutes rs js matrix right v
+  sourced rs js keep ps y dist log passed =
+      let m : raw oriented flips ≡ matrix = fun_ext λ i. fun_ext (orientation (src i) (negRhs i)).0 in
+      let e : original oriented flips ≡ right = fun_ext λ i. (orientation (src i) (negRhs i)).1 in
+      let h = subst₂ (λ a b. Propagated rs a b js ps) (sym m) (sym e) log in
+      let k = full rs js oriented flips keep ps y dist h passed in
+      (k.0,subst₂ (λ a b. P.Refutes rs js a b k.0) m e k.1)
+-- A = [1/2,1/2]ᵀ with mixed 1/3 and ordinary 1/4.
+-- The two positive row scales must be 6 and 4. The last two
+-- numerators below respectively fail the column and strict RHS tests.
+mod _ where
+  abbrev pair : ℕ → Row
+  pair i = cond (eqb i 0) (mixed (λ _. Z.𝟙) (λ _. 1) Z.𝟙 3 omega)
+      (ordinary (λ _. Z.𝟙) (λ _. 1) Z.𝟙 2)
+
+  abbrev run : ℕ → ℕ → Bool
+  run a b = separation [ 0,1 ] [ 0 ] pair
+      (λ i. cond (eqb i 0) (of_nat a) (Z.neg (of_nat b)))
+
+  pub checked :
+      ((pack [ 0 ] (pair 0)).2 ≡ of_nat 6) × ((pack [ 0 ] (pair 1)).2 ≡ of_nat 4) ×
+      (run 2 3 ≡ true) × (run 1 1 ≡ false) × (run 1 2 ≡ false)
+  unfolding Z.computes
+  checked = (refl,refl,refl,refl,refl)
+
+-- The two wide rows −x = 0 and x − y = 0 successively force
+-- x and y to zero. The last equation −y/2 = −1/3 survives as
+-- 0 = 1 after projection, orientation and clearing. Extending the
+-- multiplier by zeros would leave a POSITIVE dot on the old y column.
+mod _ where
+  unfolding computes Z.computes dot check_le decide
+
+  abbrev src : ℕ → Row
+  src i = cond (eqb i 0) (wide (λ j. cond (eqb j 0) (Z.neg Z.𝟙) Z.𝟘))
+      (cond (eqb i 1) (wide (λ j. cond (eqb j 0) Z.𝟙 (Z.neg Z.𝟙)))
+        (mixed (λ j. cond (eqb j 0) Z.𝟘 (Z.neg Z.𝟙)) (λ _. 1) (Z.neg Z.𝟙) 3 omega))
+
+  abbrev rs : List ℕ
+  rs = [ 0,1,2 ]
+
+  abbrev js : List ℕ
+  js = [ 0,1 ]
+
+  abbrev ps : List Pin
+  ps = [ (0,0,true),(1,1,true) ]
+
+  abbrev keep : ℕ → Bool
+  keep i = eqb i 2
+
+  abbrev mat : ℕ → ℕ → ℚ
+  mat i = entry (src i)
+
+  abbrev target : ℕ → ℚ
+  target i = rhs (src i)
+
+  pub propagation : Propagated rs mat target js ps
+  propagation =
+      ((inl refl,refl,inl refl,λ h. h,
+        ((decide_iff (check_le 𝟘 (sign true * mat 0 0))).0 refl,((decide_iff (check_le 𝟘 (sign true * mat 0 1))).0 refl,tt))),
+       ((inr (inl refl),refl,inl refl,λ h. h,((decide_iff (check_le 𝟘 (sign true * mat 1 1))).0 refl,tt)),tt))
+
+  pub zero-columns : (live js ps ≡ []) ×
+      (separation (O.pending keep rs) (live js ps) (oriented src keep) (λ _. Z.𝟙) ≡ true) ×
+      (𝟘 < transpose_rows rs mat (λ i. cond (keep i) (neg (nat 3)) 𝟘) 1)
+  zero-columns = (refl,refl,λ h. h)
+
+  pub restored : (v : ℕ → ℚ) × P.Refutes rs js mat target v
+  restored = sourced src keep rs js keep ps (λ _. Z.𝟙) (grind_qf) propagation zero-columns.1

@@ -1,0 +1,895 @@
+-- The pivot proposer scales whole columns, including the objective.
+-- Work with magnitudes only for gcd decisions. The matrix and prices
+-- themselves remain signed and the input equalities remain rational.
+use UnitPlanSpec as P
+use Flow.RecoverPlan as L
+use Flow.RecoveryReceipt as T
+use RecoverPlanSpec as K
+from native.List use get_or,length
+use Flow.PivotUnits as U
+use Flow.ExactPivotResult as R
+use Flow.WidePivotResult as W
+use Flow.Simplex as S
+use Flow.CertificateDivide as D
+use Flow.RationalGcd as G
+use Flow.StepGapChecked as X
+use Flow.EuclidPlanChecked as E
+from Flow.Certificates use On, dot
+use native.Nat as N
+use native.Int as Z
+use native.Rat as Q
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌∣◌, ◌≤◌, ◌<◌
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right
+from native.Decide use dec_lt
+from native.Bool use eqb, ltb, ltb-eq-true_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Int use ℤ, nat_abs, of_nat, ◌+◌ as ◌+ᶻ◌, ◌<◌ as ◌<ᶻ◌, ◌*◌ as ◌*ᶻ◌
+from native.Rat use ℚ, 𝟘, of_int, inv, ◌*◌ as ◌*ᵣ◌, ◌≤◌ as ◌≤ᵣ◌, ◌<◌ as ◌<ᵣ◌
+from std.List use List
+from std.Bool use Bool, true, false, cond, not, ◌||◌
+from std.Option use Option, some, none, none-ne-some, some-injective
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ◌≢◌
+from std.Path use ap, ap₂, subst, subst₂, sym, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Vec : Type 0
+Vec = ℕ → ℕ
+
+-- The order of a,b matters. Check #4096 must still see the terminal
+-- zero. Only exhaustion of that ordered search can weaken the factor to
+-- one. A failed arithmetic receipt is not a successful search.
+abbrev pub fallback : Option ℕ → ℕ
+fallback none = 1
+fallback (some x) = x
+
+abbrev pub merge : ℕ → ℕ → ℕ
+merge a b = fallback (X.euclid 4096 a b)
+
+pub deadline : (a b k x : ℕ) → E.Steps a b k x 0 →
+    ((k < 4096 → merge a b ≡ x) × (4096 ≤ k → merge a b ≡ 1))
+deadline a b k x steps =
+    (λ lt. ap fallback (G.finished steps 4096 lt),
+     λ ge. ap fallback (G.overrun steps 4096 ge))
+
+pub common : (a b : ℕ) → (merge a b ∣ a) × (merge a b ∣ b)
+common a b = rw (X.computed 4096 a b) (both (X.enough 4096 a b))
+  where
+    both : (yes : Bool) → let t = fallback (cond yes (some (gcd a b)) none) in
+        (t ∣ a) × (t ∣ b)
+    both true = (gcd-dvd_left a b,gcd-dvd_right a b)
+    both false = (N.one-dvd a,N.one-dvd b)
+
+abbrev pub step : ℕ → ℕ → ℕ
+step a b = cond (eqb a 1 || eqb b 0) a (merge a b)
+
+pub divides : (a b : ℕ) → (step a b ∣ a) × (step a b ∣ b)
+divides a b =
+    let z : (a ≡ 1) ⊎ (b ≡ 0) ⊎ ((a ≢ 1) × (b ≢ 0)) = grind in
+    elim z [
+     inl e ↦ rw e (N.dvd_refl _,N.one-dvd b) |
+     inr r ↦ elim r [
+       inl e ↦ let t : eqb a 1 || eqb b 0 ≡ true = grind only e in
+          rw (t,e) (N.dvd_refl _,N.dvd-zero _) |
+       inr p ↦ let t : eqb a 1 || eqb b 0 ≡ false = grind only (p.0,p.1) in
+          rw t (common a b) ] ]
+
+abbrev pub gather : Vec → ℕ → ℕ
+gather v zero = 0
+gather v (suc n) = step (gather v n) (v n)
+
+pub divisor : (v : Vec) (n i : ℕ) → i < n → gather v n ∣ v i
+divisor v zero i hi = absurd omega
+divisor v (suc n) i hi =
+    let u = divides (gather v n) (v n) in
+    elim (dec_lt i n) [
+       yes lt ↦ N.dvd_trans _ u.0 (divisor v n i lt) |
+       no ge ↦ let e : i ≡ n = omega in rw e u.1 ]
+
+pub empty : (v : Vec) (n : ℕ) → (gather v n ≡ 0) ↔ ((i : ℕ) → i < n → v i ≡ 0)
+empty v zero = (λ _ i h. absurd omega,λ _. refl)
+empty v (suc n) =
+    (λ eq i hi. N.eq-zero_of_zero-dvd (subst (◌∣ v i) eq (divisor v _ i hi)),
+     λ h. rw ((empty v n).1 (λ i hi. h i omega),h n omega) refl)
+
+-- The actual signed quotient used in the adapter is exact in these
+-- branches. No truncation of a negative value can enter the LP.
+abbrev pub divide : ℤ → ℕ → ℤ
+divide a u = D.quotient a (of_nat u)
+
+pub recovered : (a : ℤ) (u : ℕ) → 0 < u → u ∣ nat_abs a →
+    (of_nat u *ᶻ divide a u ≡ a) × (D.exact a (of_nat u) ≡ some (divide a u)) ×
+    (nat_abs (divide a u) ≤ nat_abs a)
+recovered a u pos dvd =
+    let p = Z.nat_abs-of_nat u in
+    let h : 0 < nat_abs (of_nat u) = omega only (p,pos) in
+    let e = (D.equation a (of_nat u) h).1 (rw p (N.mod-eq-zero_of_dvd u dvd)) in
+    (Z.mul_comm _ _ ∙ e,(D.unique _ _ _ h).1 e,
+      omega only (D.mag _ _,N.div-le_self (nat_abs a) (nat_abs (of_nat u))))
+
+abbrev pub unit : ℕ → ℕ
+unit zero = 1
+unit (suc v) = suc v
+
+pub adjust : (g : ℕ) → (0 < unit g) × (unit g ∣ g)
+adjust zero = (omega,N.one-dvd _)
+adjust (suc g) = (omega,N.dvd_refl _)
+
+abbrev pub column : (m : ℕ) → W.Mat → Vec
+column m A j = gather (λ i. nat_abs (A i j)) m
+
+abbrev pub priced : Vec → W.Vec → Vec
+priced gs c j = cond (eqb (nat_abs (c j)) 0) 0 (gs j)
+
+abbrev pub price : (n : ℕ) → Vec → W.Vec → ℕ
+price n gs c = unit (gather (priced gs c) n)
+
+pub available : (n : ℕ) (gs : Vec) (c : W.Vec) →
+    (0 < price n gs c) × ((j : ℕ) → j < n → 0 < nat_abs (c j) → price n gs c ∣ gs j)
+available n gs c =
+    let adj = adjust (gather (priced gs c) n) in
+    (adj.0,λ j lt pos.
+      let e : priced gs c j ≡ gs j = rw ((eqb-eq-false_iff _ _).1 (λ h. omega only (h,pos))) refl in
+      N.dvd_trans _ adj.1 (subst (gather (priced gs c) n ∣◌) e (divisor (priced gs c) n j lt)))
+
+-- h is the secondary factor shared with the price. A priced empty
+-- column must still carry p even though it has no matrix entries.
+abbrev pub secondary : ℕ → ℕ → ℤ → ℕ
+secondary p g c = cond (eqb (nat_abs c) 0 || eqb g 0) 1 (merge (g / p) (nat_abs c))
+
+abbrev pub factor : ℕ → ℕ → ℤ → ℕ
+factor p g c = cond (eqb (nat_abs c) 0) (unit g) (p * secondary p g c)
+
+abbrev pub reduced : ℕ → ℕ → ℤ → ℤ
+reduced p g c = divide c (secondary p g c)
+
+pub secondary-law : (p g : ℕ) (c : ℤ) →
+    let h = secondary p g c in (0 < h) × (h ∣ nat_abs c) × (h ∣ g / p)
+secondary-law p g c =
+    let zeroes : (eqb (nat_abs c) 0 || eqb g 0 ≡ true) ⊎
+                 (eqb (nat_abs c) 0 || eqb g 0 ≡ false) = grind in
+    elim zeroes [
+      inl t ↦ rw t (omega,N.one-dvd _,N.one-dvd _) |
+      inr f ↦ let u = common (g / p) (nat_abs c) in
+        rw f (N.pos_of_dvd_of_pos u.1 (grind only f),u.1,u.0) ]
+
+pub column-law : (p g : ℕ) (c : ℤ) → 0 < p → (0 < nat_abs c → p ∣ g) →
+    let u = factor p g c in let h = secondary p g c in
+    (0 < u) × (u ∣ g) × (of_nat u *ᶻ reduced p g c ≡ of_nat p *ᶻ c) ×
+    (nat_abs (reduced p g c) ≤ nat_abs c) ×
+    (D.exact c (of_nat h) ≡ some (reduced p g c))
+column-law p g c pos dividesP =
+    let h = secondary p g c in
+    let f = secondary-law p g c in
+    let r = recovered c h f.0 f.1 in
+    let sides : (nat_abs c ≡ 0) ⊎ (0 < nat_abs c) = omega in
+    elim sides [
+      inl e ↦
+         let z = Z.eq-zero_of_nat_abs-eq-zero e in
+         let red = Z.eq-zero_of_nat_abs-eq-zero {a = reduced p g c} (omega only (r.2,e)) in
+         let u : factor p g c ≡ unit g = rw ((eqb-eq-true_iff _ _).1 e) refl in
+         (subst (0 <◌) (sym u) (adjust g).0,subst (◌∣ g) (sym u) (adjust g).1,
+          rw (red,z,Z.mul-zero _,Z.mul-zero _) refl,r.2,r.1) |
+      inr n ↦
+         let u : factor p g c ≡ p * h =
+            rw ((eqb-eq-false_iff _ _).1 (λ e. omega only (e,n))) refl in
+         let cancel = N.mul-div_cancel' p (dividesP n) in
+         let dividesG = subst (p * h ∣◌) cancel (N.mul-dvd-mul_left h p f.2) in
+         let eq = ap (λ t. of_nat t *ᶻ reduced p g c) u ∙
+                  ap (◌*ᶻ reduced p g c) (Z.of_nat-mul p h) ∙
+                  Z.mul_assoc _ _ _ ∙ ap (of_nat p *ᶻ◌) r.0 in
+         (subst (0 <◌) (sym u) (N.mul-pos pos f.0),subst (◌∣ g) (sym u) dividesG,eq,r.2,r.1) ]
+
+-- The four column opcodes are interpreted exactly as the host does.
+-- Zero-cost columns never enter the gcd for the common price.
+abbrev pub present : ℕ → Bool
+present n = not (eqb n 0)
+
+abbrev pub action : ℕ → ℤ → ℕ
+action g c = P.column (present (nat_abs c)) (present g)
+
+abbrev pub interpret : ℕ → ℕ → ℕ → ℤ → ℕ × ℤ
+interpret code p g c =
+    cond (eqb code 1) (1,Z.𝟘)
+      (cond (eqb code 2) (g,Z.𝟘)
+       (cond (eqb code 3) (p,c)
+         (let h = merge (g / p) (nat_abs c) in (p * h,divide c h))))
+
+one : (c : ℤ) → divide c 1 ≡ c
+one c = sym (Z.one-mul _) ∙ (recovered c 1 omega (N.one-dvd _)).0
+
+pub opcode : (g p : ℕ) (c : ℤ) →
+    interpret (action g c) p g c ≡ (factor p g c,reduced p g c)
+opcode zero p c =
+    let cases : (nat_abs c ≡ 0) ⊎ (nat_abs c ≢ 0) = grind in
+    elim cases [
+      inl e ↦ rw ((eqb-eq-true_iff _ _).1 e) (ap (λ v. (1,v)) (sym (one c ∙ Z.eq-zero_of_nat_abs-eq-zero e))) |
+      inr f ↦ rw ((eqb-eq-false_iff _ _).1 f,N.mul-one p,one c) refl ]
+opcode (suc g) p c =
+    let a = (eqb-eq-false_iff (suc g) 0).1 (λ e. omega) in
+    let cases : (nat_abs c ≡ 0) ⊎ (nat_abs c ≢ 0) = grind in
+    elim cases [
+      inl e ↦ rw ((eqb-eq-true_iff _ _).1 e,a)
+          (ap (λ v. (suc g,v)) (sym (one c ∙ Z.eq-zero_of_nat_abs-eq-zero e))) |
+      inr f ↦ rw ((eqb-eq-false_iff _ _).1 f,a) refl ]
+
+-- A missing divisor is not a usable row normalizer or ray denominator.
+-- The other two stages retain a weaker (always legal) factor one.
+pub missing : (emptyFlag single : Bool) →
+    (P.finish 0 true emptyFlag single ≡ 0) × (P.finish 1 true emptyFlag single ≡ 1) ×
+    (P.finish 2 true emptyFlag single ≡ 1) × (P.finish 3 true emptyFlag single ≡ 0)
+missing _ _ = (refl,refl,refl,refl)
+
+pub keep : (g : ℕ) →
+    let e = eqb g 0 in let s = eqb g 1 in
+    (P.finish 1 false e s ≡ 2) ×
+    (cond (eqb (P.finish 2 false e s) 1) 1 g ≡ unit g) ×
+    (cond (eqb (P.finish 0 false e s) 3) g 1 ≡ unit g)
+keep zero = (refl,refl,refl)
+keep (suc zero) = (refl,refl,refl)
+keep (suc (suc g)) = (refl,grind,grind)
+
+pub encoding : (blocks smaller fits : Bool) →
+    ((P.choose blocks smaller fits ≡ 2) ↔
+      ((blocks ≡ true) × (smaller ≡ true) × (fits ≡ true))) ×
+    ((P.choose blocks smaller fits ≡ 1) ↔
+      ((blocks ≡ false) ⊎ (smaller ≡ false) ⊎ (fits ≡ false)))
+encoding blocks smaller fits = ((λ h. grind,λ h. grind),(λ h. grind,λ h. grind))
+
+-- The admissible flag patterns carry nonzero and unit information.
+abbrev pub mark : ℕ → ℕ → ℕ
+mark x y = cond (eqb x 0) 0 1 + cond (eqb y 0) 0 2 + cond (eqb y 1) 4 0
+
+pub first-bit : (x y : ℕ) → (P.select 0 (mark x y) ≡ true) ↔ (0 < x)
+first-bit x y = (λ h. grind,λ h. grind)
+
+pub priced-bits : (x y : ℕ) → (P.select 1 (mark x y) ≡ true) ↔ ((0 < x) × (0 < y))
+priced-bits x y = (λ h. grind,λ h. grind)
+
+pub active-bits : (x y : ℕ) → (P.select 2 (mark x y) ≡ true) ↔ ((0 < x) × (y ≢ 1))
+active-bits x y = (λ h. grind,λ h. grind)
+
+-- A nonzero answer is one-based. All slots skipped before this hit
+-- are unselected, including the whole suffix on a zero answer.
+abbrev pub Picks : List ℕ → ℕ → ℕ → Type 0
+Picks xs mode i = P.select mode (get_or xs i 0) ≡ true
+
+abbrev pub First : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+First xs mode i end result =
+    ((result ≡ 0) × ((j : ℕ) → i ≤ j → j < end → ¬ Picks xs mode j))
+    ⊎ ((j : ℕ) × (i ≤ j) × (j < end) × (result ≡ j + 1) × Picks xs mode j ×
+        ((a : ℕ) → i ≤ a → a < j → ¬ Picks xs mode a))
+
+pub scan : (xs : List ℕ) (mode i f : ℕ) →
+    First xs mode i (i + f) (P.scan xs mode i f)
+scan xs mode i zero = inl (P.stop xs mode i,λ j lo lt. absurd omega)
+scan xs mode i (suc f) =
+    let eq = P.more xs mode i (suc f) omega in
+    let cases : Picks xs mode i ⊎ (P.select mode (get_or xs i 0) ≡ false) = grind in
+    elim cases [
+       inl hit ↦ inr (i,omega,omega,eq ∙ rw hit refl,hit,λ a lo lt. absurd omega) |
+       inr miss ↦ let diff : suc f - 1 ≡ f = omega in let skip : P.scan xs mode i (suc f) ≡ P.scan xs mode (i + 1) f =
+          eq ∙ rw (miss,diff) refl in
+          elim (scan xs mode (i + 1) f) [
+            inl noneLeft ↦ inl (skip ∙ noneLeft.0,λ j lo lt p. elim (dec_lt i j) [
+              yes l ↦ noneLeft.1 j omega omega p |
+              no g ↦ let e : j ≡ i = omega in grind only (e,p,miss) ]) |
+            inr u ↦ inr (u.0,omega only u.1,omega only u.2,skip ∙ u.3,u.4,
+              λ a lo lt p. elim (dec_lt i a) [
+                yes l ↦ u.5 a omega lt p |
+                no g ↦ let e : a ≡ i = omega in grind only (e,p,miss) ]) ] ]
+
+pub next : (xs : List ℕ) (mode i : ℕ) → i ≤ length xs →
+    First xs mode i (length xs) (P.next xs mode i false)
+next xs mode i hi =
+    subst (λ n. First xs mode i n (P.scan xs mode i (length xs - i)))
+       (omega only hi) (scan xs mode i (length xs - i))
+
+pub skipped : (v : Vec) (i j : ℕ) → i ≤ j →
+    ((k : ℕ) → i ≤ k → k < j → v k ≡ 0) → gather v j ≡ gather v i
+skipped v i zero le gap = let e : i ≡ 0 = omega in rw e refl
+skipped v i (suc j) le gap =
+    elim (dec_lt i (suc j)) [
+       no ge ↦ let e : i ≡ suc j = omega in rw e refl |
+       yes lt ↦ let ih = skipped v i j omega (λ k lo u. gap k lo omega) in
+         let t : eqb (gather v j) 1 || eqb (v j) 0 ≡ true = grind only (gap j omega omega) in
+         rw t ih ]
+
+pub stopped : (v : Vec) (i j : ℕ) → i ≤ j → gather v i ≡ 1 → gather v j ≡ 1
+stopped v i zero le done = let e : i ≡ 0 = omega in rw e at done
+stopped v i (suc j) le done =
+    elim (dec_lt i (suc j)) [
+       no ge ↦ let e : i ≡ suc j = omega in rw e at done |
+       yes lt ↦ rw (stopped v i j omega done) refl ]
+
+-- Magnitudes are read directly from the integer proposal. Coordinates
+-- outside the finite rectangle are padded with zero.
+abbrev pub shared : ℕ → ℕ → W.Mat → W.Vec → ℕ
+shared m n A c = price n (column m A) c
+
+abbrev pub axis : ℕ → ℕ → W.Mat → W.Vec → Vec
+axis m n A c j = factor (shared m n A c) (column m A j) (c j)
+
+abbrev pub table : ℕ → ℕ → W.Mat → W.Vec → W.Mat
+table m n A c i j = divide (A i j) (axis m n A c j)
+
+abbrev pub offer : ℕ → ℕ → W.Mat → W.Vec → W.Vec
+offer m n A c j = reduced (shared m n A c) (column m A j) (c j)
+
+pub nonzero : (m n : ℕ) (A : W.Mat) (c : W.Vec) (j : ℕ) → 0 < axis m n A c j
+nonzero m n A c j =
+    let gs = column m A in
+    let h = secondary-law (shared m n A c) (gs j) (c j) in
+    let choose : (eqb (nat_abs (c j)) 0 ≡ true) ⊎ (eqb (nat_abs (c j)) 0 ≡ false) = grind in
+    elim choose [
+      inl t ↦ rw t (adjust (gs j)).0 |
+      inr f ↦ let eq : axis m n A c j ≡ shared m n A c * secondary (shared m n A c) (gs j) (c j) = rw f refl in
+         subst (0 <◌) (sym eq) (N.mul-pos (available n gs c).0 h.0) ]
+
+pub entry : (m n : ℕ) (A : W.Mat) (c : W.Vec) (i j : ℕ) → i < m → j < n →
+    let u = axis m n A c j in let p = shared m n A c in
+    (of_nat u *ᶻ table m n A c i j ≡ A i j) ×
+    (of_nat u *ᶻ offer m n A c j ≡ of_nat p *ᶻ c j) ×
+    (D.exact (A i j) (of_nat u) ≡ some (table m n A c i j)) ×
+    (nat_abs (table m n A c i j) ≤ nat_abs (A i j)) ×
+    (nat_abs (offer m n A c j) ≤ nat_abs (c j))
+entry m n A c i j hi hj =
+    let gs = column m A in let b = available n gs c in
+    let h = column-law (shared m n A c) (gs j) (c j) b.0 (b.1 j hj) in
+    let r = recovered (A i j) (axis m n A c j) h.0
+          (N.dvd_trans _ h.1 (divisor (λ k. nat_abs (A k j)) m i hi)) in
+    (r.0,h.2,r.1,r.2,h.3)
+
+-- This is the null return of unitColumns, which retains the original
+-- table AND the original prices. It is distinct from a missing plan.
+pub unchanged : (p g : ℕ) (c x : ℤ) → factor p g c ≡ 1 →
+    (divide x (factor p g c) ≡ x) × (reduced p g c ≡ c)
+unchanged p g c x oneUnit =
+    let zeroPrice : (nat_abs c ≡ 0) ⊎ (nat_abs c ≢ 0) = grind in
+    (rw oneUnit (one x),elim zeroPrice [
+      inl e ↦ rw ((eqb-eq-true_iff _ _).1 e) (one c) |
+      inr e ↦ let eq : factor p g c ≡ p * secondary p g c = rw ((eqb-eq-false_iff _ _).1 e) refl in
+          let e1 = sym eq ∙ oneUnit in
+          let f : secondary p g c ≡ 1 =
+              N.eq-one_of_dvd-one (subst (secondary p g c ∣◌) e1 (N.dvd-mul_left _ _)) in
+          rw f (one c) ])
+
+tab : (n : ℕ) (F : ℕ → Type 0) → ((i : ℕ) → i < n → F i) → On (R.columns n) F
+tab zero F f = tt
+tab (suc n) F f = (f n omega,tab n F (λ i h. f i omega))
+
+abbrev q : ℕ → ℚ
+q a = of_int (of_nat a)
+
+pub pos : (a : ℕ) → 0 < a → 𝟘 <ᵣ q a
+pos a lt = subst (◌<ᵣ q a) (Q.of_int-of_nat 0) (Q.of_int-<.1 (omega only (Z.linear,lt)))
+
+abbrev pub Blank : ℕ → W.Mat → Type 0
+Blank m A = (i j : ℕ) → m ≤ i → A i j ≡ Z.𝟘
+
+-- g and h are the factors cleared from the matrix and right hand
+-- side respectively.  They need not be equal.  In block mode one
+-- may clear the remaining dyadic denominators to get this same
+-- representation.  Only the scaling equations on actual rows matter.
+abbrev pub wholeTable : ℕ → W.Mat → W.Mat
+wholeTable g A i j = of_nat g *ᶻ A i j
+
+abbrev pub wholeRhs : ℕ → W.Vec → W.Vec
+wholeRhs h r i = of_nat h *ᶻ r i
+
+mod _ (m n : ℕ) (A : W.Mat) (r c : W.Vec) (padding : Blank m A)
+      (g h : ℕ) (pg : 0 < g) (ph : 0 < h) where
+  abbrev rs : List ℕ
+  rs = R.columns m
+  abbrev js : List ℕ
+  js = R.columns n
+  abbrev raw : W.Mat
+  raw = wholeTable g A
+  abbrev side : W.Vec
+  side = wholeRhs h r
+  abbrev before : ℕ → W.Point
+  before = λ (i : ℕ). R.embed (raw i)
+  abbrev after : ℕ → W.Point
+  after = λ (i : ℕ). R.embed (table m n A c i)
+  abbrev out : W.Point
+  out = R.embed (offer m n A c)
+  abbrev slope : ℚ
+  slope = q (shared m n A c)
+  abbrev sp : 𝟘 <ᵣ slope
+  sp = pos _ (available n (column m A) c).0
+  abbrev units : W.Point
+  units = λ (j : ℕ). q (axis m n A c j)
+  abbrev up : (j : ℕ) → 𝟘 <ᵣ units j
+  up = λ (j : ℕ). pos _ (nonzero m n A c j)
+  abbrev change : W.Point
+  change = U.convert (q g) (q h) slope (pos g pg) (pos h ph) sp units up
+  abbrev valid : (j : ℕ) → 𝟘 <ᵣ change j
+  valid = U.positive-column (q g) (q h) slope (pos g pg) (pos h ph) sp units up
+  abbrev rowScale : W.Point
+  rowScale = λ (_ : ℕ). inv (q h)
+  abbrev rowPos : (i : ℕ) → 𝟘 <ᵣ rowScale i
+  rowPos = λ (_ : ℕ). Q.inv-pos (q h) (pos h ph)
+  abbrev costScale : ℚ
+  costScale = inv (q h) *ᵣ q g *ᵣ slope
+  abbrev costPos : 𝟘 <ᵣ costScale
+  costPos = U.positive-price (q g) (q h) slope (pos g pg) (pos h ph) sp units up
+
+  restore : (i j : ℕ) → j < n → of_nat (axis m n A c j) *ᶻ table m n A c i j ≡ A i j
+  restore i j hj =
+      elim (dec_lt i m) [
+        yes lt ↦ (entry m n A c i j lt hj).0 |
+        no ge ↦ (recovered (A i j) (axis m n A c j) (nonzero m n A c j)
+          (subst (axis m n A c j ∣◌) (sym (ap nat_abs (padding i j omega) ∙ Z.nat_abs-of_nat 0)) (N.dvd-zero _))).0 ]
+
+  matrix : (i : ℕ) → On js (λ j. change j *ᵣ after i j ≡ rowScale i *ᵣ before i j)
+  matrix i = tab n _ (λ j hj.
+      U.factor (q g) (q h) slope (pos g pg) (pos h ph) sp units up j (before i j) (after i j)
+         (ap (q g *ᵣ◌) (sym (Q.of_int-mul _ _) ∙ ap of_int (restore i j hj))
+            ∙ sym (Q.of_int-mul _ _)))
+
+  rhs : (i : ℕ) → R.embed r i ≡ rowScale i *ᵣ R.embed side i
+  rhs i = U.rhs-factor (q g) (q h) slope (pos g pg) (pos h ph) sp units up
+      _ _ (sym (Q.of_int-mul _ _))
+
+  prices : On js (λ j. change j *ᵣ out j ≡ costScale *ᵣ R.embed c j)
+  prices = tab n _ (λ j hj.
+      let gs = column m A in let b = available n gs c in
+      let law = column-law (shared m n A c) (gs j) (c j) b.0 (b.1 j hj) in
+      U.price-factor (q g) (q h) slope (pos g pg) (pos h ph) sp units up j _ _
+        (sym (Q.of_int-mul _ _) ∙ ap of_int law.2 ∙ Q.of_int-mul _ _))
+
+  abbrev pub encode : W.Point → W.Point
+  encode = U.forward change valid
+  abbrev pub decode : W.Point → W.Point
+  decode = U.inverse change valid
+
+  pub reversible : (x : W.Point) (j : ℕ) →
+      (encode (decode x) j ≡ x j) × (decode (encode x) j ≡ x j)
+  reversible = U.roundtrip change valid
+
+  mod _ (src : ℕ → W.Point) (b z : W.Point) (lock : R.Scaling rs js src b z raw side c) where
+    abbrev old : W.Point → Type 0
+    old = S.Equalities rs js src b
+    abbrev proposed : W.Point → Type 0
+    proposed = S.Equalities rs js after (R.embed r)
+
+    pub forward : (x : W.Point) → old x → proposed (encode x)
+    forward x ok =
+        U.feasible change valid rs js before after (R.embed side) (R.embed r)
+          (R.embed c) out rowScale costScale rowPos costPos matrix rhs prices x ((R.same-domain rs js src b z raw side c lock x).0 ok)
+
+    pub backward : (x : W.Point) → proposed x → old (decode x)
+    backward x ok = (R.same-domain rs js src b z raw side c lock _).1
+        (U.restored change valid rs js before after (R.embed side) (R.embed r)
+          (R.embed c) out rowScale costScale rowPos costPos matrix rhs prices x ok)
+
+    pub optimum : (x : W.Point) → S.Best rs js src b z x →
+        S.Best rs js after (R.embed r) out (encode x)
+    optimum x ok =
+        U.optimal change valid rs js before after (R.embed side) (R.embed r)
+          (R.embed c) out rowScale costScale rowPos costPos matrix rhs prices x ((R.optima rs js src b z raw side c lock x).0 ok)
+
+    pub original : (x : W.Point) → S.Best rs js after (R.embed r) out x →
+        S.Best rs js src b z (decode x)
+    original x ok = (R.optima rs js src b z raw side c lock _).1
+        (U.original change valid rs js before after (R.embed side) (R.embed r)
+          (R.embed c) out rowScale costScale rowPos costPos matrix rhs prices x ok)
+
+    pub price-law : (x : W.Point) →
+        dot js (encode x) out ≡ (costScale *ᵣ lock.1.0) *ᵣ dot js x z
+    price-law x =
+        U.amount change valid rs js before after (R.embed side) (R.embed r)
+          (R.embed c) out rowScale costScale rowPos costPos matrix rhs prices x
+          ∙ ap (costScale *ᵣ◌) (R.same-cost rs js src b z raw side c lock x)
+          ∙ sym (Q.mul_assoc _ _ _)
+
+    pub order : (x y : W.Point) → (dot js x z ≤ᵣ dot js y z) ↔
+        (dot js (encode x) out ≤ᵣ dot js (encode y) out)
+    order x y = rw (price-law x,price-law y)
+        (U.order _ _ _ (Q.mul-pos _ _ costPos lock.1.1))
+
+    pub infeasible : ((x : W.Point) → ¬ old x) ↔ ((y : W.Point) → ¬ proposed y)
+    infeasible = (λ f y ok. f _ (backward y ok),λ f x ok. f _ (forward x ok))
+
+    pub contradiction : (v : W.Vec) → W.Conflict rs js (table m n A c) r v →
+        (x : W.Point) → ¬ old x
+    contradiction v cert = infeasible.1 (W.contradiction rs js _ _ v cert)
+
+-- A cursor jump covers exactly the same prefix as the dense scan.
+-- At a zero response the suffix can be discarded; at a hit only
+-- that one gcd call is needed. The early-stop bit requires a unit.
+abbrev pub Progress : Vec → ℕ → ℕ → ℕ → Type 0
+Progress v i n x =
+    ((x ≡ 0) × (gather v n ≡ gather v i)) ⊎
+    ((j : ℕ) × (i ≤ j) × (j < n) × (x ≡ suc j) × (0 < v j) ×
+      (gather v x ≡ step (gather v i) (v j)))
+
+pub advance : (xs : List ℕ) (v : Vec) (mode i : ℕ) → i ≤ length xs →
+    ((j : ℕ) → j < length xs → Picks xs mode j ↔ (0 < v j)) →
+    Progress v i (length xs) (P.next xs mode i (eqb (gather v i) 1))
+advance xs v mode i hi flags =
+    let cases : (gather v i ≡ 1) ⊎ (gather v i ≢ 1) = grind in
+    elim cases [
+      inl done ↦ inl (rw ((eqb-eq-true_iff _ _).1 done) refl,
+          stopped v i (length xs) hi done ∙ sym done) |
+      inr live ↦ subst (λ z. Progress v i (length xs) (P.next xs mode i z)) (sym ((eqb-eq-false_iff _ _).1 live))
+        (elim (next xs mode i hi) [
+          inl z ↦ inl (z.0,skipped v i _ hi (λ j lo lt.
+            let bad : ¬ (0 < v j) = λ g. z.1 j lo lt ((flags j lt).1 g) in omega only bad)) |
+          inr h ↦ let skippedTo = skipped v i h.0 h.1 (λ j lo lt.
+                let bad : ¬ (0 < v j) = λ g. h.5 j lo lt ((flags j (omega only (lt,h.2))).1 g) in omega only bad) in
+            let hit : P.next xs mode i false ≡ suc h.0 = omega only h.3 in
+            inr (h.0,h.1,h.2,hit,(flags h.0 h.2).0 h.4,
+              ap (gather v) hit ∙ ap (λ x. step x (v h.0)) skippedTo) ]) ]
+
+pub price-flag : (gs : Vec) (c : W.Vec) (j : ℕ) →
+    (P.select 1 (mark (gs j) (nat_abs (c j))) ≡ true) ↔ (0 < priced gs c j)
+price-flag gs c j =
+    let e = priced-bits (gs j) (nat_abs (c j)) in
+    (λ h. let p = e.0 h in
+      rw ((eqb-eq-false_iff _ _).1 (λ z. omega only (p.1,z))) p.0,
+     λ h. e.1 (grind only h))
+
+-- Biasing every exponent by 1074 preserves order. This characterization
+-- as a greatest lower bound also handles a seed produced by an earlier
+-- batch, the empty chunk and the positive exponent case.
+pub exponent : (xs : List ℕ) (seed n l : ℕ) →
+    (l ≤ P.minimum xs seed n) ↔
+      ((l ≤ seed) × ((j : ℕ) → j < n → l ≤ get_or xs j 0))
+exponent xs seed zero l = rw (P.base xs seed) ((λ h. (h,λ j lt. absurd omega)),λ h. h.0)
+exponent xs seed (suc n) l =
+    let a = get_or xs n 0 in let b = P.minimum xs seed n in
+    let stepEq : P.minimum xs seed (suc n) ≡ cond (ltb a b) a b =
+        ap (P.minimum xs seed) (omega) ∙ P.extend xs seed n in
+    let ih = exponent xs seed n l in
+    let meet : (l ≤ cond (ltb a b) a b) ↔ (l ≤ b) × (l ≤ a) =
+        (λ h. grind,λ h. grind) in
+    rw stepEq
+       (λ h. let v = meet.0 h in let u = ih.0 v.0 in (u.0,λ j lt.
+            elim (dec_lt j n) [ yes p ↦ u.1 j p | no q ↦ let e : j ≡ n = omega in rw e v.1 ]),
+        λ h. meet.1 (ih.1 (h.0,λ j p. h.1 j omega),h.1 n omega))
+
+pub shift : (xs : List ℕ) (seed i : ℕ) → i < length xs → get_or xs i 0 ≤ 2097 →
+    let e = P.minimum xs seed (length xs) in let x = get_or xs i 0 in
+    (e ≤ seed) × (e ≤ x) × (x - e ≤ 2097) ×
+    ((2 ^ e) * (2 ^ (x - e)) ≡ 2 ^ x)
+shift xs seed i hi top =
+    let e = P.minimum xs seed (length xs) in let x = get_or xs i 0 in
+    let bounds = (exponent xs seed _ e).0 (N.le_refl e) in
+    let ok = bounds.1 i hi in
+    let restore : e + (x - e) ≡ x = omega only ok in
+    (bounds.0,ok,omega only top,sym (N.pow-add _ _ _) ∙ ap (2 ^◌) restore)
+
+-- Compare maxima by their universal bound, including skipped zeros.
+abbrev pub peak : Vec → ℕ → ℕ
+peak v zero = 0
+peak v (suc j) = cond (ltb (peak v j) (v j)) (v j) (peak v j)
+
+pub capped : (v : Vec) (n t : ℕ) → 0 < t →
+    (peak v n < t) ↔ ((i : ℕ) → i < n → v i < t)
+capped v zero t pos = (λ h i hi. absurd omega,λ _. pos)
+capped v (suc n) t pos =
+    let ih = capped v n t pos in
+    let meet : (peak v (suc n) < t) ↔ (peak v n < t) × (v n < t) =
+        (λ h. grind,λ h. grind) in
+    (λ h i hi. let v1 = meet.0 h in elim (dec_lt i n) [
+      yes p ↦ ih.0 v1.0 i p | no q ↦ let eq : i ≡ n = omega in rw eq v1.1 ],
+     λ h. meet.1 (ih.1 (λ i p. h i omega),h n omega))
+
+pub block : (rows cells : ℕ) (byRow blocked rhs : Vec) (both : Bool) →
+    (P.choose both (ltb (peak blocked cells) (peak byRow cells)) (ltb (peak rhs rows) (2 ^ 63)) ≡ 2) ↔
+      ((both ≡ true) × (peak blocked cells < peak byRow cells) × ((i : ℕ) → i < rows → rhs i < 2 ^ 63))
+block rows cells byRow blocked rhs both =
+    let cap = capped rhs rows (2 ^ 63) omega in
+    let better = ltb-eq-true_iff (peak blocked cells) (peak byRow cells) in
+    let fits = ltb-eq-true_iff (peak rhs rows) (2 ^ 63) in
+    let e = (encoding both (ltb (peak blocked cells) (peak byRow cells)) (ltb (peak rhs rows) (2 ^ 63))).0 in
+    (λ h. let p = e.0 h in (p.0,better.0 p.1,cap.0 (fits.0 p.2)),
+     λ h. e.1 (h.0,better.1 h.1,fits.1 (cap.1 h.2)))
+
+-- Open the second pass only after an incomplete independent check.
+-- Direct conflicts and earlier refusals never consult unit_retry.
+-- The two Option values describe receipts, not certificate validity.
+abbrev pub accepted : Bool → Bool → Option ℕ → ℕ
+accepted complete prior response = T.scalar (P.retry complete prior) response
+
+pub retry : (complete prior : Bool) (response : Option ℕ) →
+    ((accepted complete prior response ≡ 1) ↔ ((complete ≡ true) × (response ≡ some 1))) ×
+    ((accepted complete prior response ≡ 2) ↔
+      ((complete ≡ false) × (prior ≡ false) × (response ≡ some 2))) ×
+    ((accepted complete prior response ≡ 3) ↔
+      ((complete ≡ false) × (prior ≡ true) × (response ≡ some 3)))
+retry complete prior none =
+    ((λ h. absurd omega,λ h. absurd (none-ne-some _ h.1)),
+     (λ h. absurd omega,λ h. absurd (none-ne-some _ h.2)),
+     (λ h. absurd omega,λ h. absurd (none-ne-some _ h.2)))
+retry complete prior (some code) =
+    let expected = P.retry complete prior in
+    let cases : (code ≡ expected) ⊎ (code ≢ expected) = grind in
+    elim cases [
+      inl eq ↦ let ok = T.authentic expected code eq in
+        rw ok ((λ h. (grind,ap some h),λ h. some-injective _ _ h.1),
+               (λ h. (grind,grind,ap some h),λ h. some-injective _ _ h.2),
+               (λ h. (grind,grind,ap some h),λ h. some-injective _ _ h.2)) |
+      inr bad ↦ let fail = T.rejected expected (some code) (λ h. bad (some-injective _ _ h)) in
+        rw fail ((λ h. absurd omega,λ h. absurd (bad (some-injective _ _ h.1 ∙ (grind only h.0)))),
+                 (λ h. absurd omega,λ h. absurd (bad (some-injective _ _ h.2 ∙ (grind only (h.0,h.1))))),
+                 (λ h. absurd omega,λ h. absurd (bad (some-injective _ _ h.2 ∙ (grind only (h.0,h.1)))))) ]
+
+abbrev pub status : L.Status → Option ℕ → Bool → L.Status
+status L.stopped code prior = L.stopped
+status L.infeasible code prior = L.infeasible
+status L.incomplete code prior = cond (eqb (accepted false prior code) 2) L.incomplete L.stopped
+status L.optimal code prior = cond (eqb (accepted true prior code) 1) L.optimal L.stopped
+status L.unbounded code prior = cond (eqb (accepted true prior code) 1) L.unbounded L.stopped
+
+pub last : (code : Option ℕ) → status L.incomplete code true ≡ L.stopped
+last code =
+    let disallowed : accepted false true code ≢ 2 = λ h.
+        let bad = ((retry false true code).1.0 h).1 in grind only bad in
+    rw ((eqb-eq-false_iff _ _).1 disallowed) refl
+
+abbrev pub routed : L.Bill → Option ℕ → Bool → L.Bill
+routed a code prior = (a.0,a.1,a.2,status a.3 code prior)
+
+pub route : (a : L.Bill) (code : Option ℕ) (prior : Bool) →
+    (routed a code prior ≡ a) ⊎ (status a.3 code prior ≡ L.stopped)
+route (s,t,f,L.stopped) code prior = inl refl
+route (s,t,f,L.infeasible) code prior = inl refl
+route (s,t,f,L.incomplete) code prior =
+    let z : (eqb (accepted false prior code) 2 ≡ true) ⊎ (eqb (accepted false prior code) 2 ≡ false) = grind in
+    elim z [ inl e ↦ inl (rw e refl) | inr e ↦ inr (rw e refl) ]
+route (s,t,f,L.optimal) code prior =
+    let z : (eqb (accepted true prior code) 1 ≡ true) ⊎ (eqb (accepted true prior code) 1 ≡ false) = grind in
+    elim z [ inl e ↦ inl (rw e refl) | inr e ↦ inr (rw e refl) ]
+route (s,t,f,L.unbounded) code prior =
+    let z : (eqb (accepted true prior code) 1 ≡ true) ⊎ (eqb (accepted true prior code) 1 ≡ false) = grind in
+    elim z [ inl e ↦ inl (rw e refl) | inr e ↦ inr (rw e refl) ]
+
+abbrev pub sequence : L.Bill → Option ℕ → Option ℕ → (L.Bill → L.Bill) → L.Bill
+sequence a u v f = T.followed (routed a u false) (λ t. routed (f t) v true)
+
+pub interrupted : (a : L.Bill) (u v : Option ℕ) (f : L.Bill → L.Bill) →
+    T.Prefix (sequence a u v f) (T.followed a f)
+interrupted a u v f =
+    elim (route a u false) [
+     inl eq ↦ subst (λ z. T.Prefix (T.followed z (λ k. routed (f k) v true)) (T.followed a f)) (sym eq) (completed a (f a) (L.asked a.3) refl) |
+     inr noResult ↦
+       subst (λ k. T.Prefix (T.followed (a.0,a.1,a.2,k) (λ t. routed (f t) v true)) (T.followed a f))
+         (sym noResult) (omega,omega,omega,inr refl) ]
+  where
+    completed : (x y : L.Bill) (b : Bool) → L.asked x.3 ≡ b →
+        T.Prefix (L.combine x (cond b (routed y v true) L.idle))
+                 (L.combine x (cond b y L.idle))
+    completed x y false eq = (omega,omega,omega,inl refl)
+    completed x y true eq =
+        (omega,omega,omega,elim (route y v true) [
+           inl done ↦ inl (ap (L.combine x) done) |
+           inr stop ↦ inr (rw (eq,stop) refl) ])
+
+-- The verifier spends its own counter, including on an incomplete
+-- basis. A new start deducts that counter, the planner fee AND the
+-- pivots already spent. A rejected retry cannot authorize a result.
+abbrev pub run : ℕ → ℕ → ℕ → L.Flags → ℕ → ℕ → L.Attempt → L.Attempt →
+    T.Packet → T.Packet → Option ℕ → Option ℕ → L.Bill
+run m n used s u b x y d e first second =
+    sequence (T.pass m n (16 - used) s false u b x d) first second
+       (λ a. T.pass m n (L.remaining used a) s true (L.spent u a) b y e)
+
+pub budget : (m n used : ℕ) (s : L.Flags) (u b : ℕ) (x y : L.Attempt)
+    (d e : T.Packet) (first second : Option ℕ) → used ≤ 16 → u ≤ b →
+    let z = run m n used s u b x y d e first second in
+    let old = L.recover m n used s u b x y in
+    T.Prefix z old × (used + z.0 ≤ 16) × (u + z.1 ≤ b) ×
+      (z.3 ≢ L.stopped → z ≡ old)
+budget m n used s u b x y d e first second piv cash =
+    let p = interrupted (T.pass m n (16 - used) s false u b x d) first second
+       (λ a. T.pass m n (L.remaining used a) s true (L.spent u a) b y e) in
+    let h = T.budget m n used s u b x y d e piv cash in
+    ((omega only (p.0,h.0.0),omega only (p.1,h.0.1),omega only (p.2,h.0.2),
+      elim p.3 [ inl eq ↦ subst (λ (z : L.Bill). (z ≡ L.recover m n used s u b x y) ⊎ (z.3 ≡ L.stopped)) (sym eq) h.0.3 | inr stop ↦ inr stop ]),
+     omega only (p.0,h.1),omega only (p.1,h.2),
+     λ live. elim p.3 [ inl eq ↦ eq ∙ h.3 (λ st. live (ap (λ (z : L.Bill). z.3) eq ∙ st)) |
+                         inr stop ↦ absurd (live stop) ])
+
+pub shape : (m n l : ℕ) → K.valid m n l ≡ true →
+    (0 < m) × (m ≤ 24) × (0 < n) × (n ≤ 32) ×
+    (0 < l) × (l ≤ 16) × (0 < K.work m n l) × (K.work m n l ≤ 67032)
+shape m n l valid =
+    let ok = (L.valid m n l).0 valid in
+    (ok.0,ok.1,ok.2,ok.3,ok.4,ok.5,(L.work m n l ok).0,(L.work m n l ok).1)
+
+-- restoreRay clears only live non-unit denominators. The guard is a
+-- strict magnitude limit. There is no default content on an overrun:
+-- the denominator update requires an actual ordered gcd response.
+pub data Clearance (u : Vec) (v : W.Vec) (cap : ℕ) : ℕ → ℕ → Type 0 where
+  base : Clearance u v cap 0 1
+  skip : {i d : ℕ} → Clearance u v cap i d →
+    P.select 2 (mark (nat_abs (v i)) (u i)) ≡ false → Clearance u v cap (suc i) d
+  extend : {i d g : ℕ} → Clearance u v cap i d →
+    P.select 2 (mark (nat_abs (v i)) (u i)) ≡ true →
+    X.euclid 4096 d (u i) ≡ some g → d * (u i / g) < cap →
+    Clearance u v cap (suc i) (d * (u i / g))
+
+pub multiple : (d t g : ℕ) → 0 < d → 0 < t → X.euclid 4096 d t ≡ some g →
+    let l = d * (t / g) in (0 < l) × (d ∣ l) × (t ∣ l)
+multiple d t g pd pt exact =
+    let valid = common d t in
+    let e : merge d t ≡ g = ap fallback exact in
+    let gd = subst (◌∣ d) e valid.0 in
+    let gt = subst (◌∣ t) e valid.1 in
+    let ok = N.mul-div_cancel' g gt in
+    let pos : 0 < t / g = elim (dec_lt 0 (t / g)) [
+      yes h ↦ h |
+      no z ↦ let q0 : t / g ≡ 0 = omega in
+          let bad : t ≡ 0 = sym ok ∙ ap (g *◌) q0 ∙ N.mul-zero _ in absurd omega ] in
+    let p = N.mul-dvd-mul_right g gd (t / g) in
+    (N.mul-pos pd pos,N.dvd-mul_right _ _,subst (◌∣ d * (t / g)) ok p)
+
+pub covered : {u : Vec} {v : W.Vec} {cap n d : ℕ} → Clearance u v cap n d →
+    ((j : ℕ) → 0 < u j) → 1 < cap →
+    (0 < d) × (d < cap) × ((j : ℕ) → j < n → 0 < nat_abs (v j) → u j ∣ d)
+covered base pos budget = (omega,budget,λ j lt. absurd omega)
+covered {u = u} {v = v} (skip {i = i} prev out) pos budget =
+    let old = covered prev pos budget in
+    (old.0,old.1,λ j lt live. elim (dec_lt j i) [
+      yes h ↦ old.2 j h live |
+      no ge ↦ let e : j ≡ i = omega in
+        let one : u i ≡ 1 = grind only (e,live,out,active-bits (nat_abs (v i)) (u i)) in
+        rw (e,one) (N.one-dvd _) ])
+covered {u = u} (extend {i = i} {d = d} {g = g} prev hit exact ok) pos budget =
+    let old = covered prev pos budget in
+    let f = multiple d (u i) g old.0 (pos i) exact in
+    (f.0,ok,λ j lt live. elim (dec_lt j i) [
+      yes h ↦ N.dvd_trans _ (old.2 j h live) f.1 |
+      no ge ↦ let e : j ≡ i = omega in rw e f.2 ])
+
+pub timeout : {a b k x : ℕ} → E.Steps a b k x 0 → 4096 ≤ k →
+    (g : ℕ) → X.euclid 4096 a b ≢ some g
+timeout steps hi g eq = none-ne-some g (sym (G.overrun steps 4096 hi) ∙ eq)
+
+abbrev pub restoreRay : Vec → W.Vec → ℕ → W.Vec
+restoreRay u v d j = v j *ᶻ of_nat (d / u j)
+
+pub coordinate : {u : Vec} {v : W.Vec} {cap n d : ℕ} → Clearance u v cap n d →
+    ((j : ℕ) → 0 < u j) → 1 < cap → (j : ℕ) → j < n →
+    of_nat (u j) *ᶻ restoreRay u v d j ≡ of_nat d *ᶻ v j
+coordinate {u = u} {v = v} {d = d} run pos budget j lt =
+    elim (dec_lt 0 (nat_abs (v j))) [
+      yes live ↦
+        let eq = N.mul-div_cancel' (u j) ((covered run pos budget).2 j lt live) in
+        Z.mul_comm (of_nat (u j)) _ ∙ Z.mul_assoc _ _ _
+          ∙ ap (v j *ᶻ◌) (Z.mul_comm _ _ ∙ sym (Z.of_nat-mul _ _) ∙ ap of_nat eq)
+          ∙ Z.mul_comm _ _ |
+      no zeroValue ↦ let eq : nat_abs (v j) ≡ 0 = omega in
+        rw (Z.eq-zero_of_nat_abs-eq-zero eq) (simp Z.ring_laws) ]
+
+-- Cross-multiply before comparing a signed price. Here x is the
+-- integer direction accepted on the compressed table and y its
+-- restoration. The same formula covers every original row (s = 1)
+-- and the common price (g = 1).
+signed : (n : ℕ) (u : Vec) (x y a b : W.Vec) (s g d : ℤ) →
+    ((j : ℕ) → j < n → of_nat (u j) *ᶻ y j ≡ d *ᶻ x j) →
+    ((j : ℕ) → j < n → s *ᶻ a j ≡ g *ᶻ (of_nat (u j) *ᶻ b j)) →
+    s *ᶻ R.idot (R.columns n) y a ≡ g *ᶻ (d *ᶻ R.idot (R.columns n) x b)
+signed zero u x y a b s g d hy ha = simp Z.ring_laws
+signed (suc n) u x y a b s g d hy ha =
+    let ih = signed n u x y a b s g d (λ j lt. hy j omega) (λ j lt. ha j omega) in
+    let commute : s *ᶻ (y n *ᶻ a n) ≡ y n *ᶻ (s *ᶻ a n) = simp Z.ring_laws in
+    let swap : y n *ᶻ (g *ᶻ (of_nat (u n) *ᶻ b n)) ≡ g *ᶻ ((of_nat (u n) *ᶻ y n) *ᶻ b n) = simp Z.ring_laws in
+    let head : s *ᶻ (y n *ᶻ a n) ≡ g *ᶻ (d *ᶻ (x n *ᶻ b n)) =
+        commute ∙ ap (y n *ᶻ◌) (ha n omega) ∙ swap
+          ∙ ap (λ z. g *ᶻ (z *ᶻ b n)) (hy n omega)
+          ∙ ap (g *ᶻ◌) (Z.mul_assoc _ _ _) in
+    Z.mul-add _ _ _ ∙ ap₂ ◌+ᶻ◌ head ih ∙ sym (Z.mul-add _ _ _)
+        ∙ ap (g *ᶻ◌) (sym (Z.mul-add _ _ _))
+
+abbrev pub Improving : ℕ → ℕ → W.Mat → W.Vec → W.Vec → Type 0
+Improving m n A c v =
+    ((j : ℕ) → j < n → Z.𝟘 Z.≤ v j) ×
+    ((i : ℕ) → i < m → R.idot (R.columns n) v (A i) ≡ Z.𝟘) ×
+    (R.idot (R.columns n) v c Z.< Z.𝟘)
+
+pub direction : (m n : ℕ) (A : W.Mat) (r c : W.Vec) (g h : ℕ)
+    (src : ℕ → W.Point) (b z : W.Point)
+    (lock : R.Scaling (R.columns m) (R.columns n) src b z (wholeTable g A) (wholeRhs h r) c)
+    (v : W.Vec) (cap d : ℕ) → 1 < cap → Clearance (axis m n A c) v cap n d →
+    Improving m n (table m n A c) (offer m n A c) v →
+    let y = restoreRay (axis m n A c) v d in
+    S.Equalities (R.columns m) (R.columns n) src (λ _. 𝟘) (R.embed y) ×
+    (dot (R.columns n) (R.embed y) z <ᵣ 𝟘)
+direction m n A r c g h src b z lock v cap d bound chain checked =
+    let u = axis m n A c in let y = restoreRay u v d in
+    let p = shared m n A c in let gs = column m A in
+    let avail = available n gs c in
+    let positive = nonzero m n A c in
+    let ok = covered chain positive bound in
+    let transport = coordinate chain positive bound in
+    let gain = signed n u v y c (offer m n A c) (of_nat p) Z.𝟙 (of_nat d) transport
+        (λ j hj. sym (column-law p (gs j) (c j) avail.0 (avail.1 j hj)).2 ∙ sym (Z.one-mul _)) ∙
+        Z.one-mul _ in
+    let negative : R.idot (R.columns n) y c Z.< Z.𝟘 =
+        let enough : Z.𝟘 Z.< of_nat d = omega only (Z.linear,ok.0) in
+        let below = Z.mul-lt-mul_left checked.2 enough in
+        let total = subst₂ ◌<ᶻ◌ (sym gain) (Z.mul-zero _) below in
+        Z.lt_of_mul-lt-mul_right
+          (subst₂ ◌<ᶻ◌ (Z.mul_comm _ _) (sym (Z.zero-mul _)) total) (omega Z.linear) in
+    R.direction (R.columns m) (R.columns n) src b z (wholeTable g A) (wholeRhs h r) c lock y
+      (tab n _ (λ j lt. Z.mul_nonneg (checked.0 j lt) (omega Z.linear)),
+       tab m _ (λ i lt.
+         sym (Z.one-mul _) ∙ signed n u v y (wholeTable g A i) (table m n A c i)
+             Z.𝟙 (of_nat g) (of_nat d) transport (λ j hj. Z.one-mul _ ∙
+               ap (of_nat g *ᶻ◌) (sym (entry m n A c i j lt hj).0))
+             ∙ ap (λ x. of_nat g *ᶻ (of_nat d *ᶻ x)) (checked.1 i lt)
+             ∙ (simp Z.ring_laws)),negative)
+
+-- content in the adapter stops on the first missing ordered gcd;
+-- it does not continue the loop with a synthetic gcd. For optional
+-- content the dense mathematical fold above yields the same unit,
+-- since its remaining updates all fix one.
+abbrev pub readStep : Option ℕ → ℕ → Option ℕ
+readStep none b = none
+readStep (some a) b = cond (eqb a 1 || eqb b 0) (some a) (X.euclid 4096 a b)
+
+abbrev pub content : Vec → ℕ → Option ℕ
+content v zero = some 0
+content v (suc n) = readStep (content v n) (v n)
+
+pub dense : (v : Vec) (n : ℕ) → fallback (content v n) ≡ gather v n
+dense v zero = refl
+dense v (suc n) =
+    applyStep (content v n) (v n) ∙ ap (λ g. step g (v n)) (dense v n)
+  where
+    applyStep : (a : Option ℕ) (b : ℕ) → fallback (readStep a b) ≡ step (fallback a) b
+    applyStep none b = refl
+    applyStep (some a) b =
+        let cases : (eqb a 1 || eqb b 0 ≡ true) ⊎ (eqb a 1 || eqb b 0 ≡ false) = grind in
+        elim cases [ inl e ↦ rw e refl | inr f ↦ rw f refl ]
+
+pub abort : (v : Vec) (j n : ℕ) → j ≤ n → content v j ≡ none → content v n ≡ none
+abort v j zero le e = let eq : j ≡ 0 = omega in rw eq at e
+abort v j (suc n) le e =
+    elim (dec_lt j (suc n)) [
+       yes lt ↦ rw (abort v j n omega e) refl |
+       no ge ↦ let eq : j ≡ suc n = omega in rw eq at e ]
+
+pub primitive : (a : W.Vec) (n g : ℕ) →
+    content (λ j. nat_abs (a j)) n ≡ some g →
+    let k = P.finish 0 false (eqb g 0) (eqb g 1) in
+    let z = cond (eqb k 3) g 1 in
+    (0 < z) × ((j : ℕ) → j < n →
+      (of_nat z *ᶻ divide (a j) z ≡ a j) ×
+      (D.exact (a j) (of_nat z) ≡ some (divide (a j) z)))
+primitive a n g success =
+    let v = λ (j : ℕ). nat_abs (a j) in
+    let h : g ≡ gather v n = sym (ap fallback success) ∙ dense v n in
+    let k = P.finish 0 false (eqb g 0) (eqb g 1) in
+    let z = cond (eqb k 3) g 1 in
+    let e = (keep g).2 in
+    let pos = subst (0 <◌) (sym e) (adjust g).0 in
+    let dv = subst (◌∣ g) (sym e) (adjust g).1 in
+    (pos,λ j hj. let check = recovered (a j) z pos
+         (N.dvd_trans _ (subst (z ∣◌) h dv) (divisor v n j hj)) in (check.0,check.1))
+
+-- A positive column, row or ray factor is already known to divide the
+-- magnitude. A checked packed quotient and any independent short/seeded
+-- quotient with a valid signed product therefore certify the same unit.
+pub unit-receipt : (a : ℤ) (u : ℕ) → 0 < u → u ∣ nat_abs a →
+    ((z : D.Raw) → D.Replay a (of_nat u) z →
+        D.pair (D.signed z.1 z.3) (D.signed z.2 z.4) ≡ some (divide a u)) ×
+    ((q : ℤ) → (q *ᶻ of_nat u ≡ a) ↔ (q ≡ divide a u))
+unit-receipt a u pos dvd =
+    let h : 0 < nat_abs (of_nat u) = omega only (Z.nat_abs-of_nat u,pos) in
+    let ok = (recovered a u pos dvd).1 in
+    (λ z valid. (D.replay a (of_nat u) z valid).2 ∙ ok,
+     λ q. (λ eq. some-injective _ _ (sym ((D.unique a (of_nat u) q h).1 eq) ∙ ok),
+           λ eq. (D.unique a (of_nat u) q h).0 (ok ∙ ap some (sym eq))))
+
+-- A checked short/seeded remainder advances the original ordered gcd by
+-- exactly one step. This includes the zero remainder, so deadline above
+-- applies unchanged even when one kernel has already failed.
+pub unit-euclidean : (a b k x y q r : ℕ) → E.Steps a b k x y →
+    x ≡ q * y + r → r < y →
+    (x / y ≡ q) × (x % y ≡ r) × E.Steps a b (suc k) y r × (gcd y r ≡ gcd a b)
+unit-euclidean a b k x y q r steps eq lt =
+    let quo = N.div-eq_of_lt-le {k = q} y {m = x} (omega only eq) (omega only (eq,lt)) in
+    let rem = ap (◌% y) eq ∙ N.mul-add-mod_self_right q y r ∙ N.mod-eq_of_lt lt in
+    let next = subst (E.Steps a b (suc k) y) rem (E.divide steps (omega only lt)) in
+    (quo,rem,next,E.invariant next)

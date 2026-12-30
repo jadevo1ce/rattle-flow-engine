@@ -1,0 +1,211 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Axis = (i64,i64,u64);
+type Row = (u64,u64,u64);
+type Term = (i64,u64,u64);
+type Info = (bool,i64,i64);
+type State = (bool,u32,u32);
+type Choice = (u32,u32,u32);
+
+// Check all descriptors before an early winner can hide a malformed suffix.
+fn shape(xs: &[Axis], rs: &[Row], ts: &[Term]) -> bool
+    ensures { result ≡ true → specs.Shape xs.now rs.now ts.now }
+{
+    if xs.len() == 0 || xs.len() > 64 || rs.len() == 0 || rs.len() > 512 || ts.len() > 8192 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < xs.len() {
+        let x = xs[i];
+        if x.0 > x.1 || x.2 > 1 { return false; }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < ts.len() {
+        let v = ts[j];
+        if v.1 > xs.len() as u64 || v.2 > xs.len() as u64 { return false; }
+        j += 1;
+    }
+    let mut k = 0usize;
+    let mut cursor = 0u64;
+    while k < rs.len() {
+        let r = rs[k];
+        if r.0 > 1 || r.1 != cursor || r.1 > 8192 || r.2 > 8192 { return false; }
+        if r.1 + r.2 > ts.len() as u64 { return false; }
+        cursor = r.1+r.2;
+        k += 1;
+    }
+    cursor == ts.len() as u64
+}
+
+fn low(a: i64, b: i64) -> i64
+    ensures { result ≡ specs.low a b }
+{
+    if a <= b { a } else { b }
+}
+
+fn high(a: i64, b: i64) -> i64
+    ensures { result ≡ specs.high a b }
+{
+    if a <= b { b } else { a }
+}
+
+fn interval(xs: &[Axis], i: u64) -> Axis
+    requires { i ≤ length xs.now }
+    ensures { result ≡ specs.box xs.now i }
+{
+    if i == 0 { return (1,1,1); }
+    xs[(i-1) as usize]
+}
+
+// Enclose a product by its corners. Equal indices represent a square.
+fn edge(k: i64, a: i64, b: i64, c: i64, d: i64, same: bool) -> (bool,i64)
+    ensures { result.0 ≡ true → result.1 ≡ specs.edge k a b c d same }
+{
+    let Some(ac) = a.checked_mul(c) else { return (false,0); };
+    let Some(ad) = a.checked_mul(d) else { return (false,0); };
+    let Some(bc) = b.checked_mul(c) else { return (false,0); };
+    let Some(bd) = b.checked_mul(d) else { return (false,0); };
+    let raw = low(low(ac,ad),low(bc,bd));
+    let l = if same { high(0,raw) } else { raw };
+    let r = high(high(ac,ad),high(bc,bd));
+    let Some(p) = k.checked_mul(l) else { return (false,0); };
+    let Some(q) = k.checked_mul(r) else { return (false,0); };
+    (true,high(p,q))
+}
+
+fn term(xs: &[Axis], z: usize, v: Term) -> (bool,bool,i64,i64)
+    requires { z < 64 }
+    ensures { result.0 ≡ true → (result.1,result.2,result.3) ≡ specs.term xs.now z v }
+{
+    if v.0 == 0 { return (true,true,0,0); }
+    let key = (z+1) as u64;
+    if v.1 == key || v.2 == key {
+        if v.1 == 0 || v.2 == 0 { return (true,true,v.0,0); }
+        return (true,false,0,0);
+    }
+    if v.1 > xs.len() as u64 || v.2 > xs.len() as u64 { return (false,false,0,0); }
+    let l = interval(xs,v.1);
+    let r = interval(xs,v.2);
+    let (ok,w) = edge(v.0,l.0,l.1,r.0,r.1,v.1 == v.2);
+    (ok,true,0,w)
+}
+
+fn sum(xs: &[Axis], ts: &[Term], z: usize, start: u64, count: u64) -> (bool,bool,i64,i64)
+    requires { z < 64 }
+    ensures { result.0 ≡ true → (result.1,result.2,result.3) ≡ specs.sum xs.now ts.now z start count }
+{
+    if start > 8192 || count > 8192 || start+count > ts.len() as u64 { return (false,false,0,0); }
+    let mut p = (true,0i64,0i64);
+    let mut j = 0u64;
+    while j < count {
+        let (ok,affine,c,v) = term(xs,z,ts[(start+j) as usize]);
+        if !ok { return (false,false,0,0); }
+        let Some(k) = p.1.checked_add(c) else { return (false,false,0,0); };
+        let Some(u) = p.2.checked_add(v) else { return (false,false,0,0); };
+        p = (p.0 && affine,k,u);
+        j += 1;
+    }
+    (true,p.0,p.1,p.2)
+}
+
+// A unique inequality kz + rest >= 0 can bind only if the opposite
+// face of the box is never strictly feasible for this inequality.
+fn mark(old: u32, i: usize, endpoint: i64, v: Info) -> u32
+    requires { i < 512 }
+    ensures { result ≢ 0 → result ≡ specs.mark old i endpoint v }
+{
+    if old != 0 { return 513; }
+    let Some(x) = v.1.checked_mul(endpoint) else { return 0; };
+    let Some(h) = x.checked_add(v.2) else { return 0; };
+    if h <= 0 { (i+1) as u32 } else { 513 }
+}
+
+fn update(x: Axis, op: u64, i: usize, v: Info, p: State) -> (bool,bool,u32,u32)
+    requires { i < 512 }
+    ensures { result.0 ≡ true → (result.1,result.2,result.3) ≡ specs.update x op i v p }
+{
+    if !v.0 { return (true,false,p.1,p.2); }
+    if v.1 == 0 { return (true,p.0,p.1,p.2); }
+    if op == 0 { return (true,false,p.1,p.2); }
+    if v.1 < 0 {
+        let u = mark(p.1,i,x.1,v);
+        return (u != 0,p.0,u,p.2);
+    }
+    let l = mark(p.2,i,x.0,v);
+    (l != 0,p.0,p.1,l)
+}
+
+fn fold(xs: &[Axis], rs: &[Row], ts: &[Term], z: usize) -> (bool,bool,u32,u32)
+    requires { z < length xs.now × z < 64 × length rs.now ≤ 512 }
+    ensures { result.0 ≡ true → (result.1,result.2,result.3) ≡ specs.fold xs.now rs.now ts.now z (length rs.now) }
+{
+    let x = xs[z];
+    let mut p = (true,0u32,0u32);
+    let mut i = 0usize;
+    while i < rs.len() {
+        let r = rs[i];
+        let (ok,affine,k,u) = sum(xs,ts,z,r.1,r.2);
+        if !ok { return (false,false,0,0); }
+        let (done,allowed,upper,lower) = update(x,r.0,i,(affine,k,u),p);
+        if !done { return (false,false,0,0); }
+        p = (allowed,upper,lower);
+        i += 1;
+    }
+    (true,p.0,p.1,p.2)
+}
+
+fn pick(z: usize, p: State) -> Choice
+    requires { z < 64 }
+    ensures { result ≡ specs.pick z p }
+{
+    if p.0 && p.1 > 0 && p.1 <= 512 { return (2,z as u32,p.1-1); }
+    if p.0 && p.2 > 0 && p.2 <= 512 { return (3,z as u32,p.2-1); }
+    (1,0,0)
+}
+
+fn choose(xs: &[Axis], rs: &[Row], ts: &[Term], z: usize) -> Choice
+    requires { z < length xs.now × z < 64 × length rs.now ≤ 512 }
+    ensures { result.0 ≢ 0 → result ≡ specs.choose xs.now rs.now ts.now z }
+{
+    let x = xs[z];
+    if x.2 != 0 || x.0 >= x.1 { return (1,0,0); }
+    let (ok,allowed,upper,lower) = fold(xs,rs,ts,z);
+    if !ok { return (0,0,0); }
+    pick(z,(allowed,upper,lower))
+}
+
+// 0: decline, 1: no binding, 2: upper, 3: lower. Select one row only.
+// Binding constructs a feasible representative, not a uniqueness claim.
+pub fn axis_bind(xs: &[Axis], rs: &[Row], ts: &[Term]) -> Choice
+    ensures { result.0 ≢ 0 → specs.Accepted xs.now rs.now ts.now result }
+{
+    if !shape(xs,rs,ts) { return (0,0,0); }
+    let mut best = (1u32,0u32,0u32);
+    let mut z = 0usize;
+    while z < xs.len() {
+        if best.0 == 1 {
+            let q = choose(xs,rs,ts,z);
+            if q.0 == 0 { return (0,0,0); }
+            best = q;
+        }
+        z += 1;
+    }
+    best
+}
+
+fn main() -> u8 {
+    let xs = [(0i64,4i64,0u64),(0,1,1),(0,1,1)];
+    let rs = [(1u64,0u64,4u64),(1,4,2)];
+    let ts = [(1i64,2u64,0u64),(1,3,0),(1,3,3),(-1,1,0),(2,0,1),(-2,0,0)];
+    let a = axis_bind(&xs,&rs,&ts);
+    if a.0 != 2 || a.1 != 0 || a.2 != 0 { return 1; }
+    let b = axis_bind(&xs,&[(1,0,2)],&[(1,1,0),(-1,0,0)]);
+    if b.0 != 3 || b.1 != 0 || b.2 != 0 { return 2; }
+    let c = axis_bind(&xs,&[(1,0,2)],&[(1,1,0),(-1,1,2)]);
+    if c.0 != 1 { return 3; }
+    if axis_bind(&xs,&[(1,1,0)],&[]).0 != 0 { return 4; }
+    if axis_bind(&xs,&[(1,0,1)],&[(-9223372036854775807,1,0)]).0 != 0 { return 5; }
+    0
+}

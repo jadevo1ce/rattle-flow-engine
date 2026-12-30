@@ -1,0 +1,707 @@
+-- The application only encodes buffers. These are the predicates in
+-- the executable contracts of rowunits and scaleplan. The parity guard
+-- checks identity of a source datum; it never alters an exact equation.
+use RowUnitsSpec.Source as S
+use RowUnitsSpec.Encoding as E
+use ScalePlanSpec as P
+use Flow.SourceLift as L
+use Flow.SourceWidth as W
+use Flow.DyadicWords as D
+use Flow.SourceBoundaryReceipt as C
+use Flow.UnitRows as U
+use native.Int as Z
+use native.Rat as Q
+from Flow.ReducedCompose use Pair, value
+from native.Int use ℤ, of_nat, nat_abs, ◌*◌ as ◌*ᶻ◌
+from native.Rat use ℚ, nat, of_int, 𝟘, ◌+◌ as ◌+ᵣ◌, ◌*◌ as ◌*ᵣ◌, ◌-◌ as ◌-ᵣ◌, ◌<◌ as ◌<ᵣ◌
+use native.Nat as N
+from native.List use get_or, length
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff
+from native.Decide use dec_lt
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from std.List use List, map, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, ◌&&◌, and-eq-true_iff
+from std.Path use refl, sym, ap, ap₂, subst, ◌≡◌, ◌∙◌
+from std.Logic use if_pos, if_neg, ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from RattleIeee.Float use Float, binary64, with_sign
+from RattleIeee.Arithmetic use mul
+from RattleIeee.Compare use le, lt, eq
+
+-- Both the decoder's odd pair and the inverse multiply check have
+-- E.Entry as a postcondition. Their word denotation agrees exactly.
+pub binary : (word m tag : ℕ) → D.field word < 2047 → E.Entry word m tag →
+    (D.word word ≡ D.read m tag) × (tag / 4096 ≡ D.sign word) ×
+    (m < 2 ^ 53) × (0 < m → m % 2 ≡ 1)
+binary word m tag finite checked =
+    let p = D.mantissa word m tag finite checked in
+    (D.recovered word m tag finite checked, (D.tag word m tag finite checked).0, p.0, p.2)
+
+-- A reviewed width code computed on saturated words equals the replay
+-- over the original unbounded signed numerators and denominators.
+pub width : (es : List L.Entry) (c k : ℕ) → 0 < c → 0 < length es → length es ≤ 513 →
+    W.Valid (W.source es) c (length es) →
+    k ≡ P.source_width (map W.encode es) (W.sat c) →
+    k ≡ W.expected (W.replay (W.source es) c (length es))
+width es c k pos nonempty small valid checked =
+    checked ∙ W.rechecked es c pos nonempty small valid
+
+both : {a b : Bool} → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both {a} {b} = (and-eq-true_iff a b).0
+
+pub cell : (x y : Float) (sign : ℕ) →
+    (S.agree x y sign ≡ true) ↔
+    ((S.finite x ≡ true) × (S.finite y ≡ true) × (S.direction x ≡ sign) × (S.parity x y ≡ true))
+cell x y sign =
+    let a = (S.finite x && S.finite y) in
+    let b = (eqb (S.direction x) sign && S.parity x y) in
+    let c = eqb-eq-true_iff (S.direction x) sign in
+    (λ ok. let p = (and-eq-true_iff a b).0 ok in
+            let l = both p.0 in let r = both p.1 in (l.0,l.1,c.0 r.0,r.1),
+     λ h. (and-eq-true_iff a b).1
+        ((and-eq-true_iff _ _).1 (h.0,h.1),
+         (and-eq-true_iff _ _).1 (c.1 h.2,h.3)))
+
+-- A positive hint that underflows to zero cannot vouch for a negative
+-- source, nor can a zero hint erase any nonzero exact numerator.
+pub orientation : (x y : Float) (s t : ℕ) → s ≢ t → S.direction x ≡ s →
+    ¬ (S.agree x y t ≡ true)
+orientation x y s t bad same ok = bad (sym same ∙ ((cell x y t).0 ok).2)
+
+-- Every coordinate including structural columns and the constant retains
+-- its direction. Equality to the RHS is not inferred from other columns.
+pub support : (xs ys : List Float) (n : ℕ) → (S.rows xs ys n).2 ≡ true →
+    (j : ℕ) → j < n →
+      (S.finite (get_or xs j S.z) ≡ true) ×
+      (S.direction (get_or xs j S.z) ≡ S.direction (get_or ys j S.z))
+support xs ys zero ok j lt = absurd (omega only lt)
+support xs ys (suc i) ok j lt =
+    let x = get_or xs i S.z in
+    let y = get_or ys i S.z in
+    let first = both (both ok).0 in
+    let last = both (both ok).1 in
+    elim (dec_lt j i) [
+      yes earlier ↦ support xs ys i first.0 j earlier
+    | no end ↦ let id : j ≡ i = omega only (lt,end) in
+         rw id (first.1,(eqb-eq-true_iff _ _).0 last.1) ]
+
+abbrev pub safe : S.State → Type 0
+safe s = (s.2 ≡ true) × (le s.1 S.ceiling ≡ true)
+    × (le s.1 (mul binary64 S.scale s.0) ≡ true)
+
+pub direct : (s : S.State) → (S.decision s ≡ 1) ↔ safe s
+direct s =
+    let rule = and-eq-true_iff (le s.1 S.ceiling) (le s.1 (mul binary64 S.scale s.0)) in
+    ((λ ok. let a : s.2 ≡ true = grind only ok in
+            let b : S.direct s ≡ true = grind only ok in
+            (a,(rule.0 b).0,(rule.0 b).1)),
+     λ h. rw (h.0,rule.1 (h.1,h.2)) refl)
+
+pub wide : (s : S.State) → (S.decision s ≡ 2) ↔
+    ((s.2 ≡ true) × (S.direct s ≡ false) × (s.3 ≡ true))
+wide s = ((λ ok. (grind only ok,grind only ok,grind only ok)), λ h. rw (h.0,h.1,h.2) refl)
+
+pub homogeneous : (xs ys : List Float) (i : ℕ) → S.decision (S.rows xs ys (suc i)) ≡ 2 →
+    (eq (get_or xs i S.z) S.z ≡ true) × (eq (get_or ys i S.z) S.z ≡ true)
+homogeneous xs ys i ok = both (((wide (S.rows xs ys (suc i))).0 ok).2)
+
+pub projected : (xs : List Float) (factor hint : Float) (sign : ℕ) →
+    S.aligned xs factor hint sign ≡ true →
+    let total = S.accumulated xs factor (length xs) in
+    let x = cond (eqb sign 2) (with_sign true total) total in
+    (0 < length xs) × (length xs ≤ 4) × (lt S.z factor ≡ true)
+      × (le factor S.scale ≡ true) × (lt S.z total ≡ true)
+      × (S.finite total ≡ true) × (S.direction hint ≡ sign) × (S.parity hint x ≡ true)
+projected xs factor hint sign ok =
+    let total = S.accumulated xs factor (length xs) in
+    let x = cond (eqb sign 2) (with_sign true total) total in
+    let shape = both (both ok).0 in
+    let checked = both (both ok).1 in
+    let source = (cell hint x sign).0 checked.1 in
+    ((ltb-eq-true_iff _ _).0 (both shape.0).0,(leb-eq-true_iff _ _).0 (both shape.0).1,
+     (both shape.1).0,(both shape.1).1,(both checked.0).0,(both checked.0).1,source.2,source.3)
+
+-- A pair (m,e) denotes m*2^e in units of the least subnormal.
+abbrev pub quantity : E.Pair → ℕ
+quantity p = p.0 * 2 ^ p.1
+
+positive : (k : ℕ) → 0 < 2 ^ k
+positive k = N.one-le-pow k 2 omega
+
+halved : (p : E.Pair) → quantity (E.half p) ≡ quantity p
+halved p =
+    elim (dec_lt 0 (p.0 % 2)) [
+      yes odd ↦ rw ((eqb-eq-false_iff (p.0 % 2) 0).1 (λ bad. omega only (odd,bad))) refl
+    | no even ↦
+        let exact : p.0 % 2 ≡ 0 = omega only even in
+        let recover = N.div-mul_cancel 2 (N.dvd_of_mod-eq-zero 2 exact) in
+        rw ((eqb-eq-true_iff _ _).1 exact)
+           (ap (p.0 / 2 *◌) (N.pow-add 2 p.1 1 ∙ N.mul_comm _ _)
+            ∙ sym (N.mul_assoc _ _ _) ∙ ap (◌* 2 ^ p.1) recover) ]
+
+pub stripped : (x i : ℕ) → quantity (E.strip x i) ≡ x
+stripped x zero = rw (E.stripped x) (N.mul-one _)
+stripped x (suc i) =
+    let idx : suc i ≡ i + 1 = omega in
+    rw (idx,E.stripping x i) (halved (E.strip x i) ∙ stripped x i)
+
+larger : (p : E.Pair) → quantity (E.lift p) ≡ quantity p
+larger p =
+    elim (dec_lt 0 p.1) [
+      no zeroed ↦ grind only zeroed
+    | yes pos ↦
+        let e : 1 + (p.1 - 1) ≡ p.1 = omega only pos in
+        let eq : (2 * p.0) * 2 ^ (p.1 - 1) ≡ p.0 * 2 ^ p.1 =
+           ap (◌* 2 ^ (p.1 - 1)) (N.mul_comm _ _) ∙ N.mul_assoc _ _ _
+           ∙ ap (p.0 *◌) (sym (N.pow-add 2 1 (p.1 - 1)) ∙ ap (2 ^◌) e) in
+        elim (dec_lt p.0 4503599627370496) [
+          yes small ↦ rw ((ltb-eq-true_iff _ _).1 small,(ltb-eq-true_iff _ _).1 pos) eq
+        | no stop ↦ rw ((ltb-eq-false_iff _ _).1 (omega only stop)) refl ] ]
+
+pub normalized : (p : E.Pair) (i : ℕ) → quantity (E.normalize p i) ≡ quantity p
+normalized p zero = rw (E.initial p) refl
+normalized p (suc i) =
+    let idx : suc i ≡ i + 1 = omega in
+    rw (idx,E.lifting p i) (larger (E.normalize p i) ∙ normalized p i)
+
+abbrev room : E.Pair → ℕ → Type 0
+room p i = (p.0 < 2 ^ 53) × (0 < p.1 → 2 ^ i ≤ p.0)
+
+lift-room : (p : E.Pair) (i : ℕ) → suc i ≤ 52 → room p i → room (E.lift p) (suc i)
+lift-room p i h ok =
+    elim (dec_lt p.0 4503599627370496) [
+      no large ↦
+        let cap : 2 ^ suc i ≤ 2 ^ 52 = N.pow-le-pow_right {n = 2} omega h in
+        rw ((ltb-eq-false_iff _ _).1 (omega only large)) (ok.0, λ _. omega only (large,cap))
+    | yes small ↦
+        elim (dec_lt 0 p.1) [
+          no done ↦ rw ((ltb-eq-true_iff _ _).1 small,(ltb-eq-false_iff 0 p.1).1 (omega only done)) (ok.0,λ bad. absurd (omega only (bad,done)))
+        | yes growing ↦
+            rw ((ltb-eq-true_iff _ _).1 small,(ltb-eq-true_iff _ _).1 growing)
+               (omega only small, λ _. omega only (N.two-pow-succ i,ok.1 growing)) ] ]
+
+normalized-room : (p : E.Pair) (i : ℕ) → 0 < p.0 → p.0 < 2 ^ 53 → i ≤ 52 →
+    room (E.normalize p i) i
+normalized-room p zero pos low h = rw (E.initial p) (low,λ _. pos)
+normalized-room p (suc i) pos low h =
+    let idx : suc i ≡ i + 1 = omega in
+    let more : E.normalize p (suc i) ≡ E.lift (E.normalize p i) =
+        ap (E.normalize p) idx ∙ E.lifting p i in
+    rw more (lift-room (E.normalize p i) i h (normalized-room p i pos low (omega only h)))
+
+-- Nonnegative finite binary64 payload, including the implicit normal bit.
+abbrev pub units : ℕ → ℕ
+units word =
+    let e = word / 4503599627370496 in
+    let tail = word % 4503599627370496 in
+    (tail + cond (eqb e 0) 0 4503599627370496) * 2 ^ (e - 1)
+
+subnormal : (w : ℕ) → w < 2 ^ 52 → units w ≡ w
+subnormal w small =
+    rw (N.div-eq_of_lt small, N.mod-eq_of_lt small, N.add-zero w, N.mul-one w) refl
+
+assembled : (p : E.Pair) → room p 52 → p.1 ≤ 2045 →
+    let w = p.1 * 4503599627370496 + p.0 in
+    (w < 2047 * 2 ^ 52) × (units w ≡ quantity p)
+assembled p good cap =
+    let w = p.1 * 4503599627370496 + p.0 in
+    (omega only (good.0,cap), elim (dec_lt p.0 4503599627370496) [
+       yes tiny ↦
+          let k : p.1 ≡ 0 =
+              elim (dec_lt 0 p.1) [
+                yes pos ↦ absurd (omega only (tiny,good.1 pos))
+              | no done ↦ omega only done ] in
+          let eq : w ≡ p.0 = omega only k in
+          subnormal w (omega only (eq,tiny)) ∙ eq ∙ sym (ap (p.0 *◌) (ap (2 ^◌) k) ∙ N.mul-one _)
+     | no big ↦
+          let e : w / 4503599627370496 ≡ suc p.1 = omega only (good.0,big) in
+          let m : w % 4503599627370496 + 4503599627370496 ≡ p.0 = omega only (good.0,big) in
+          let k : w / 4503599627370496 - 1 ≡ p.1 = omega only e in
+          let flag : eqb (w / 4503599627370496) 0 ≡ false =
+              (eqb-eq-false_iff _ _).1 (λ bad. omega only (bad,e)) in
+          rw (flag,k) (ap (◌* 2 ^ p.1) m) ])
+
+abbrev exact : ℕ → ℕ → ℕ → ℕ → Type 0
+exact w c off d = (w < 2047 * 2 ^ 52) × (units w * 2 ^ d ≡ c * 2 ^ (off + 1074))
+
+down : (c off d : ℕ) → c < 2 ^ 53 → off + 1074 < d →
+    E.encode c off d ≢ 0 → exact (E.encode c off d) c off d
+down c off d bound less nz =
+    let k = off + 1074 in
+    let shift = d - k in
+    let p = 2 ^ shift in
+    let q = c / p in
+    let tag = (ltb-eq-true_iff _ _).1 less in
+    let div : c % p ≡ 0 = grind only (nz,tag) in
+    let decoded : E.encode c off d ≡ q = grind only (nz,tag) in
+    let pow : 2 ≤ p = N.pow-le-pow_right {n = 2} omega {i = 1} {j = shift} (omega only less) in
+    let tiny : q < 2 ^ 52 =
+        (N.div-lt_iff_lt-mul {k = p} {x = c} {y = 2 ^ 52} (positive shift)).1 (omega only (bound,pow)) in
+    let restore : q * p ≡ c = N.div-mul_cancel p (N.dvd_of_mod-eq-zero p div) in
+    let join : 2 ^ d ≡ p * 2 ^ k = ap (2 ^◌) (omega only less) ∙ N.pow-add 2 shift k in
+    rw decoded (omega only tiny,ap (◌* 2 ^ d) (subnormal q tiny)
+        ∙ ap (q *◌) join ∙ sym (N.mul_assoc q p (2 ^ k)) ∙ ap (◌* 2 ^ k) restore)
+
+up : (c off d : ℕ) → 0 < c → c < 2 ^ 53 → d ≤ off + 1074 →
+    E.encode c off d ≢ 0 → exact (E.encode c off d) c off d
+up c off d pos bound ge nz =
+    let k = off + 1074 in
+    let init : E.Pair = (c, k - d) in
+    let p = E.normalize init 52 in
+    let w = p.1 * 4503599627370496 + p.0 in
+    let tag = (ltb-eq-false_iff k d).1 ge in
+    let cap : p.1 ≤ 2045 = grind only (nz,tag) in
+    let decoded : E.encode c off d ≡ w = grind only (tag,cap) in
+    let fields = assembled p (normalized-room init 52 pos bound omega) cap in
+    let join : 2 ^ (k - d) * 2 ^ d ≡ 2 ^ k =
+        sym (N.pow-add 2 (k - d) d) ∙ ap (2 ^◌) (omega only ge) in
+    rw decoded (fields.0,ap (◌* 2 ^ d) (fields.1 ∙ normalized init 52)
+        ∙ N.mul_assoc c (2 ^ (k - d)) (2 ^ d) ∙ ap (c *◌) join)
+
+-- Including a shift just below -1074. Cancelling exact trailing zeroes
+-- can make an otherwise inadmissible fragment representable.
+pub encoded : (c off d : ℕ) → 0 < c → c < 2 ^ 53 → E.encode c off d ≢ 0 →
+    exact (E.encode c off d) c off d
+encoded c off d pos bound nz =
+    elim (dec_lt (off + 1074) d) [
+      yes less ↦ down c off d bound less nz
+    | no ge ↦ up c off d pos bound (omega only ge) nz ]
+
+-- Explicit ABI premise. A limb vector describes a natural, without any
+-- assumptions about where its 53-bit boundaries happen to fall.
+abbrev B : ℕ
+B = 18446744073709551616
+
+abbrev radix : ℕ
+radix = 9007199254740992
+
+abbrev high : ℕ → ℕ → ℕ
+high n j = n / 2 ^ (64 * j)
+
+abbrev pub Rep : List ℕ → ℕ → Type 0
+Rep xs n = (n < 2 ^ (64 * length xs)) × ((j : ℕ) → get_or xs j 0 ≡ high n j % B)
+
+step : (n j : ℕ) → high n (j + 1) ≡ high n j / B
+step n j =
+    let id : 64 * (j + 1) ≡ 64 * j + 64 = omega in
+    ap (n /◌) (ap (2 ^◌) id ∙ N.pow-add 2 (64 * j) 64)
+    ∙ sym (N.div-div-eq-div-mul n (2 ^ (64 * j)) B)
+
+-- A 53-bit window fits into the first two limbs, including when the
+-- intra-limb offset is 63. Every higher term is divisible by the radix
+-- even after the shift.
+edge : (x s : ℕ) → s < 64 →
+    (x / B % B * B + x % B) / 2 ^ s % radix ≡ x / 2 ^ s % radix
+edge x s hs =
+    let low = x / B % B * B + x % B in
+    let skip = 2 ^ (64 - s) in
+    let z = x / B / B * skip in
+    let split : 64 - s + s ≡ 64 = omega only hs in
+    let e : skip * 2 ^ s ≡ B = sym (N.pow-add 2 (64 - s) s) ∙ ap (2 ^◌) split in
+    let hi : z * 2 ^ s ≡ x / B / B * B =
+          N.mul_assoc (x / B / B) skip (2 ^ s) ∙ ap (x / B / B *◌) e in
+    let v : x / B % B + z * 2 ^ s ≡ x / B =
+          ap (x / B % B +◌) hi ∙ N.mod-add-div' (x / B) B in
+    let t : low + B * z * 2 ^ s ≡ x =
+          omega only (ap (◌* B) v,N.mod-add-div' x B) in
+    let multiple : B * z ≡ radix * (2048 * z) = N.mul_assoc radix 2048 z in
+    sym (ap (λ a. a / 2 ^ s % radix) (sym t)
+      ∙ ap (◌% radix) (N.add-mul-div_right low (B * z) (positive s)
+        ∙ ap (low / 2 ^ s +◌) multiple)
+      ∙ N.add-mul-mod_self_left (low / 2 ^ s) radix (2048 * z))
+
+pub window : (xs : List ℕ) (n k : ℕ) → Rep xs n →
+    E.window xs k ≡ n / 2 ^ k % radix
+window xs n k rep =
+    let j = k / 64 in
+    let s = k % 64 in
+    let adj = rep.1 (j + 1) ∙ ap (◌% B) (step n j) in
+    let shift : high n j / 2 ^ s ≡ n / 2 ^ k =
+        N.div-div-eq-div-mul n (2 ^ (64 * j)) (2 ^ s)
+        ∙ ap (n /◌) (sym (N.pow-add 2 (64 * j) s) ∙ ap (2 ^◌) (N.div-add-mod k 64)) in
+    rw (adj,rep.1 j) (edge (high n j) s (N.mod-lt k omega) ∙ ap (◌% radix) shift)
+
+-- Splitting at any bit conserves every low digit already consumed.
+abbrev pub chunks : List ℕ → ℕ → ℕ
+chunks xs zero = 0
+chunks xs (suc i) = chunks xs i + E.window xs (53 * i) * 2 ^ (53 * i)
+
+tail : (n k : ℕ) →
+    n / 2 ^ k % radix * 2 ^ k + n / 2 ^ (k + 53) * 2 ^ (k + 53) ≡ n / 2 ^ k * 2 ^ k
+tail n k =
+    let p = 2 ^ k in
+    let q = n / p in
+    let upper : n / 2 ^ (k + 53) * 2 ^ (k + 53) ≡ q / radix * radix * p =
+        ap₂ ◌*◌ (ap (n /◌) (N.pow-add 2 k 53) ∙ sym (N.div-div-eq-div-mul n p radix))
+               (N.pow-add 2 k 53 ∙ N.mul_comm _ _)
+        ∙ sym (N.mul_assoc _ _ _) in
+    rw upper (sym (N.add-mul _ _ _) ∙ ap (◌* p) (N.mod-add-div' q radix))
+
+parts : (xs : List ℕ) (n i : ℕ) → Rep xs n →
+    chunks xs i + n / 2 ^ (53 * i) * 2 ^ (53 * i) ≡ n
+parts xs n zero rep = omega only (N.div-one n,N.mul-one n)
+parts xs n (suc i) rep =
+    let up : 53 * suc i ≡ 53 * i + 53 = omega in
+    rw (up,window xs n (53 * i) rep) (N.add_assoc _ _ _
+        ∙ ap (chunks xs i +◌) (tail n (53 * i)) ∙ parts xs n i rep)
+
+pub covered : (xs : List ℕ) (n : ℕ) → Rep xs n → chunks xs (E.count xs) ≡ n
+covered xs n rep =
+    let k = 53 * E.count xs in
+    let cap : 2 ^ (64 * length xs) ≤ 2 ^ k = N.pow-le-pow_right {n = 2} omega omega in
+    let gone : n / 2 ^ k ≡ 0 = N.div-eq_of_lt (omega only (cap,rep.0)) in
+    let h = parts xs n (E.count xs) rep in
+    rw (gone,N.zero-mul (2 ^ k),N.add-zero _) at h
+
+-- The denominator scan ignores complete low limbs only after checking
+-- every one of them for zero. Its last two limbs are sufficient even
+-- when the odd part straddles their boundary.
+low-empty : (ds : List ℕ) (d j : ℕ) → Rep ds d → E.prefix ds j ≡ true →
+    high d j * 2 ^ (64 * j) ≡ d
+low-empty ds d zero rep h = omega only (N.div-one d,N.mul-one d)
+low-empty ds d (suc i) rep h =
+    let zeroed : high d i % B ≡ 0 = sym (rep.1 i) ∙ (eqb-eq-true_iff _ _).0 (both h).1 in
+    let prev = low-empty ds d i rep (both h).0 in
+    let idx : suc i ≡ i + 1 = omega in
+    let mul : 2 ^ (64 * (i + 1)) ≡ B * 2 ^ (64 * i) =
+        ap (2 ^◌) (omega) ∙ N.pow-add 2 64 (64 * i) in
+    let reduced : high d i / B * B ≡ high d i =
+        N.div-mul_cancel B (N.dvd_of_mod-eq-zero B zeroed) in
+    rw (idx,step d i,mul) (sym (N.mul_assoc _ _ _) ∙ ap (◌* 2 ^ (64 * i)) reduced ∙ prev)
+
+last : (ds : List ℕ) (d : ℕ) → Rep ds d → E.pair ds (E.origin ds) ≡ high d (E.origin ds)
+last ds d rep =
+    let j = E.origin ds in
+    let cap : 2 ^ (64 * length ds) ≤ 2 ^ (64 * (j + 1 + 1)) = N.pow-le-pow_right {n = 2} omega omega in
+    let gone : high d (j + 1 + 1) ≡ 0 = N.div-eq_of_lt (omega only (cap,rep.0)) in
+    let q = high d j in
+    let finish : q / B / B ≡ 0 =
+        sym (ap (◌/ B) (step d j)) ∙ sym (step d (j + 1)) ∙ gone in
+    let upper : get_or ds (j + 1) 0 ≡ q / B =
+        rep.1 (j + 1) ∙ ap (◌% B) (step d j)
+        ∙ N.mod-eq_of_lt (omega only finish) in
+    rw (upper,rep.1 j) (N.add_comm _ _ ∙ N.mod-add-div' q B)
+
+odd-or-count : (x i : ℕ) → let p = E.strip x i in (p.0 % 2 ≡ 1) ⊎ (p.1 ≡ i)
+odd-or-count x zero = rw (E.stripped x) (inr refl)
+odd-or-count x (suc i) =
+    let p = E.strip x i in
+    let prior = odd-or-count x i in
+    let idx : suc i ≡ i + 1 = omega in
+    rw (idx,E.stripping x i)
+        (elim (dec_lt 0 (p.0 % 2)) [
+           yes pos ↦ rw ((eqb-eq-false_iff (p.0 % 2) 0).1 (λ bad. omega only (bad,pos)))
+                        (inl (omega only pos))
+         | no low ↦
+            let even : p.0 % 2 ≡ 0 = omega only low in
+            let k : p.1 ≡ i =
+                elim prior [
+                  inl odd ↦ absurd (omega only (even,odd))
+                | inr same ↦ same ] in
+            rw ((eqb-eq-true_iff _ _).1 even) (inr (ap (◌+ 1) k)) ])
+
+odd-factor : (x : ℕ) → let p = E.strip x 127 in x < 2 ^ 128 → 0 < p.0 → p.0 % 2 ≡ 1
+odd-factor x bound pos =
+    let p = E.strip x 127 in
+    elim (odd-or-count x 127) [
+      inl odd ↦ odd
+    | inr k ↦
+        let eq : p.0 * 2 ^ 127 ≡ x = ap (p.0 *◌) (ap (2 ^◌) (sym k)) ∙ stripped x 127 in
+        omega only (eq,bound,pos) ]
+
+pub denominator : (ds : List ℕ) (d : ℕ) → Rep ds d → let k = E.denominator ds in
+    k.0 ≢ 0 → (k.0 ≤ 10000) × (k.0 % 2 ≡ 1) × (k.0 * 2 ^ k.1 ≡ d)
+denominator ds d rep nz =
+    let j = E.origin ds in
+    let x = E.pair ds j in
+    let p = E.strip x 127 in
+    let ok : (E.prefix ds j && ltb 0 p.0) && leb p.0 10000 ≡ true = grind only nz in
+    let base = (both ok).0 in
+    let pos = (ltb-eq-true_iff _ _).0 (both base).1 in
+    let cap = (leb-eq-true_iff _ _).0 (both ok).1 in
+    let a : get_or ds j 0 < B = rw (rep.1 j) (N.mod-lt _ omega) in
+    let b : get_or ds (j + 1) 0 < B = rw (rep.1 (j + 1)) (N.mod-lt _ omega) in
+    let odd = odd-factor x (omega only (a,b)) pos in
+    let top : quantity p ≡ high d j = stripped x 127 ∙ last ds d rep in
+    let pow : 2 ^ (64 * j + p.1) ≡ 2 ^ p.1 * 2 ^ (64 * j) =
+        N.pow-add 2 (64 * j) p.1 ∙ N.mul_comm _ _ in
+    let recover : p.0 * 2 ^ (64 * j + p.1) ≡ d =
+        ap (p.0 *◌) pow ∙ sym (N.mul_assoc _ _ _)
+          ∙ ap (◌* 2 ^ (64 * j)) top ∙ low-empty ds d j rep (both base).0 in
+    rw ok (cap,odd,recover)
+
+-- Plan slots are left-packed. A zero word is the end marker, so a
+-- nonzero word after the first zero would be lost in transport.
+abbrev pub packed : E.Plan → Type 0
+packed s = (s.1 < 2047 * 2 ^ 52) × (s.2 < 2047 * 2 ^ 52)
+    × (s.3 < 2047 * 2 ^ 52) × (s.4 < 2047 * 2 ^ 52)
+    × (s.1 ≡ 0 → s.2 ≡ 0) × (s.2 ≡ 0 → s.3 ≡ 0) × (s.3 ≡ 0 → s.4 ≡ 0)
+
+abbrev pub amount : E.Plan → ℕ
+amount s = units s.1 + units s.2 + units s.3 + units s.4
+
+empty : units 0 ≡ 0
+empty = refl
+
+bad-put : (s : E.Plan) (w : ℕ) → (E.put s w).0 ≢ 0 →
+    (w ≢ 0) × (s.4 ≡ 0)
+bad-put s w nz =
+    (λ e. nz (rw e refl), elim (dec_lt 0 s.4) [
+       yes full ↦ absurd (nz (rw ((ltb-eq-true_iff _ _).1 full) (grind only full)))
+     | no ok ↦ omega only ok ])
+
+appended : (s : E.Plan) (w : ℕ) → packed s → w < 2047 * 2 ^ 52 →
+    (E.put s w).0 ≢ 0 → let t = E.put s w in
+    (t.0 ≡ s.0) × packed t × (amount t ≡ amount s + units w)
+appended s w valid bound nz =
+    let ok = bad-put s w nz in
+    let top = (eqb-eq-false_iff w 0).1 ok.0 in
+    let end = (ltb-eq-false_iff 0 s.4).1 (omega only ok.1) in
+    let tail : units s.4 ≡ 0 = ap units ok.1 ∙ empty in
+    let full : w ≡ 0 → 0 ≡ 0 = λ _. refl in
+    rw (top,end)
+      (elim (dec_lt 0 s.1) [
+        no first ↦
+           let z : s.1 ≡ 0 = omega only first in
+           let b = valid.4 z in
+           let c = valid.5 b in
+           rw ((eqb-eq-true_iff _ _).1 z)
+              (refl,(bound,omega,omega,omega,full,λ _. refl,λ _. refl),
+               omega only (empty,ap units z,ap units b,ap units c,tail))
+      | yes a ↦
+           let x : s.1 ≢ 0 = λ e. omega only (a,e) in
+           rw ((eqb-eq-false_iff _ _).1 x)
+             (elim (dec_lt 0 s.2) [
+               no second ↦
+                  let z : s.2 ≡ 0 = omega only second in
+                  let c = valid.5 z in
+                  rw ((eqb-eq-true_iff _ _).1 z)
+                     (refl,(valid.0,bound,omega,omega,λ e. absurd (x e),full,λ _. refl),
+                      omega only (empty,ap units z,ap units c,tail))
+             | yes b ↦
+                  let y : s.2 ≢ 0 = λ e. omega only (b,e) in
+                  rw ((eqb-eq-false_iff _ _).1 y)
+                    (elim (dec_lt 0 s.3) [
+                      no third ↦
+                         let z : s.3 ≡ 0 = omega only third in
+                         rw ((eqb-eq-true_iff _ _).1 z)
+                            (refl,(valid.0,valid.1,bound,omega,valid.4,λ e. absurd (y e),full),
+                             omega only (empty,ap units z,tail))
+                    | yes c ↦
+                         let z : s.3 ≢ 0 = λ e. omega only (c,e) in
+                         rw ((eqb-eq-false_iff _ _).1 z)
+                            (refl,(valid.0,valid.1,valid.2,bound,valid.4,valid.5,λ e. absurd (z e)),
+                             omega only tail) ]) ]) ])
+
+alive : (s : E.Plan) (c off d : ℕ) → (E.include s c off d).0 ≢ 0 → s.0 ≢ 0
+alive s c off d h z = h (rw ((eqb-eq-true_iff _ _).1 z) z)
+
+abbrev preserves : E.Plan → E.Plan → ℕ → ℕ → ℕ → Type 0
+preserves s t c off d =
+    (t.0 ≡ s.0) × packed t ×
+      (amount t * 2 ^ d ≡ amount s * 2 ^ d + c * 2 ^ off * 2 ^ 1074)
+
+extend : (s : E.Plan) (c off d : ℕ) → c < radix → packed s →
+    (E.include s c off d).0 ≢ 0 → preserves s (E.include s c off d) c off d
+extend s c off d small prior nz =
+    let live = alive s c off d nz in
+    let live-flag = (eqb-eq-false_iff _ _).1 live in
+    elim (dec_lt 0 c) [
+      no absent ↦
+        let z : c ≡ 0 = omega only absent in
+        rw (live-flag,(eqb-eq-true_iff _ _).1 z)
+           (refl,prior,rw (z,N.zero-mul _,N.zero-mul _,N.add-zero _) refl)
+    | yes present ↦
+        let w = E.encode c off d in
+        let flag = (eqb-eq-false_iff c 0).1 (λ bad. omega only (bad,present)) in
+        let active : (E.put s w).0 ≢ 0 = rw (live-flag,flag) at nz in
+        let proof = encoded c off d present small (bad-put s w active).0 in
+        let p = appended s w prior proof.0 active in
+        let value : units w * 2 ^ d ≡ c * 2 ^ off * 2 ^ 1074 =
+            proof.1 ∙ ap (c *◌) (N.pow-add 2 off 1074) ∙ sym (N.mul_assoc _ _ _) in
+        rw (live-flag,flag) (p.0,p.1,ap (◌* 2 ^ d) p.2 ∙ N.add-mul _ _ _
+            ∙ ap (amount s * 2 ^ d +◌) value) ]
+
+pub collected : (xs : List ℕ) (k : E.Pair) (i : ℕ) → let s = E.walked xs k i in
+    s.0 ≢ 0 → (s.0 ≡ k.0) × packed s × (amount s * 2 ^ k.1 ≡ chunks xs i * 2 ^ 1074)
+collected xs k zero nz =
+    rw (E.opened xs k)
+      (refl,(omega,omega,omega,omega,λ _. refl,λ _. refl,λ _. refl),
+       N.zero-mul (2 ^ k.1) ∙ sym (N.zero-mul (2 ^ 1074)))
+collected xs k (suc i) nz =
+    let off = 53 * i in
+    let s = E.walked xs k i in
+    let c = E.window xs off in
+    let step : E.walked xs k (suc i) ≡ E.include s c off k.1 =
+        ap (E.walked xs k) (omega) ∙ E.walking xs k i in
+    let h : (E.include s c off k.1).0 ≢ 0 = rw step at nz in
+    let ih = collected xs k i (alive s c off k.1 h) in
+    let p = extend s c off k.1 (N.mod-lt _ omega) ih.1 h in
+    rw step (p.0 ∙ ih.0,p.1,p.2 ∙ ap (◌+ c * 2 ^ off * 2 ^ 1074) ih.2
+       ∙ sym (N.add-mul _ _ _))
+
+-- End-to-end conservation in integer units. Every published, finite
+-- fragment is carried by the transport. No dropped fifth digit,
+-- overflowing exponent or subnormal rounding is permitted.
+pub factored : (xs ds : List ℕ) (n d : ℕ) → Rep xs n → Rep ds d →
+    let s = E.schedule xs ds in s.0 ≢ 0 →
+      (s.0 ≤ 10000) × (s.0 % 2 ≡ 1) × packed s ×
+      (amount s * d ≡ n * 2 ^ 1074 * s.0)
+factored xs ds n d numer denom nz =
+    let k = E.denominator ds in
+    let s = E.walked xs k (E.count xs) in
+    let valid : E.valid xs && E.valid ds ≡ true = grind only nz in
+    let ok : s.0 ≢ 0 = rw valid at nz in
+    let p = collected xs k (E.count xs) ok in
+    let h = denominator ds d denom (λ e. ok (p.0 ∙ e)) in
+    let restored : amount s * 2 ^ k.1 ≡ n * 2 ^ 1074 =
+        p.2 ∙ ap (◌* 2 ^ 1074) (covered xs n numer) in
+    let scale : d ≡ 2 ^ k.1 * s.0 =
+        sym h.2 ∙ N.mul_comm _ _ ∙ ap (2 ^ k.1 *◌) (sym p.0) in
+    rw valid (omega only (p.0,h.0),ap (◌% 2) p.0 ∙ h.1,p.1,
+        ap (amount s *◌) scale ∙ sym (N.mul_assoc _ _ _) ∙ ap (◌* s.0) restored)
+
+-- Connect the word-level theorem to the actual signed canvas equation.
+-- The payload here uses the universal denominator 2^1074. Only its
+-- denotation is relevant: the decoded pair may have a smaller denominator.
+abbrev payload : ℕ → C.Payload
+payload w = (w,(of_nat (units w),2 ^ 1074))
+
+magnitude : (w e : ℕ) → D.field w ≡ e →
+    D.magnitude w ≡ D.tail w + cond (eqb e 0) 0 4503599627370496
+magnitude w zero h = rw h refl
+magnitude w (suc e) h = rw (h,(eqb-eq-false_iff (suc e) 0).1 (λ bad. omega only bad)) refl
+
+pub emitted : (w : ℕ) → w < 2047 * 2 ^ 52 → C.Read (payload w)
+emitted w cap =
+    let e = w / 4503599627370496 in
+    let sign : D.sign w ≡ 0 = omega only cap in
+    let field : D.field w ≡ e = N.mod-eq_of_lt (omega only cap) in
+    let exact : D.magnitude w * 2 ^ (D.field w - 1) ≡ units w =
+        ap₂ ◌*◌ (magnitude w e field) (ap (λ k. 2 ^ (k - 1)) field) in
+    (omega only cap,omega only cap,positive 1074,
+     sym (ap (λ z. U.Dyadic.value z 1074) (ap₂ D.orient sign exact)))
+
+abbrev quantum : ℚ
+quantum = nat (2 ^ 1074)
+
+clear : (q : Pair) → 0 < q.1 → nat q.1 *ᵣ value q ≡ of_int q.0
+clear q pos = Q.mul_comm _ _ ∙ ap (value q *ᵣ◌) (sym (Q.of_int-of_nat q.1))
+    ∙ Q.fraction-mul_cancel q.0 pos
+
+nonzero : (i : ℕ) → 0 < i → nat i ≢ 𝟘
+nonzero i h e = absurd (omega only (h,Q.nat_reflects i 0 (Q.≤_of_≡ _ _ e)))
+
+digit : (w : ℕ) → w < 2047 * 2 ^ 52 → 0 < w →
+    (𝟘 <ᵣ D.word w) × (quantum *ᵣ D.word w ≡ nat (units w))
+digit w cap active =
+    let read = emitted w cap in
+    let eq : quantum *ᵣ D.word w ≡ nat (units w) =
+        ap (quantum *ᵣ◌) (sym read.3)
+        ∙ clear (payload w).1 read.2 ∙ Q.of_int-of_nat (units w) in
+    let nz : 0 < units w = elim (dec_lt w 4503599627370496) [
+      yes small ↦ omega only (active,subnormal w small)
+    | no big ↦
+        let e = w / 4503599627370496 in
+        let normal = (eqb-eq-false_iff e 0).1 (λ bad. omega only (bad,big)) in
+        rw normal (N.mul-pos omega (positive (e - 1))) ] in
+    let hi : 𝟘 <ᵣ nat (units w) = λ le. omega only (nz,Q.nat_reflects _ 0 le) in
+    let law = U.scale-lt quantum 𝟘 (D.word w) (U.Dyadic.positive 1074) in
+    (law.1 (rw (eq,Q.mul-zero quantum) hi),eq)
+
+abbrev put-wire : ℕ → List C.Payload → List C.Payload
+put-wire w ps = cond (eqb w 0) ps (payload w ∷ ps)
+
+abbrev Exact : List C.Payload → ℕ → Type 0
+Exact ps a = C.Valid ps × (quantum *ᵣ C.sum ps ≡ nat a)
+
+write : (w : ℕ) (ps : List C.Payload) (a : ℕ) → w < 2047 * 2 ^ 52 →
+    Exact ps a → Exact (put-wire w ps) (a + units w)
+write w ps a cap prior =
+    elim (dec_lt 0 w) [
+      no missing ↦
+        let z : w ≡ 0 = omega only missing in
+        rw (z,empty,N.add-zero a) prior
+    | yes ok ↦
+        let p = digit w cap ok in
+        rw ((eqb-eq-false_iff w 0).1 (λ bad. omega only (bad,ok)))
+           ((emitted w cap,p.0,prior.0),Q.mul-add _ _ _
+            ∙ ap₂ ◌+ᵣ◌ p.1 prior.1 ∙ Q.add_comm _ _ ∙ sym (Q.nat-add _ _)) ]
+
+abbrev pub wire : E.Plan → List C.Payload
+wire s = put-wire s.4 (put-wire s.3 (put-wire s.2 (put-wire s.1 [])))
+
+pub visible : (s : E.Plan) → packed s → Exact (wire s) (amount s)
+visible s h =
+    let start : Exact [] 0 = (tt,Q.mul-zero _) in
+    let a : Exact (put-wire s.1 []) (units s.1) =
+        subst (Exact (put-wire s.1 [])) (N.zero-add _) (write s.1 [] 0 h.0 start) in
+    let b = write s.2 _ _ h.1 a in
+    let c = write s.3 _ _ h.2 b in
+    write s.4 _ _ h.3 c
+
+restore : (n : ℤ) (k : ℕ) → L.restore n 1 *ᶻ of_nat k ≡ L.restore n k
+restore n k =
+    elim (Z.dec_lt n Z.𝟘) [
+      yes h ↦
+        rw (if_pos (Z.dec_lt n Z.𝟘) h (Z.neg Z.𝟙) Z.𝟙,
+            if_pos (Z.dec_lt n Z.𝟘) h (Z.neg (of_nat k)) (of_nat k))
+           (Z.neg-mul Z.𝟙 _ ∙ ap Z.neg (Z.mul_comm _ _ ∙ Z.mul-one _))
+    | no h ↦
+        rw (if_neg (Z.dec_lt n Z.𝟘) h (Z.neg Z.𝟙) Z.𝟙,
+            if_neg (Z.dec_lt n Z.𝟘) h (Z.neg (of_nat k)) (of_nat k))
+           (Z.mul_comm _ _ ∙ Z.mul-one _) ]
+
+signed : (n : ℤ) → C.sign n *ᵣ nat (nat_abs n) ≡ of_int n
+signed n =
+    ap (C.sign n *ᵣ◌) (sym (Q.of_int-of_nat (nat_abs n))) ∙ sym (Q.of_int-mul _ _)
+    ∙ ap of_int (restore n (nat_abs n) ∙ ap (L.restore n) (sym (N.mul-one _))
+          ∙ L.sign n 1 ∙ Z.mul-one _)
+
+swap : (x y z : ℚ) → x *ᵣ (y *ᵣ z) ≡ y *ᵣ (x *ᵣ z)
+swap x y z = sym (Q.mul_assoc _ _ _) ∙ ap (◌*ᵣ z) (Q.mul_comm _ _) ∙ Q.mul_assoc _ _ _
+
+total : (s : E.Plan) (n d : ℕ) → packed s → amount s * d ≡ n * 2 ^ 1074 * s.0 →
+    nat d *ᵣ C.sum (wire s) ≡ nat s.0 *ᵣ nat n
+total s n d packed eq =
+    let f = s.0 in
+    let cap = 2 ^ 1074 in
+    let cast : d * amount s ≡ cap * (f * n) =
+        N.mul_comm _ _ ∙ eq ∙ N.mul_comm _ _
+        ∙ ap (f *◌) (N.mul_comm n cap) ∙ sym (N.mul_assoc _ _ _)
+        ∙ ap (◌* n) (N.mul_comm _ _) ∙ N.mul_assoc _ _ _ in
+    let law = U.scale-eq quantum (nat d *ᵣ C.sum (wire s)) (nat f *ᵣ nat n)
+              (nonzero cap (positive 1074)) in
+    law.1 (swap quantum (nat d) (C.sum (wire s))
+      ∙ ap (nat d *ᵣ◌) (visible s packed).1 ∙ sym (Q.nat-mul _ _)
+      ∙ ap nat cast ∙ Q.nat-mul _ _ ∙ ap (quantum *ᵣ◌) (Q.nat-mul _ _))
+
+-- Factor * signed source equals sign * sum of the emitted words. This
+-- proof does not assume that the final signed cross-check succeeded.
+pub balanced : (xs ds : List ℕ) (q : Pair) → Rep xs (nat_abs q.0) → Rep ds q.1 → 0 < q.1 →
+    let s = E.schedule xs ds in s.0 ≢ 0 → C.Balanced (value q) s.0 q.0 (wire s)
+balanced xs ds q a b pos nz =
+    let s = E.schedule xs ds in
+    let k = nat s.0 in
+    let d = nat q.1 in
+    let u = C.sign q.0 in
+    let ps = wire s in
+    let p = factored xs ds (nat_abs q.0) q.1 a b nz in
+    let v = total s (nat_abs q.0) q.1 p.2 p.3 in
+    let law = U.scale-eq d (k *ᵣ value q) (u *ᵣ C.sum ps) (nonzero q.1 pos) in
+    let right = swap d u (C.sum ps) ∙ ap (u *ᵣ◌) v
+        ∙ swap u k (nat (nat_abs q.0)) ∙ ap (k *ᵣ◌) (signed q.0) in
+    (omega only nz,(visible s p.2).0,law.1 (swap d k (value q)
+       ∙ ap (k *ᵣ◌) (clear q pos) ∙ sym right))
+
+-- A signed fixed net amount is preserved in both directions, including
+-- the convention that an import has a negative source amount.
+pub pin : (xs ds : List ℕ) (q : Pair) → Rep xs (nat_abs q.0) → Rep ds q.1 → 0 < q.1 →
+    let s = E.schedule xs ds in s.0 ≢ 0 → (x y z : ℚ) →
+    ((aux : List ℚ) × C.Fixed s.0 q.0 (wire s) x y z aux) ↔ (x -ᵣ y +ᵣ z ≡ value q)
+pin xs ds q a b pos nz x y z =
+    let s = E.schedule xs ds in
+    let v = balanced xs ds q a b pos nz in
+    let law = λ (aux : List ℚ). C.pin (value q) s.0 q.0 (wire s) x y z aux v in
+    (λ solved. ((law solved.0).0 solved.1).0,
+     λ eq. (map C.actual (wire s),(law _).1 (eq,refl)))

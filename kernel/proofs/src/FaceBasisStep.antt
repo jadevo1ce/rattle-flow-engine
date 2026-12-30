@@ -1,0 +1,459 @@
+-- A successful signed-word reduction is a FaceElimination.Reduction.
+-- Visibility is confined to the columns of this row in the flat buffer.
+-- No equality between adjacent rows or between out-of-range reads is used.
+use FaceBasisSpec as P
+use Flow.MachineInt as M
+use Flow.FaceElimination as E
+use Flow.Simplex as S
+use Flow.SpillOptimalFace as O
+from Flow.Certificates use On
+use RattleIntegers.Integer as T
+from RattleIntegers.Integer use pos, ◌*ℤ◌, ◌-ℤ◌, ◌<ℤ◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Decide use ℕ_discrete
+from native.Bool use eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, cond
+use native.Gcd as G
+use native.Int as Z
+from native.Int use ℤ, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌, ◌/◌ as ◌/ᶻ◌, linear
+use native.Rat as Q
+from native.Rat use ℚ, 𝟘
+from native.List use get_or, length
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr, ◌↔◌
+from std.Path use ◌≡◌, ap, ap₂, refl, sym, subst, ◌∙◌
+
+abbrev pub Vec : Type 0
+Vec = List T.ℤ
+
+abbrev pub Row : Type 0
+Row = ℕ → ℤ
+
+abbrev pub row : Vec → ℕ → Row
+row xs base j = M.value (get_or xs (base + j) (pos 0))
+
+abbrev pub Within : List ℕ → ℕ → Type 0
+Within js n = (j : ℕ) → S.Present j js → j < n
+
+abbrev pub Fits : List ℕ → Vec → ℕ → Row → Type 0
+Fits js xs base r = (j : ℕ) → S.Present j js → row xs base j ≡ r j
+
+all : (js : List ℕ) (P : ℕ → Type 0) → ((j : ℕ) → S.Present j js → P j) → On js P
+all [] P f = tt
+all (j ∷ js) P f = (f j (inl refl),all js P (λ k h. f k (inr h)))
+
+-- Multiplication back by the positive divisor determines the quotient
+-- even when the source is negative. There is no signed rounding premise.
+pub exact : (d q a : ℤ) → Z.𝟘 Z.< d → q *ᶻ d ≡ a →
+    (d Z.∣ a) × (q ≡ a /ᶻ d)
+exact d q a posd back =
+    let nz : d ≢ Z.𝟘 = λ e. omega (linear,e,posd) in
+    (subst (λ u. d Z.∣ u) (Z.mul_comm _ _ ∙ back) (Z.dvd-mul_right d q),
+     sym (ap (◌/ᶻ d) (sym back) ∙ Z.mul-div_cancel q nz))
+
+pub quotient : (d q a : T.ℤ) → pos 0 <ℤ d → q *ℤ d ≡ a →
+    (M.value d Z.∣ M.value a) × (M.value q ≡ M.value a /ᶻ M.value d)
+quotient d q a positive divide =
+    exact _ _ _ ((M.lt _ _).0 positive) (sym (M.mul q d) ∙ ap M.value divide)
+
+pub combine : (a b r p : T.ℤ) →
+    M.value (r *ℤ a -ℤ p *ℤ b) ≡ M.value r *ᶻ M.value a -ᶻ M.value p *ᶻ M.value b
+combine a b r p = M.sub _ _ ∙ ap₂ ◌-ᶻ◌ (M.mul _ _) (M.mul _ _)
+
+abbrev pub operation : ℕ → Row → ℤ → ℤ → E.Step ℕ
+operation j p g d = record { index = j; pivot = p; common = g; divisor = d }
+
+-- Prefix entries that were still free are rescaled, not copied.
+-- In particular an earlier pivot stays zero, while a nonzero
+-- coordinate stays nonzero even after taking primitive content.
+mod _ (js : List ℕ) (s : E.Step ℕ) (r : Row)
+    (common : E.Common s r) (divided : E.Exact js (E.raw s r) s.divisor) where
+  pub prefix : (k : ℕ) → S.Present k js → s.pivot k ≡ Z.𝟘 →
+      E.step s r k *ᶻ s.divisor ≡ r k *ᶻ E.scale s
+  prefix k mem h =
+      Z.div-mul_cancel _ (O.member k js (λ i. s.divisor Z.∣ E.raw s r i) mem divided.1)
+      ∙ E.prefix s r k h
+
+  pub survives : (k : ℕ) → S.Present k js → s.pivot k ≡ Z.𝟘 →
+      r k ≢ Z.𝟘 → E.step s r k ≢ Z.𝟘
+  survives k mem empty before z =
+      let back = sym (prefix k mem empty) ∙ ap (◌*ᶻ s.divisor) z ∙ Z.zero-mul _ in
+      let pos = E.pivot-positive s r common in
+      let nz : E.scale s ≢ Z.𝟘 = λ e. omega only (linear,pos,e) in
+      before (sym (Z.mul-div_cancel (r k) nz) ∙ ap (◌/ᶻ E.scale s) back ∙ Z.zero-div _)
+
+
+mod _ (js : List ℕ) (basis : List Row) where
+  -- Sweep unfolds at its last visited column. The mathematical replay
+  -- consumes the list in increasing column order.
+  extend : (ss : List (E.Step ℕ)) (r : Row) → E.Legal js basis ss r →
+      (s : E.Step ℕ) → S.Present s.pivot basis → E.Common s (E.execute ss r) →
+      E.Exact js (E.raw s (E.execute ss r)) s.divisor →
+      E.Legal js basis (ss ++ [ s ]) r ×
+        (E.execute (ss ++ [ s ]) r ≡ E.step s (E.execute ss r))
+  extend [] r known s mem h d = ((mem,h,d,tt),refl)
+  extend (t ∷ ts) r known s mem h d =
+      let z = extend ts (E.step t r) known.3 s mem h d in
+      ((known.0,known.1,known.2,z.0),z.1)
+
+  abbrev pub Replay : Vec → ℕ → Row → Type 0
+  Replay ys base r = (ss : List (E.Step ℕ)) × E.Legal js basis ss r × Fits js ys base (E.execute ss r)
+
+  -- Keeping a free coefficient is required through the entire suffix,
+  -- not just in the first multiply-subtract.
+  pub free : (r : Row) (ss : List (E.Step ℕ)) → E.Legal js basis ss r →
+      (k : ℕ) → S.Present k js → r k ≢ Z.𝟘 →
+      ((s : E.Step ℕ) → S.Present s ss → s.pivot k ≡ Z.𝟘) → E.execute ss r k ≢ Z.𝟘
+  free r [] ok k loc nz absent = nz
+  free r (s ∷ ss) ok k loc nz absent =
+      free (E.step s r) ss ok.3 k loc
+         (survives js s r ok.1 ok.2 k loc (absent s (inl refl)) nz)
+         (λ t h. absent t (inr h))
+
+  pub remains-zero : (r : Row) (ss : List (E.Step ℕ)) → E.Legal js basis ss r →
+      (k : ℕ) → r k ≡ Z.𝟘 →
+      ((s : E.Step ℕ) → S.Present s ss → s.pivot k ≡ Z.𝟘) → E.execute ss r k ≡ Z.𝟘
+  remains-zero r [] ok k z absent = z
+  remains-zero r (s ∷ ss) ok k z absent =
+      remains-zero (E.step s r) ss ok.3 k (E.past s r k (absent s (inl refl)) z)
+          (λ t h. absent t (inr h))
+
+
+-- A zero slot is free. Nonzero slots point to fully processed rows
+-- before the current one. Their entries do not change during a sweep.
+abbrev pub Placed : List ℕ → List Row → Vec → P.Ids → ℕ → ℕ → Type 0
+Placed js basis xs cols base n = (j : ℕ) → j < n → (i : ℕ) → P.id cols j ≡ suc i →
+    (i * n + n ≤ base) × (p : Row) × S.Present p basis × Fits js xs (i * n) p
+
+pub frame : (xs : Vec) (cols : P.Ids) (base n work j : ℕ) (ys : Vec) (paid : ℕ) →
+    P.Sweep xs cols base n work j ys paid → (k : ℕ) → k < base → P.at ys k ≡ P.at xs k
+frame xs cols base n work zero ys paid h k hk = ap (λ v. P.at v k) h.0
+frame xs cols base n work (suc j) ys paid h k hk =
+    let mid = frame xs cols base n work j h.0 h.1 h.2 k hk in
+    elim h.3 [
+      inl no-step ↦ ap (λ v. P.at v k) no-step.1 ∙ mid
+    | inr fired ↦ fired.4.7.3.1 k (inl hk) ∙ fired.4.6.1 k (inl hk) ∙ mid ]
+
+pub preserved : (xs ys : Vec) (cols mask : P.Ids) (base work paid : ℕ) →
+    P.Reduce xs ys cols mask base work paid → (k : ℕ) → k < base → P.at ys k ≡ P.at xs k
+preserved xs ys cols mask base work paid h k hk =
+    h.4.3.1 k (inl hk) ∙ frame h.0 cols base (length mask) work (length mask) h.2 _ h.3 k hk
+     ∙ h.1.1 k (inl hk)
+
+pub retained : (js : List ℕ) (basis : List Row) (xs ys : Vec) (cols : P.Ids) (base n : ℕ) →
+    Within js n → Placed js basis xs cols base n →
+    ((k : ℕ) → k < base → P.at ys k ≡ P.at xs k) → Placed js basis ys cols base n
+retained js basis xs ys cols base n within source stable j hj i hit =
+    let prior = source j hj i hit in
+    (prior.0,prior.1,prior.2,λ k mem.
+        ap M.value (stable (i * n + k) (omega only (within k mem,prior.0))) ∙ prior.3 k mem)
+
+-- The two exact products of Scale supply Common and both factors in
+-- E.raw. The sign of shift is unrestricted.
+abbrev pub gcd : Vec → ℕ → ℕ → ℕ → ℤ
+gcd xs base pivot j =
+    Z.of_nat (P.common (T.magnitude (P.at xs (pivot + j))) (T.magnitude (P.at xs (base + j))))
+
+mod _ (js : List ℕ) (xs : Vec) (base pivot j : ℕ) (r p : Row) (d : ℤ)
+    (present : S.Present j js) (input : Fits js xs base r) (known : Fits js xs pivot p) where
+  abbrev pub op : E.Step ℕ
+  op = operation j p (gcd xs base pivot j) d
+
+  pub scale : (a b : T.ℤ) → P.Scale a b (P.at xs (pivot + j)) (P.at xs (base + j)) →
+      E.Common op r × (M.value a ≡ E.scale op) × (M.value b ≡ E.shift op r)
+  scale a b h =
+      let gp : Z.𝟘 Z.< gcd xs base pivot j = omega only (linear,h.1) in
+      let left = exact _ _ _ gp (sym (M.mul a _) ∙ ap M.value h.3 ∙ known j present) in
+      let right = exact _ _ _ gp (sym (M.mul b _) ∙ ap M.value h.4 ∙ input j present) in
+      ((subst (λ x. Z.𝟘 Z.< x) (known j present) ((M.lt _ _).0 h.0),gp,left.0,right.0),left.1,right.1)
+
+
+  -- The kernel writes zero directly at j. Its two products need not
+  -- fit in a word there, and cancellation is proved over unbounded ℤ.
+  pub cancelled : E.Common op r → E.raw op r j ≡ Z.𝟘
+  cancelled h =
+      let g = op.common in
+      let same = ap (◌*ᶻ E.scale op) (sym (Z.mul-div_cancel' g h.3))
+          ∙ Z.mul_assoc _ _ _ ∙ ap (g *ᶻ◌) (Z.mul_comm _ _)
+          ∙ sym (Z.mul_assoc _ _ _) ∙ ap (◌*ᶻ E.shift op r) (Z.mul-div_cancel' g h.2) in
+      ap (◌-ᶻ (p j *ᶻ E.shift op r)) same ∙ Z.add-neg _
+
+  pub cells : (a b : T.ℤ) (raw : Vec) (n : ℕ) → Within js n →
+      P.Scale a b (P.at xs (pivot + j)) (P.at xs (base + j)) →
+      P.Combine xs raw base pivot n j a b → E.Common op r × Fits js raw base (E.raw op r)
+  cells a b raw n within factors action =
+      let law = scale a b factors in
+      (law.0,λ k mem.
+        let step = action.2 k (within k mem) in
+        let select = λ (t : Bool). cond t (pos 0)
+              (P.at xs (base + k) *ℤ a -ℤ P.at xs (pivot + k) *ℤ b) in
+        elim (ℕ_discrete k j) [
+          yes equal ↦ ap M.value (step ∙ ap select ((eqb-eq-true_iff k j).1 equal))
+             ∙ sym (ap (E.raw op r) equal ∙ cancelled law.0)
+        | no diff ↦ ap M.value (step ∙ ap select ((eqb-eq-false_iff k j).1 diff))
+             ∙ combine a b (P.at xs (base + k)) (P.at xs (pivot + k))
+             ∙ ap₂ ◌-ᶻ◌ (ap₂ ◌*ᶻ◌ (input k mem) law.1) (ap₂ ◌*ᶻ◌ (known k mem) law.2) ])
+
+mod _ (js : List ℕ) (n : ℕ) (within : Within js n) where
+  pub primitive : (xs ys : Vec) (base : ℕ) (r : Row) → Fits js xs base r →
+      (done : P.Primitive xs ys base n) →
+      E.Exact js r (Z.of_nat done.0) × Fits js ys base (E.primitive r (Z.of_nat done.0))
+  primitive xs ys base r input done =
+      let d = Z.of_nat done.0 in
+      let posd : Z.𝟘 Z.< d = omega only (linear,done.2) in
+      let law = λ (k : ℕ) (mem : S.Present k js).
+          exact d (row ys base k) (r k) posd
+            (sym (M.mul (P.at ys (base + k)) (pos done.0))
+             ∙ ap M.value (done.3.2 k (within k mem)) ∙ input k mem) in
+      ((posd,all js (λ k. d Z.∣ r k) (λ k mem. (law k mem).0)),λ k mem. (law k mem).1)
+
+  pub eliminate : (xs ys : Vec) (base pivot j : ℕ) (r p : Row) →
+      S.Present j js → Fits js xs base r → Fits js xs pivot p →
+      (ok : P.Eliminate xs ys base pivot n j) →
+      let s = operation j p (gcd xs base pivot j) (Z.of_nat ok.7.0) in
+      E.Common s r × E.Exact js (E.raw s r) s.divisor × Fits js ys base (E.step s r)
+  eliminate xs ys base pivot j r p present input known ok =
+      let d = Z.of_nat ok.7.0 in
+      let s = operation j p (gcd xs base pivot j) d in
+      let raw = cells js xs base pivot j r p d present input known ok.2 ok.3 ok.5 n within ok.4 ok.6 in
+      let out = primitive ok.5 ys base (E.raw s r) raw.1 ok.7 in
+      (raw.0,out.0,out.1)
+
+
+mod _ (js : List ℕ) (basis : List Row) (xs : Vec) (cols : P.Ids) (base n work : ℕ)
+    (within : Within js n) (full : (j : ℕ) → j < n → S.Present j js)
+    (placed : Placed js basis xs cols base n) where
+  pub sweep : (j : ℕ) (ys : Vec) (paid : ℕ) → P.Sweep xs cols base n work j ys paid →
+      Replay js basis ys base (row xs base)
+  sweep zero ys paid ok = ([],tt,λ k mem. ap (λ v. row v base k) ok.0)
+  sweep (suc j) ys paid ok =
+      let prior = sweep j ok.0 ok.1 ok.2 in
+      elim ok.3 [
+        inl skip ↦ (prior.0,prior.1,λ k mem. ap (λ v. row v base k) skip.1 ∙ prior.2 k mem)
+      | inr fire ↦
+          let prev = retained js basis xs ok.0 cols base n within placed
+              (frame xs cols base n work j ok.0 ok.1 ok.2) in
+          let i = P.id cols j - 1 in
+          let hit : P.id cols j ≡ suc i = omega only fire.1 in
+          let got = prev j fire.4.1 i hit in
+          let r = E.execute prior.0 (row xs base) in
+          let s = operation j got.1 (gcd ok.0 base (i * n) j) (Z.of_nat fire.4.7.0) in
+          let act = eliminate js n within ok.0 ys base (i * n) j r got.1
+              (full j fire.4.1) prior.2 got.3 fire.4 in
+          let next = extend js basis prior.0 (row xs base) prior.1 s got.2 act.0 act.1 in
+          (prior.0 ++ [ s ],next.0,λ k mem. act.2 k mem ∙ sym (ap (λ f. f k) next.1)) ]
+
+abbrev pub Pins : P.Ids → ((ℕ → ℚ) → Type 0) → Type 0
+Pins mask D = (j : ℕ) → j < length mask → P.id mask j ≢ 0 →
+    (x : ℕ → ℚ) → D x → x j ≡ 𝟘
+
+pub pinned : (js : List ℕ) (xs ys : Vec) (mask : P.Ids) (base : ℕ) →
+    Within js (length mask) → P.Pinned xs ys base mask →
+    (D : (ℕ → ℚ) → Type 0) (q : ℕ → ℚ) →
+    E.Encoding js D q (row xs base) → Pins mask D → E.Encoding js D q (row ys base)
+pinned js xs ys mask base within ok D q enc pins =
+    (enc.0,enc.1,all js (λ j.
+        (E.embed (row ys base) j ≡ enc.0 Q.* q j) ⊎ ((x : ℕ → ℚ) → D x → x j ≡ 𝟘))
+      (λ j mem.
+        let hj = within j mem in
+        let prior = O.member j js (λ i.
+            (E.embed (row xs base) i ≡ enc.0 Q.* q i) ⊎ ((x : ℕ → ℚ) → D x → x i ≡ 𝟘))
+            mem enc.2 in
+        elim (ℕ_discrete (P.id mask j) 0) [
+          no nonzero ↦ inr (pins j hj nonzero)
+        | yes free ↦
+            let kept = ok.2 j hj ∙ ap (λ v. cond v (P.at xs (base + j)) (pos 0))
+                ((eqb-eq-true_iff _ _).1 free) in
+            elim prior [
+              inl scaled ↦ inl (ap (λ v. Q.of_int (M.value v)) kept ∙ scaled)
+            | inr off ↦ inr off ] ]))
+
+pub reduction : (js : List ℕ) (basis : List Row) (xs ys : Vec) (cols mask : P.Ids)
+    (base work paid : ℕ) → P.Reduce xs ys cols mask base work paid →
+    Within js (length mask) → ((j : ℕ) → j < length mask → S.Present j js) →
+    Placed js basis xs cols base (length mask) →
+    (D : (ℕ → ℚ) → Type 0) (q : ℕ → ℚ) → E.Encoding js D q (row xs base) → Pins mask D →
+    (r : E.Reduction ℕ) × E.Valid js D basis q r × Fits js ys base (E.result r)
+reduction js basis xs ys cols mask base work paid ok within full placed D q enc pins =
+    let n = length mask in
+    let input = pinned js xs ok.0 mask base within ok.1 D q enc pins in
+    let ready = retained js basis xs ok.0 cols base n within placed (λ k h. ok.1.1 k (inl h)) in
+    let trace = sweep js basis ok.0 cols base n work within full ready n ok.2 paid ok.3 in
+    let out = primitive js n within ok.2 ys base (E.execute trace.0 (row ok.0 base)) trace.2 ok.4 in
+    (record { start = row ok.0 base; steps = trace.0; content = Z.of_nat ok.4.0 },
+     (input,trace.1,out.0),out.1)
+
+
+-- At *every* intermediate cut q of a sweep, the coefficients strictly
+-- before q have their final ratios. This holds even when the pivots
+-- were installed in a different order and free indices are interleaved.
+abbrev pub Proportional : Vec → Vec → ℕ → ℕ → Type 0
+Proportional xs ys base q =
+    (a d : ℤ) × (Z.𝟘 Z.< a) × (Z.𝟘 Z.< d) ×
+      ((k : ℕ) → k < q → row ys base k *ᶻ d ≡ row xs base k *ᶻ a)
+
+same : (xs ys : Vec) (base q : ℕ) → ys ≡ xs → Proportional xs ys base q
+same xs ys base q h =
+    (Z.𝟙,Z.𝟙,Z.zero-lt-one,Z.zero-lt-one,λ k hk. ap (λ zs. row zs base k *ᶻ Z.𝟙) h)
+
+pub chain : (xs ys zs : Vec) (base q : ℕ) → Proportional xs ys base q →
+    Proportional ys zs base q → Proportional xs zs base q
+chain xs ys zs base q h t =
+    (h.0 *ᶻ t.0,t.1 *ᶻ h.1,Z.mul-pos h.2 t.2,Z.mul-pos t.3 h.3,λ k hk.
+       sym (Z.mul_assoc _ _ _) ∙ ap (◌*ᶻ h.1) (t.4 k hk)
+       ∙ Z.mul_right_comm _ _ _ ∙ ap (◌*ᶻ t.0) (h.4 k hk) ∙ Z.mul_assoc _ _ _)
+
+pub unchanged-zero : (xs ys : Vec) (base q : ℕ) → Proportional xs ys base q →
+    (k : ℕ) → k < q → (row xs base k ≡ Z.𝟘) ↔ (row ys base k ≡ Z.𝟘)
+unchanged-zero xs ys base q h k hk =
+    let nz : h.0 ≢ Z.𝟘 = λ e. omega only (linear,e,h.2) in
+    let nd : h.1 ≢ Z.𝟘 = λ e. omega only (linear,e,h.3) in
+    ((λ z. sym (Z.mul-div_cancel (row ys base k) nd)
+        ∙ ap (◌/ᶻ h.1) (h.4 k hk ∙ ap (◌*ᶻ h.0) z ∙ Z.zero-mul _) ∙ Z.zero-div _),
+     λ z. sym (Z.mul-div_cancel (row xs base k) nz)
+        ∙ ap (◌/ᶻ h.0) (sym (h.4 k hk) ∙ ap (◌*ᶻ h.1) z ∙ Z.zero-mul _) ∙ Z.zero-div _)
+
+content : (xs ys : Vec) (base n q : ℕ) → P.Primitive xs ys base n → q ≤ n →
+    Proportional xs ys base q
+content xs ys base n q h le =
+    (Z.𝟙,Z.of_nat h.0,Z.zero-lt-one,Z.of_nat-<.1 h.2,λ k hk.
+       sym (M.mul (P.at ys (base + k)) (pos h.0)) ∙ ap M.value (h.3.2 k (omega only (le,hk)))
+         ∙ sym (Z.mul-one _))
+
+before : (xs : Vec) (base j k : ℕ) → P.Zero xs base j → k < j → P.at xs (base + k) ≡ pos 0
+before xs base zero k h hk = absurd omega
+before xs base (suc j) k h hk = elim (ℕ_discrete k j) [
+   yes e ↦ rw e h.1
+ | no ne ↦ before xs base j k h.0 (omega only (ne,hk)) ]
+
+leading : (xs : Vec) (cols mask : P.Ids) (start m : ℕ) → P.Prefix xs cols mask start m →
+    (j : ℕ) → j < m → 0 < P.id cols j → P.Zero xs ((P.id cols j - 1) * length mask) j
+leading xs cols mask start zero h j hj positive = absurd omega
+leading xs cols mask start (suc m) h j hj positive = elim (ℕ_discrete j m) [
+    yes e ↦ rw e (h.3 (λ z. let wrong = ap (P.id cols) e ∙ z in omega only (positive,wrong))).1
+  | no ne ↦ leading xs cols mask start m h.0 j (omega only (ne,hj)) positive ]
+
+pub rescale : (xs ys : Vec) (base pivot n j q : ℕ) →
+    P.Eliminate xs ys base pivot n j → q ≤ j →
+    ((k : ℕ) → k < j → P.at xs (pivot + k) ≡ pos 0) → Proportional xs ys base q
+rescale xs ys base pivot n j q h le off =
+    let a = h.2 in
+    let b = h.3 in
+    let raw = h.5 in
+    let law : (k : ℕ) → k < q → row raw base k ≡ row xs base k *ᶻ M.value a = λ k hk.
+        let neq = (eqb-eq-false_iff k j).1 (λ e. omega only (le,hk,e)) in
+        let value = h.6.2 k (omega only (h.1,hk,le)) ∙ ap (λ v. cond v (pos 0)
+            (P.at xs (base + k) *ℤ a -ℤ P.at xs (pivot + k) *ℤ b)) neq in
+        ap M.value value ∙ combine a b _ _
+          ∙ ap (row xs base k *ᶻ M.value a -ᶻ◌)
+             (ap (◌*ᶻ M.value b) (ap M.value (off k (omega only (le,hk)))) ∙ Z.zero-mul _)
+          ∙ (omega linear) in
+    chain xs raw ys base q
+       (M.value a,Z.𝟙,(M.lt _ _).0 h.4.2,Z.zero-lt-one,λ k hk. Z.mul-one _ ∙ law k hk)
+       (content raw ys base n q h.7 (omega only (h.1,le)))
+
+
+mod _ (original xs : Vec) (cols mask : P.Ids) (start base work : ℕ)
+    (layout : P.Prefix original cols mask start (length mask))
+    (earlier : (k : ℕ) → k < base → P.at xs k ≡ P.at original k) where
+  pub snapshot : (j : ℕ) (ys : Vec) (paid : ℕ) →
+      P.Sweep xs cols base (length mask) work j ys paid →
+      (q : ℕ) → q ≤ j → (mid : Vec) × (spent : ℕ) ×
+      P.Sweep xs cols base (length mask) work q mid spent × Proportional mid ys base q
+  snapshot zero ys paid ok q le =
+      (ys,paid,subst (λ t. P.Sweep xs cols base (length mask) work t ys paid)
+          (let eq : zero ≡ q = omega only le in eq) ok,same ys ys base q refl)
+  snapshot (suc j) ys paid ok q le = elim (ℕ_discrete q (suc j)) [
+      yes e ↦ (ys,paid,subst (λ t. P.Sweep xs cols base (length mask) work t ys paid)
+          (sym e) ok,same ys ys base q refl)
+    | no ne ↦
+        let smaller : q ≤ j = omega only (le,ne) in
+        let prior = snapshot j ok.0 ok.1 ok.2 q smaller in
+        let n = length mask in
+        let part : Proportional ok.0 ys base q = elim ok.3 [
+            inl skip ↦ same ok.0 ys base q skip.1
+          | inr fired ↦
+              let pivot = (P.id cols j - 1) * n in
+              let known = leading original cols mask start n layout j fired.4.1 fired.1 in
+              rescale ok.0 ys base pivot n j q fired.4 smaller
+                (λ k hk. let lt : pivot + k < base = omega only (hk,fired.4.0,fired.4.1) in
+                   frame xs cols base n work j ok.0 ok.1 ok.2 (pivot + k) lt
+                   ∙ earlier (pivot + k) lt ∙ before original pivot j k known hk) ] in
+        (prior.0,prior.1,prior.2,chain prior.0 ok.0 ys base q prior.3 part) ]
+
+mod _ (xs ys : Vec) (cols mask : P.Ids) (start base work paid : ℕ)
+    (layout : P.Prefix xs cols mask start (length mask))
+    (ok : P.Reduce xs ys cols mask base work paid) where
+  pub frozen : (q : ℕ) → q ≤ length mask → (mid : Vec) × (spent : ℕ) ×
+      P.Sweep ok.0 cols base (length mask) work q mid spent × Proportional mid ys base q
+  frozen q le =
+      let n = length mask in
+      let prior = snapshot xs ok.0 cols mask start base work layout (λ k h. ok.1.1 k (inl h))
+          n ok.2 paid ok.3 q le in
+      (prior.0,prior.1,prior.2,chain prior.0 ok.2 ys base q prior.3 (content ok.2 ys base n q ok.4 le))
+
+  -- For an occupied slot, either the input entry was already zero or
+  -- the column update really performed a cancellation. Every later
+  -- elimination and the final primitive preserve that zero.
+  pub cleared : (j : ℕ) → j < length mask → P.id cols j ≢ 0 → row ys base j ≡ Z.𝟘
+  cleared j hj occupied =
+      let done = frozen (suc j) hj in
+      let zeroed : row done.0 base j ≡ Z.𝟘 = elim done.2.3 [
+          inl skip ↦ ap (λ zs. row zs base j) skip.1 ∙ elim skip.0 [
+             inl z ↦ ap M.value z
+           | inr free ↦ absurd (occupied free) ]
+        | inr fired ↦
+            let act = fired.4 in
+            let n = length mask in
+            let pivot = (P.id cols j - 1) * n in
+            let z = act.6.2 j hj ∙ ap (λ v. cond v (pos 0)
+                (P.at done.2.0 (base + j) *ℤ act.2 -ℤ P.at done.2.0 (pivot + j) *ℤ act.3))
+                ((eqb-eq-true_iff _ _).1 refl) in
+            (unchanged-zero act.5 done.0 base n (content act.5 done.0 base n n act.7 omega)
+               j hj).0 (ap M.value z) ] in
+      (unchanged-zero done.0 ys base (suc j) done.3 j omega).0 zeroed
+
+
+  -- At a free slot it is the value *after earlier columns*, not
+  -- necessarily the input value, that must survive the rest of the row.
+  pub free-column : (j : ℕ) → j < length mask → P.id cols j ≡ 0 →
+      (prior : Vec) × (spent : ℕ) × P.Sweep ok.0 cols base (length mask) work j prior spent ×
+      Proportional prior ys base (suc j) × ((row prior base j ≡ Z.𝟘) ↔ (row ys base j ≡ Z.𝟘))
+  free-column j hj open-slot =
+      let done = frozen (suc j) hj in
+      let old = done.2.0 in
+      let eq : done.0 ≡ old = elim done.2.3 [
+          inl skip ↦ skip.1
+        | inr fired ↦ absurd (omega only (fired.1,open-slot)) ] in
+      let stable = chain old done.0 ys base (suc j) (same old done.0 base (suc j) eq) done.3 in
+      (old,done.2.1,done.2.2,stable,unchanged-zero old ys base (suc j) stable j omega)
+
+
+-- The actual common factors are also the mathematical gcds. Recover
+-- their values separately from the positive-scaling argument above.
+abbrev pub aggregate : Row → ℕ → ℕ
+aggregate r zero = 0
+aggregate r (suc n) = G.gcd (aggregate r n) (Z.nat_abs (r n))
+
+pub gcd-row : (xs : Vec) (base n : ℕ) →
+    P.content xs base n ≡ aggregate (row xs base) n
+gcd-row xs base zero = refl
+gcd-row xs base (suc n) =
+    ap₂ G.gcd (gcd-row xs base n) (M.magnitude (P.at xs (base + n)))
+
+pub gcd-pair : (xs : Vec) (base pivot j : ℕ) →
+    gcd xs base pivot j ≡ Z.of_nat
+        (G.gcd (Z.nat_abs (row xs pivot j)) (Z.nat_abs (row xs base j)))
+gcd-pair xs base pivot j = ap Z.of_nat
+    (ap₂ G.gcd (M.magnitude (P.at xs (pivot + j))) (M.magnitude (P.at xs (base + j))))
+
+abbrev pub normalized : Row → ℕ → Row
+normalized r n = E.primitive r (Z.of_nat (P.divisor (aggregate r n)))
+
+pub canonical : (xs ys : Vec) (base n : ℕ) → P.Primitive xs ys base n →
+    (k : ℕ) → k < n → row ys base k ≡ normalized (row xs base) n k
+canonical xs ys base n h k hk =
+    let d = h.0 in
+    let divide = exact _ _ _ (Z.of_nat-<.1 h.2)
+          (sym (M.mul (P.at ys (base + k)) (pos d)) ∙ ap M.value (h.3.2 k hk)) in
+    divide.1 ∙ ap (λ v. row xs base k /ᶻ Z.of_nat v) (h.1 ∙ ap P.divisor (gcd-row xs base n))

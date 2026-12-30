@@ -1,0 +1,1035 @@
+-- Certified cleanup in lpMinReduced. The first scan can start on a
+-- basic original column. The inner loop then skips basic columns and
+-- tries the remaining ones, in original column order, against source.
+use Rattle.Resident as R
+use Rattle.refactor.specs.Prepare as P
+use Rattle.refactor.specs.Trial as T
+use Rattle.refactor.specs.Roster as L
+use Rattle.refactor.specs.Improve as I
+use Rattle.refactor.specs.Polish as H
+use Rattle.refactor.specs.Staging as S
+use Rattle.refactor.specs.Rebuild as F
+use Rattle.refactor.specs.Select as Q
+use Rattle.refactor.specs.Pivot as V
+use Rattle.refactor.specs.Refine as D
+use Rattle.lpphase.specs.Cleanup as C
+use Rattle.lpphase.specs.Objective as O
+use Rattle.lpphase.specs.Status as E
+from Rattle.lpphase.specs.Residual use tolerance
+from Rattle.refactor.specs use entry, zero64
+from Rattle.refactor.specs.Resident use Values, Ids
+from RattleIeee.Compare use lt, le
+from RattleIeee.Float use Float, with_sign, binary64, fin
+from RattleIntegers.Integer use pos
+from RattleIeee.Arithmetic use add, mul, div
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff, eqb
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use length, take, drop, set,
+    ext_get_or, get_or-drop, get_or-take, length-take_of_le, length-drop
+from native.Nat use mul-le-mul_right, suc-mul
+from std.Bool use Bool, true, false, false≢true, true≢false, cond, not, ◌&&◌, and-eq-true_iff
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+abbrev vec : ℕ → (ℕ → Float) → Values
+vec zero f = []
+vec (suc n) f = f 0 ∷ vec n (λ i. f (suc i))
+
+size : (n : ℕ) (f : ℕ → Float) → length (vec n f) ≡ n
+size zero f = refl
+size (suc n) f = ap suc (size n (λ i. f (suc i)))
+
+read : (n : ℕ) (f : ℕ → Float) (i : ℕ) → i < n → entry (vec n f) i ≡ f i
+read zero f i h = absurd (omega only h)
+read (suc n) f zero h = refl
+read (suc n) f (suc i) h = read n (λ j. f (suc j)) i (omega only h)
+
+-- Exact phaseOneFinish and its inlined fallback both include every
+-- product in basis order, even the products with a zero cost.
+abbrev pub weights : Ids → ℕ → Values
+weights b n = vec (length b) (λ i. T.cost n (L.at b i))
+
+abbrev pub sum : Ids → ℕ → Values → ℕ → Float
+sum _ _ _ zero = zero64
+sum b n x (suc k) =
+    add binary64 (sum b n x k) (mul binary64 (T.cost n (L.at b k)) (entry x k))
+
+prefix : (b : Ids) (n : ℕ) (x : Values) (k : ℕ) → k ≤ length b →
+    O.prefix (weights b n) x true k ≡ sum b n x k
+prefix b n x zero cap = refl
+prefix b n x (suc k) cap =
+    ap₂ (add binary64) (prefix b n x k (omega only cap))
+      (ap (λ a. mul binary64 a (entry x k)) (read (length b) (λ i. T.cost n (L.at b i)) k cap))
+
+abbrev pub gate : Ids → ℕ → Values → Bool
+gate b n x = not (lt tolerance (sum b n x (length b)))
+
+pub finish : (b : Ids) (n : ℕ) (x : Values) → length b ≡ length x →
+    (length (weights b n) ≡ length x) × (E.exact_pass (weights b n) x ≡ gate b n x)
+finish b n x len =
+    let same = size (length b) (λ i. T.cost n (L.at b i)) in
+    (same ∙ len,ap (λ v. not (lt tolerance v))
+      (ap (O.prefix (weights b n) x true) same ∙ prefix b n x (length b) omega))
+
+abbrev pub Over : Float → Type 0
+Over v = lt C.tolerance (with_sign false v) ≡ true
+
+abbrev pub Active : Ids → ℕ → Float → Type 0
+Active b j v = (I.finite v ≡ true) × Over v × (¬ R.Basic b j)
+
+-- The original one-based choice only locates the first coefficient
+-- over the threshold. In exact mode the picker never uses its
+-- strongest-tiny fallback and the input mask is immaterial.
+abbrev pub Start : Values → ℕ → Type 0
+Start row code =
+    let missed = λ (n : ℕ). (k : ℕ) → k < n → ¬ Over (entry row k) in
+    ((code ≡ 0) × missed (length row)) ⊎
+    ((j : ℕ) × (code ≡ j + 1) × (j < length row) × Over (entry row j) × missed j)
+
+pub selected : (row : Values) (mask : Ids) (code : ℕ) →
+    C.Selected row mask true code → Start row code
+selected row mask code pick =
+    let ignore = λ (n : ℕ) (miss : C.Missed (C.reliable row mask true) n)
+         (k : ℕ) (hi : k < n) (h : Over (entry row k)).
+         let valid : C.reliable row mask true k ≡ true = rw h refl in
+         true≢false (sym valid ∙ miss k hi) in
+    elim pick [
+      inl hit ↦ inr (hit.0,hit.1,hit.2,((and-eq-true_iff _ _).0 hit.3).0,ignore hit.0 hit.4)
+    | inr end ↦ elim end.1.1 [
+        inl none ↦ inl (none.0,ignore (length row) end.0)
+      | inr tiny ↦ absurd (false≢true tiny.4) ] ]
+
+-- The position array is the true inverse and places the ordered
+-- basis before every unused column. Its tail test is equivalent to
+-- doing basis.includes(j) on the pre-exchange basis.
+pub nonbasic : (b o p : Ids) (j : ℕ) → L.Layout b o p → j < length p →
+    (length b ≤ L.at p j) ↔ (¬ R.Basic b j)
+nonbasic b o p j ok valid =
+    ((λ free found.
+       let slot = ap (L.at p) (sym found.2 ∙ sym (ok.1 found.0 found.1))
+                    ∙ (ok.2 found.0 (omega only (ok.0.2,found.1))).1 in
+       omega only (slot,free,found.1)),
+     λ none. elim (dec_lt (L.at p j) (length b)) [
+        yes lt ↦ absurd (none (L.at p j,lt,sym (ok.1 (L.at p j) lt)
+                 ∙ (ok.3 j (omega only (valid,ok.0.4))).1))
+      | no ge ↦ omega only ge ])
+
+lead : (test : Bool) → not test ≡ true → test ≡ false
+lead true e = absurd (false≢true e)
+lead false e = refl
+
+pub available : (t : Values) (b o p : Ids) (m i j : ℕ) →
+    L.Layout b o p → length b ≡ m → j < length p →
+    (P.eligible t p m i j ≡ true) ↔ Active b j (T.view t p i j)
+available t b o p m i j ok same valid =
+    let h = nonbasic b o p j ok valid in
+    let mark = ltb (L.at p j) m in
+    let a = and-eq-true_iff (not mark) (P.ok (T.view t p i j)) in
+    let z = and-eq-true_iff (I.finite (T.view t p i j))
+                     (lt C.tolerance (with_sign false (T.view t p i j))) in
+    ((λ yes.
+        let q = a.0 yes in let y = z.0 q.1 in
+        let pos = (ltb-eq-false_iff (L.at p j) m).0 (lead mark q.0) in
+        (y.0,y.1,h.0 (omega only (same,pos)))),
+     λ act.
+       let test = (ltb-eq-false_iff (L.at p j) m).1 (omega only (same,h.1 act.2)) in
+       a.1 (ap not test,z.1 (act.0,act.1)))
+
+abbrev pub row : Values → Ids → ℕ → ℕ → Values
+row t p i n = vec n (T.view t p i)
+
+-- Codes for the actual inner loop use 0 as the no-exchange case.
+-- Start describes either cleanupColumn or the inlined exact prefix
+-- search. It can return an earlier column than the one committed.
+abbrev pub First : Values → Ids → ℕ → Type 0
+First vs b code =
+    let miss = λ (k : ℕ). (j : ℕ) → j < k → ¬ Active b j (entry vs j) in
+    ((code ≡ 0) × miss (length vs)) ⊎
+    ((j : ℕ) × (code ≡ j + 1) × (j < length vs) × Active b j (entry vs j) × miss j)
+
+abbrev pub Search : Values → Ids → ℕ → ℕ → Type 0
+Search vs b seed code =
+    let miss = λ (a z : ℕ). (j : ℕ) → a ≤ j → j < z → ¬ Active b j (entry vs j) in
+    ((seed ≡ 0) × (code ≡ 0)) ⊎
+    ((a : ℕ) × (seed ≡ a + 1) ×
+       (((code ≡ 0) × miss a (length vs)) ⊎
+        ((j : ℕ) × (code ≡ j + 1) × (a ≤ j) × (j < length vs) ×
+         Active b j (entry vs j) × miss a j)))
+
+pub scan : (vs : Values) (b : Ids) (seed code : ℕ) →
+    Start vs seed → First vs b code → Search vs b seed code
+scan vs b seed code begin first =
+    elim begin [
+       inl done ↦ elim first [
+          inl none ↦ inl (done.0,none.0)
+        | inr hit ↦ absurd (done.1 hit.0 hit.2 hit.3.1) ]
+     | inr lead ↦ inr (lead.0,lead.1,elim first [
+          inl none ↦ inl (none.0,λ j _ lt. none.1 j lt)
+        | inr hit ↦
+          let early : ¬ (hit.0 < lead.0) = λ lt. lead.4 hit.0 lt hit.3.1 in
+          inr (hit.0,hit.1,omega only early,hit.2,hit.3,λ j _ lt. hit.4 j lt) ]) ]
+
+pub unique : (vs : Values) (b : Ids) (x y : ℕ) →
+    First vs b x → First vs b y → x ≡ y
+unique vs b x y a z =
+    elim a [
+       inl done ↦ elim z [
+          inl other ↦ done.0 ∙ sym other.0
+        | inr found ↦ absurd (done.1 found.0 found.2 found.3) ]
+     | inr hit ↦ elim z [
+          inl none ↦ absurd (none.1 hit.0 hit.2 hit.3)
+        | inr found ↦
+          let lo : ¬ (found.0 < hit.0) = λ h. hit.4 found.0 h found.3 in
+          let hi : ¬ (hit.0 < found.0) = λ h. found.4 hit.0 h hit.3 in
+          omega only (hit.1,found.1,lo,hi) ] ]
+
+-- A valid seed always exists, including on the all-small row. This
+-- also covers the ordinary loop if the picker module is unavailable.
+probe : (vs : Values) (n : ℕ) →
+    let miss = λ (k : ℕ). (j : ℕ) → j < k → ¬ Over (entry vs j) in
+    miss n ⊎ ((i : ℕ) × (i < n) × Over (entry vs i) × miss i)
+probe vs zero = inl (λ j lt. absurd (omega only lt))
+probe vs (suc n) =
+    elim (probe vs n) [
+       inr hit ↦ inr (hit.0,omega only hit.1,hit.2,hit.3)
+     | inl miss ↦
+       let test = lt C.tolerance (with_sign false (entry vs n)) in
+       let decide : (x : Bool) → (x ≡ true) ⊎ (x ≡ false) = λ x.
+          elim x as (λ y. (y ≡ true) ⊎ (y ≡ false)) [ true ↦ inl refl | false ↦ inr refl ] in
+       elim (decide test) [
+          inl found ↦ inr (n,omega,found,miss)
+        | inr tiny ↦ inl (λ j bound.
+            elim (ℕ_discrete j n) [
+               no ne ↦ miss j (omega only (bound,ne))
+             | yes same ↦ λ ok. true≢false (sym ok ∙
+                 ap (λ k. lt C.tolerance (with_sign false (entry vs k))) same ∙ tiny) ]) ] ]
+
+pub begin : (vs : Values) → (code : ℕ) × Start vs code
+begin vs = elim (probe vs (length vs)) [
+   inl miss ↦ (0,inl (refl,miss))
+ | inr hit ↦ (hit.0 + 1,inr (hit.0,refl,hit.1,hit.2,hit.3)) ]
+
+abbrev pub Located : Values → Ids → ℕ → Type 0
+Located vs b code =
+    First vs b code × ((seed : ℕ) → Start vs seed → Search vs b seed code) ×
+    ((mask : Ids) (seed : ℕ) → C.Selected vs mask true seed → Search vs b seed code) ×
+    ((other : ℕ) → First vs b other → code ≡ other)
+
+locate : (vs : Values) (b : Ids) (code : ℕ) → First vs b code → Located vs b code
+locate vs b code first =
+    (first,(λ seed a. scan vs b seed code a first),
+     (λ mask seed pick. scan vs b seed code (selected vs mask seed pick) first),
+     λ other. unique vs b code other first)
+
+pub missed : (t : Values) (b o p : Ids) (m i n k : ℕ) →
+    L.Layout b o p → length b ≡ m → n ≤ length p → k ≤ n →
+    P.Skipped t p m i k →
+    (j : ℕ) → j < k → ¬ Active b j (entry (row t p i n) j)
+missed t b o p m i n k ok len bound upto none j lt a =
+    let same = read n (T.view t p i) j (omega only (lt,upto)) in
+    let yes = (available t b o p m i j ok len (omega only (lt,upto,bound))).1 (rw same at a) in
+    false≢true (sym (none j lt) ∙ yes)
+
+pub retain : (t : Values) (b o p : Ids) (m i : ℕ) →
+    L.Layout b o p → length b ≡ m → P.Keep t b p m i →
+    (L.at b i < length p - m) ⊎ ((length p - m ≤ L.at b i) ×
+       Located (row t p i (length p - m)) b 0)
+retain t b o p m i ok len keep =
+    let n = length p - m in
+    elim keep [
+      inl basic ↦ inl basic
+    | inr none ↦
+       let size' = size n (T.view t p i) in
+       let no = missed t b o p m i n n ok len omega omega none.1 in
+       inr (none.0,locate (row t p i n) b 0
+          (inl (refl,λ j h. no j (omega only (size',h))))) ]
+
+pub exchange : (t : Values) (b o p : Ids) (m i j : ℕ) →
+    L.Layout b o p → length b ≡ m → P.Pick t b p m i j →
+    (length p - m ≤ L.at b i) × (j < length p - m) × (¬ R.Basic b j) ×
+    Located (row t p i (length p - m)) b (j + 1)
+exchange t b o p m i j ok len pick =
+    let n = length p - m in
+    let ok' = (available t b o p m i j ok len (omega only pick.1)).0 pick.3 in
+    let failure = missed t b o p m i n j ok len omega (omega only pick.1) pick.2 in
+    let same = read n (T.view t p i) j pick.1 in
+    (pick.0,pick.1,ok'.2,locate (row t p i n) b (j + 1)
+        (inr (j,refl,omega only (size n (T.view t p i),pick.1),rw same ok',failure)))
+
+-- Initial rebuildTableau only needs finite x. Exchange trials also
+-- apply the inclusive physical lower bound. The preparation kernel
+-- applies that stronger check to both rebuilds.
+pub physical : (xs : Values) (m : ℕ) → H.Physical xs m →
+    I.Finite xs m × ((i : ℕ) → i < m → le H.limit (entry xs i) ≡ true)
+physical xs m h =
+    ((λ i hi. ((and-eq-true_iff _ _).0 (h i hi)).0),
+     λ i hi. ((and-eq-true_iff _ _).0 (h i hi)).1)
+
+-- The original packed rebuild stages source by the ordered basis,
+-- then all other columns in ascending id order. Its real factor and
+-- improve contracts use a width of w+1 and logical stride 1032.
+-- The first host LP attempt has no physical minimum.
+abbrev pub Rebuilt : Values → Values → ℕ → Ids → Ids → Values → Values → Type 0
+Rebuilt source rhs w b p t x =
+    let m = length rhs in
+    (length b ≡ m) × (length p ≡ w) × (length x ≡ m) ×
+    (length source ≡ m * w) × (length t ≡ m * 1032) ×
+    (0 < m) × (m ≤ 192) × (m < w) × (w ≤ 512) × (m + w + 1 ≤ 1024) ×
+    L.Legal b w × R.Tail b p w w × S.RowsFinite t w m ×
+    ((i j : ℕ) → i < m → j < w → I.finite (T.view t p i j) ≡ true) ×
+    I.Finite x m × ((o : Ids) × L.Layout b o p × H.Trace source rhs o p t x)
+
+pub rebuild : (source rhs : Values) (w : ℕ) (b o p : Ids) (t x : Values) →
+    length p ≡ w → P.Built source rhs b o p t x →
+    Rebuilt source rhs w b p t x × H.Physical x (length rhs)
+rebuild source rhs w b o p t x len ok =
+    let a = ok.1 in let q = ok.2 in let f = q.0 in
+    let shape = sym a.0.4 ∙ len in
+    let good : H.Physical x (length rhs) = rw q.3 at q.7 in
+    ((ok.0,len,q.3,q.1 ∙ ap (λ u. length rhs * u) shape,f.4,
+      f.0,f.1,omega only (shape,f.2),omega only (shape,f.3),
+      omega only (shape,f.1,f.3),rw len at (R.legal b o p a),
+      rw len at (R.tail b o p a),rw shape at q.6,
+      (λ i j hi hj. q.6 i hi (L.at p j)
+          (omega only ((a.3 j (omega only (hj,shape))).0))),
+      (physical x (length rhs) good).0,(o,a,q.8)),good)
+
+-- A rejected candidate in the ordinary loop can be followed by
+-- another column. An accepted prepared trace has only these two
+-- observable outcomes, because its very first trial always succeeds.
+abbrev pub Move : Values → Values → ℕ → ℕ → Ids → Ids → Values → Values → ℕ →
+    Ids → Ids → Values → Values → ℕ → Type 0
+Move source rhs w i b p t x k c q u y l =
+    let n = w - length rhs in
+    let vs = row t p i n in
+    ((((L.at b i < n) ⊎ ((n ≤ L.at b i) × Located vs b 0)) ×
+       (c ≡ b) × (q ≡ p) × (u ≡ t) × (y ≡ x) × (l ≡ k))) ⊎
+    ((j : ℕ) × (n ≤ L.at b i) × (j < n) × (¬ R.Basic b j) ×
+       Located vs b (j + 1) × (c ≡ set b i j) × (l ≡ k + 1) ×
+       Rebuilt source rhs w c q u y × H.Physical y (length rhs))
+
+pub transition : (source rhs : Values) (i : ℕ) (b o p : Ids) (t x : Values) (k : ℕ)
+    (c d q : Ids) (u y : Values) (l : ℕ) →
+    P.Built source rhs b o p t x →
+    P.Step source rhs i b o p t x k c d q u y l →
+    Move source rhs (length p) i b p t x k c q u y l ×
+    P.Built source rhs c d q u y × (length q ≡ length p)
+transition source rhs i b o p t x k c d q u y l old step =
+    elim step [
+       inl kept ↦ ((inl (retain t b o p (length rhs) i old.1 old.0 kept.0,
+                         kept.1,kept.3,kept.4,kept.5,kept.6)),
+                   rw (kept.1,kept.2,kept.3,kept.4,kept.5) old,ap length kept.3)
+     | inr changed ↦
+         let a = exchange t b o p (length rhs) i changed.0 old.1 old.0 changed.1 in
+         let checked = rebuild source rhs (length p) c d q u y changed.4 changed.5 in
+         (inr (changed.0,a.0,a.1,a.2,a.3,changed.2,changed.3,
+               checked.0,checked.1),
+          changed.5,changed.4) ]
+
+abbrev pub Rows : Values → Values → ℕ → Ids → Values → ℕ →
+    Ids → Ids → Values → Values → ℕ → Type 0
+Rows source rhs w original initial zero b p t x k =
+    (b ≡ original) × (x ≡ initial) × (k ≡ 0) × Rebuilt source rhs w b p t x
+Rows source rhs w original initial (suc i) c q u y l =
+    (b p : Ids) × (t x : Values) × (k : ℕ) ×
+    Rows source rhs w original initial i b p t x k ×
+    Move source rhs w i b p t x k c q u y l
+
+abbrev pub Initial : Values → Values → ℕ → Ids → Values → Type 0
+Initial source rhs w original initial =
+    (p : Ids) × (t : Values) × Rebuilt source rhs w original p t initial ×
+    H.Physical initial (length rhs) × (length original ≡ length initial) ×
+    (E.exact_pass (weights original (w - length rhs)) initial ≡
+        gate original (w - length rhs) initial)
+
+-- Induction on rows, independent of the number of exchanges. A
+-- no-op also carries all of the previous order and polish facts.
+pub replay : (source rhs : Values) (original : Ids) (initial : Values) (i : ℕ)
+    (b o p : Ids) (t x : Values) (k : ℕ) →
+    P.Trace source rhs original initial i b o p t x k →
+    P.Built source rhs b o p t x ×
+    Initial source rhs (length p) original initial ×
+    Rows source rhs (length p) original initial i b p t x k ×
+    (k ≤ i) × (k ≡ 0 → (b ≡ original) × (x ≡ initial))
+replay source rhs original initial zero b o p t x k trace =
+    let checked = rebuild source rhs (length p) b o p t x refl trace.3 in
+    let len = sym (ap length trace.0) ∙ checked.0.0 ∙ sym checked.0.2 ∙ ap length trace.1 in
+    (trace.3,(p,t,rw (trace.0,trace.1) at checked.0,rw trace.1 at checked.1,len,
+               (finish original (length p - length rhs) initial len).1),
+     (trace.0,trace.1,trace.2,checked.0),omega only trace.2,λ _. (trace.0,trace.1))
+replay source rhs original initial (suc i) c d q u y l trace =
+    let old = replay source rhs original initial i trace.0 trace.1 trace.2
+                       trace.3 trace.4 trace.5 trace.6 in
+    let step = transition source rhs i trace.0 trace.1 trace.2 trace.3 trace.4 trace.5
+                       c d q u y l old.0 trace.7 in
+    (step.1,rw step.2 old.1,
+     (trace.0,trace.2,trace.3,trace.4,trace.5,rw step.2 old.2,
+      subst (λ w. Move source rhs w i trace.0 trace.2 trace.3 trace.4 trace.5 c q u y l)
+          (sym step.2) step.0),
+     elim trace.7 [
+        inl kept ↦ omega only (kept.6,old.3)
+      | inr changed ↦ omega only (changed.3,old.3) ],
+     λ zero'. elim trace.7 [
+        inl kept ↦ let eq = old.4 (sym kept.6 ∙ zero') in
+                   (kept.1 ∙ eq.0,kept.5 ∙ eq.1)
+      | inr changed ↦ absurd (omega only (changed.3,zero')) ])
+
+-- Every positive receipt exposes the original gate input, the old
+-- per-row execution and a source rebuild witnessing the final output.
+pub completed : (source rhs : Values) (original : Ids) (initial : Values)
+    (b o p : Ids) (t x : Values) (result : ℕ) →
+    P.Completed source rhs original initial b o p t x result →
+    let m = length rhs in let w = length p in
+    (0 < result) × (result ≤ m + 1) × (result ≤ 193) ×
+    Initial source rhs w original initial ×
+    Rows source rhs w original initial m b p t x (result - 1) ×
+    Rebuilt source rhs w b p t x × H.Physical x m ×
+    (result ≡ 1 → (b ≡ original) × (x ≡ initial))
+completed source rhs original initial b o p t x result packed =
+    let a = replay source rhs original initial (length rhs) b o p t x packed.0 packed.5 in
+    let final = rebuild source rhs (length p) b o p t x refl a.0 in
+    let count : result - 1 ≡ packed.0 = omega only packed.1 in
+    (omega only packed.1,omega only (packed.1,a.3),omega only (packed.1,a.3,final.0.6),
+     a.1,rw count a.2,final.0,final.1,λ e. a.4 (omega only (e,packed.1)))
+
+-- Uniqueness of the visible refactor result. Padding, the previous
+-- solution, and the dead parts of scratch need not agree. The first
+-- ingredient is that a legal basis fixes the entire staging order.
+position : (b o p : Ids) (i : ℕ) → L.Layout b o p → i < length b →
+    L.at p (L.at b i) ≡ i
+position b o p i layout hi =
+    ap (L.at p) (sym (layout.1 i hi)) ∙ (layout.2 i (omega only (hi,layout.0.2))).1
+
+tails : (b p q : Ids) (n a z : ℕ) →
+    R.Tail b p n a → R.Tail b q n z →
+    (a ≡ z) × ((j : ℕ) → j < n → ¬ R.Basic b j → L.at p j ≡ L.at q j)
+tails b p q zero a z l r = (l ∙ sym r,λ j hj. absurd (omega only hj))
+tails b p q (suc n) a z l r =
+    elim l [
+       inl left ↦ elim r [
+          inl right ↦
+            let pre = tails b p q n a z left.1 right.1 in
+            (pre.0,λ j hj free. elim (ℕ_discrete j n) [
+               yes e ↦ absurd (free (rw e left.0))
+             | no ne ↦ pre.1 j (omega only (hj,ne)) free ])
+        | inr right ↦ absurd (right.0 left.0) ]
+     | inr left ↦ elim r [
+          inl right ↦ absurd (left.0 right.0)
+        | inr right ↦
+           let pre = tails b p q n (L.at p n) (L.at q n) left.1 right.1 in
+           (left.2 ∙ ap suc pre.0 ∙ sym right.2,
+            λ j hj free. elim (ℕ_discrete j n) [
+               yes e ↦ rw e pre.0
+             | no ne ↦ pre.1 j (omega only (hj,ne)) free ]) ] ]
+
+pub layout : (b o p d q : Ids) → L.Layout b o p → L.Layout b d q →
+    length p ≡ length q → (o ≡ d) × (p ≡ q)
+layout b o p d q left right width =
+    let pre = tails b p q (length p) (length p) (length q)
+         (R.tail b o p left) (rw width (R.tail b d q right)) in
+    let same : p ≡ q = ext_get_or 0 p q width (λ j hj.
+      elim (dec_lt (L.at p j) (length b)) [
+         no ge ↦ pre.1 j hj ((nonbasic b o p j left hj).0 (omega only ge))
+       | yes basic ↦
+          let j' = L.at p j in
+          let known = sym (left.1 j' basic) ∙ (left.3 j (omega only (hj,left.0.4))).1 in
+          sym (position b d q j' right basic) ∙ ap (L.at q) known ]) in
+    let len = sym left.0.4 ∙ width ∙ right.0.4 in
+    (ext_get_or 0 o d len (λ i hi.
+       let known = left.2 i hi in
+       let k = L.at o i in
+       let inv = right.3 k (omega only (len,known.0)) in
+       sym inv.1 ∙ ap (L.at d) (sym (ap (λ v. L.at v k) same) ∙ known.1)),same)
+
+abbrev pub Block : Values → Values → ℕ → ℕ → Type 0
+Block a b m w = (i j : ℕ) → i < m → j < w →
+    entry a (i * 1032 + j) ≡ entry b (i * 1032 + j)
+
+abbrev Same : Values → Values → ℕ → Type 0
+Same a b m = (i : ℕ) → i < m → entry a i ≡ entry b i
+
+-- Swapping two complete rows preserves equality across arrays whose
+-- padding is different. The same argument with stride one handles
+-- the side vector of pivot scales.
+outside : (stride w i j k : ℕ) → w ≤ stride → j < w → i ≢ k →
+    (i * stride + j < k * stride) ⊎ (k * stride + w ≤ i * stride + j)
+outside stride w i j k room hj ne =
+    elim (dec_lt i k) [
+       yes lt ↦ inl (omega only (mul-le-mul_right stride lt,suc-mul i stride,hj,room))
+     | no ge ↦
+       let lt : k < i = omega only (ge,ne) in
+       inr (omega only (mul-le-mul_right stride lt,suc-mul k stride,room)) ]
+
+swapped : (a b u v : Values) (m stride w k z : ℕ) → k < m → z < m → w ≤ stride →
+    F.Exchanged a u (k * stride) (z * stride) w →
+    F.Exchanged b v (k * stride) (z * stride) w →
+    ((i j : ℕ) → i < m → j < w →
+       entry a (i * stride + j) ≡ entry b (i * stride + j)) →
+    (i j : ℕ) → i < m → j < w →
+    entry u (i * stride + j) ≡ entry v (i * stride + j)
+swapped a b u v m stride w k z hk hz room left right same i j hi hj =
+    elim (ℕ_discrete i k) [
+      yes e ↦ rw e (left.0 j hj ∙ same z j hz hj ∙ sym (right.0 j hj))
+    | no nk ↦ elim (ℕ_discrete i z) [
+         yes e ↦ rw e (left.1 j hj ∙ same k j hk hj ∙ sym (right.1 j hj))
+       | no nz ↦
+          let x = outside stride w i j k room hj nk in
+          let y = outside stride w i j z room hj nz in
+          left.2 (i * stride + j) x y ∙ same i j hi hj ∙ sym (right.2 (i * stride + j) x y) ] ]
+
+unit-scale : (a b u v : Values) (m k z : ℕ) → k < m → z < m →
+    F.Exchanged a u k z 1 → F.Exchanged b v k z 1 → Same a b m → Same u v m
+unit-scale a b u v m k z hk hz left right same i hi =
+    let get : (j : ℕ) → j * 1 ≡ j = λ j. omega in
+    let block = swapped a b u v m 1 1 k z hk hz omega
+          (rw (get k,get z) left) (rw (get k,get z) right)
+          (λ j l hj hl. let eq : j * 1 + l ≡ j = omega only hl in
+             rw eq (same j hj)) i 0 hi omega in
+    let eq : i * 1 + 0 ≡ i = omega in rw eq at block
+
+consider : (prev : Q.Candidate) (row : ℕ) (x s : Float) →
+    prev.0 ≤ row → (Q.consider prev row x s).0 ≤ row
+consider prev row x s cap =
+    let better = Q.score_of x s in
+    let flags = λ (a b : Bool).
+      (cond a (row,better,s) (cond b (row,better,s) prev)).0 ≤ row in
+    let any : (a b : Bool) → flags a b = λ a b.
+       elim a as (λ u. flags u b) [
+         true ↦ omega
+       | false ↦ elim b as (λ v. flags false v) [ true ↦ omega | false ↦ cap ] ] in
+    any _ _
+
+rank : (a s : Values) (k n : ℕ) → (F.ranked a s k n).0 ≤ k + n
+rank a s k zero = omega
+rank a s k (suc n) =
+    let i = k + n in
+    let h = consider (F.ranked a s k n) (i + 1) (entry a (i * 1032 + k))
+                      (entry s i) (omega only (rank a s k n)) in
+    omega only h
+
+best : (a s : Values) (m k : ℕ) → k < m → F.best a s m k < m
+best a s m k hk = omega only (hk,rank a s k (m - k))
+
+scaled : (a b : Values) (m w i n : ℕ) → Block a b m w → i < m → n ≤ w →
+    F.scale a i n ≡ F.scale b i n
+scaled a b m w i zero eq hi room = refl
+scaled a b m w i (suc j) eq hi room =
+    ap₂ D.maximum (scaled a b m w i j eq hi (omega only room))
+        (ap (with_sign false) (eq i j hi room))
+
+ranked : (a b s r : Values) (m w k n : ℕ) → Block a b m w → Same s r m →
+    k < w → k + n ≤ m → F.ranked a s k n ≡ F.ranked b r k n
+ranked a b s r m w k zero eq scales hk room = refl
+ranked a b s r m w k (suc n) eq scales hk room =
+    let i = k + n in let hi : i < m = omega only room in
+    let old = ranked a b s r m w k n eq scales hk (omega only room) in
+    λ t. Q.consider (old t) (i + 1) (eq i k hi hk t) (scales i hi t)
+
+cell : (a b : Values) (m w i j k : ℕ) → Block a b m w →
+    i < m → j < w → k < m → k < w → F.cell a k k i j ≡ F.cell b k k i j
+cell a b m w i j k eq hi hj hk wk =
+    let norm : V.normalized a k k j ≡ V.normalized b k k j =
+          ap₂ (div binary64) (eq k j hk hj) (eq k k hk wk) in
+    let factor = eq i k hi wk in
+    λ t. V.update (eq i j hi hj t) (norm t) (factor t) (eqb i k) (F.applies (factor t))
+
+advance : (a b s r u v x y : Values) (m w k : ℕ) → k < m → m ≤ w → w ≤ 1032 →
+    Block a b m w → Same s r m →
+    F.Step a s u x m w k → F.Step b r v y m w k → Block u v m w × Same x y m
+advance a b s r u v x y m w k hk mw cap eq scales left right =
+    let wk : k < w = omega only (hk,mw) in
+    let match = ranked a b s r m w k (m - k) eq scales wk (omega only hk) in
+    let z = F.best a s m k in let hz = best a s m k hk in
+    let same : F.best b r m k ≡ z = sym (ap (λ v. v.0 - 1) match) in
+    let block = swapped a b left.2.0 right.2.0 m 1032 w k z hk hz cap
+                       left.2.1 (rw same at right.2.1) eq in
+    ((λ i j hi hj. left.2.2.0 i j hi hj
+          ∙ cell left.2.0 right.2.0 m w i j k block hi hj hk wk ∙ sym (right.2.2.0 i j hi hj)),
+     unit-scale s r x y m k z hk hz left.1 (rw same at right.1) scales)
+
+pub factor-prefix : (a b s r : Values) (m w k : ℕ) (u v x y : Values) →
+    k ≤ m → m ≤ w → w ≤ 1032 → Block a b m w → Same s r m →
+    F.Progress a s m w k u x → F.Progress b r m w k v y → Block u v m w × Same x y m
+factor-prefix a b s r m w zero u v x y cap mw upper eq scales left right =
+    (rw (left.0,right.0) eq,rw (left.1,right.1) scales)
+factor-prefix a b s r m w (suc k) u v x y cap mw upper eq scales left right =
+    let old = factor-prefix a b s r m w k left.0 right.0 left.1 right.1
+                    (omega only cap) mw upper eq scales left.2 right.2 in
+    advance left.0 right.0 left.1 right.1 u v x y m w k cap mw upper
+                    old.0 old.1 left.3 right.3
+
+-- Compare independent full refactors, with arbitrary workspace
+-- contents. Every ordered swap, division and elimination uses equal
+-- operands on the live region, including the RHS column.
+pub factor : (a b u v x y : Values) (m w : ℕ) → m ≤ w → w ≤ 1032 →
+    Block a b m w → F.Factored a u x m w 1 → F.Factored b v y m w 1 →
+    Block u v m w
+factor a b u v x y m w mw upper eq left right =
+    let scales : Same left.0 right.0 m = λ i hi.
+        left.1 i hi ∙ scaled a b m w i m eq hi mw ∙ sym (right.1 i hi) in
+    elim left.2 [
+       inl bad ↦ absurd (omega only bad.0)
+     | inr l ↦ elim right.2 [
+          inl bad ↦ absurd (omega only bad.0)
+        | inr r ↦ (factor-prefix a b left.0 right.0 m w m u v x y omega mw upper
+                             eq scales l.1 r.1).0 ] ]
+
+abbrev pub Matrix : Values → Values → ℕ → Type 0
+Matrix a b m = (i : ℕ) → i < m → D.row a m i ≡ D.row b m i
+
+slice : (a : Values) (m i : ℕ) → length a ≡ m * 1032 → m ≤ 1032 → i < m →
+    (length (D.row a m i) ≡ m) ×
+    ((j : ℕ) → j < m → entry (D.row a m i) j ≡ entry a (i * 1032 + j))
+slice a m i size' cap hi =
+    let base = i * 1032 in
+    let stop : base + m ≤ length a =
+        omega only (size',cap,mul-le-mul_right 1032 hi,suc-mul i 1032) in
+    (omega only (length-drop base (take (base + m) a),length-take_of_le (base + m) a stop),
+     λ j hj. get_or-drop base (take (base + m) a) j zero64
+         ∙ get_or-take (base + m) a (base + j) zero64 (omega only hj))
+
+pub rows : (a b : Values) (m : ℕ) → length a ≡ m * 1032 → length b ≡ m * 1032 →
+    m ≤ 1032 → Block a b m m → Matrix a b m
+rows a b m left right cap eq i hi =
+    let x = slice a m i left cap hi in let y = slice b m i right cap hi in
+    ext_get_or zero64 (D.row a m i) (D.row b m i) (x.0 ∙ sym y.0) (λ j hj.
+       let ok : j < m = omega only (x.0,hj) in
+       x.1 j ok ∙ eq i j hi ok ∙ sym (y.1 j ok))
+
+score : (a b rhs x : Values) (n : ℕ) → Matrix a b (length rhs) → n ≤ length rhs →
+    D.prefix a x rhs (length rhs) true n ≡ D.prefix b x rhs (length rhs) true n
+score a b rhs x zero eq hi = refl
+score a b rhs x (suc n) eq hi =
+    let prev = score a b rhs x n eq (omega only hi) in
+    λ t. D.update (eq n hi t) (take (length rhs) x) (entry rhs n) (prev t) true
+
+residual : (a b rhs x r s : Values) → Matrix a b (length rhs) →
+    I.Residual a rhs x r → I.Residual b rhs x s → r ≡ s
+residual a b rhs x r s eq left right =
+    ext_get_or zero64 r s (left.0 ∙ sym right.0) (λ i hi.
+       let ok : i < length rhs = omega only (hi,left.0) in
+       left.1 i ok ∙ ap (λ row'. D.value row' (take (length rhs) x) (entry rhs i) true) (eq i ok)
+                   ∙ sym (right.1 i ok))
+
+candidate : (a b g h rhs x r s : Values) →
+    Matrix a b (length rhs) → Matrix g h (length rhs) →
+    I.Candidate a g rhs x r → I.Candidate b h rhs x s → r ≡ s
+candidate a b g h rhs x r s eq inv left right =
+    let same = residual a b rhs x left.0 right.0 eq left.1 right.1 in
+    ext_get_or zero64 r s (left.2 ∙ sym right.2) (λ i hi.
+       let ok : i < length rhs = omega only (hi,left.2) in
+       left.3 i ok ∙ (λ t. D.value (inv i ok t) (take (length rhs) (same t)) (entry x i) false)
+                   ∙ sym (right.3 i ok))
+
+mod _ (a b g h rhs seed : Values) (eq : Matrix a b (length rhs)) (inv : Matrix g h (length rhs)) where
+
+  corrections : (n : ℕ) (x y : Values) → I.Steps a g rhs seed n x →
+      I.Steps b h rhs seed n y → x ≡ y
+  corrections zero x y left right = left ∙ sym right
+  corrections (suc n) x y left right =
+      let same = corrections n left.0 right.0 left.1 right.1 in
+      candidate a b g h rhs right.0 x y eq inv (rw same at left.3) right.3
+
+  -- An early stop is incompatible with the next accepted candidate,
+  -- whether it was due to score, non-finiteness or lack of improvement.
+  stopped : (n : ℕ) (x y : Values) → n < 3 →
+      I.Steps a g rhs seed n x → I.Stopped a g rhs x n →
+      I.Steps b h rhs seed (suc n) y → ⊥
+  stopped n x y room left end next =
+      let same = corrections n x next.0 left next.1 in
+      let old : I.score a rhs x ≡ I.score b rhs next.0 =
+          ap (I.score a rhs) same ∙ score a b rhs next.0 (length rhs) eq omega in
+      elim end [
+         inl limit ↦ absurd (omega only (room,limit))
+       | inr rest ↦ elim rest [
+            inl low ↦ false≢true (sym low ∙ ap (lt zero64) old ∙ next.2)
+          | inr bad ↦
+            let common = candidate a b g h rhs next.0 bad.0 y eq inv (rw same at bad.1) next.3 in
+            let new : I.score a rhs bad.0 ≡ I.score b rhs y =
+                ap (I.score a rhs) common ∙ score a b rhs y (length rhs) eq omega in
+            elim bad.2 [
+              inl invalid ↦ invalid (rw common next.4)
+            | inr flat ↦ false≢true (sym flat ∙ ap₂ lt new old ∙ next.5) ] ] ]
+
+previous : (m g rhs seed : Values) (n k : ℕ) (x : Values) → n < k →
+    I.Steps m g rhs seed k x → (y : Values) × I.Steps m g rhs seed (suc n) y
+previous m g rhs seed n zero x lt done = absurd (omega only lt)
+previous m g rhs seed n (suc k) x lt done =
+    elim (ℕ_discrete n k) [
+       yes eq ↦ (x,rw eq done)
+     | no ne ↦ previous m g rhs seed n k done.0 (omega only (lt,ne)) done.1 ]
+
+pub improve : (a b g h rhs seed : Values) → Matrix a b (length rhs) → Matrix g h (length rhs) →
+    (n k : ℕ) (x y : Values) → n ≤ 3 → k ≤ 3 →
+    I.Steps a g rhs seed n x → I.Stopped a g rhs x n →
+    I.Steps b h rhs seed k y → I.Stopped b h rhs y k →
+    (n ≡ k) × (x ≡ y)
+improve a b g h rhs seed eq inv n k x y left right first stop second halt =
+    elim (dec_lt n k) [
+       yes lt ↦
+        let pre = previous b h rhs seed n k y lt second in
+        absurd (stopped a b g h rhs seed eq inv n x pre.0 (omega only (lt,right)) first stop pre.1)
+     | no ge ↦ elim (dec_lt k n) [
+         yes lt ↦
+          let pre = previous a g rhs seed k n x lt first in
+          absurd (stopped b a h g rhs seed (λ i hi. sym (eq i hi)) (λ i hi. sym (inv i hi))
+                     k y pre.0 (omega only (lt,left)) second halt pre.1)
+       | no le ↦
+          let equal : n ≡ k = omega only (ge,le) in
+          (equal,corrections a b g h rhs seed eq inv n x y first (rw equal second)) ] ]
+
+-- H.Trace exposes the pre-factorization matrix, inverse staging,
+-- initial RHS solve, all three possible corrections and stop test.
+-- All active cells and solution coordinates are forced by source.
+pub trace : (source rhs : Values) (o p : Ids) (t u x y : Values) →
+    length rhs < length o → length o ≤ 512 → length p ≡ length o →
+    ((i : ℕ) → i < length o → L.at p i < length o) →
+    H.Trace source rhs o p t x → H.Trace source rhs o p u y →
+    Block t u (length rhs) (length o + 1) × (x ≡ y)
+trace source rhs o p t u x y room cap size' valid l r =
+    let w = length o in let m = length rhs in
+    let bound : m ≤ 1032 = omega only (room,cap) in
+    let block = factor l.4 r.4 t u l.6 r.6 m (w + 1)
+       (omega only room) (omega only cap)
+       (λ i j hi hj. l.15.0 i j hi hj ∙ sym (r.15.0 i j hi hj)) l.17 r.17 in
+    let eq = rows l.5 r.5 m l.11 r.11 bound
+       (λ i j hi hj. l.16.0 i j hi hj ∙ sym (r.16.0 i j hi hj)) in
+    let inv = rows l.7 r.7 m l.13 r.13 bound (λ i j hi hj.
+       let k = length p - m + j in let ok : k < w = omega only (size',hj,room) in
+       l.18.0 i j hi hj ∙ block i (L.at p k) hi (omega only (valid k ok)) ∙ sym (r.18.0 i j hi hj)) in
+    let start = ext_get_or zero64 l.8 r.8 (l.14 ∙ sym r.14) (λ i hi.
+       let ok : i < m = omega only (hi,l.14) in
+       l.19.1 i ok ∙ block i w ok omega ∙ sym (r.19.1 i ok)) in
+    let output = improve l.5 r.5 l.7 r.7 rhs r.8 eq inv l.9 r.9 x y l.20 r.20
+                        (rw start at l.21) l.22 r.21 r.22 in
+    (block,output.1)
+
+-- The actual projection is a dense array of m rows, each in original
+-- column order. Neither inverse storage nor row padding is observable.
+abbrev pub table : Values → Ids → ℕ → ℕ → List Values
+table _ _ _ zero = []
+table t p w (suc m) = row t p 0 w ∷ table (drop 1032 t) p w m
+
+pub row-eq : (a b : Values) (p : Ids) (m w i n : ℕ) →
+    Block a b m (w + 1) → ((j : ℕ) → j < w → L.at p j < w) →
+    i < m → n ≤ w → row a p i n ≡ row b p i n
+row-eq a b p m w i n block valid hi cap =
+    let l = size n (T.view a p i) in let r = size n (T.view b p i) in
+    ext_get_or zero64 (row a p i n) (row b p i n) (l ∙ sym r) (λ j hj.
+       let good : j < n = omega only (l,hj) in
+       read n (T.view a p i) j good ∙ block i (L.at p j) hi
+         (omega only (valid j (omega only (cap,good))))
+         ∙ sym (read n (T.view b p i) j good))
+
+pub view : (a b : Values) (p : Ids) (m w : ℕ) → Block a b m (w + 1) →
+    ((j : ℕ) → j < w → L.at p j < w) → table a p w m ≡ table b p w m
+view a b p zero w same valid = refl
+view a b p (suc m) w same valid =
+    let rest : Block (drop 1032 a) (drop 1032 b) m (w + 1) = λ i j hi hj.
+       let k = i * 1032 + j in
+       let ix : 1032 + k ≡ suc i * 1032 + j = omega only (suc-mul i 1032) in
+       get_or-drop 1032 a k zero64 ∙ ap (entry a) ix ∙
+       same (suc i) j (omega only hi) hj ∙ sym (ap (entry b) ix) ∙ sym (get_or-drop 1032 b k zero64) in
+    let head = row-eq a b p (suc m) w 0 w same valid omega omega in
+    let tail = view (drop 1032 a) (drop 1032 b) p m w rest valid in
+    λ s. head s ∷ tail s
+
+pub deterministic : (source rhs : Values) (w : ℕ) (b p q : Ids) (t u x y : Values) →
+    Rebuilt source rhs w b p t x → Rebuilt source rhs w b q u y →
+    (p ≡ q) × Block t u (length rhs) (w + 1) × (x ≡ y) ×
+    (table t p w (length rhs) ≡ table u q w (length rhs)) ×
+    ((i : ℕ) → i < length rhs → row t p i (w - length rhs) ≡ row u q i (w - length rhs))
+deterministic source rhs w b p q t u x y left right =
+    let l = left.15 in let r = right.15 in
+    let both = layout b l.0 p r.0 q l.1 r.1 (left.1 ∙ sym right.1) in
+    let len = sym l.1.0.4 ∙ left.1 in
+    let valid : (j : ℕ) → j < w → L.at p j < w = λ j hj.
+      omega only (len,(l.1.3 j (omega only (len,hj))).0) in
+    let equal = trace source rhs l.0 p t u x y (omega only (len,left.7)) (omega only (len,left.8))
+        l.1.0.4 (λ j hj. (l.1.3 j hj).0) l.2 (rw (both.0,both.1) r.2) in
+    let exact : Block t u (length rhs) (w + 1) = rw len at equal.0 in
+    (both.1,exact,equal.1,rw (sym both.1) (view t u p (length rhs) w exact valid),
+     λ i hi. rw (sym both.1) (row-eq t u p (length rhs) w i (w - length rhs) exact valid hi omega))
+
+-- Model the ordinary loop including the case of several failed
+-- refactor attempts before a later column succeeds. A valid trial is
+-- an actual source reconstruction that passes the exchange minimum.
+-- The complete table and RHS can be observed independently of the
+-- scratch arrays witnessing acceptance.
+abbrev pub Pass : Values → Values → ℕ → Ids → Type 0
+Pass source rhs w c = (q : Ids) × (u y : Values) ×
+     Rebuilt source rhs w c q u y × H.Physical y (length rhs)
+
+abbrev pub Fit : Values → Values → ℕ → Ids → Values → ℕ → ℕ → Type 0
+Fit source rhs w b vs i j =
+    (w - length rhs ≤ L.at b i) × Active b j (entry vs j) ×
+    Pass source rhs w (set b i j)
+
+abbrev pub OldStep : Values → Values → ℕ → ℕ → Ids → Values → ℕ → Ids → ℕ → Type 0
+OldStep source rhs w i b vs k c l =
+    let fit = Fit source rhs w b vs i in
+    let skip = λ (n : ℕ). (j : ℕ) → j < n → ¬ fit j in
+    ((c ≡ b) × (l ≡ k) × skip (w - length rhs)) ⊎
+    ((j : ℕ) × (j < w - length rhs) × skip j × fit j ×
+       (c ≡ set b i j) × (l ≡ k + 1))
+
+pub next : (source rhs : Values) (w i : ℕ) (b p : Ids) (t x : Values) (k : ℕ)
+    (c q : Ids) (u y : Values) (l : ℕ) →
+    Rebuilt source rhs w b p t x →
+    Move source rhs w i b p t x k c q u y l →
+    Rebuilt source rhs w c q u y × OldStep source rhs w i b (row t p i (w - length rhs)) k c l
+next source rhs w i b p t x k c q u y l valid move =
+    elim move [
+       inl kept ↦
+         (rw (kept.1,kept.2,kept.3,kept.4) valid,
+          inl (kept.1,kept.5,λ j hj can. elim kept.0 [
+            inl basic ↦ absurd (omega only (basic,can.0))
+          | inr none ↦ elim none.1.0 [
+              inl miss ↦ miss.1 j (omega only (hj,size (w - length rhs) (T.view t p i))) can.1
+            | inr fail ↦ absurd (omega only fail.1) ] ]))
+     | inr pick ↦
+        let pass : Pass source rhs w (set b i pick.0) =
+              (q,u,y,rw (sym pick.5) pick.7,pick.8) in
+        (pick.7,elim pick.4.0 [
+            inl miss ↦ absurd (omega only miss.0)
+          | inr found ↦
+             let eq : found.0 ≡ pick.0 = omega only found.1 in
+             inr (pick.0,pick.2,λ j hj can. found.4 j (omega only (hj,eq)) can.1,
+                 (pick.1,rw eq at found.3,pass),pick.5,pick.6) ]) ]
+
+pub first-passing : (source rhs : Values) (w i : ℕ) (b : Ids) (vs : Values) (k : ℕ)
+    (c d : Ids) (l r : ℕ) →
+    OldStep source rhs w i b vs k c l → OldStep source rhs w i b vs k d r →
+    (c ≡ d) × (l ≡ r)
+first-passing source rhs w i b vs k c d l r left right =
+    elim left [
+       inl pass ↦ elim right [
+          inl other ↦ (pass.0 ∙ sym other.0,pass.1 ∙ sym other.1)
+        | inr hit ↦ absurd (pass.2 hit.0 hit.1 hit.3) ]
+     | inr pick ↦ elim right [
+          inl none ↦ absurd (none.2 pick.0 pick.1 pick.3)
+        | inr hit ↦
+          let lo : ¬ (hit.0 < pick.0) = λ h. pick.2 hit.0 h hit.3 in
+          let hi : ¬ (pick.0 < hit.0) = λ h. hit.2 pick.0 h pick.3 in
+          let eq : pick.0 ≡ hit.0 = omega only (lo,hi) in
+          (pick.4 ∙ ap (set b i) eq ∙ sym hit.4,pick.5 ∙ sym hit.5) ] ]
+
+-- This relation forgets the speculative schedule. Every old path
+-- starts by rebuilding the original basis. At each row it reads the
+-- current logical coefficients and accepts the first passing trial.
+abbrev pub Ordinary : Values → Values → ℕ → Ids → Values → ℕ → Ids → ℕ → Type 0
+Ordinary source rhs w original initial zero b k =
+    (b ≡ original) × (k ≡ 0) ×
+    ((p : Ids) × (t : Values) × Rebuilt source rhs w original p t initial)
+Ordinary source rhs w original initial (suc i) c l =
+    (b p : Ids) × (t x : Values) × (k : ℕ) ×
+    Ordinary source rhs w original initial i b k ×
+    Rebuilt source rhs w b p t x ×
+    OldStep source rhs w i b (row t p i (w - length rhs)) k c l
+
+pub ordinary : (source rhs : Values) (w : ℕ) (original : Ids) (initial : Values) (i : ℕ)
+    (b p : Ids) (t x : Values) (k : ℕ) →
+    Rows source rhs w original initial i b p t x k →
+    Ordinary source rhs w original initial i b k × Rebuilt source rhs w b p t x
+ordinary source rhs w original initial zero b p t x k a =
+    ((a.0,a.2,(p,t,rw (a.0,a.1) at a.3)),a.3)
+ordinary source rhs w original initial (suc i) b p t x k a =
+    let old = ordinary source rhs w original initial i a.0 a.1 a.2 a.3 a.4 a.5 in
+    let step = next source rhs w i a.0 a.1 a.2 a.3 a.4 b p t x k old.1 a.6 in
+    ((a.0,a.1,a.2,a.3,a.4,old.0,old.1,step.1),step.0)
+
+pub same-scan : (source rhs : Values) (w : ℕ) (original : Ids) (initial seed : Values)
+    (i : ℕ) (b c : Ids) (k l : ℕ) →
+    i ≤ length rhs →
+    Ordinary source rhs w original initial i b k →
+    Ordinary source rhs w original seed i c l →
+    (initial ≡ seed) × (b ≡ c) × (k ≡ l)
+same-scan source rhs w original initial seed zero b c k l hi a z =
+    let eq = deterministic source rhs w original a.2.0 z.2.0 a.2.1 z.2.1 initial seed a.2.2 z.2.2 in
+    (eq.2,a.0 ∙ sym z.0,a.1 ∙ sym z.1)
+same-scan source rhs w original initial seed (suc i) b c k l hi a z =
+    let prev = same-scan source rhs w original initial seed i a.0 z.0 a.4 z.4
+                          (omega only hi) a.5 z.5 in
+    let eq = deterministic source rhs w z.0 a.1 z.1 a.2 z.2 a.3 z.3 (rw prev.1 at a.6) z.6 in
+    let shown = eq.4 i hi in
+    let step = first-passing source rhs w i z.0 (row z.2 z.1 i (w - length rhs))
+                        z.4 b c k l (rw (prev.1,prev.2,shown) at a.7) z.7 in
+    (prev.0,step.0,step.1)
+
+-- Comparison against an arbitrary successful ordinary cleanup and
+-- its final extra rebuild. This includes the zero-exchange case.
+pub identical : (source rhs : Values) (original : Ids) (initial : Values)
+    (b o p : Ids) (t x : Values) (result : ℕ) →
+    P.Completed source rhs original initial b o p t x result →
+    (seed : Values) (c q : Ids) (u y : Values) (l : ℕ) →
+    Ordinary source rhs (length p) original seed (length rhs) c l →
+    Rebuilt source rhs (length p) c q u y →
+    (initial ≡ seed) × (b ≡ c) × (result ≡ l + 1) × (p ≡ q) ×
+    (table t p (length p) (length rhs) ≡ table u q (length p) (length rhs)) ×
+    (x ≡ y)
+identical source rhs original initial b o p t x result done seed c q u y l old final =
+    let audit = completed source rhs original initial b o p t x result done in
+    let path = ordinary source rhs (length p) original initial (length rhs)
+                    b p t x (result - 1) audit.4 in
+    let scan = same-scan source rhs (length p) original initial seed (length rhs)
+                    b c (result - 1) l omega path.0 old in
+    let eq = deterministic source rhs (length p) c p q t u x y (rw scan.1 at path.1) final in
+    (scan.0,scan.1,omega only (scan.2,audit.0),eq.0,eq.3,eq.2)
+
+-- Compare the speculative result with any later observation that
+-- reads the selected basis, rebuilt rows, basic values and actual
+-- effective RHS. Only the exact branch uses the unchanged source RHS.
+pub later : (source rhs : Values) (original : Ids) (initial : Values)
+    (b o p : Ids) (t x : Values) (result : ℕ) →
+    P.Completed source rhs original initial b o p t x result →
+    (seed : Values) (c q : Ids) (u y : Values) (l : ℕ) →
+    Ordinary source rhs (length p) original seed (length rhs) c l →
+    Rebuilt source rhs (length p) c q u y →
+    (effective : Values) → effective ≡ rhs →
+    {A : Type 0} → (observe : Ids → List Values → Values → Values → A) →
+    observe b (table t p (length p) (length rhs)) x effective ≡
+    observe c (table u q (length p) (length rhs)) y rhs
+later source rhs original initial b o p t x result receipt seed c q u y l old final effective same observe =
+    let eq = identical source rhs original initial b o p t x result receipt seed c q u y l old final in
+    λ s. observe (eq.1 s) (eq.4 s) (eq.5 s) (same s)
+
+-- The physical filter on the first attempt is stricter than finite.
+-- It can only discard an otherwise eligible rebuild. Checking it
+-- cannot substitute for the phase-one objective at the original basis.
+pub initial-guard : (source rhs : Values) (original : Ids) (initial : Values)
+    (b o p : Ids) (t x : Values) (result : ℕ) →
+    P.Completed source rhs original initial b o p t x result →
+    (r : Ids) (a z : Values) →
+    Rebuilt source rhs (length p) original r a z →
+    (initial ≡ z) × I.Finite initial (length rhs) × H.Physical z (length rhs) ×
+    (E.exact_pass (weights original (length p - length rhs)) initial ≡
+       gate original (length p - length rhs) z)
+initial-guard source rhs original initial b o p t x result receipt r a z rebuilt =
+    let first = (completed source rhs original initial b o p t x result receipt).3 in
+    let eq = deterministic source rhs (length p) original first.0 r first.1 a
+                       initial z first.2 rebuilt in
+    (eq.2,(physical initial (length rhs) first.3).0,rw eq.2 at first.3,
+     first.5 ∙ ap (gate original (length p - length rhs)) eq.2)
+
+-- A deferred negative gate can never be turned into acceptance by
+-- selecting a different basis. The second example has a zero-cost
+-- negative value and shows why the coarse physical check is separate.
+pub separate :
+    (H.acceptable (fin false 1 (pos 0)) ≡ true) ×
+    (gate [ 1 ] 1 [ fin false 1 (pos 0) ] ≡ false) ×
+    (H.acceptable (fin true 1 (pos 0)) ≡ false) ×
+    (gate [ 0 ] 1 [ fin true 1 (pos 0) ] ≡ true)
+separate = (refl,refl,refl,refl)
+
+-- The speculative workspace is private. A disabled or failed call,
+-- a rejected receipt or a failed exact gate all invoke the same
+-- continuation on the untouched caller state, including beforeFine.
+abbrev pub choose : {A : Type 0} → Bool → Bool → ℕ → A → A → A
+choose received pass status fallback accept =
+    cond (received && pass && ltb 0 status) accept fallback
+
+pub fallback : {A : Type 0} → (received pass : Bool) (status : ℕ) →
+    (source rhs initialB : Values) (initialT : List Values) (original beforeFine : Ids) →
+    (recover : Values → Values → Values → List Values → Ids → Ids → A) → (candidate : A) →
+    ((received ≡ false) ⊎ (pass ≡ false) ⊎ (status ≡ 0)) →
+    choose received pass status (recover source rhs initialB initialT original beforeFine) candidate
+      ≡ recover source rhs initialB initialT original beforeFine
+fallback received pass status source rhs initialB initialT original beforeFine recover candidate bad =
+    let neg : (a : Bool) → a && false ≡ false = λ a.
+        elim a as (λ v. v && false ≡ false) [ false ↦ refl | true ↦ refl ] in
+    let stop : received && pass && ltb 0 status ≡ false = elim bad [
+       inl miss ↦ rw miss refl
+     | inr r ↦ elim r [
+          inl reject ↦ rw (reject,neg received) refl
+        | inr zero' ↦ rw zero' (neg (received && pass)) ] ] in
+    rw stop refl
+
+-- The only commit branch. It supplies an ordinary successful trace,
+-- a passing gate on the initial solution, a final independent source
+-- rebuild and equal observations against every ordinary replay.
+pub commit : (source rhs : Values) (original : Ids) (initial : Values)
+    (b o p : Ids) (t x : Values) (result : ℕ) →
+    (0 < result → P.Completed source rhs original initial b o p t x result) →
+    (received : Bool) →
+    (received && E.exact_pass (weights original (length p - length rhs)) initial
+         && ltb 0 result ≡ true) →
+    (effective : Values) → effective ≡ rhs →
+    let w = length p in let m = length rhs in
+    (gate original (w - m) initial ≡ true) ×
+    Ordinary source rhs w original initial m b (result - 1) × Rebuilt source rhs w b p t x ×
+    ((seed : Values) (c q : Ids) (u y : Values) (l : ℕ) →
+      Ordinary source rhs w original seed m c l → Rebuilt source rhs w c q u y →
+      (gate original (w - m) seed ≡ true) × (result ≡ l + 1) ×
+      ((A : Type 0) → (observe : Ids → List Values → Values → Values → A) →
+        observe b (table t p w m) x effective ≡ observe c (table u q w m) y rhs))
+commit source rhs original initial b o p t x result post received decision effective same =
+    let flag = (and-eq-true_iff _ _).0 decision in
+    let receipt = post ((ltb-eq-true_iff 0 result).0 flag.1) in
+    let proof = completed source rhs original initial b o p t x result receipt in
+    let path = ordinary source rhs (length p) original initial (length rhs)
+                         b p t x (result - 1) proof.4 in
+    let accepted = sym proof.3.5 ∙ ((and-eq-true_iff _ _).0 flag.0).1 in
+    (accepted,path.0,path.1,λ seed c q u y l old final.
+       let eq = identical source rhs original initial b o p t x result receipt seed c q u y l old final in
+       (rw eq.0 at accepted,eq.2,
+        λ A observe. later source rhs original initial b o p t x result receipt
+                              seed c q u y l old final effective same observe))
+
+-- A successful rebuild cannot be contradicted by a second
+-- factorization refusing an earlier pivot in a different workspace.
+pivot-at : (a s : Values) (m w k n : ℕ) (u x : Values) → k < n →
+    F.Progress a s m w n u x →
+    (t y : Values) × F.Progress a s m w k t y × (F.allowed t y m k ≡ true)
+pivot-at a s m w k zero u x hi steps = absurd (omega only hi)
+pivot-at a s m w k (suc n) u x hi steps =
+    elim (ℕ_discrete k n) [
+      yes e ↦ (steps.0,steps.1,rw e steps.2,rw e steps.3.0)
+    | no ne ↦ pivot-at a s m w k n steps.0 steps.1 (omega only (hi,ne)) steps.2 ]
+
+pub forced : (a b u v x y : Values) (m w status : ℕ) → m ≤ w → w ≤ 1032 →
+    Block a b m w → F.Factored a u x m w 1 → F.Factored b v y m w status →
+    status ≡ 1
+forced a b u v x y m w status mw upper eq left right =
+    let scales : Same left.0 right.0 m = λ i hi.
+        left.1 i hi ∙ scaled a b m w i m eq hi mw ∙ sym (right.1 i hi) in
+    elim left.2 [
+       inl bad ↦ absurd (omega only bad.0)
+     | inr full ↦ elim right.2 [
+         inr done ↦ done.0
+       | inl stopped ↦
+         let k = stopped.1.0 in let hk = stopped.1.1 in
+         let pre = pivot-at a left.0 m w k m u x hk full.1 in
+         let same = factor-prefix a b left.0 right.0 m w k pre.0 v pre.1 y
+                       (omega only hk) mw upper eq scales pre.2 stopped.1.2 in
+         let wk : k < w = omega only (mw,hk) in
+         let rank' = ranked pre.0 v pre.1 y m w k (m - k) same.0 same.1 wk
+                          (omega only hk) in
+         let z = F.best pre.0 pre.1 m k in
+         let z' : z ≡ F.best v y m k = ap (λ c. c.0 - 1) rank' in
+         let cell' = same.0 z k (best pre.0 pre.1 m k hk) wk
+                        ∙ ap (λ j. entry v (j * 1032 + k)) z' in
+         absurd (true≢false (sym pre.3 ∙ ap F.usable cell' ∙ stopped.1.3)) ] ]
+
+pub refactor : (source rhs : Values) (w : ℕ) (b p : Ids) (t x : Values) →
+    (old : Rebuilt source rhs w b p t x) →
+    (before a u s : Values) (status : ℕ) →
+    V.Tableau before a (length rhs) (w + 1) (S.staged source rhs old.15.0) →
+    F.Factored a u s (length rhs) (w + 1) status →
+    (status ≡ 1) × Block t u (length rhs) (w + 1)
+refactor source rhs w b p t x old before a u s status stage result =
+    let h = old.15 in let len = sym h.1.0.4 ∙ old.1 in
+    let width = ap (λ n. n + 1) len in
+    let room : length rhs ≤ w + 1 = omega only old.7 in
+    let cap : w + 1 ≤ 1032 = omega only old.8 in
+    let values : V.Tableau h.2.0 h.2.4 (length rhs) (w + 1) (S.staged source rhs h.0) =
+        rw width at h.2.15 in
+    let accepted : F.Factored h.2.4 t h.2.6 (length rhs) (w + 1) 1 =
+        rw width at h.2.17 in
+    let cols : Block h.2.4 a (length rhs) (w + 1) =
+        λ i j hi hj. values.0 i j hi hj ∙ sym (stage.0 i j hi hj) in
+    let one = forced h.2.4 a t u h.2.6 s (length rhs) (w + 1) status
+                      room cap cols accepted result in
+    (one,factor h.2.4 a t u h.2.6 s (length rhs) (w + 1) room cap cols
+                          accepted (rw one at result))

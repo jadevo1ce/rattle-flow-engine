@@ -1,0 +1,287 @@
+pub mod Cost
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use drop, take, length
+from std.Bool use Bool, true, false, cond, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use refl, ◌≡◌
+from native.List use drop-take, drop_left, get_or, take_left
+from RattleIeee.Arithmetic use add, sub, mul
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use eq, ne, lt
+from RattleIeee.Float use Float, binary64, fin, inf, nan, with_sign
+from RattleIntegers.Integer use negsuc, pos, ℤ, ltb_ℤ, ◌*ℤ◌
+
+-- Exact binary64 encodings of 1e-9, 1e-8 and 1e-7.
+abbrev pub relative : Float
+relative = fin false 4835703278458517 (negsuc 81)
+
+abbrev pub minimum : Float
+minimum = fin false 3022314549036573 (negsuc 77)
+
+abbrev pub relaxed : Float
+relaxed = of_bits binary64 4502148214488346440
+
+-- A rounded positive priority gap needs replay unless its weighted price
+-- strictly clears the threshold. A stock consumer is selected only when
+-- its gross input clears that same threshold, independent of net flow.
+abbrev pub signal : Bool → Float → Bool
+signal price value =
+    cond (lt relaxed value) (cond price false true) price
+
+abbrev pub peak : Float → Float → Float
+peak x y =
+    let a = with_sign false x in
+    let b = with_sign false y in
+    cond (ne a a || lt b a) a b
+
+abbrev pub tolerance : ℕ → Float → Float → Bool → Float
+tolerance i x y bound =
+    let scaled = mul binary64 (peak x y) relative in
+    let ordinary = cond (lt scaled minimum) minimum scaled in
+    cond (eqb i 3 || eqb i 4) (cond bound relaxed relative)
+        (cond bound (cond (lt ordinary relaxed) relaxed ordinary) ordinary)
+
+-- Keep separate rounding of y-t and y+t. Only bounds stop on uncertainty.
+abbrev pub decision : ℕ → Float → Float → Bool → ℕ
+decision i x y bound =
+    let t = tolerance i x y bound in
+    let lower = lt x (sub binary64 y t) in
+    let higher = lt (add binary64 y t) x in
+    cond (ltb i 11)
+        (cond bound
+            (cond (eq x y) 0 (cond higher 2 (cond lower 1 3)))
+            (cond lower 1 (cond higher 2 0)))
+        (cond (lt x y) 1 (cond (lt y x) 2 0))
+
+abbrev pub first : ℕ → ℕ → ℕ
+first code rest = cond (eqb code 0) rest code
+
+abbrev pub rank : ℕ → List Float → List Float → Bool → ℕ
+rank _ [] _ _ = 0
+rank _ (_ ∷ _) [] _ = 0
+rank i (x ∷ xs) (y ∷ ys) bound =
+    first (decision i x y bound) (rank (i + 1) xs ys bound)
+
+abbrev pub queue : List Float → List Float → Bool → Bool → ℕ → ℕ → ℕ
+queue xs ys l r a b =
+    let preferred = cond l (cond r (rank 0 xs ys false) 1) (cond r 2 0) in
+    first preferred (cond (ltb a b) 1 (cond (ltb b a) 2 0))
+
+-- Each row has exactly eleven entries. The serial belongs to the same row.
+abbrev pub row : List Float → ℕ → List Float
+row values i = drop (i * 11) (take (i * 11 + 11) values)
+
+abbrev pub queue_at : List Float → List ℕ → ℕ → ℕ → ℕ
+queue_at values serials i j =
+    queue (row values i) (row values j) true true (get_or serials i 0) (get_or serials j 0)
+
+-- Neighbouring rows cannot contribute any values to a comparison.
+pub row_isolated : (front values tail : List Float) (i : ℕ) →
+    length front ≡ i * 11 → length values ≡ 11 →
+    row (front ++ (values ++ tail)) i ≡ values
+row_isolated front values tail i offset width =
+    let cut = drop-take (i * 11) (i * 11 + 11) (front ++ (values ++ tail)) in
+    grind only (offset, width, cut, drop_left front (values ++ tail), take_left values tail)
+
+-- Ties are defined independently for both modes. A relaxation must agree
+-- exactly through the prefix. An incumbent may agree to the tolerance.
+abbrev pub ties : ℕ → List Float → List Float → Bool → Type 0
+ties _ [] [] _ = Unit
+ties _ [] (_ ∷ _) _ = ⊥
+ties _ (_ ∷ _) [] _ = ⊥
+ties i (x ∷ xs) (y ∷ ys) bound =
+    (cond bound (eq x y) (eqb (decision i x y false) 0) ≡ true) ×
+    ties (i + 1) xs ys bound
+
+pub skip_ties : (i : ℕ) (p q xs ys : List Float) (bound : Bool) →
+    (bound ≡ false ⊎ i + length p ≤ 11) → ties i p q bound →
+    rank i (p ++ xs) (q ++ ys) bound ≡ rank (i + length p) xs ys bound
+skip_ties i [] [] xs ys bound n prefix = grind
+skip_ties i [] (_ ∷ _) xs ys bound n prefix = absurd prefix
+skip_ties i (_ ∷ _) [] xs ys bound n prefix = absurd prefix
+skip_ties i (x ∷ p) (y ∷ q) xs ys bound n prefix =
+    let current : decision i x y bound ≡ 0 = grind only (n, prefix.0) in
+    let later = skip_ties (i + 1) p q xs ys bound (grind only n) prefix.1 in
+    grind only (current, later)
+
+-- A bound prunes iff the FIRST exact mismatch exceeds its upper margin.
+-- In particular, an uncertain key cannot pass control to a later one.
+pub cut_at_first : (p q xs ys : List Float) (x y : Float) →
+    length p < 11 → ties 0 p q true → eq x y ≡ false →
+    (rank 0 (p ++ (x ∷ xs)) (q ++ (y ∷ ys)) true ≡ 2 ↔
+     lt (add binary64 y (tolerance (length p) x y true)) x ≡ true)
+cut_at_first p q xs ys x y n prefix different =
+    let step = skip_ties 0 p q (x ∷ xs) (y ∷ ys) true (inr (omega only n)) prefix in
+    rw step (grind only (n, different))
+
+-- An otherwise tied candidate uses strict count order, with no relative
+-- tolerance, even if the first differing integer is large.
+pub counts_break_ties : (p q xs ys : List Float) (x y : Float) →
+    11 ≤ length p → ties 0 p q false → lt x y ≡ true →
+    rank 0 (p ++ (x ∷ xs)) (q ++ (y ∷ ys)) false ≡ 1
+counts_break_ties p q xs ys x y n prefix smaller =
+    let step = skip_ties 0 p q (x ∷ xs) (y ∷ ys) false (inl refl) prefix in
+    rw step (grind only (n, smaller))
+
+-- A candidate result is a tie exactly when every objective and every
+-- optional count agrees under its own comparison rule.
+pub candidate_tie : (i : ℕ) (xs ys : List Float) → length xs ≡ length ys →
+    (rank i xs ys false ≡ 0 ↔ ties i xs ys false)
+candidate_tie i [] [] n = (λ _. tt, λ _. refl)
+candidate_tie i [] (_ ∷ _) n = absurd omega
+candidate_tie i (_ ∷ _) [] n = absurd omega
+candidate_tie i (_ ∷ xs) (_ ∷ ys) n =
+    let tail = candidate_tie (i + 1) xs ys (omega only n) in
+    grind only tail
+
+-- The comparison audit uses the production decision at every position.
+-- The position is one-based, with (0,0) reserved for a complete tie.
+-- An exact score pair is (left numerator, denominator, right numerator,
+-- denominator). Nonpositive denominators represent missing evidence.
+abbrev pub ScorePair : Type 0
+ScorePair = ℤ × ℤ × ℤ × ℤ
+
+abbrev pub ratio : ScorePair → ℕ
+ratio r =
+    let x = r.0 *ℤ r.3 in let y = r.2 *ℤ r.1 in
+    cond (ltb_ℤ (pos 0) r.1)
+      (cond (ltb_ℤ (pos 0) r.3)
+        (cond (ltb_ℤ x y) 1 (cond (ltb_ℤ y x) 2 0)) 3) 3
+
+abbrev pub strict_at : ℕ → List ScorePair → ℕ × ℕ
+strict_at i [] = cond (eqb i 11) (0,0) (3,i + 1)
+strict_at i (r ∷ rs) =
+    let d = ratio r in cond (eqb d 0) (strict_at (i + 1) rs) (d,i + 1)
+
+abbrev pub public_at : ℕ → List Float → List Float → ℕ × ℕ
+public_at _ [] _ = (0,0)
+public_at _ (_ ∷ _) [] = (0,0)
+public_at i (x ∷ xs) (y ∷ ys) =
+    let d = decision i x y false in
+    cond (eqb d 0) (public_at (i + 1) xs ys) (d,i + 1)
+
+-- 0 strict objective tie, 1 public tie despite strict difference,
+-- 2 same winner, 3 opposite winners, 4 missing exact evidence.
+abbrev pub alignment : ℕ → ℕ → ℕ
+alignment s p = cond (eqb s 3) 4 (cond (eqb s 0) 0
+    (cond (eqb p 0) 1 (cond (eqb s p) 2 3)))
+
+-- The same eventual winner can hide a skipped exact difference.
+abbrev pub deferred : ℕ → ℕ → ℕ → ℕ → Bool
+deferred s i p j = cond (eqb s 1 || eqb s 2) (eqb p 0 || ltb i j) false
+
+-- Prefix dot product with explicit IEEE-754 binary64 rounding.
+abbrev pub dot : List Float → List Float → ℕ → Float
+dot _ _ zero = fin false 0 (pos 0)
+dot costs values (suc i) =
+    let origin = fin false 0 (pos 0) in
+    add binary64 (dot costs values i)
+        (mul binary64 (get_or costs i origin) (get_or values i origin))
+
+-- The exact binary64 constants for 1e-10 and 1e-12.
+abbrev pub goal_tolerance : Float → Float → Float
+goal_tolerance value goal =
+    add binary64 (fin false 7737125245533627 (negsuc 85))
+        (mul binary64 (fin false 4951760157141521 (negsuc 91)) (peak value goal))
+
+abbrev pub outside : Float → Float → Bool
+outside value goal =
+    lt (goal_tolerance value goal) (with_sign false (sub binary64 value goal))
+
+abbrev pub bounded : Float → Bool
+bounded x = lt (with_sign false x) (inf false)
+
+-- The continuous LP has already scaled every score. The two supply
+-- objectives are minimized as supplied, just like the other nine.
+abbrev pub face_values : List Float → Bool
+face_values [] = true
+face_values (x ∷ xs) = bounded x && face_values xs
+
+abbrev pub face_order : List Float → List Float → ℕ
+face_order [] _ = 0
+face_order (_ ∷ _) [] = 0
+face_order (x ∷ xs) (y ∷ ys) =
+    cond (lt x y) 1 (cond (lt y x) 2 (face_order xs ys))
+
+-- Prefix stops before fair supply. Validate both complete rows even
+-- when the decision only depends on the first three slots.
+abbrev pub supply_face : List Float → List Float → Bool → ℕ
+supply_face xs ys prefix =
+    cond (eqb (length xs) 11 && eqb (length ys) 11 && face_values xs && face_values ys)
+        (cond prefix (face_order (take 3 xs) (take 3 ys)) (face_order xs ys)) 3
+
+abbrev pub checked : Float → Float → Float
+checked value goal =
+    cond (bounded value)
+        (cond (bounded goal) (cond (outside value goal) (inf false) value) (inf false))
+        (inf false)
+
+-- Classify the IEEE constructors independently of the executable test.
+abbrev pub finite : Float → Bool
+finite (fin _ _ _) = true
+finite (inf _) = false
+finite (nan _ _ _) = false
+
+pub finite_test : (x : Float) → bounded x ≡ finite x
+finite_test (fin _ _ _) = refl
+finite_test (inf _) = refl
+finite_test (nan _ _ _) = refl
+
+-- The rejection sentinel is disjoint from every accepted finite value.
+pub checked_iff : (value goal : Float) →
+    (finite (checked value goal) ≡ true ↔
+        (finite value ≡ true × finite goal ≡ true × outside value goal ≡ false))
+checked_iff value goal =
+    grind only (finite_test value, finite_test goal, finite_test (checked value goal))
+
+-- The successful small-queue path supplies both signs for every
+-- earlier/later pair. A chain of adjacent wins would not suffice.
+abbrev pub at : List ℕ → ℕ → ℕ
+at xs i = get_or xs i 0
+
+abbrev pub Before : List Float → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Before values serials out right k =
+    (i : ℕ) → i < k →
+      (at out i < length serials) × (at out i ≢ right) ×
+      (queue_at values serials (at out i) right ≡ 1) ×
+      (queue_at values serials right (at out i) ≡ 2)
+
+abbrev pub Ranked : List Float → List ℕ → List ℕ → ℕ → Type 0
+Ranked values serials out k =
+    (j : ℕ) → j < k →
+      (at out j < length serials) × Before values serials out (at out j) j
+
+abbrev pub Winner : List Float → List ℕ → List ℕ → ℕ → Type 0
+Winner values serials out code =
+    (4 ≤ length serials) × (length serials ≤ 63) ×
+    (length values ≡ 11 * length serials) × (length out ≡ length serials) ×
+    (code ≡ at out 0 + 1) × Ranked values serials out (length serials)
+
+-- Compatibility orders are observations of a particular engine. Verify
+-- the entire observed comparison trace, even comparisons between rows
+-- that are no longer adjacent at the end.
+abbrev pub Permutation : List ℕ → List ℕ → ℕ → Type 0
+Permutation order inverse k =
+    (i : ℕ) → i < k → (at order i < length order) × (at inverse (at order i) ≡ i)
+
+abbrev pub Transcript : List Float → List ℕ → List ℕ → ℕ → Type 0
+Transcript values serials trace k =
+    (i : ℕ) → i < k →
+      let l = at trace (3 * i) in let r = at trace (3 * i + 1) in
+      (l < length serials) × (r < length serials) ×
+      (queue_at values serials l r ≡ at trace (3 * i + 2))
+
+abbrev pub Approved : List Float → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+Approved values serials trace order inverse code =
+    (4 ≤ length serials) × (length values ≡ 11 * length serials) ×
+    (length order ≡ length serials) × (length inverse ≡ length serials) ×
+    (code ≡ at order 0 + 1) × Permutation order inverse (length serials) ×
+    ((k : ℕ) × (length trace ≡ 3 * k) × (length serials ≤ k + 1) ×
+      Transcript values serials trace k)
+
+abbrev pub Issued : List Float → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Issued values ids log order inverse head words =
+    (words < length log) × Approved values ids (take words log) order inverse head

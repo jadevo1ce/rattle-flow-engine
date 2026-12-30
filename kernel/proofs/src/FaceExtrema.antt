@@ -1,0 +1,459 @@
+-- Endpoint cache in exactFace.ts. A key identifies the order on a
+-- fixed feasible face, not the objective's numerical units. Keep primal
+-- extremizers, and reevaluate the requested cost on those points.
+use Flow.FaceElimination as E
+use Flow.FaceLine as L
+from Flow.FaceDirection use Point, Covers, FreeRow
+from Prim.Native.Nat use ℕ
+use Flow.Simplex as S
+use Flow.Certificates as K
+use Flow.SpillOptimalFace as O
+from Flow.Certificates use dot, On, dot_along
+from native.Int use ℤ
+from native.Rat use ℚ, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌, neg, inv, add_assoc, add_comm,
+    add-zero, add-neg, mul-add, mul-zero, mul-one, mul_assoc, mul_comm, mul-inv_of_pos, inv-pos,
+    add_mono, mul_nonneg, ≤_dec, <_of_≤_of_<, ≤_antisymm, ≤_of_≡, total, of_int-neg,
+    sub-one-<, <-add-one, <_of_<_of_≤
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌↔◌, ◌⊎◌, ◌≢◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, ap₂, fun_ext, sym, subst, subst₂, ◌∙◌
+
+restore : (a b : ℚ) → a - b + b ≡ a
+restore a b = add_assoc a (neg b) b ∙ ap (a +◌) (add_comm (neg b) b ∙ add-neg b) ∙ add-zero a
+
+offset : (a b : ℚ) → a + b - b ≡ a
+offset a b = add_assoc a b (neg b) ∙ ap (a +◌) (add-neg b) ∙ add-zero a
+
+negative : (a b : ℚ) → a + b ≡ 𝟘 → b ≡ neg a
+negative a b h = sym (add-zero b) ∙ ap (b +◌) (sym (add-neg a))
+    ∙ sym (add_assoc b a (neg a)) ∙ ap (◌+ neg a) (add_comm b a ∙ h)
+    ∙ add_comm 𝟘 (neg a) ∙ add-zero (neg a)
+
+twice : (x : ℚ) → neg (neg x) ≡ x
+twice x = sym (negative (neg x) x (add_comm (neg x) x ∙ add-neg x))
+
+flip : (x y : ℚ) → x ≤ y → neg y ≤ neg x
+flip x y h =
+    let k = add_mono x y (neg x) h in
+    let p = subst (◌≤ y - x) (add-neg x) k in
+    let m = add_comm (y - x) (neg y) ∙ sym (add_assoc (neg y) y (neg x))
+          ∙ ap (◌+ neg x) (add_comm (neg y) y ∙ add-neg y)
+          ∙ add_comm 𝟘 (neg x) ∙ add-zero (neg x) in
+    subst₂ ◌≤◌ (add_comm 𝟘 (neg y) ∙ add-zero (neg y)) m (add_mono 𝟘 (y - x) (neg y) p)
+
+undo : (t x : ℚ) → 𝟘 < t → t * (inv t * x) ≡ x
+undo t x pos = sym (mul_assoc t (inv t) x)
+    ∙ ap (◌* x) (mul-inv_of_pos t pos) ∙ mul_comm 𝟙 x ∙ mul-one x
+
+inv-undo : (t x : ℚ) → 𝟘 < t → inv t * (t * x) ≡ x
+inv-undo t x pos = sym (mul_assoc (inv t) t x)
+    ∙ ap (◌* x) (mul_comm (inv t) t ∙ mul-inv_of_pos t pos) ∙ mul_comm 𝟙 x ∙ mul-one x
+
+mono : (t x y : ℚ) → 𝟘 < t → x ≤ y → t * x ≤ t * y
+mono t x y pos h =
+    let gap = subst (◌≤ y - x) (add-neg x) (add_mono x y (neg x) h) in
+    let m = mul_nonneg t (y - x) (total t 𝟘 pos) gap in
+    let back = sym (mul-add t (y - x) x) ∙ ap (t *◌) (restore y x) in
+    subst₂ ◌≤◌ (add_comm 𝟘 (t * x) ∙ add-zero (t * x)) back
+        (add_mono 𝟘 (t * (y - x)) (t * x) m)
+
+-- Compare against arbitrary cut levels, including levels not attained.
+reflect : (a b x y u v t : ℚ) → 𝟘 < t → u - b ≡ t * (x - a) →
+    v - b ≡ t * (y - a) → u ≤ v → x ≤ y
+reflect a b x y u v t pos left right h =
+    let p = subst₂ ◌≤◌ left right (add_mono u v (neg b) h) in
+    let q = mono (inv t) _ _ (inv-pos t pos) p in
+    let k = subst₂ ◌≤◌ (inv-undo t (x - a) pos) (inv-undo t (y - a) pos) q in
+    subst₂ ◌≤◌ (restore x a) (restore y a) (add_mono _ _ a k)
+
+mod _ {A : Type 0} where
+  -- none is a proved unbounded end. Failure to certify a value or a ray
+  -- never produces one of these proofs.
+  abbrev pub Bottom : (A → Type 0) → (A → ℚ) → Option A → Type 0
+  Bottom P f none = (u : ℚ) → (x : A) × P x × (f x < u)
+  Bottom P f (some l) = P l × O.Lower P f (f l)
+
+  abbrev pub Top : (A → Type 0) → (A → ℚ) → Option A → Type 0
+  Top P f none = (u : ℚ) → (x : A) × P x × (u < f x)
+  Top P f (some h) = P h × O.Upper P f (f h)
+
+  abbrev pub Pair : (A → Type 0) → (A → ℚ) → Option A → Option A → Type 0
+  Pair P f l h = Bottom P f l × Top P f h
+
+  abbrev pub Rising : (A → Type 0) → (A → ℚ) → (A → ℚ) → ℚ → Type 0
+  Rising P f g t = (𝟘 < t) × ((x y : A) → P x → P y → g x - g y ≡ t * (f x - f y))
+
+  pub constant-offset : (P : A → Type 0) (f g : A → ℚ) (t : ℚ) → Rising P f g t →
+      (a : A) → P a → (k : ℚ) × ((x : A) → P x → g x ≡ t * f x + k)
+  constant-offset P f g t d a ha = (t * neg (f a) + g a, λ x hx.
+      sym (restore (g x) (g a))
+        ∙ ap (◌+ g a) (d.1 x a hx ha ∙ mul-add t (f x) (neg (f a)))
+        ∙ add_assoc (t * f x) (t * neg (f a)) (g a))
+
+  reverse : (P : A → Type 0) (f g : A → ℚ) (t : ℚ) → Rising P f g t → Rising P g f (inv t)
+  reverse P f g t d = (inv-pos t d.0,λ x y hx hy.
+      sym (inv-undo t (f x - f y) d.0) ∙ ap (inv t *◌) (sym (d.1 x y hx hy)))
+
+  order : (P : A → Type 0) (f g : A → ℚ) (t : ℚ) → Rising P f g t →
+      (x y : A) → P x → P y → f x ≤ f y → g x ≤ g y
+  order P f g t d x y hx hy h =
+      let q = mono t _ _ d.0 (add_mono (f x) (f y) (neg (f x)) h) in
+      let p = subst₂ ◌≤◌ (sym (d.1 x x hx hx)) (sym (d.1 y x hy hx)) q in
+      subst₂ ◌≤◌ (restore (g x) (g x)) (restore (g y) (g x)) (add_mono _ _ (g x) p)
+
+  carry-low : (P : A → Type 0) (f g : A → ℚ) (t : ℚ) → Rising P f g t →
+      (l : Option A) → Bottom P f l → Bottom P g l
+  carry-low P f g t d (some l) low = (low.0,λ x hx. order P f g t d l x low.0 hx (low.1 x hx))
+  carry-low P f g t d none low = λ u.
+      let a = low 𝟘 in
+      let cut = inv t * (u - g a.0) + f a.0 in
+      let image = sym (undo t (u - g a.0) d.0)
+          ∙ ap (t *◌) (sym (offset (inv t * (u - g a.0)) (f a.0))) in
+      let w = low cut in
+      (w.0,w.1,λ bad. w.2 (reflect (f a.0) (g a.0) cut (f w.0) u (g w.0) t d.0
+          image (d.1 w.0 a.0 w.1 a.1) bad))
+
+  carry-high : (P : A → Type 0) (f g : A → ℚ) (t : ℚ) → Rising P f g t →
+      (h : Option A) → Top P f h → Top P g h
+  carry-high P f g t d (some h) high = (high.0,λ x hx. order P f g t d x h hx high.0 (high.1 x hx))
+  carry-high P f g t d none high = λ u.
+      let a = high 𝟘 in
+      let cut = inv t * (u - g a.0) + f a.0 in
+      let image = sym (undo t (u - g a.0) d.0)
+          ∙ ap (t *◌) (sym (offset (inv t * (u - g a.0)) (f a.0))) in
+      let w = high cut in
+      (w.0,w.1,λ bad. w.2 (reflect (f a.0) (g a.0) (f w.0) cut (g w.0) u t d.0
+          (d.1 w.0 a.0 w.1 a.1) image bad))
+
+  pub scale : (P : A → Type 0) (f g : A → ℚ) (t : ℚ) → Rising P f g t →
+      (l h : Option A) → Pair P f l h ↔ Pair P g l h
+  scale P f g t d l h =
+      let rev = reverse P f g t d in
+      ((λ p. (carry-low P f g t d l p.0,carry-high P f g t d h p.1)),
+        λ p. (carry-low P g f (inv t) rev l p.0,carry-high P g f (inv t) rev h p.1))
+
+  abbrev pub opposite : (A → ℚ) → A → ℚ
+  opposite f x = neg (f x)
+
+  minus-top : (P : A → Type 0) (f : A → ℚ) (l : Option A) →
+      Bottom P f l → Top P (opposite f) l
+  minus-top P f (some l) p = (p.0,λ x h. flip (f l) (f x) (p.1 x h))
+  minus-top P f none p = λ u.
+      let w = p (neg u) in
+      (w.0,w.1,λ bad. w.2 (subst (neg u ≤◌) (twice (f w.0)) (flip _ _ bad)))
+
+  minus-low : (P : A → Type 0) (f : A → ℚ) (h : Option A) →
+      Top P f h → Bottom P (opposite f) h
+  minus-low P f (some h) p = (p.0,λ x k. flip (f x) (f h) (p.1 x k))
+  minus-low P f none p = λ u.
+      let w = p (neg u) in
+      (w.0,w.1,λ bad. w.2 (subst (◌≤ neg u) (twice (f w.0)) (flip _ _ bad)))
+
+  pub swap : (P : A → Type 0) (f : A → ℚ) (l h : Option A) →
+      Pair P f l h → Pair P (opposite f) h l
+  swap P f l h p = (minus-low P f h p.1,minus-top P f l p.0)
+
+  -- Only the user's cost is evaluated here. The values of a cached
+  -- cost, even on exactly the same pair of points, are not reused.
+  pub bounded : (P : A → Type 0) (f : A → ℚ) (l h : A) →
+      Pair P f (some l) (some h) → O.Range P f (f l) (f h)
+  bounded P f l h p = (p.0.1,p.1.1,(l,p.0.0,refl),(h,p.1.0,refl))
+
+  pub fixed : (P : A → Type 0) (f : A → ℚ) (l h : A) →
+      Pair P f (some l) (some h) → (f l ≡ f h) ↔ O.Determined P f (f l)
+  fixed P f l h p = ((λ eq x hx. ≤_antisymm _ _
+      (subst (f x ≤◌) (sym eq) (p.1.1 x hx)) (p.0.1 x hx)),λ k. sym (k h p.1.0))
+
+  pub distinct : (P : A → Type 0) (f : A → ℚ) (l h : A) →
+      Pair P f (some l) (some h) → (f l ≢ f h) ↔ O.Multiple P f
+  distinct P f l h p = ((λ ne. (l,h,p.0.0,p.1.0,ne)),λ w eq.
+      let k = (fixed P f l h p).0 eq in
+      w.4 (k w.0 w.2 ∙ sym (k w.1 w.3)))
+
+  pub below : (P : A → Type 0) (f : A → ℚ) → Bottom P f none → O.Multiple P f
+  below P f down =
+      let x = down 𝟘 in
+      let y = down (f x.0) in
+      (x.0,y.0,x.1,y.1,λ eq. y.2 (≤_of_≡ _ _ eq))
+
+  pub above : (P : A → Type 0) (f : A → ℚ) → Top P f none → O.Multiple P f
+  above P f up =
+      let x = up 𝟘 in
+      let y = up (f x.0) in
+      (y.0,x.0,y.1,x.1,λ eq. y.2 (≤_of_≡ _ _ eq))
+
+  pub unswap : (P : A → Type 0) (f : A → ℚ) (l h : Option A) →
+      Pair P (opposite f) h l → Pair P f l h
+  unswap P f l h p = subst (λ q. Pair P q l h) (fun_ext λ x. twice (f x))
+      (swap P (opposite f) h l p)
+
+  -- The same swap is used for insertion and lookup.
+  abbrev pub first : Bool → Option A → Option A → Option A
+  first false l h = l
+  first true l h = h
+
+  abbrev pub oriented : (A → Type 0) → (A → ℚ) → Bool → Option A → Option A → Type 0
+  oriented P f b l h = Pair P f (first b l h) (first b h l)
+
+  pub store : (P : A → Type 0) (f : A → ℚ) (b : Bool) (l h : Option A) →
+      Pair P f l h → oriented P f b (first b l h) (first b h l)
+  store P f false l h p = p
+  store P f true l h p = p
+
+-- A null lower end in minimum(q) requires a feasible base and a
+-- homogeneous nonnegative direction satisfying q·d = -1 exactly.
+mod _ {R C : Type 0} (rows : List R) (js : List C) (m : R → C → ℚ) (b : R → ℚ) where
+  abbrev P : (C → ℚ) → Type 0
+  P = S.Equalities rows js m b
+
+  along : (rs : List R) (x d : C → ℚ) (k : ℚ) →
+      On rs (λ i. dot js x (m i) ≡ b i) → On rs (λ i. dot js d (m i) ≡ 𝟘) →
+      On rs (λ i. dot js (λ j. k * d j + x j) (m i) ≡ b i)
+  along [] x d k a w = tt
+  along (i ∷ rs) x d k a w =
+      (dot_along js (m i) x d k ∙ ap₂ ◌+◌ (ap (k *◌) w.0 ∙ mul-zero _) a.0
+       ∙ add_comm 𝟘 (b i) ∙ add-zero _,along rs x d k a.1 w.1)
+
+  pub ray : (q x d : C → ℚ) → P x → S.Equalities rows js m (λ _. 𝟘) d →
+      dot js d q ≡ neg 𝟙 → Bottom P (λ y. dot js y q) none
+  ray q x d hx hd slope z = elim (≤_dec (dot js x q) (z - 𝟙)) [
+      inl cheap ↦ (x,hx,<_of_≤_of_< _ _ _ cheap (sub-one-< z))
+    | inr less ↦
+      let target = z - 𝟙 in
+      let v = dot js x q in
+      let k = v - target in
+      let pos = subst (◌≤ k) (add-neg target) (add_mono target v (neg target) (total v target less)) in
+      let step = K.ray_feasible rows js m b x d k
+          (S.relax-equalities rows js m b x hx)
+          (S.relax-equalities rows js m (λ _. 𝟘) d hd) pos in
+      let cancel = ap (k * dot js d q +◌) (sym (mul-one k))
+          ∙ sym (mul-add k (dot js d q) 𝟙)
+          ∙ ap (k *◌) (ap (◌+ 𝟙) slope ∙ add_comm _ _ ∙ add-neg _) ∙ mul-zero _ in
+      let landed = dot_along js q x d k ∙ ap (k * dot js d q +◌) (sym (restore v target))
+          ∙ sym (add_assoc _ _ target) ∙ ap (◌+ target) cancel ∙ add_comm _ _ ∙ add-zero _ in
+      (λ j. k * d j + x j,(step.0,along rows x d k hx.1 hd.1),
+          subst (◌< z) (sym landed) (sub-one-< z))
+    ]
+
+  abbrev pub Certificate : (C → ℚ) → Option (C → ℚ) → Type 0
+  Certificate q none = (x d : C → ℚ) × P x × S.Equalities rows js m (λ _. 𝟘) d × (dot js d q ≡ neg 𝟙)
+  Certificate q (some x) = (y : R → ℚ) × P x × S.Reduced rows js m b q y × (dot js x q ≡ dot rows y b)
+
+  pub minimum : (q : C → ℚ) (l : Option (C → ℚ)) → Certificate q l →
+      Bottom P (λ x. dot js x q) l
+  minimum q none w = ray q w.0 w.1 w.2 w.3 w.4
+  minimum q (some x) w = S.phase-two-cert rows js m b q x w.0 w.1 w.2 w.3
+
+  pub certify : (q : C → ℚ) (l h : Option (C → ℚ)) →
+      Certificate q l → Certificate (λ j. neg (q j)) h → Pair P (λ x. dot js x q) l h
+  certify q l h a w =
+      let f = λ (x : C → ℚ). dot js x q in
+      let dual = subst (λ g. Bottom P g h) (fun_ext λ x. E.negate-dot js x q)
+          (minimum (λ j. neg (q j)) h w) in
+      let hi = subst (λ g. Top P g h) (fun_ext λ x. twice (f x))
+          (minus-top P (opposite f) h dual) in
+      (minimum q l a,hi)
+
+mod _ {C : Type 0} (js : List C) where
+  abbrev pub value : (C → ℚ) → (C → ℚ) → ℚ
+  value q x = dot js x q
+
+  abbrev pub key : Bool → (C → ℤ) → C → ℚ
+  key b r = E.embed (E.orient b r)
+
+  key-neg : (r : C → ℤ) → value (key true r) ≡ opposite (value (E.embed r))
+  key-neg r = fun_ext λ x. ap (dot js x) (fun_ext λ j. of_int-neg (r j)) ∙ E.negate-dot js x (E.embed r)
+
+  pub entry : (P : (C → ℚ) → Type 0) (q : C → ℚ) (r : C → ℤ) → E.Residue js P q r →
+      (b : Bool) (l h : Option (C → ℚ)) →
+      oriented P (value q) b l h ↔ Pair P (value (key b r)) l h
+  entry P q r d false l h = scale P (value q) (value (E.embed r)) d.0 d.1 l h
+  entry P q r d true l h =
+      let u = value (E.embed r) in
+      let eq = scale P (value q) u d.0 d.1 h l in
+      ((λ p. subst (λ g. Pair P g l h) (sym (key-neg r)) (swap P u h l (eq.0 p))),
+        λ p. eq.1 (unswap P u h l (subst (λ g. Pair P g l h) (key-neg r) p)))
+
+  -- Equality of signed, serialized integer coefficients is needed only
+  -- on the enumerated columns. No rank or irreducibility premise is needed.
+  abbrev pub SameKey : Bool → (C → ℤ) → Bool → (C → ℤ) → Type 0
+  SameKey b r c s = On js (λ j. E.orient b r j ≡ E.orient c s j)
+
+  coerce : (is : List C) (f g : C → ℤ) → On is (λ j. f j ≡ g j) →
+      On is (λ j. E.embed f j ≡ E.embed g j)
+  coerce [] f g eq = tt
+  coerce (i ∷ is) f g eq = (ap native.Rat.of_int eq.0,coerce is f g eq.1)
+
+  pub cache : (P : (C → ℚ) → Type 0) (q p : C → ℚ) (r s : C → ℤ) →
+      E.Residue js P q r → E.Residue js P p s → (b c : Bool) → SameKey b r c s →
+      (l h : Option (C → ℚ)) → Pair P (value q) l h →
+      oriented P (value p) c (first b l h) (first b h l)
+  cache P q p r s d e b c same l h pair =
+      let eq : value (key b r) ≡ value (key c s) =
+          fun_ext λ x. E.congruent js x _ _ (coerce js (E.orient b r) (E.orient c s) same) in
+      let a = first b l h in
+      let z = first b h l in
+      let written = (entry P q r d b a z).0 (store P (value q) b l h pair) in
+      (entry P p s e c a z).1 (subst (λ f. Pair P f a z) eq written)
+
+mod _ {A : Type 0} (P D : A → Type 0) (same : O.Same P D) (f : A → ℚ) where
+  move-low : (l : Option A) → Bottom P f l → Bottom D f l
+  move-low none low = λ t. let w = low t in (w.0,(same w.0).0 w.1,w.2)
+  move-low (some x) low = ((same x).0 low.0,λ y hy. low.1 y ((same y).1 hy))
+
+  move-high : (h : Option A) → Top P f h → Top D f h
+  move-high none high = λ t. let w = high t in (w.0,(same w.0).0 w.1,w.2)
+  move-high (some x) high = ((same x).0 high.0,λ y hy. high.1 y ((same y).1 hy))
+
+  pub move : (l h : Option A) → Pair P f l h → Pair D f l h
+  move l h pair = (move-low l pair.0,move-high h pair.1)
+
+-- Reuse on the original pinned face. A trace records exactly which
+-- equations were retained. The anchor satisfies every original equation.
+mod _ {R C : Type 0} (js : List C) (m : R → C → ℚ) (b : R → ℚ)
+    (pins : List C) (es : List (E.Event R C)) where
+  abbrev actual : (C → ℚ) → Type 0
+  actual = E.full js m b pins es
+
+  abbrev retained : (C → ℚ) → Type 0
+  retained = E.kept js m b pins es
+
+  pub replay : (w : C → ℚ) → actual w → E.Trace js m retained [] es →
+      (q p : C → ℚ) (r s : E.Reduction C) →
+      E.Valid js retained (E.finish [] es) q r → E.Valid js retained (E.finish [] es) p s →
+      (i j : Bool) → SameKey js i (E.result r) j (E.result s) →
+      (l h : Option (C → ℚ)) → Pair retained (value js q) l h →
+      oriented actual (value js p) j (first i l h) (first i h l)
+  replay w base log q p r s valid-q valid-p i j eq l h a =
+      let src = (E.query js m b pins es w base log q r valid-q).0 in
+      let dst = (E.query js m b pins es w base log p s valid-p).0 in
+      let pair = cache js retained q p (E.result r) (E.result s) src dst i j eq l h a in
+      let same = (E.original-face js m b pins es w base log).0 in
+      move retained actual (λ x. ((same x).1,(same x).0)) (value js p)
+          (first j (first i l h) (first i h l)) (first j (first i h l) (first i l h)) pair
+
+  -- A row implementation may append explicit pin equations. It need
+  -- only present a proof of the domain equality, not an optimality
+  -- claim about the second objective.
+  pub reuse : {I : Type 0} (rows : List I) (a : I → C → ℚ) (rhs : I → ℚ) →
+      O.Same (S.Equalities rows js a rhs) retained →
+      (w : C → ℚ) → actual w → E.Trace js m retained [] es →
+      (q p : C → ℚ) (r s : E.Reduction C) →
+      E.Valid js retained (E.finish [] es) q r → E.Valid js retained (E.finish [] es) p s →
+      (i j : Bool) → SameKey js i (E.result r) j (E.result s) →
+      (l h : Option (C → ℚ)) → Certificate rows js a rhs q l →
+      Certificate rows js a rhs (λ k. neg (q k)) h →
+      oriented actual (value js p) j (first i l h) (first i h l)
+  reuse rows a rhs same w base log q p r s v u i j eq l h low high =
+      replay w base log q p r s v u i j eq l h
+          (move (S.Equalities rows js a rhs) retained same (value js q) l h
+              (certify rows js a rhs q l h low high))
+
+-- The affine line path supplies weak witnesses for arbitrary thresholds.
+-- Move the threshold by one to obtain the strict unboundedness used above.
+line-low : (P : Point → Type 0) (f : Point → ℚ) (l : Option Point) →
+    L.Extreme L.LE P f l → Bottom P f l
+line-low P f (some x) h = h
+line-low P f none h = λ z.
+    let w = h (z - 𝟙) in (w.0,w.1,<_of_≤_of_< _ _ _ w.2 (sub-one-< z))
+
+line-high : (P : Point → Type 0) (f : Point → ℚ) (h : Option Point) →
+    L.Extreme L.GE P f h → Top P f h
+line-high P f (some x) h = h
+line-high P f none h = λ z.
+    let w = h (z + 𝟙) in (w.0,w.1,<_of_<_of_≤ _ _ _ (<-add-one z) w.2)
+
+pub line-pair : (P : Point → Type 0) (f : Point → ℚ) (l h : Option Point) →
+    L.Extreme L.LE P f l × L.Extreme L.GE P f h → Pair P f l h
+line-pair P f l h p = (line-low P f l p.0,line-high P f h p.1)
+
+-- The slope relation is required on the equality-only space, before
+-- clipping to nonnegative coordinates. The cache relation for subsequent
+-- objectives is required on the clipped space only.
+mod _ (js : List ℕ) (free : ℕ) (P : Point → Type 0) (x v : Point) where
+  abbrev F : Point → Type 0
+  F = L.Face js P
+
+  abbrev a : Option Point
+  a = L.lo x v (L.stops js x v).0
+
+  abbrev z : Option Point
+  z = L.hi x v (L.stops js x v).1
+
+  abbrev pub Direction : Bool → ℚ → Type 0
+  Direction false lead = 𝟘 < lead
+  Direction true lead = lead < 𝟘
+
+  pub line-entry : Covers js P x v → F x → 𝟘 < v free →
+      (q : Point) (r : ℕ → ℤ) → E.Residue js P q r → FreeRow js free (E.embed r) →
+      (i : Bool) → Direction i (E.embed r free) → oriented F (value js q) i a z
+  line-entry cover base pos q r d row false lead =
+      let result = L.projected js free P x v q (E.embed r) d.0 cover base pos row d.1.0 d.1.1 in
+      line-pair F (value js q) a z (result.0 lead)
+  line-entry cover base pos q r d row true lead =
+      let result = L.projected js free P x v q (E.embed r) d.0 cover base pos row d.1.0 d.1.1 in
+      line-pair F (value js q) z a (result.1 lead)
+
+  pub line-cache : Covers js P x v → F x → 𝟘 < v free →
+      (q p : Point) (r s : ℕ → ℤ) → E.Residue js P q r → FreeRow js free (E.embed r) →
+      E.Residue js F p s → (i j : Bool) → Direction i (E.embed r free) → SameKey js i r j s →
+      oriented F (value js p) j a z
+  line-cache cover base pos q p r s d row e false j lead eq =
+      cache js F q p r s (d.0,(d.1.0,λ x y hx hy. d.1.1 x y hx.0 hy.0)) e false j eq a z
+          (line-entry cover base pos q r d row false lead)
+  line-cache cover base pos q p r s d row e true j lead eq =
+      cache js F q p r s (d.0,(d.1.0,λ x y hx hy. d.1.1 x y hx.0 hy.0)) e true j eq z a
+          (line-entry cover base pos q r d row true lead)
+
+-- Concrete rows supplied to lpMin: original selected equations in order,
+-- followed by one cost-free equation x[j] = 0 for each pin.
+mod _ {R C : Type 0} where
+  abbrev pub append-pins : List R → List C → List (R ⊎ C)
+  append-pins [] [] = []
+  append-pins [] (j ∷ ks) = inr j ∷ append-pins [] ks
+  append-pins (i ∷ rs) ks = inl i ∷ append-pins rs ks
+
+  mod _ (eq : Discrete C) (js : List C) (m : R → C → ℚ) (b : R → ℚ) where
+    abbrev pub matrix : R ⊎ C → C → ℚ
+    matrix (inl i) = m i
+    matrix (inr j) = S.identity eq j
+
+    abbrev pub rhs : R ⊎ C → ℚ
+    rhs (inl i) = b i
+    rhs (inr j) = 𝟘
+
+    split : S.Distinct js → (x : C → ℚ) (rs : List R) (ks : List C) →
+        On ks (λ j. S.Present j js) →
+        On (append-pins rs ks) (λ i. dot js x (matrix i) ≡ rhs i) ↔
+        (On rs (λ i. dot js x (m i) ≡ b i) × On ks (λ j. x j ≡ 𝟘))
+    split unique x [] [] ok = ((λ _. (tt,tt)),λ _. tt)
+    split unique x [] (j ∷ ks) ok =
+        let ih = split unique x [] ks ok.1 in
+        let e = S.identity-dot eq js x j unique ok.0 in
+        ((λ h. (tt,(sym e ∙ h.0,(ih.0 h.1).1))),λ h. (e ∙ h.1.0,ih.1 (tt,h.1.1)))
+    split unique x (i ∷ rs) ks ok =
+        let ih = split unique x rs ks ok in
+        ((λ h. let p = ih.0 h.1 in ((h.0,p.0),p.1)),λ h. (h.0.0,ih.1 (h.0.1,h.1)))
+
+    mod _ (pins : List C) (es : List (E.Event R C)) where
+      abbrev pub layout : List (R ⊎ C)
+      layout = append-pins (E.selected es) pins
+
+      pub same-layout : S.Distinct js → On pins (λ j. S.Present j js) →
+          O.Same (S.Equalities layout js matrix rhs) (E.kept js m b pins es)
+      same-layout unique ok x =
+          let ih = split unique x (E.selected es) pins ok in
+          ((λ h. let p = ih.0 h.1 in ((h.0,p.0),p.1)),λ h. (h.0.0,ih.1 (h.0.1,h.1)))
+
+      pub pinned : S.Distinct js → On pins (λ j. S.Present j js) →
+          (w : C → ℚ) → E.full js m b pins es w → E.Trace js m (E.kept js m b pins es) [] es →
+          (q p : C → ℚ) (r s : E.Reduction C) →
+          E.Valid js (E.kept js m b pins es) (E.finish [] es) q r →
+          E.Valid js (E.kept js m b pins es) (E.finish [] es) p s →
+          (i j : Bool) → SameKey js i (E.result r) j (E.result s) →
+          (l h : Option (C → ℚ)) → Certificate layout js matrix rhs q l →
+          Certificate layout js matrix rhs (λ k. neg (q k)) h →
+          oriented (E.full js m b pins es) (value js p) j (first i l h) (first i h l)
+      pinned unique ok = reuse js m b pins es layout matrix rhs (same-layout unique ok)

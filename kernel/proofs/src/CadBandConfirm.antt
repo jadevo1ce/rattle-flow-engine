@@ -1,0 +1,307 @@
+-- A sign tape is only a proposal. Its producer need not implement
+-- cad_band. The read-only confirm_band contract fixes every row of
+-- the proposal against the actual descriptors and endpoint words.
+use CadBandSpec as R
+use CadGuardSpec as G
+use Flow.CadBandChecked as K
+use Flow.CadBandReceipt as A
+use Flow.CadBox as B
+use Flow.CadBoxPrune as P
+use Flow.CadGuardBands as W
+use Flow.CadGuardChecked as E
+use Flow.CadLiftChecked as D
+use Flow.CadWideChecked as Y
+use Flow.CadWideReplay as J
+use Flow.PscBand as H
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from native.List use length, get_or, set, set-get_or
+from reals.Dedekind use ℝ
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+-- Exactly the three postconditions of confirm_band. There is no old
+-- output argument, no precondition about its contents or provenance.
+abbrev pub Receipt : List R.Range → List R.Term → List R.Box → List R.Range → Bool → Type 0
+Receipt rs ts vs out ok =
+    (ok ≡ true → (length out ≡ length rs) × (length rs ≤ 656) ×
+        (length ts ≤ 16384) × (0 < length vs) × (length vs ≤ 81)) ×
+    (ok ≡ true → R.Partition rs (length rs) × (R.offset rs (length rs) ≡ length ts)) ×
+    (ok ≡ true → R.Confirmed rs ts vs out (length rs))
+
+-- Setting each checked cell to its mathematical value does nothing.
+-- This uses the proposed tape as the initial tape of a *logical* pack.
+-- Neither direction of this argument calls or assumes the producer.
+pub fixed : (rs : List R.Range) (ts : List R.Term) (vs : List R.Box)
+    (out : List R.Range) (n : ℕ) → R.Confirmed rs ts vs out n →
+    out ≡ R.pack rs ts vs out n
+fixed rs ts vs out zero h = refl
+fixed rs ts vs out (suc n) h =
+    sym (set-get_or out n (0,0))
+       ∙ ap₂ (λ xs y. set xs n y) (fixed rs ts vs out n h.0) h.1
+
+pub derived : (rs : List R.Range) (ts : List R.Term) (vs : List R.Box)
+    (out : List R.Range) (ok : Bool) → Receipt rs ts vs out ok →
+    K.Returned rs ts vs out out ok
+derived rs ts vs out ok check =
+    (check.0,check.1,λ hit. fixed rs ts vs out (length rs) (check.2 hit))
+
+pub raw : (rs : List R.Range) (ts : List R.Term) (vs : List R.Box)
+    (out : List R.Range) (ok : Bool) → Receipt rs ts vs out ok → ok ≡ true →
+    (length out ≡ length rs) × (R.offset rs (length rs) ≡ length ts) ×
+    ((i : ℕ) → i < length rs →
+       let r = get_or rs i (0,0) in let tag = get_or out i (0,0) in
+       let segment = H.sum (H.fetch (K.buffer vs)) (K.terms ts) r.0 r.1 in
+       (r.0 ≡ R.offset rs i) × (r.0 + r.1 ≡ R.offset rs (suc i)) ×
+       (r.0 + r.1 ≤ length ts) × (tag ≡ H.signs segment) × (tag.0 ≤ tag.1) × (tag.1 ≤ 2))
+raw rs ts vs out ok check hit = K.raw rs ts vs out out ok (derived rs ts vs out ok check) hit
+
+abbrev pub Checked : List P.Entry → List R.Box → List R.Range → Bool → Type 0
+Checked rs vs out ok = Receipt (H.ranges 0 rs) (K.payload rs) vs out ok × (ok ≡ true)
+
+pub success : (rs : List P.Entry) (vs : List R.Box) (out : List R.Range) (ok : Bool) →
+    Checked rs vs out ok → K.Success rs vs out out ok
+success rs vs out ok h =
+    (derived (H.ranges 0 rs) (K.payload rs) vs out ok h.0,h.1)
+
+mod _ (ws : List H.Window) (stale skip bs : B.Boxes) (pre : List ℝ)
+      (trace : H.Tracks ws pre) (positions : length skip ≡ length pre)
+      (rs : List P.Entry) (vs : List R.Box) (mode : H.Mode)
+      (used : H.Active mode (K.buffer vs) (H.source ws stale skip bs) (H.flat rs)) where
+  pub accepted : (out : List R.Range) (ok : Bool) → Checked rs vs out ok →
+      out ≡ H.reference (P.frame (H.assigned ws) bs) rs
+  accepted out ok h = K.accepted ws stale skip bs pre trace positions rs vs out out ok
+      (success rs vs out ok h) mode used
+
+  pub reject : (out : List R.Range) (ok : Bool) (i : ℕ) →
+      let tags = H.reference (P.frame (H.assigned ws) bs) rs in
+      get_or out i (0,0) ≢ get_or tags i (0,0) → Receipt (H.ranges 0 rs) (K.payload rs) vs out ok →
+      ok ≢ true
+  reject out ok i bad check hit =
+      bad (ap (λ v. get_or v i (0,0)) (accepted out ok (check,hit)))
+
+  pub unique : (out alt : List R.Range) (ok done : Bool) →
+      Checked rs vs out ok → Checked rs vs alt done → out ≡ alt
+  unique out alt ok done a b = accepted out ok a ∙ sym (accepted alt done b)
+
+
+-- Model the two input snapshots as lists of Uint32 words. Decoding is
+-- fixed for an invocation by the original packet offsets and counts.
+-- Only equality of the original words with the first snapshot is needed
+-- to transfer the read-only check. The final check also protects the
+-- published bytes against a mutation between the two snapshots.
+abbrev pub Words : Type 0
+Words = List ℕ
+
+abbrev pub Input : Type 0
+Input = List R.Range × List R.Term × List R.Box
+
+abbrev pub packet : List P.Entry → List R.Box → Input
+packet rs vs = (H.ranges 0 rs,K.payload rs,vs)
+
+abbrev pub bytes : J.Tags → Words
+bytes [] = []
+bytes (r ∷ rs) = r.0 ∷ r.1 ∷ bytes rs
+
+pub paired : (a b : J.Tags) → bytes a ≡ bytes b → a ≡ b
+paired [] [] e = refl
+paired [] (u ∷ us) e = absurd (omega only (ap length e))
+paired (u ∷ us) [] e = absurd (omega only (ap length e))
+paired (u ∷ us) (v ∷ vs) e =
+    let lo : u.0 ≡ v.0 = ap (λ t. get_or t 0 0) e in
+    let hi : u.1 ≡ v.1 = ap (λ t. get_or t 1 0) e in
+    ap₂ ◌∷◌ (λ i. (lo i,hi i)) (paired us vs (ap tail e))
+  where
+    tail : Words → Words
+    tail [] = []
+    tail (x ∷ []) = []
+    tail (x ∷ y ∷ ys) = ys
+
+abbrev pub sane : J.Tags → Bool
+sane [] = true
+sane (r ∷ rs) = leb r.0 r.1 && leb r.1 2 && sane rs
+
+-- Forward status, observed inputs, proposed tape, confirmation status,
+-- second input snapshot, and the final bytes at the output address.
+abbrev pub Wire : Type 0
+Wire = ℕ × Words × J.Tags × ℕ × Words × J.Tags
+
+abbrev pub audit : Words → Wire → Bool
+audit src t = eqb t.0 1 && J.same src t.1 && sane t.2 && eqb t.3 1
+    && J.same src t.4 && J.same (bytes t.2) (bytes t.5)
+
+abbrev pub Law : (Words → Input) → Wire → Type 0
+Law read t = let p = read t.1 in Receipt p.0 p.1 p.2 t.2 (eqb t.3 1)
+
+pub inspected : (src : Words) (t : Wire) → audit src t ≡ true →
+    (t.0 ≡ 1) × (src ≡ t.1) × (sane t.2 ≡ true) × (t.3 ≡ 1) × (src ≡ t.4) × (t.2 ≡ t.5)
+inspected src t h = (grind_qf,(J.unmodified src t.1).0 (grind_qf),grind_qf,grind_qf,
+    (J.unmodified src t.4).0 (grind_qf),
+    paired t.2 t.5 ((J.unmodified (bytes t.2) (bytes t.5)).0 (grind_qf)))
+
+pub checked : (rs : List P.Entry) (vs : List R.Box) (src : Words) (read : Words → Input)
+    (t : Wire) → read src ≡ packet rs vs → Law read t → audit src t ≡ true →
+    Checked rs vs t.2 (eqb t.3 1)
+checked rs vs src read t given law ok =
+    let before = (inspected src t ok).1 in
+    let eq = sym (ap read before) ∙ given in
+    (subst (λ p. Receipt p.0 p.1 p.2 t.2 (eqb t.3 1)) eq law,grind_qf)
+
+-- A missing reply represents a disabled kernel, preflight rejection,
+-- or exception. In particular no fact about the proposal is required
+-- in the failed branch.
+abbrev pub reply : Words → Option Wire → J.Tags → Bool × J.Tags
+reply src none old = (false,old)
+reply src (some t) old = cond (audit src t) (true,t.2) (false,old)
+
+abbrev pub Valid : (Words → Input) → Option Wire → Type 0
+Valid read none = Unit
+Valid read (some t) = Law read t
+
+pub atomic : (rs : List P.Entry) (vs : List R.Box) (src : Words) (read : Words → Input)
+    (w : Option Wire) (old : J.Tags) → read src ≡ packet rs vs → Valid read w →
+    let a = reply src w old in
+    (a ≡ (false,old)) ⊎ ((a.0 ≡ true) × Checked rs vs a.1 true)
+atomic rs vs src read none old given law = inl refl
+atomic rs vs src read (some t) old given law =
+    let cases : (audit src t ≡ true) ⊎ (audit src t ≡ false) = grind_qf in
+    elim cases [
+      inl ok ↦ let c = checked rs vs src read t given law ok in
+         let v = subst (Checked rs vs t.2) c.1 c in inr (rw ok (refl,v))
+    | inr fail ↦ inl (rw fail refl) ]
+
+-- Refresh writes the active prefix every time, and only reuses static
+-- slots at the same shift. An arbitrary stale suffix is permitted.
+-- This invariant belongs to the host packet, not to Wasm memory. It
+-- survives a failed proposal or a failed confirmation after refresh.
+abbrev pub Commit : B.Boxes → List P.Entry → J.Tags → Bool × J.Tags → Type 0
+Commit frame rs old a = (a ≡ (false,old)) ⊎ (a ≡ (true,H.reference frame rs))
+
+pub cached : (ws : List H.Window) (stale skip bs : B.Boxes) (pre : List ℝ) →
+    H.Tracks ws pre → length skip ≡ length pre →
+    (rs : List P.Entry) (mode : H.Mode) (v : H.Buffer) (changed : Bool)
+    (src : Words) (read : Words → Input) (wire : Option Wire) (old : J.Tags) →
+    let n = P.width pre bs in let d = length (H.assigned ws) in
+    let m = K.mask n (H.flat rs) in let boxes = skip ++ P.scale-boxes bs in
+    let done = K.refresh n d m mode (H.assigned ws ++ stale) boxes v changed in
+    H.Valid n rs → length v ≡ suc n → (changed ≡ false → K.Cached n d m mode boxes v) →
+    K.ExactShift n m mode (H.source ws stale skip bs) →
+    read src ≡ packet rs (K.table done) → Valid read wire →
+    (length done ≡ suc n) × K.Cached n d m mode boxes done ×
+    Commit (P.frame (H.assigned ws) bs) rs old (reply src wire old)
+cached ws stale skip bs pre track pos rs mode v changed src read wire old valid size prior shift given law =
+    let n = P.width pre bs in let d = length (H.assigned ws) in
+    let m = K.mask n (H.flat rs) in let boxes = skip ++ P.scale-boxes bs in
+    let buf = H.assigned ws ++ stale in let done = K.refresh n d m mode buf boxes v changed in
+    let p = K.refresh-law n d m mode boxes v size buf changed prior in
+    let used = K.slots n rs mode (H.source ws stale skip bs) done valid shift p.2 in
+    let a = reply src wire old in
+    (p.0,p.1,elim (atomic rs (K.table done) src read wire old given law) [
+       inl miss ↦ inl miss
+     | inr hit ↦ let eq = accepted ws stale skip bs pre track pos rs (K.table done) mode used a.1 true hit.1 in
+         inr (λ i. (hit.0 i,eq i)) ])
+
+-- A short batch skips both accelerators. An absent narrow result
+-- (including an oversized endpoint) goes directly to wide-or-host.
+-- No condition on a wide packet is needed when confirmation succeeds.
+abbrev pub Next : Type 0
+Next = Option (J.Fetch × Words × Option J.Wire)
+
+abbrev pub Ready : B.Boxes → List P.Entry → Next → Type 0
+Ready bs rs none = Unit
+Ready bs rs (some t) = J.Linked t.0 (Y.At bs) (H.flat rs)
+
+abbrev pub fallback : B.Boxes → List P.Entry → Next → J.Tags → J.Tags
+fallback bs rs none old = J.output bs rs J.direct
+fallback bs rs (some t) old = J.deliver bs rs (J.publish t.0 rs t.1 t.2 old)
+
+pub restored : (bs : B.Boxes) (rs : List P.Entry) (next : Next) (old : J.Tags) →
+    Ready bs rs next → fallback bs rs next old ≡ H.reference bs rs
+restored bs rs none old ready = J.replay bs rs J.direct
+restored bs rs (some t) old ready = J.replay bs rs (J.wide t.0 t.1 t.2 old ready)
+
+abbrev pub dispatch : B.Boxes → List P.Entry → Bool × J.Tags → Next → J.Tags
+dispatch bs rs a next = cond a.0 a.1 (fallback bs rs next a.1)
+
+pub replay : (bs : B.Boxes) (rs : List P.Entry) (old : J.Tags) (a : Bool × J.Tags) (next : Next) →
+    Commit bs rs old a → (a.0 ≡ false → Ready bs rs next) →
+    dispatch bs rs a next ≡ H.reference bs rs
+replay bs rs old a next proof ready = elim proof [
+    inl miss ↦ ap (λ p. dispatch bs rs p next) miss ∙ restored bs rs next old (ready (ap (λ p. p.0) miss))
+  | inr hit ↦ ap (λ p. dispatch bs rs p next) hit ]
+
+pub skipped : (bs : B.Boxes) (rs : List P.Entry) (old : J.Tags) (next : Next) →
+    Ready bs rs next → dispatch bs rs (false,old) next ≡ H.reference bs rs
+skipped bs rs old next ready = restored bs rs next old ready
+
+-- As in allowsPrefix, exact queries start only after the complete
+-- tape has been published. Keep the exact call order and debit even
+-- when a row fails or the budget is exhausted in the middle of a batch.
+pub unchanged : (bs : B.Boxes) (ms : List D.Mark) (d : ℕ)
+    (tags : J.Tags) (a : Bool × J.Tags) (next : Next) (budget : ℕ) (old : List G.Pair)
+    (plan : Option A.Wire) (oracle : E.Oracle) →
+    let rs = D.entries ms in let out = dispatch bs rs a next in
+    Commit bs rs tags a → (a.0 ≡ false → Ready bs rs next) →
+    A.route (W.pack ms (W.charge d) out) budget old plan oracle ≡
+      E.legacy (W.input bs ms (W.charge d)) budget oracle
+unchanged bs ms d tags a next budget old plan oracle proof ready =
+    rw (replay bs (D.entries ms) tags a next proof ready)
+      (A.arbitrary (W.input bs ms (W.charge d)) budget old plan oracle)
+
+
+-- End-to-end through the host cache and both fallbacks. The first
+-- return code and all proposed sign bytes are unconstrained. The
+-- only kernel postconditions on the narrow path are those of the
+-- independent read-only verifier, applied to its observed arguments.
+pub certified : (ws : List H.Window) (stale skip bs : B.Boxes) (pre : List ℝ) →
+    H.Tracks ws pre → length skip ≡ length pre →
+    (ms : List D.Mark) (mode : H.Mode) (v : H.Buffer) (changed : Bool)
+    (src : Words) (read : Words → Input) (wire : Option Wire) (tags : J.Tags) (next : Next)
+    (budget : ℕ) (old : List G.Pair) (plan : Option A.Wire) (oracle : E.Oracle) →
+    let rs = D.entries ms in let n = P.width pre bs in let d = length (H.assigned ws) in
+    let m = K.mask n (H.flat rs) in let boxes = skip ++ P.scale-boxes bs in
+    let done = K.refresh n d m mode (H.assigned ws ++ stale) boxes v changed in
+    let frame = P.frame (H.assigned ws) bs in
+    let a = reply src wire tags in let out = dispatch frame rs a next in
+    H.Valid n rs → length v ≡ suc n → (changed ≡ false → K.Cached n d m mode boxes v) →
+    K.ExactShift n m mode (H.source ws stale skip bs) →
+    read src ≡ packet rs (K.table done) → Valid read wire →
+    (a.0 ≡ false → Ready frame rs next) →
+    (length done ≡ suc n) × K.Cached n d m mode boxes done ×
+    (out ≡ H.reference frame rs) ×
+    (A.route (W.pack ms (W.charge (length pre)) out) budget old plan oracle ≡
+       E.legacy (W.input frame ms (W.charge (length pre))) budget oracle)
+certified ws stale skip bs pre track pos ms mode v changed src read wire tags next budget old plan oracle
+    valid size prior shift given law ready =
+    let rs = D.entries ms in
+    let frame = P.frame (H.assigned ws) bs in
+    let a = reply src wire tags in
+    let p = cached ws stale skip bs pre track pos rs mode v changed src read wire tags
+            valid size prior shift given law in
+    (p.0,p.1,replay frame rs tags a next p.2 ready,
+      unchanged frame ms (length pre) tags a next budget old plan oracle p.2 ready)
+
+-- Even a plausible, ordered change of one row cannot pass. Here a
+-- failure can be witnessed at either byte of any row without relying
+-- on a sentinel, or on a defect in the proposal's shape.
+pub mismatch : (ws : List H.Window) (stale skip bs : B.Boxes) (pre : List ℝ) →
+    H.Tracks ws pre → length skip ≡ length pre →
+    (rs : List P.Entry) (vs : List R.Box) (mode : H.Mode)
+    (src : Words) (read : Words → Input) (t : Wire) (i : ℕ) →
+    H.Active mode (K.buffer vs) (H.source ws stale skip bs) (H.flat rs) →
+    read src ≡ packet rs vs → Law read t →
+    let v = get_or t.2 i (0,0) in
+    let r = get_or (H.reference (P.frame (H.assigned ws) bs) rs) i (0,0) in
+    (v.0 ≢ r.0) ⊎ (v.1 ≢ r.1) → audit src t ≡ false
+mismatch ws stale skip bs pre track pos rs vs mode src read t i used given law bad =
+    let cases : (audit src t ≡ true) ⊎ (audit src t ≡ false) = grind_qf in
+    elim cases [
+      inr fail ↦ fail
+    | inl good ↦
+        let p = checked rs vs src read t given law good in
+        let same = accepted ws stale skip bs pre track pos rs vs mode used t.2 (eqb t.3 1) p in
+        let r = ap (λ a. get_or a i (0,0)) same in
+        absurd (elim bad [ inl lo ↦ lo (ap (λ x. x.0) r) | inr hi ↦ hi (ap (λ x. x.1) r) ]) ]

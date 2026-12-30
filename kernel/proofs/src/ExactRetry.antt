@@ -1,0 +1,439 @@
+-- Exact rechecks for a mixed-search node. An unsuccessful certificate
+-- is evidence about the submitted witness only. It authorizes a retry,
+-- a covered split, or an unresolved result, never deletion of the node.
+from Prim.Native.Nat use ℕ, suc, ◌≤◌ as ◌≤ₙ◌
+from native.Rat use
+    ℚ, 𝟘, 𝟙, ◌≤◌, ≤_dec, ≤_trans, ≤_antisymm, total, neg, computes, mul-one, ◌+◌,
+    whole_part, whole_part-≤, <-whole_part, nat, nat_mono, nat_reflects, //_nonneg, ℚ_discrete, ◌//◌
+from std.Bool use Bool, false, true, decide, decide_iff, true≢false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ⊎_elim
+from std.Logic.Dec use and, not
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Flow.Certificates use
+    On, Primal, OptimalCert, ConflictCert, check_optimal, check_conflict, optimal, infeasible,
+    dot, check_primal, check_dual, check_on, check_le, check_nonnegative
+from Flow.MixedSearch use
+    Integral, Best, Mixed, branch, Low, High, activity, EqualOn, Children, prefixCover
+from Flow.Pruning use Listed
+
+pub data Verdict (A : Type 0) : Type 0 where
+  unresolved : Verdict A
+  winner : A → Verdict A
+  empty : Verdict A
+
+abbrev pub Sound : {A : Type 0} → (A → ℚ) → (A → Type 0) → Verdict A → Type 0
+Sound score P unresolved = Unit
+Sound score P (winner x) = Best score P x
+Sound {A} score P empty = (x : A) → P x → ⊥
+
+-- Every tied plan remains optimal. Selection of a particular vertex does
+-- not prove that it or its individual coordinates are unique.
+pub ties : {A : Type 0} (score : A → ℚ) (P : A → Type 0) (x : A) →
+    Sound score P (winner x) → (z : A) →
+    Best score P z ↔ (P z × score z ≡ score x)
+ties score P x h z =
+    ((λ g. (g.0, ≤_antisymm _ _ (g.1 x h.0) (h.1 z g.0))),
+     λ t. (t.0, λ y py. subst (λ q. q ≤ score y) (sym t.1) (h.1 y py)))
+
+-- A trial may replace the primal point, the dual multipliers, or both.
+-- A Farkas proof is a separate kind of trial, also checked from scratch.
+pub data Trial (R C : Type 0) : Type 0 where
+  point : (C → ℚ) → (R → ℚ) → Trial R C
+  farkas : (R → ℚ) → Trial R C
+
+abbrev pub claim : {R C : Type 0} → Trial R C → Verdict (C → ℚ)
+claim (point x y) = winner x
+claim (farkas y) = empty
+
+-- All attempts in a batch use the same unrelaxed task. Extra checks the
+-- non-LP obligations such as integrality and exact source permissions.
+-- The LP must cover the whole node, including the feasible competitors.
+mod _ {R C : Type 0} (rows : List R) (cols : List C) (matrix : R → C → ℚ)
+    (rhs : R → ℚ) (cost : C → ℚ) (Extra : (C → ℚ) → Type 0) where
+  abbrev pub Model : (C → ℚ) → Type 0
+  Model x = Primal rows cols matrix rhs x × Extra x
+
+  abbrev pub Accept : Trial R C → Type 0
+  Accept (point x y) = OptimalCert rows cols matrix rhs cost x y × Extra x
+  Accept (farkas y) = ConflictCert rows cols matrix rhs y
+
+  pub accepted : (t : Trial R C) → Accept t →
+      Sound (λ x. dot cols x cost) Model (claim t)
+  accepted (point x y) ok =
+      let h = optimal rows cols matrix rhs cost x y ok.0 in
+      ((h.0, ok.1), λ z pz. h.1 z pz.0)
+  accepted (farkas y) ok = λ x px. infeasible rows cols matrix rhs y ok x px.0
+
+  abbrev pub Failed : List (Trial R C) → Type 0
+  Failed [] = Unit
+  Failed (t ∷ ts) = (¬ (Accept t)) × Failed ts
+
+  mod _ (guard : (x : C → ℚ) → Dec (Extra x)) where
+    unfoldable pub inspect : (t : Trial R C) → Dec (Accept t)
+    inspect (point x y) = and (check_optimal rows cols matrix rhs cost x y) (guard x)
+    inspect (farkas y) = check_conflict rows cols matrix rhs y
+
+    unfoldable pub retry : List (Trial R C) → Verdict (C → ℚ)
+    retry [] = unresolved
+    retry (t ∷ ts) = elim (inspect t) [ yes ok ↦ claim t | no bad ↦ retry ts ]
+
+    -- All successful outputs carry a proof about the ORIGINAL domain.
+    pub retrySound : (ts : List (Trial R C)) →
+        Sound (λ x. dot cols x cost) Model (retry ts)
+    unfolding retry
+    retrySound [] = tt
+    retrySound (t ∷ ts) = go (inspect t) (retrySound ts)
+      where
+        go : (d : Dec (Accept t)) → Sound (λ x. dot cols x cost) Model (retry ts) →
+            Sound (λ x. dot cols x cost) Model
+              (elim d [ yes ok ↦ claim t | no bad ↦ retry ts ])
+        go (yes ok) tail = accepted t ok
+        go (no bad) tail = tail
+
+    -- Exactly the information gained on stop: all submitted checks failed.
+    -- An empty batch also stops, with no conclusions about feasibility.
+    pub stopped : (ts : List (Trial R C)) → retry ts ≡ unresolved ↔ Failed ts
+    unfolding retry
+    stopped [] = ((λ _. tt), λ _. refl)
+    stopped (t ∷ ts) = go (inspect t) (stopped ts)
+      where
+        pending : Verdict (C → ℚ) → Type 0
+        pending unresolved = Unit
+        pending (winner x) = ⊥
+        pending empty = ⊥
+        impossible : (p : Trial R C) → claim p ≡ unresolved → ⊥
+        impossible (point x y) eq = subst pending (sym eq) tt
+        impossible (farkas y) eq = subst pending (sym eq) tt
+        go : (d : Dec (Accept t)) → (retry ts ≡ unresolved ↔ Failed ts) →
+            ((elim d [ yes ok ↦ claim t | no bad ↦ retry ts ]) ≡ unresolved ↔ Failed (t ∷ ts))
+        go (yes ok) ih = ((λ eq. absurd (impossible t eq)), λ f. absurd (f.0 ok))
+        go (no bad) ih = ((λ eq. (bad, ih.0 eq)), λ f. ih.1 f.1)
+
+    -- Resuming after a failed prefix has the exact behavior of one
+    -- uninterrupted check. There is no stale rejection to clear.
+    pub resume : (ts more : List (Trial R C)) → Failed ts →
+        retry (ts ++ more) ≡ retry more
+    unfolding retry
+    resume [] more fail = refl
+    resume (t ∷ ts) more fail = go (inspect t) (resume ts more fail.1)
+      where
+        go : (d : Dec (Accept t)) → retry (ts ++ more) ≡ retry more →
+            (elim d [ yes ok ↦ claim t | no bad ↦ retry (ts ++ more) ]) ≡ retry more
+        go (yes ok) ih = absurd (fail.0 ok)
+        go (no bad) ih = ih
+
+-- Joining independent subproblems is deliberately different from retrying
+-- a witness for the same node. One unresolved child blocks certification
+-- even if its sibling produced a feasible incumbent.
+abbrev pub Union : {A : Type 0} → (A → Type 0) → (A → Type 0) → A → Type 0
+Union L R x = L x ⊎ R x
+
+mod _ {A : Type 0} (s : A → ℚ) where
+  unfoldable pub join : Verdict A → Verdict A → Verdict A
+  join unresolved b = unresolved
+  join empty b = b
+  join (winner x) unresolved = unresolved
+  join (winner x) empty = winner x
+  join (winner x) (winner y) =
+      elim (≤_dec (s x) (s y)) [ inl h ↦ winner x | inr g ↦ winner y ]
+
+  pub siblingPending : (v : Verdict A) →
+      (join unresolved v ≡ unresolved) × (join v unresolved ≡ unresolved)
+  unfolding join
+  siblingPending unresolved = (refl, refl)
+  siblingPending empty = (refl, refl)
+  siblingPending (winner x) = (refl, refl)
+
+  pub joinSound : (L R : A → Type 0) (a b : Verdict A) →
+      Sound s L a → Sound s R b → Sound s (Union L R) (join a b)
+  unfolding join
+  joinSound L R unresolved b l r = tt
+  joinSound L R empty unresolved l r = tt
+  joinSound L R empty empty l r = λ x. ⊎_elim (l x) (r x)
+  joinSound L R empty (winner y) l r =
+      (inr r.0, λ z. ⊎_elim (λ left. absurd (l z left)) (r.1 z))
+  joinSound L R (winner x) unresolved l r = tt
+  joinSound L R (winner x) empty l r =
+      (inl l.0, λ z. ⊎_elim (l.1 z) (λ right. absurd (r z right)))
+  joinSound L R (winner x) (winner y) l r = go (≤_dec (s x) (s y))
+    where
+      go : (d : (s x ≤ s y) ⊎ (¬ (s x ≤ s y))) → Sound s (Union L R)
+          (elim d [ inl h ↦ winner x | inr g ↦ winner y ])
+      go (inl h) = (inl l.0, λ z. ⊎_elim (l.1 z)
+          (λ right. ≤_trans _ _ _ h (r.1 z right)))
+      go (inr g) = (inr r.0, λ z. ⊎_elim
+          (λ left. ≤_trans _ _ _ (total _ _ g) (l.1 z left)) (r.1 z))
+
+  pub transport : (P Q : A → Type 0) → ((x : A) → P x ↔ Q x) →
+      (v : Verdict A) → Sound s Q v → Sound s P v
+  transport P Q both unresolved h = tt
+  transport P Q both empty h = λ x px. h x ((both x).0 px)
+  transport P Q both (winner x) h =
+      ((both x).1 h.0, λ y py. h.1 y ((both y).0 py))
+
+  -- A conclusive result needs no further search. Following a failed
+  -- recheck, both branches must cover the unmodified parent domain.
+  unfoldable pub recover : Verdict A → Verdict A → Verdict A → Verdict A
+  recover unresolved a b = join a b
+  recover empty a b = empty
+  recover (winner x) a b = winner x
+
+  pub recoverSound : (P L R : A → Type 0) → ((x : A) → P x ↔ Union L R x) →
+      (old a b : Verdict A) → Sound s P old → Sound s L a → Sound s R b →
+      Sound s P (recover old a b)
+  unfolding recover
+  recoverSound P L R cover unresolved a b h l r =
+      transport P (Union L R) cover (join a b) (joinSound L R a b l r)
+  recoverSound P L R cover empty a b h l r = h
+  recoverSound P L R cover (winner x) a b h l r = h
+
+  -- Exclusion of a rounded count vector requires an actual contradiction
+  -- for every continuous assignment at those counts. A failed trial cannot
+  -- supply this premise. The remaining prefix branches still require proof.
+  pub deleteSlice : {D : Type 0} (P : A → Type 0) (counts : A → D → ℕ)
+      (ds : List D) (r : D → ℕ) →
+      Sound s (λ x. P x × EqualOn (counts x) r ds) empty →
+      (v : Verdict A) → Sound s (Children P counts ds r) v → Sound s P v
+  deleteSlice P counts ds r excluded =
+      transport P (Children P counts ds r)
+        (prefixCover P counts ds r (λ x px eq. excluded x (px, eq)))
+
+-- No coverage oracle for the usual mixed integer split. The two rows
+-- act on the sum of all recipe activities, even after a failed recheck.
+mod _ {D C : Type 0} (recipes : D → List C) (base : (C → ℚ) → Type 0)
+    (d : D) (relax : C → ℚ) where
+  abbrev pub Left : (C → ℚ) → Type 0
+  Left x = Mixed recipes base x × Low (whole_part (activity (recipes d) relax)) (activity (recipes d) x)
+
+  abbrev pub Right : (C → ℚ) → Type 0
+  Right x = Mixed recipes base x × High (whole_part (activity (recipes d) relax)) (activity (recipes d) x)
+
+  pub splitMixed : (s : (C → ℚ) → ℚ) (old a b : Verdict (C → ℚ)) →
+      Sound s (Mixed recipes base) old → Sound s Left a → Sound s Right b →
+      Sound s (Mixed recipes base) (recover s old a b)
+  splitMixed s = recoverSound s (Mixed recipes base) Left Right (branch recipes base d relax)
+
+-- Construct the exact integrality guard instead of taking an oracle.
+-- A whole activity sum has the unique count given by its whole part.
+pub wholeNat : (k : ℕ) → whole_part (nat k) ≡ k
+wholeNat k =
+    let lo = nat_reflects _ k (whole_part-≤ (nat k) (//_nonneg k 1)) in
+    let hi : ¬ (suc (whole_part (nat k)) ≤ₙ k) =
+          λ bad. <-whole_part (nat k) (nat_mono _ k bad) in
+    omega
+
+onAll : {D : Type 0} (P : D → Type 0) (ds : List D) →
+    ((d : D) → P d) → On ds P
+onAll P [] h = tt
+onAll P (d ∷ ds) h = (h d, onAll P ds h)
+
+onListed : {D : Type 0} (P : D → Type 0) (ds : List D) → On ds P →
+    (d : D) → Listed d ds → P d
+onListed P [] h d hit = absurd hit
+onListed P (e ∷ ds) h d hit =
+    ⊎_elim (λ eq. subst P (sym eq) h.0) (onListed P ds h.1 d) hit
+
+mod _ {D C : Type 0} (recipes : D → List C) where
+  abbrev pub Counted : (C → ℚ) → Type 0
+  Counted x = (k : D → ℕ) × Integral recipes x k
+
+  abbrev whole : (C → ℚ) → D → Type 0
+  whole x d = activity (recipes d) x ≡ nat (whole_part (activity (recipes d) x))
+
+  allWhole : (x : C → ℚ) → Counted x → (d : D) → whole x d
+  allWhole x h d =
+      let e = h.1 d in e ∙ sym (ap nat (ap whole_part e ∙ wholeNat (h.0 d)))
+
+  mod _ (ds : List D) (covers : (d : D) → Listed d ds) where
+    unfoldable pub counted : (x : C → ℚ) → Dec (Counted x)
+    unfolding onAll onListed allWhole
+    counted x = elim (check_on ds (whole x)
+          (λ d. ℚ_discrete (activity (recipes d) x) (nat (whole_part (activity (recipes d) x))))) [
+        yes h ↦ yes ((λ d. whole_part (activity (recipes d) x)),
+          λ d. onListed (whole x) ds h d (covers d))
+      | no g ↦ no λ t. g (onAll (whole x) ds (allWhole x t)) ]
+
+    mod _ {R : Type 0} (rows : List R) (cols : List C)
+        (matrix : R → C → ℚ) (rhs : R → ℚ) (cost : C → ℚ) where
+      abbrev pub recheck : List (Trial R C) → Verdict (C → ℚ)
+      recheck = retry rows cols matrix rhs cost Counted counted
+
+      pub recheckSound : (trials : List (Trial R C)) →
+          Sound (λ x. dot cols x cost) (Mixed recipes (Primal rows cols matrix rhs)) (recheck trials)
+      recheckSound = retrySound rows cols matrix rhs cost Counted counted
+
+      -- A list of exact retries followed by an ordinary split if needed.
+      -- Children may use entirely different certificates for their own rows.
+      pub recheckOrSplit : (ts : List (Trial R C)) (d : D) (relax : C → ℚ)
+          (a b : Verdict (C → ℚ)) →
+          let p = Primal rows cols matrix rhs in
+          let s : (C → ℚ) → ℚ = λ x. dot cols x cost in
+          Sound s (Left recipes p d relax) a → Sound s (Right recipes p d relax) b →
+          Sound s (Mixed recipes p) (recover s (recheck ts) a b)
+      recheckOrSplit ts d relax a b =
+          splitMixed recipes (Primal rows cols matrix rhs) d relax (λ x. dot cols x cost)
+            (recheck ts) a b (recheckSound ts)
+
+-- Executable checks. Minimize x + z with x + z ≥ 1. For the tightened
+-- trial we also require x + z ≤ 0. Failure on those rows cannot refute
+-- the original problem. Both activities are individually discrete here.
+mod _ where
+  unfolding computes dot check_on check_le check_nonnegative check_primal check_dual
+      check_optimal check_conflict and not inspect retry counted activity
+
+  abbrev drivers : List Bool
+  drivers = [ false, true ]
+
+  covers : (d : Bool) → Listed d drivers
+  covers false = inl refl
+  covers true = inr (inl refl)
+
+  abbrev recipes : Bool → List Bool
+  recipes d = [ d ]
+
+  abbrev matrix : Bool → Bool → ℚ
+  matrix false j = 𝟙
+  matrix true j = neg 𝟙
+
+  abbrev rhs : Bool → ℚ
+  rhs false = 𝟙
+  rhs true = 𝟘
+
+  abbrev unitCost : Bool → ℚ
+  unitCost j = 𝟙
+
+  abbrev first : Bool → ℚ
+  first false = 𝟙
+  first true = 𝟘
+
+  abbrev second : Bool → ℚ
+  second false = 𝟘
+  second true = 𝟙
+
+  abbrev solve : List Bool → List (Trial Bool Bool) → Verdict (Bool → ℚ)
+  solve rows = recheck recipes drivers covers rows drivers matrix rhs unitCost
+
+  -- Same optimal point, wrong dual. The checker can safely stop here.
+  badMultiplier : solve [ false ] [ point first (λ i. 𝟘) ] ≡ unresolved
+  badMultiplier = refl
+
+  -- Reject the same bad certificate, then accept the correct multiplier.
+  goodMultiplier : solve [ false ] [ point first (λ i. 𝟘), point first first ] ≡ winner first
+  goodMultiplier = refl
+
+  -- Even an exact LP optimum may violate integrality of both drivers.
+  fractional : solve [ false ] [ point (λ j. 1 // 2) first ] ≡ unresolved
+  fractional = refl
+
+  -- Bad primal and invalid Farkas, then another legitimate tied plan.
+  otherVertex : solve [ false ]
+      [ point (λ j. 𝟘) first, farkas first, point second first ] ≡ winner second
+  otherVertex = refl
+
+  -- One aggregate-integral driver instead permits both half-loads.
+  abbrev shared : Bool → List Bool
+  shared false = [ false, true ]
+  shared true = []
+
+  sharedCount :
+      recheck shared drivers covers [ false ] drivers matrix rhs unitCost
+        [ point (λ j. 1 // 2) first ] ≡ winner (λ j. 1 // 2)
+  sharedCount = refl
+
+  -- The same failed witness occurs in a feasible model and an infeasible
+  -- one. It cannot distinguish the cases.
+  failedOnBoth :
+      (solve [ false ] [ point first (λ i. 𝟘) ] ≡ unresolved) ×
+      (solve drivers [ point first (λ i. 𝟘) ] ≡ unresolved)
+  failedOnBoth = (badMultiplier, refl)
+
+  -- Only the tightened domain has this contradiction.
+  tighter : solve drivers [ point first first, farkas unitCost ] ≡ empty
+  tighter = refl
+
+  original : solve [ false ] [ farkas unitCost, point first first ] ≡ winner first
+  original = refl
+
+-- Full recovery example. Minimize integer x subject to x ≥ 1/2.
+-- The exact LP optimum fails the count check. The x ≤ 0 child is
+-- contradictory, and retrying with the additional row x ≥ 1 succeeds.
+mod _ where
+  unfolding computes dot check_on check_le check_nonnegative check_primal check_dual
+      check_optimal check_conflict and not inspect retry counted activity decide
+
+  abbrev drv : Bool → List Bool
+  drv false = [ false ]
+  drv true = []
+
+  both : (d : Bool) → Listed d [ false, true ]
+  both false = inl refl
+  both true = inr (inl refl)
+
+  abbrev A : Bool → Bool → ℚ
+  A i j = 𝟙
+
+  abbrev b : Bool → ℚ
+  b false = 1 // 2
+  b true = 𝟙
+
+  abbrev c : Bool → ℚ
+  c j = 𝟙
+
+  abbrev relaxed : Bool → ℚ
+  relaxed j = 1 // 2
+
+  abbrev y : Bool → ℚ
+  y false = 𝟘
+  y true = 𝟙
+
+  abbrev objective : (Bool → ℚ) → ℚ
+  objective x = dot [ false ] x c
+
+  abbrev base : (Bool → ℚ) → Type 0
+  base = Primal [ false ] [ false ] A b
+
+  abbrev attempt : List Bool → List (Trial Bool Bool) → Verdict (Bool → ℚ)
+  attempt rows = recheck drv [ false, true ] both rows [ false ] A b c
+
+  halt : attempt [ false ] [ point relaxed c ] ≡ unresolved
+  halt = refl
+
+  contradiction : decide (check_le (1 // 2) 𝟘) ≡ false
+  contradiction = refl
+
+  noLow : Sound objective (Left drv base false relaxed) empty
+  noLow x left =
+      let eq = ap (λ t. t + 𝟘) (mul-one (x false)) in
+      let ge = subst (λ t. (1 // 2) ≤ t) eq left.0.0.1.0 in
+      let impossible = ≤_trans (1 // 2) (activity [ false ] x) 𝟘 ge left.1 in
+      true≢false (sym ((decide_iff (check_le (1 // 2) 𝟘)).1 impossible) ∙ contradiction)
+
+  highRows : (x : Bool → ℚ) →
+      Right drv base false relaxed x ↔
+      Mixed drv (Primal [ true, false ] [ false ] A b) x
+  highRows x =
+      let eq = ap (λ t. t + 𝟘) (mul-one (x false)) in
+      ((λ h. ((h.0.0.0, (subst (λ t. 𝟙 ≤ t) (sym eq) h.1, h.0.0.1)), h.0.1)),
+       λ h. (((h.0.0, h.0.1.1), h.1), subst (λ t. 𝟙 ≤ t) eq h.0.1.0))
+
+  rightResult : Sound objective (Right drv base false relaxed)
+      (attempt [ true, false ] [ point c y ])
+  rightResult = transport objective (Right drv base false relaxed)
+      (Mixed drv (Primal [ true, false ] [ false ] A b)) highRows
+      (attempt [ true, false ] [ point c y ])
+      (recheckSound drv [ false, true ] both [ true, false ] [ false ] A b c [ point c y ])
+
+  abbrev recovered : Verdict (Bool → ℚ)
+  recovered = recover objective (attempt [ false ] [ point relaxed c ]) empty
+      (attempt [ true, false ] [ point c y ])
+
+  integerAnswer : recovered ≡ winner c
+  unfolding recover join
+  integerAnswer = refl
+
+  certifiedAnswer : Best objective (Mixed drv base) c
+  certifiedAnswer = subst (Sound objective (Mixed drv base)) integerAnswer
+      (recheckOrSplit drv [ false, true ] both [ false ] [ false ] A b c
+        [ point relaxed c ] false relaxed empty (attempt [ true, false ] [ point c y ])
+        noLow rightResult)

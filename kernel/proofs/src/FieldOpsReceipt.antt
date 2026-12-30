@@ -1,0 +1,304 @@
+-- Success receipts for the signed i64 field operations. Each read below
+-- is an actual returned word. We impose no correctness hypothesis on
+-- the producer. Range and overflow guards may only reject more receipts.
+use Flow.SturmChain as J
+use Flow.FieldOps as F
+use Flow.FieldWideChecked as W
+use Flow.AffinePolynomial as A
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt
+from native.List use length, length-set, length-append, get_or-append_right, ext_get_or
+use native.Int as Z
+from native.Int use ℤ, ring_laws, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌, ◌<◌ as ◌<ᶻ◌
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘, ◌+◌ as ◌+ᵣ◌
+from std.List use [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The cross-add check includes the missing slots of the shorter
+-- input and *all* trailing zeros before stripping.
+abbrev pub Sum : F.Form → F.Form → ℕ → (ℕ → ℤ) → ℤ → Type 0
+Sum f g n read d = (d ≡ f.1 *ᶻ g.1) ×
+    ((i : ℕ) → i < n → read i ≡ F.coeff f.0 i *ᶻ g.1 +ᶻ F.coeff g.0 i *ᶻ f.1)
+
+pub sum-buffer : (f g : F.Form) (n : ℕ) (read : ℕ → ℤ) (d : ℤ) →
+    length f.0 ≤ n → length g.0 ≤ n → Sum f g n read d →
+    (W.collect read n,d) ≡ F.sum-scratch f g n
+sum-buffer f g n read d lf lg ok =
+    W.unique f g n (W.collect read n,d) (F.sum-scratch f g n)
+      (W.length-collect read n,ok.0,λ i lt. W.collect-at read n i lt ∙ ok.1 i lt)
+      (W.reference f g n lf lg)
+
+pub field-sum : (f g : F.Form) (n : ℕ) (read : ℕ → ℤ) (d : ℤ) →
+    F.Valid f → F.Valid g → length f.0 ≤ n → length g.0 ≤ n → Sum f g n read d →
+    let r : F.Form = (W.strip read n,d) in
+    F.Valid r × ((x y z : ℝ) → F.Means f x y → F.Means g x z → F.Means r x (y +ᵣ z))
+field-sum f g n read d vf vg lf lg ok =
+    let eq = sum-buffer f g n read d lf lg ok in
+    let h = subst (J.Trim (W.strip read n)) (ap (λ w. w.0) eq) (W.tail read n).0 in
+    let z = F.field-sum f g n vf vg lf lg (W.strip read n) h in
+    (subst (Z.𝟘 <ᶻ◌) (sym ok.0) z.0,
+     λ x y t u v. subst (λ k. F.Means (W.strip read n,k) x (y +ᵣ t)) (sym ok.0) (z.1 x y t u v))
+
+-- The verifier keeps stale leading coefficients in its own row.
+-- Below the active length, it checks against the original modulus.
+abbrev State : Type 0
+State = (ℕ → ℤ) × ℤ
+
+abbrev prefix : ℤ → ℤ → ℤ
+prefix x a = elim (Z.ℤ_discrete a Z.𝟙) [ yes _ ↦ x | no _ ↦ x *ᶻ a ]
+
+prefix-law : (x a : ℤ) → prefix x a ≡ x *ᶻ a
+prefix-law x a = split (Z.ℤ_discrete a Z.𝟙)
+  where
+    split : (t : Dec (a ≡ Z.𝟙)) →
+        (elim t [ yes _ ↦ x | no _ ↦ x *ᶻ a ]) ≡ x *ᶻ a
+    split (yes e) = sym (ap (x *ᶻ◌) e ∙ Z.mul-one x)
+    split (no _) = refl
+
+abbrev update : ℤ → J.Poly → ℕ → ℤ → ℤ → ℕ → ℤ
+update x m h a c i = elim (dec_lt i h) [
+    yes _ ↦ prefix x a
+  | no _ ↦ x *ᶻ a -ᶻ c *ᶻ F.coeff m (i - h) ]
+
+cell : (x : ℤ) (m : J.Poly) (h : ℕ) (a c : ℤ) (i : ℕ) →
+    update x m h a c i ≡ x *ᶻ a -ᶻ F.coeff (J.shift h m) i *ᶻ c
+cell x m h a c i = split (dec_lt i h)
+  where
+    split : (t : Dec (i < h)) →
+        (elim t [ yes _ ↦ prefix x a | no _ ↦ x *ᶻ a -ᶻ c *ᶻ F.coeff m (i - h) ])
+          ≡ x *ᶻ a -ᶻ F.coeff (J.shift h m) i *ᶻ c
+    split (yes lt) = prefix-law x a ∙ sym (rw (F.shift-low m h i lt) (simp ring_laws))
+    split (no ge) = ap (x *ᶻ a -ᶻ◌) (Z.mul_comm c _ ∙ ap (◌*ᶻ c) (sym (F.shift-high m h i (omega ge))))
+
+abbrev sweep : State → J.Poly → ℕ → ℤ → State
+sweep u m n c =
+    let a = F.coeff m (length m - 1) in
+    let h = n - length m in
+    elim (Z.ℤ_discrete c Z.𝟘) [
+      yes _ ↦ u
+    | no _ ↦ ((λ i. update (u.0 i) m h a c i),u.1 *ᶻ a) ]
+
+abbrev pub scan : F.Form → J.Poly → ℕ → State
+scan f m zero = (F.coeff f.0,f.1)
+scan f m (suc k) =
+    let u = scan f m k in
+    let n = length f.0 - k in sweep u m n (u.0 (n - 1))
+
+abbrev Live : State → F.Form → ℕ → Type 0
+Live u f n = (n ≤ length f.0) × (u.1 ≡ f.1) × ((i : ℕ) → i < n → u.0 i ≡ F.coeff f.0 i)
+
+row-size : (xs ys : J.Poly) (h : ℕ) (a c : ℤ) (n : ℕ) →
+    length (F.row xs ys h a c n) ≡ length xs
+row-size xs ys h a c zero = refl
+row-size xs ys h a c (suc n) = length-set _ _ _ ∙ row-size xs ys h a c n
+
+-- The next cancellation only reads indices below n-1. The native loop
+-- overwrites slot n-1 with zero; the independent replay need not do so.
+advance : (u : State) (f : F.Form) (m : J.Poly) (n : ℕ) → Live u f n → 0 < n →
+    Live (sweep u m n (u.0 (n - 1))) (F.step f m n) (n - 1)
+advance u f m n live pos =
+    subst (λ c. Live (sweep u m n c) (F.step f m n) (n - 1))
+      (sym (live.2 (n - 1) (omega pos))) (split (Z.ℤ_discrete top Z.𝟘) refl)
+  where
+    top : ℤ
+    top = F.coeff f.0 (n - 1)
+    a : ℤ
+    a = F.coeff m (length m - 1)
+    h : ℕ
+    h = n - length m
+    split : (v : Dec (top ≡ Z.𝟘)) → Z.ℤ_discrete top Z.𝟘 ≡ v →
+        Live (sweep u m n top) (F.step f m n) (n - 1)
+    split (yes e) k = rw k (omega only live.0,live.1,λ i lt. live.2 i (omega lt))
+    split (no e) k =
+        let row = F.row f.0 m h a top n in
+        let len = row-size f.0 m h a top n in
+        let cells : (i : ℕ) → i < n - 1 → update (u.0 i) m h a top i ≡ F.coeff row i =
+              λ i lt. let b : i < n = omega lt in
+                cell (u.0 i) m h a top i ∙ ap (λ x. x *ᶻ a -ᶻ F.coeff (J.shift h m) i *ᶻ top)
+                  (live.2 i b) ∙ sym (F.updated f.0 m h a top n i b live.0) in
+        rw k (omega only (len,live.0),ap (◌*ᶻ a) live.1,cells)
+
+live-prefix : (f : F.Form) (m : J.Poly) (k : ℕ) → k ≤ length f.0 →
+    Live (scan f m k) (F.scratch f m k) (length f.0 - k)
+live-prefix f m zero count = (omega,refl,λ i lt. refl)
+live-prefix f m (suc k) count =
+    let prev = live-prefix f m k (omega only count) in
+    let u = advance (scan f m k) (F.scratch f m k) m (length f.0 - k) prev (omega count) in
+    subst (Live (scan f m (suc k)) (F.scratch f m (suc k))) omega u
+
+abbrev pub Reduction : F.Form → J.Poly → ℤ → (ℕ → ℤ) → ℤ → Type 0
+Reduction f q a read d =
+    let m = q ++ [ a ] in let k = length f.0 + 1 - length m in let u = scan f m k in
+    (d ≡ u.1) × ((i : ℕ) → i < length q → read i ≡ u.0 i) ×
+    ((i : ℕ) → length q ≤ i → i < length f.0 → read i ≡ Z.𝟘)
+
+blanks-size : (k : ℕ) → length (F.blanks k) ≡ k
+blanks-size zero = refl
+blanks-size (suc k) = ap suc (blanks-size k)
+
+blank : (k i : ℕ) → F.coeff (F.blanks k) i ≡ Z.𝟘
+blank zero i = refl
+blank (suc k) zero = refl
+blank (suc k) (suc i) = blank k i
+
+-- The two independently checked regions cover the entire response:
+-- low coefficients of the active prefix, then exactly k zero slots.
+pub reduction-buffer : (f : F.Form) (q : J.Poly) (a : ℤ) (read : ℕ → ℤ) (d : ℤ) →
+    F.Valid f → Z.𝟘 <ᶻ a → length (q ++ [ a ]) ≤ length f.0 → Reduction f q a read d →
+    let m = q ++ [ a ] in let k = length f.0 + 1 - length m in
+    (W.collect read (length f.0),d) ≡ F.scratch f m k
+reduction-buffer f q a read d valid pos size ok =
+    let n = length f.0 in let m = q ++ [ a ] in let k = n + 1 - length m in
+    let sum = length-append q [ a ] in
+    let live = live-prefix f m k (omega only sum) in
+    let native = F.buffer-prefix k f q a valid pos (omega only (sum,size)) in
+    let out = (F.scratch f m k).0 in
+    let g = native.0.0 in
+    let slots = ap (λ z. z.0) native.3 in
+    let len = ap length slots ∙ length-append g (F.blanks k) in
+    let total = W.length-collect read n in
+    let eq = ext_get_or Z.𝟘 (W.collect read n) out (omega only (total,len,blanks-size k,native.2))
+          λ i lt. let inside : i < n = omega only (lt,total) in
+          W.collect-at read n i inside ∙ elim (dec_lt i (length q)) [
+              yes low ↦ ok.1 i low ∙ live.2 i (omega only (low,sum,size))
+            | no high ↦ ok.2 i (omega only high) inside ∙
+                 sym (ap (λ z. F.coeff z i) slots ∙
+                   get_or-append_right g (F.blanks k) Z.𝟘 i (omega only (high,sum,size,native.2)) ∙
+                   blank k (i - length g)) ] in
+    ap₂ (λ p z. (p,z)) eq (ok.0 ∙ live.1)
+
+pub field-reduce : (f : F.Form) (q : J.Poly) (a : ℤ) (read : ℕ → ℤ) (d : ℤ) →
+    F.Valid f → Z.𝟘 <ᶻ a → length (q ++ [ a ]) ≤ length f.0 → Reduction f q a read d →
+    (r : F.Form) → J.Primitive (d ∷ W.strip read (length f.0)) (r.1 ∷ r.0) →
+    F.Reduced (q ++ [ a ]) r ×
+    ((x : ℝ) → J.eval (q ++ [ a ]) x ≡ 𝟘 → (y : ℝ) → F.Means f x y ↔ F.Means r x y)
+field-reduce f q a read d valid pos size ok r primitive =
+    let eq = reduction-buffer f q a read d valid pos size ok in
+    let p = W.strip read (length f.0) in
+    let t = W.tail read (length f.0) in
+    F.published f q a valid pos size p (subst (J.Trim p) (ap (λ w. w.0) eq) t.0) t.1 r
+        (subst (λ z. J.Primitive (z ∷ p) (r.1 ∷ r.0)) (ap (λ w. w.1) eq) primitive)
+
+-- An affine check reads each previous row from the top down. At j=k
+-- its term in b vanishes, since the previous degree is at most k-1.
+-- The kernel instead runs a forward sweep and stores a carry.
+abbrev back : (ℕ → ℤ) → ℤ → ℤ → ℤ → ℕ → ℤ
+back old b d seed zero = seed -ᶻ old 0 *ᶻ b
+back old b d seed (suc i) = old i *ᶻ d -ᶻ old (suc i) *ᶻ b
+
+row-entry : (p : J.Poly) (b d seed : ℤ) (i : ℕ) →
+    back (F.coeff p) b d seed i ≡ F.coeff (A.row b d seed p) i
+row-entry [] b d seed zero = simp ring_laws
+row-entry [] b d seed (suc i) = simp ring_laws
+row-entry (a ∷ p) b d seed zero = ap (seed -ᶻ◌) (Z.mul_comm a b)
+row-entry (a ∷ p) b d seed (suc zero) =
+    ap (◌-ᶻ F.coeff p 0 *ᶻ b) (Z.mul_comm a d) ∙ row-entry p b d (d *ᶻ a) 0
+row-entry (a ∷ p) b d seed (suc (suc i)) = row-entry p b d (d *ᶻ a) (suc i)
+
+abbrev pub descending : J.Poly → ℤ → ℤ → ℤ → ℕ → ℤ
+descending [] b s d = F.coeff []
+descending (a ∷ []) b s d = F.coeff [ a ]
+descending (a ∷ v ∷ p) b s d =
+    let k = length (v ∷ p) in let seed = A.power s k *ᶻ a in
+    back (descending (v ∷ p) b s d) b d seed
+
+pub descending-entry : (p : J.Poly) (b s d : ℤ) (i : ℕ) →
+    descending p b s d i ≡ F.coeff (A.run b s d p).0 i
+descending-entry [] b s d i = refl
+descending-entry (a ∷ []) b s d i = refl
+descending-entry (a ∷ v ∷ p) b s d i =
+    let r = v ∷ p in let u = A.run b s d r in
+    let eq = A.run-power b s d r ∙ ap (A.power s) {y = length p} omega in
+    let seed = u.1 *ᶻ s *ᶻ a in
+    let ih = λ (j : ℕ). descending-entry (v ∷ p) b s d j in
+    ap₂ (λ h w. back h b d (w *ᶻ s *ᶻ a) i) (λ t j. ih j t) (sym eq) ∙
+      row-entry u.0 b d seed i
+
+-- b=0, d=±1. A seed in position i travels exactly i places. This is
+-- why the checker may test its sign by the parity of i in one pass.
+abbrev moves : ℤ → ℤ → ℕ → ℤ
+moves d x zero = x
+moves d x (suc i) = moves d x i *ᶻ d
+
+abbrev pub seed-at : J.Poly → ℤ → ℕ → ℤ
+seed-at p s i = A.power s (length p - suc i) *ᶻ F.coeff p i
+
+diagonal : (p : J.Poly) (s d : ℤ) (i : ℕ) → i < length p →
+    descending p Z.𝟘 s d i ≡ moves d (seed-at p s i) i
+diagonal [] s d i lt = absurd (omega only lt)
+diagonal (a ∷ []) s d zero lt = sym (Z.one-mul a)
+diagonal (a ∷ []) s d (suc i) lt = absurd (omega only lt)
+diagonal (a ∷ v ∷ p) s d zero lt =
+    let z = A.power s (length (v ∷ p)) *ᶻ a in
+    let n : length (v ∷ p) ≡ length (a ∷ v ∷ p) - 1 = omega in
+    let h : z -ᶻ descending (v ∷ p) Z.𝟘 s d 0 *ᶻ Z.𝟘 ≡ z = simp ring_laws in h ∙
+      ap (λ j. A.power s j *ᶻ a) n
+diagonal (a ∷ v ∷ p) s d (suc i) lt =
+    let r = v ∷ p in let t = descending r Z.𝟘 s d in
+    let h : t i *ᶻ d -ᶻ t (suc i) *ᶻ Z.𝟘 ≡ t i *ᶻ d = simp ring_laws in
+    let u = diagonal (v ∷ p) s d i (omega only lt) in
+    let n : length r - suc i ≡ length (a ∷ r) - suc (suc i) = omega in
+    let e = ap (λ j. A.power s j *ᶻ F.coeff r i) n in
+    h ∙ ap (◌*ᶻ d) (u ∙ ap (λ x. moves d x i) e)
+
+abbrev pub parity : ℤ → ℕ → ℤ
+parity x zero = x
+parity x (suc zero) = Z.neg x
+parity x (suc (suc i)) = parity x i
+
+moves-one : (x : ℤ) (i : ℕ) → moves Z.𝟙 x i ≡ x
+moves-one x zero = refl
+moves-one x (suc i) = Z.mul-one _ ∙ moves-one x i
+
+moves-minus : (x : ℤ) (i : ℕ) → moves (Z.neg Z.𝟙) x i ≡ parity x i
+moves-minus x zero = refl
+moves-minus x (suc zero) = simp ring_laws
+moves-minus x (suc (suc i)) =
+    let a = moves (Z.neg Z.𝟙) x i in
+    let eq : a *ᶻ Z.neg Z.𝟙 *ᶻ Z.neg Z.𝟙 ≡ a = simp ring_laws in
+    eq ∙ moves-minus x i
+
+abbrev UnitCheck : J.Poly → ℤ → ℤ → (ℕ → ℤ) → Type 0
+UnitCheck p s d read =
+    ((d ≡ Z.𝟙) × ((i : ℕ) → i < length p → read i ≡ seed-at p s i)) ⊎
+    ((d ≡ Z.neg Z.𝟙) × ((i : ℕ) → i < length p → read i ≡ parity (seed-at p s i) i))
+
+abbrev pub Affine : J.Poly → ℤ → ℤ → ℤ → (ℕ → ℤ) → Type 0
+Affine p b s d read =
+    ((i : ℕ) → i < length p → read i ≡ descending p b s d i) ⊎
+    ((b ≡ Z.𝟘) × UnitCheck p s d read)
+
+pub affine-slot : (p : J.Poly) (b s d : ℤ) (read : ℕ → ℤ) → Affine p b s d read →
+    (i : ℕ) → i < length p → read i ≡ descending p b s d i
+affine-slot p b s d read (inl full) i lt = full i lt
+affine-slot p b s d read (inr fast) i lt =
+    sym (ap (λ u. descending p u s d i) fast.0 ∙ diagonal p s d i lt ∙ cases fast.1)
+  where
+    cases : UnitCheck p s d read → moves d (seed-at p s i) i ≡ read i
+    cases (inl h) = ap (λ v. moves v (seed-at p s i) i) h.0 ∙ moves-one _ i ∙ sym (h.1 i lt)
+    cases (inr h) = ap (λ v. moves v (seed-at p s i) i) h.0 ∙ moves-minus _ i ∙ sym (h.1 i lt)
+
+-- Coefficientwise equality, even for simultaneous changes at many slots.
+-- The result agrees with any initial contents of the native scratch.
+pub affine-buffer : (p out : J.Poly) (b s d : ℤ) (read : ℕ → ℤ) →
+    0 < length p → length out ≡ length p → Affine p b s d read →
+    W.collect read (length p) ≡ A.Raw p out b s d
+affine-buffer p out b s d read pos size ok =
+    let n = length p in let len = W.length-collect read n in
+    let eq = ext_get_or Z.𝟘 (W.collect read n) (A.run b s d p).0 (len ∙ sym (A.run-size b s d p))
+        λ i lt. let inside : i < n = omega only (len,lt) in
+         W.collect-at read n i inside ∙ affine-slot p b s d read ok i inside ∙ descending-entry p b s d i in
+    eq ∙ sym (ap (λ u. u.0) (A.field-affine p out b s d pos size))
+
+pub field-affine : (p r : J.Poly) (b s d : ℤ) (read : ℕ → ℤ) →
+    J.Proper p → s ≢ Z.𝟘 → d ≢ Z.𝟘 → Affine p b s d read →
+    J.Primitive (W.collect read (length p)) r →
+    A.Normal b s d p r × J.Proper r × (length r ≡ length p) ×
+    ((x y : ℝ) → A.Graph b s d x y → (J.eval p x ≡ 𝟘) ↔ (J.eval r y ≡ 𝟘))
+field-affine p r b s d read proper ns nd ok primitive =
+    let pos : 0 < length p = omega only (ap length proper.3,length-append proper.0 [ proper.1 ]) in
+    let eq = affine-buffer p p b s d read pos refl ok in
+    A.replay p p r b s d proper refl ns nd (subst (λ u. J.Primitive u r) eq primitive)

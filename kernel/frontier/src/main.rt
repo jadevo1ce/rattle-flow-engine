@@ -1,0 +1,424 @@
+#![total]
+#![targets("x86_64-linux")]
+
+mod finite;
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+ghost { from RattleIeee.Float use Float };
+ghost { from Rattle.frontier.specs.Cover use inside, covers };
+ghost { from Rattle.frontier.specs.Vector use row as vectorRow, Gap };
+ghost { from RattleSep.Proofs.Ieee.Class use NotNan };
+ghost { from Rattle.frontier.specs.Bound use accepted, Child, Intersection, Recheck };
+ghost { from Rattle.frontier.specs.Prefix use classify, Generated };
+ghost { from Rattle.frontier.specs.Rounding use rounded };
+ghost { from Rattle.frontier.specs.Split use snapped, upper };
+ghost { from Rattle.frontier.specs.Cuts use endpoint };
+ghost { from Rattle.frontier.specs.Exclusion use neighbor as neighbor_value };
+ghost { from Rattle.frontier.specs.Exclusion.Exact use Adjacent };
+ghost { from Rattle.frontier.specs.Select use fraction, prefix, Selected };
+
+// The search tolerance applies only to the outside of an existing bound.
+// Omitted endpoints are encoded as infinities.
+fn snap(x: Scalar, lo: Scalar, hi: Scalar) -> Scalar
+    ensures { result ≡ snapped x lo hi }
+{
+    let tol: Scalar = 1e-6;
+    if (x > hi) & (x - hi <= tol) { return hi; }
+    if (x < lo) & (lo - x <= tol) { return lo; }
+    x
+}
+
+// Math.round sends both half ties toward +infinity, preserving -0.
+pub fn rounding(x: Scalar) -> Scalar
+    ensures { result ≡ rounded x }
+{
+    let whole = x.trunc();
+    let rem = x - whole;
+    if rem >= 0.5 { return x.ceil(); }
+    if rem < -0.5 { return x.floor(); }
+    whole
+}
+
+fn score(x: Scalar, lo: Scalar, hi: Scalar) -> Scalar
+    ensures { result ≡ fraction x lo hi }
+{
+    let v = snap(x, lo, hi);
+    (v - rounding(v)).abs()
+}
+
+// One-based position, zero iff no candidate exceeds INTEGER_TOL.
+// Strict replacement means the smallest driver ID wins every tie.
+pub fn choose(values: &[Scalar], low: &[Scalar], high: &[Scalar]) -> u32
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures exact { result ≡ (prefix (values.now, low.now, high.now) (length values.now)).0 }
+    ensures range { result ≤ length values.now }
+    ensures first { Selected (values.now, low.now, high.now) result }
+{
+    let mut best: Scalar = 1e-8;
+    let mut winner: u32 = 0;
+    let mut i = 0;
+    while i < values.len() {
+        let rank = score(values[i], low[i], high[i]);
+        if rank > best {
+            best = rank;
+            winner = (i + 1) as u32;
+        }
+        i += 1;
+    }
+    winner
+}
+
+pub fn cut(x: Scalar, lo: Scalar, hi: Scalar, lower: bool) -> Scalar
+    ensures { result ≡ endpoint (snapped x lo hi) lower }
+{
+    let v = snap(x, lo, hi);
+    if lower { return (v - 1e-9).ceil(); }
+    (v + 1e-9).floor()
+}
+
+pub fn neighbor(count: Scalar, lower: bool) -> Scalar
+    ensures value { result ≡ neighbor_value count lower }
+    ensures integral { Adjacent count lower result }
+{
+    if lower { count + 1.0 } else { count - 1.0 }
+}
+
+pub fn upper_first(supply: bool, second: bool) -> bool
+    ensures { result ≡ upper supply second }
+{
+    supply != second
+}
+
+// Exclusion uses the raw rounded relaxation, even when selection snapped it.
+fn action(x: Scalar, lo: Scalar, hi: Scalar) -> u32
+    ensures exact { result ≡ classify x lo hi }
+    ensures range { result ≤ 2 }
+{
+    let k = rounding(x);
+    if k.abs() <= 9007199254740991.0 {
+        if (k >= 0.0) & (lo <= k) & (k <= hi) { return 2; }
+        return 1;
+    }
+    0
+}
+
+// Number of coordinates whose two directional cuts must be considered.
+// A prefix outside the node still gets its own split before stopping.
+pub fn span(values: &[Scalar], low: &[Scalar], high: &[Scalar]) -> u32
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures range { result ≤ length values.now }
+    ensures coverage { Generated (values.now, low.now, high.now) result }
+{
+    let mut i = 0;
+    while i < values.len() {
+        let code = action(values[i], low[i], high[i]);
+        if code == 0 { return i as u32; }
+        if code == 1 { return (i + 1) as u32; }
+        i += 1;
+    }
+    i as u32
+}
+
+// General binary64 path beyond the existing unsigned 32-bit branch test.
+// "present" refers only to the endpoint being installed or tightened.
+pub fn admit(lower: bool, present: bool, lo: Scalar, hi: Scalar, value: Scalar) -> bool
+    ensures decision { result ≡ accepted lower present lo hi value }
+    ensures fallback {
+        NotNan lo → NotNan hi → NotNan value →
+          (result ≡ true ↔ Recheck lower present lo hi value)
+    }
+    ensures intersection {
+        result ≡ true → (x : Float) →
+          Child lower lo hi value x ↔ Intersection lower present lo hi value x
+    }
+{
+    if lower { return (!present | (lo < value)) & !(value > hi + 1e-9); }
+    (!present | (value < hi)) & !(lo > value + 1e-9)
+}
+
+fn contains(k: Scalar, lo: Scalar, hi: Scalar) -> bool
+    ensures { result ≡ inside k lo hi }
+{
+    (k == rounding(k)) & (action(k,lo,hi) == 2)
+}
+
+// In a split both endpoints must be integral, adjacent and in the
+// current box. An exclusion row needs just the first coordinate.
+pub fn covered(a: Scalar, b: Scalar, lo: Scalar, hi: Scalar, split: bool) -> bool
+    ensures { result ≡ covers a b lo hi split }
+{
+    if split {
+        contains(a,lo,hi) & contains(b,lo,hi) & (b == neighbor(a,true))
+    } else { contains(a,lo,hi) }
+}
+
+// A count is already rounded. Check the exact integer, including signed
+// zero, without doing the relaxation's tolerant selection or rounding it.
+fn in_box(x: Scalar, lo: Scalar, hi: Scalar) -> bool
+    ensures { result ≡ vectorRow x lo hi }
+{
+    (x >= 0.0) & (x <= 9007199254740991.0) & (x == x.trunc()) & (lo <= x) & (x <= hi)
+}
+
+pub fn covered_prefix(values: &[Scalar], low: &[Scalar], high: &[Scalar]) -> u32
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures { Gap (values.now, low.now, high.now) 0 result }
+{
+    let mut i = 0usize;
+    while i < values.len() {
+        let valid = in_box(values[i], low[i], high[i]);
+        if !valid { return i as u32; }
+        i += 1;
+    }
+    i as u32
+}
+
+// Traverse the entire packet in reverse. Overwriting the gap on each
+// failure yields the first invalid row even with multiple violations.
+fn review_in_box(x: Scalar, lo: Scalar, hi: Scalar) -> bool
+    ensures { result ≡ vectorRow x lo hi }
+{
+    if !(lo <= x) | !(x <= hi) { return false; }
+    (x == x.trunc()) & (x >= 0.0) & (x <= 9007199254740991.0)
+}
+
+pub fn review_covered_prefix(values: &[Scalar], low: &[Scalar], high: &[Scalar]) -> u32
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures { Gap (values.now, low.now, high.now) 0 result }
+{
+    let mut i = values.len();
+    let mut gap = i;
+    while i > 0 {
+        let j = i - 1;
+        let valid = review_in_box(values[j], low[j], high[j]);
+        if !valid { gap = j; }
+        i = j;
+    }
+    gap as u32
+}
+
+// Returning a nonzero code fails both native and Wasm smoke runs.
+fn main() -> u8 {
+    let xs: [Scalar; 5] = [0.0, 1.0, 1.0000000001, 2.0, 3.0];
+    if covered_prefix(&xs, &[0.0; 5], &[2.0; 5]) != 2 { return 30; }
+    if review_covered_prefix(&xs, &[0.0; 5], &[2.0; 5]) != 2 { return 31; }
+    if covered_prefix(&[-0.0, 1.0], &[0.0; 2], &[1.0; 2]) != 2 { return 32; }
+    if review_covered_prefix(&[9007199254740992.0], &[0.0], &[9007199254740992.0]) != 0 { return 33; }
+    if !near_gate(true,true,true,true,true,false,0,0,0,0,0,0) { return 23; }
+    if review_near_gate(true,true,true,true,true,false,0,0,1,0,0,0) { return 24; }
+    if !near_axis(true,true,true,false,2,true,true,0.0) { return 25; }
+    if review_near_axis(true,true,true,false,2,true,true,1.0) { return 26; }
+    if near_action(true,0,0) != 1 || review_near_action(true,1,0) != 2 { return 27; }
+    if near_action(true,2,0) != 3 || review_near_action(true,1,2) != 4 { return 28; }
+    if near_action(true,1,1) != 0 || review_near_action(false,2,0) != 0 { return 29; }
+    let first = near_split(&[1.0,0.00000000000001,2.25],&[0.0,0.0,0.0],&[1.0,1.0,3.0]);
+    if first.0 != 2 || first.1 != 0.0 || first.2 != 1.0 { return 19; }
+    if !audit_near_split(&[1.0000000001],&[1.0],&[2.0],1,1.0,2.0) { return 20; }
+    if audit_near_split(&[1.0000000001],&[1.0],&[2.0],0,0.0,0.0) { return 21; }
+    if near_split(&[1.0000000001],&[0.0],&[1.0]).0 != 0 { return 22; }
+    if !review_covered(1.0,2.0,0.1,2.2,true) { return 17; }
+    if covered(1.0,3.0,0.0,4.0,true) { return 18; }
+    if !finite::checks() { return 16; }
+    if review_choose(&[1.00000008, 1.25, 1.75], &[0.0, 0.0, 0.0], &[1.0, 2.0, 2.0]) != 2 { return 1; }
+    if choose(&[1.00000008], &[0.0], &[1.0]) != 0 { return 2; }
+    if choose(&[1.00000008], &[1.0], &[2.0]) != 1 { return 3; }
+    if review_cut(1.2, 0.0, 5.0, true) != 2.0 || cut(1.2, 0.0, 5.0, false) != 1.0 { return 4; }
+    if review_rounding(-1.5) != -1.0 || rounding(0.5) != 1.0 { return 5; }
+    if review_neighbor(1.0, false) != 0.0 || neighbor(1.0, true) != 2.0 { return 6; }
+    if !review_upper_first(true, false) || upper_first(true, true) { return 7; }
+    if review_span(&[1.0, -2.0, 1.0], &[0.0; 3], &[3.0; 3]) != 2 { return 8; }
+    if span(&[1.0, 9007199254740992.0], &[0.0; 2], &[2.0; 2]) != 1 { return 9; }
+    if span(&[0.0, 2.0], &[0.0; 2], &[2.0; 2]) != 2 { return 10; }
+    if !review_admit(true, false, 0.0, 2.0, 0.0) { return 11; }
+    if admit(false, true, 0.0, 3.5, 4.0) { return 12; }
+    if !admit(false, true, 1e-9, 2.0, 0.0) { return 13; }
+    if admit(true, true, -0.0, 3.0, 0.0) { return 14; }
+    if admit(true, true, 0.0, 0.0, 1.000001e-9) { return 15; }
+    0
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_admit(lower: bool, present: bool, lo: Scalar, hi: Scalar, value: Scalar) -> bool
+    ensures decision { result ≡ accepted lower present lo hi value }
+    ensures fallback {
+        NotNan lo → NotNan hi → NotNan value →
+          (result ≡ true ↔ Recheck lower present lo hi value)
+    }
+    ensures intersection {
+        result ≡ true → (x : Float) →
+          Child lower lo hi value x ↔ Intersection lower present lo hi value x
+    }
+{
+    admit(lower,present,lo,hi,value)
+}
+
+pub fn review_choose(values: &[Scalar], low: &[Scalar], high: &[Scalar]) -> u32
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures exact { result ≡ (prefix (values.now, low.now, high.now) (length values.now)).0 }
+    ensures range { result ≤ length values.now }
+    ensures first { Selected (values.now, low.now, high.now) result }
+{
+    choose(values,low,high)
+}
+
+pub fn review_span(values: &[Scalar], low: &[Scalar], high: &[Scalar]) -> u32
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures range { result ≤ length values.now }
+    ensures coverage { Generated (values.now, low.now, high.now) result }
+{
+    span(values,low,high)
+}
+
+pub fn review_rounding(x: Scalar) -> Scalar
+    ensures { result ≡ rounded x }
+{
+    rounding(x)
+}
+
+pub fn review_cut(x: Scalar, lo: Scalar, hi: Scalar, lower: bool) -> Scalar
+    ensures { result ≡ endpoint (snapped x lo hi) lower }
+{
+    cut(x,lo,hi,lower)
+}
+
+pub fn review_neighbor(count: Scalar, lower: bool) -> Scalar
+    ensures value { result ≡ neighbor_value count lower }
+    ensures integral { Adjacent count lower result }
+{
+    neighbor(count,lower)
+}
+
+pub fn review_upper_first(supply: bool, second: bool) -> bool
+    ensures { result ≡ upper supply second }
+{
+    upper_first(supply,second)
+}
+
+pub fn review_covered(a: Scalar, b: Scalar, lo: Scalar, hi: Scalar, split: bool) -> bool
+    ensures { result ≡ covers a b lo hi split }
+{
+    covered(a,b,lo,hi,split)
+}
+
+// Preserve the ordinary most-fractional order. If its tolerance found no
+// branch, revisit the original (unsnapped) relaxation before using a leaf.
+// A true interior fraction can be significant even arbitrarily near zero.
+type Near = (u32,Scalar,Scalar);
+
+ghost { from Rattle.frontier.specs.Near use step as nearStep, prefix as nearPrefix, accepted as nearAccepted };
+
+fn offer_near(previous: Near, index: u32, x: Scalar, lo: Scalar, hi: Scalar) -> Near
+    ensures { result ≡ nearStep previous index x lo hi }
+{
+    if (previous.0 == 0) & ((x > 0.0) & (lo < x) & (x < hi) & (x.floor() < x)) {
+        return (index,x.floor(),x.ceil());
+    }
+    previous
+}
+
+pub fn near_split(values: &[Scalar], low: &[Scalar], high: &[Scalar]) -> Near
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures { result ≡ nearPrefix values.now low.now high.now (length values.now) }
+{
+    let mut next: Near = (0,0.0,0.0);
+    let mut i = 0usize;
+    while i < values.len() {
+        next = offer_near(next,(i + 1) as u32,values[i],low[i],high[i]);
+        i += 1;
+    }
+    next
+}
+
+pub fn audit_near_split(values: &[Scalar], low: &[Scalar], high: &[Scalar],
+                        index: u32, left: Scalar, right: Scalar) -> bool
+    requires { length values.now < 2 ^ 32 }
+    requires { length values.now ≡ length low.now }
+    requires { length values.now ≡ length high.now }
+    ensures { result ≡ nearAccepted values.now low.now high.now index left right }
+{
+    let replay = near_split(values,low,high);
+    (replay.0 == index) & (replay.1 == left) & (replay.2 == right)
+}
+
+ghost { from Rattle.frontier.specs.NearAudit use gate as nearGate, axis as nearAxis, action as nearAction };
+
+// A witness must concern the same optimum face. Keep all source and
+// breakpoint omissions separate so replay sees the original evidence.
+pub fn near_gate(verify: bool, exact: bool, certify: bool, face: bool, values: bool, failed: bool,
+                 unverified: u32, limits: u32, counts: u32, balance: u32, sources: u32, fair: u32) -> bool
+    ensures { result ≡ nearGate verify exact certify face values failed unverified limits counts balance sources fair }
+{
+    verify & exact & certify & face & values & !failed &
+        (unverified == 0) & (limits == 0) & (counts == 0) & (balance == 0) &
+        (sources == 0) & (fair == 0)
+}
+
+pub fn review_near_gate(verify: bool, exact: bool, certify: bool, face: bool, values: bool, failed: bool,
+                        unverified: u32, limits: u32, counts: u32, balance: u32, sources: u32, fair: u32) -> bool
+    ensures { result ≡ nearGate verify exact certify face values failed unverified limits counts balance sources fair }
+{
+    if failed | !values | !face | !certify | !exact | !verify { return false; }
+    if (fair != 0) | (sources != 0) | (balance != 0) { return false; }
+    (counts == 0) & (limits == 0) & (unverified == 0)
+}
+
+// Retain the sign of the exact comparison. NaN means unavailable and
+// cannot identify a count with its unprojected sum of recipe values.
+pub fn near_axis(previous: bool, present: bool, discrete: bool, fixed: bool, recipes: u32,
+                 sum: bool, target: bool, comparison: Scalar) -> bool
+    ensures { result ≡ nearAxis previous present discrete fixed recipes sum target comparison }
+{
+    previous & present & discrete & !fixed & (recipes != 0) & sum & target & (comparison == 0.0)
+}
+
+pub fn review_near_axis(previous: bool, present: bool, discrete: bool, fixed: bool, recipes: u32,
+                        sum: bool, target: bool, comparison: Scalar) -> bool
+    ensures { result ≡ nearAxis previous present discrete fixed recipes sum target comparison }
+{
+    if !target | !sum | (recipes == 0) | fixed { return false; }
+    (comparison == 0.0) & discrete & present & previous
+}
+
+// 0 retain split, 1 replay in the original box, 2 inspect the count
+// vector, 3 certify as a leaf, 4 exclude that vector alone. Neither
+// query acquires a node. Splits and exclusions still use tree admission.
+pub fn near_action(covered: bool, proof: u32, rejection: u32) -> u32
+    ensures { result ≡ nearAction covered proof rejection }
+{
+    if !covered { return 0; }
+    if rejection == 0 {
+        if proof == 0 { return 1; }
+        if proof == 1 { return 2; }
+        if proof == 2 { return 3; }
+        return 0;
+    }
+    if (proof == 1) & (rejection == 2) { return 4; }
+    0
+}
+
+pub fn review_near_action(covered: bool, proof: u32, rejection: u32) -> u32
+    ensures { result ≡ nearAction covered proof rejection }
+{
+    if covered & (proof == 1) & (rejection == 2) { return 4; }
+    if !covered | (rejection != 0) { return 0; }
+    if proof == 2 { return 3; }
+    if proof == 1 { return 2; }
+    if proof == 0 { return 1; }
+    0
+}

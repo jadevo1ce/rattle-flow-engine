@@ -1,0 +1,509 @@
+-- A Worker runs endpoint callbacks synchronously. A key names one endpoint
+-- (including its private domain), a slot names one independently writable
+-- allocation. A can include the instance, allocator, byte contents and host
+-- snapshot. Different slots and Workers must not alias writable storage.
+-- The host supplies JS identity, storage independence and ABI correctness.
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff, ltb, ltb-eq-true_iff, ltb-eq-false_iff
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, true, false, cond, not, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, subst, fun_ext, ◌∙◌
+
+-- The active tag covers construction too. An active reservation may
+-- have no usable instance. Reclamation leaves other slot numbers stable.
+pub data Slot (A : Type 0) : Type 0 where
+  reclaimed : Slot A
+  idle : ℕ → A → Slot A
+  active : ℕ → Option A → Slot A
+
+abbrev pub Pool : Type 0 → Type 0
+Pool A = List (Slot A)
+
+abbrev pub peek : {A : Type 0} → Pool A → ℕ → Slot A
+peek [] _ = reclaimed
+peek (c ∷ rest) zero = c
+peek (c ∷ rest) (suc i) = peek rest i
+
+-- Missing entries denote reclaimed slots. Allocation may extend this
+-- finite table, including sparse slot numbers, without moving a live slot.
+abbrev pub put : {A : Type 0} → ℕ → Slot A → Pool A → Pool A
+put zero x [] = x ∷ []
+put zero x (c ∷ rest) = x ∷ rest
+put (suc i) x [] = reclaimed ∷ put i x []
+put (suc i) x (c ∷ rest) = c ∷ put i x rest
+
+placed : {A : Type 0} (i : ℕ) (x : Slot A) (p : Pool A) → peek (put i x p) i ≡ x
+placed zero x [] = refl
+placed zero x (c ∷ rest) = refl
+placed (suc i) x [] = placed i x []
+placed (suc i) x (c ∷ rest) = placed i x rest
+
+apart : {A : Type 0} (i j : ℕ) (x : Slot A) (p : Pool A) →
+    i ≢ j → peek (put i x p) j ≡ peek p j
+apart zero zero x p diff = absurd (diff refl)
+apart zero (suc j) x [] diff = refl
+apart zero (suc j) x (c ∷ rest) diff = refl
+apart (suc i) zero x [] diff = refl
+apart (suc i) zero x (c ∷ rest) diff = refl
+apart (suc i) (suc j) x [] diff = apart i j x [] (λ e. diff (ap suc e))
+apart (suc i) (suc j) x (c ∷ rest) diff = apart i j x rest (λ e. diff (ap suc e))
+
+abbrev pub busy : {A : Type 0} → Slot A → Bool
+busy (active _ _) = true
+busy (idle _ _) = false
+busy reclaimed = false
+
+abbrev pub owns : {A : Type 0} → ℕ → Slot A → Bool
+owns k (active e _) = eqb k e
+owns k (idle _ _) = false
+owns k reclaimed = false
+
+abbrev pub running : {A : Type 0} → ℕ → Pool A → Bool
+running k [] = false
+running k (c ∷ rest) = owns k c || running k rest
+
+-- The two checks guard different hazards. A free slot does not license
+-- reentry into a live endpoint. A different endpoint cannot take its slot.
+abbrev pub allowed : {A : Type 0} → ℕ → ℕ → Pool A → Bool
+allowed k i p = not (running k p || busy (peek p i))
+
+found : {A : Type 0} (k i : ℕ) (p : Pool A) →
+    owns k (peek p i) ≡ true → running k p ≡ true
+found k i [] h = absurd (cc)
+found k zero (c ∷ rest) h = rw h refl
+found k (suc i) (c ∷ rest) h = rw (found k i rest h) grind_qf
+
+pub excluded : {A : Type 0} (k i : ℕ) (x : Option A) (p : Pool A) →
+    peek p i ≡ active k x → (e j : ℕ) →
+    (allowed e i p ≡ false) × (allowed k j p ≡ false)
+excluded k i x p held e j =
+    let occupied : owns k (peek p i) ≡ true = rw (held, (eqb-eq-true_iff k k).1 refl) refl in
+    (rw held grind_qf, rw (found k i p occupied) refl)
+
+-- One admissible policy is to scan from slot zero and append only when
+-- all existing slots are pinned. The safety proof below permits *any* choice.
+abbrev pub first : {A : Type 0} → Pool A → ℕ
+first [] = 0
+first (active _ _ ∷ rest) = suc (first rest)
+first (idle _ _ ∷ rest) = 0
+first (reclaimed ∷ rest) = 0
+
+pub first-free : {A : Type 0} (p : Pool A) → busy (peek p (first p)) ≡ false
+first-free [] = refl
+first-free (active k x ∷ rest) = first-free rest
+first-free (idle k x ∷ rest) = refl
+first-free (reclaimed ∷ rest) = refl
+
+pub earlier : {A : Type 0} (p : Pool A) (i : ℕ) →
+    i < first p → busy (peek p i) ≡ true
+earlier [] i h = absurd omega
+earlier (active k x ∷ rest) zero h = refl
+earlier (active k x ∷ rest) (suc i) h = earlier rest i omega
+earlier (idle k x ∷ rest) i h = absurd omega
+earlier (reclaimed ∷ rest) i h = absurd omega
+
+-- For a dense stack, the first idle slot is precisely the call depth.
+-- Holes in a sparse table do not count as protected frames.
+pub depth : {A : Type 0} (p : Pool A) (n : ℕ) →
+    first p ≡ n ↔ ((busy (peek p n) ≡ false) ×
+        ((i : ℕ) → i < n → busy (peek p i) ≡ true))
+depth p n = ((λ e. rw (← e) (first-free p, earlier p)), back)
+  where
+    back : ((busy (peek p n) ≡ false) ×
+        ((i : ℕ) → i < n → busy (peek p i) ≡ true)) → first p ≡ n
+    back h =
+        let cases : (first p < n) ⊎ ((first p ≡ n) ⊎ (n < first p)) = omega in
+        elim cases [
+          inl a ↦ absurd (cc (first-free p, h.1 (first p) a))
+        | inr b ↦ elim b [
+            inl e ↦ e
+          | inr c ↦ absurd (cc (earlier p n c, h.0)) ] ]
+
+-- The observation hides *only* unleased contents. Equality of observations
+-- implies both preservation of active payloads and no leaked reservations.
+abbrev pub observed : {A : Type 0} → Slot A → Slot A
+observed (active k v) = active k v
+observed (idle k v) = reclaimed
+observed reclaimed = reclaimed
+
+abbrev pub Stable : {A : Type 0} → Pool A → Pool A → Type 0
+Stable p q = (j : ℕ) → observed (peek q j) ≡ observed (peek p j)
+
+recover : {A : Type 0} (c : Slot A) (k : ℕ) (x : Option A) →
+    observed c ≡ active k x → c ≡ active k x
+recover (active e a) k x h = h
+recover (idle e a) k x h = absurd cc
+recover reclaimed k x h = absurd cc
+
+preserve : {A : Type 0} (p q : Pool A) (j k : ℕ) (x : Option A) →
+    Stable p q → peek p j ≡ active k x → peek q j ≡ active k x
+preserve p q j k x same live =
+    recover (peek q j) k x (same j ∙ ap observed live)
+
+available : {A : Type 0} (c : Slot A) → busy c ≡ false → observed c ≡ reclaimed
+available (active k x) h = absurd cc
+available (idle k x) h = refl
+available reclaimed h = refl
+
+abbrev pub retire : {A : Type 0} → ℕ → Pool A → Pool A
+retire i p = elim (peek p i) [
+    active _ _ ↦ p
+  | reclaimed ↦ p
+  | idle _ _ ↦ put i reclaimed p ]
+
+pub eviction : {A : Type 0} (i k : ℕ) (a : A) (p : Pool A) →
+    peek p i ≡ idle k a → peek (retire i p) i ≡ reclaimed
+eviction i k a p old = rw old (placed i reclaimed p)
+
+pub pinned : {A : Type 0} (i k : ℕ) (x : Option A) (p : Pool A) →
+    peek p i ≡ active k x → retire i p ≡ p
+pinned i k x p live = rw live refl
+
+retired : {A : Type 0} (i : ℕ) (p : Pool A) → Stable p (retire i p)
+retired {A} i p j = go (peek p i) refl
+  where
+    go : (c : Slot A) → peek p i ≡ c →
+        observed (peek (elim c [
+            active _ _ ↦ p
+          | reclaimed ↦ p
+          | idle _ _ ↦ put i reclaimed p ]) j) ≡ observed (peek p j)
+    go (active k x) h = refl
+    go reclaimed h = refl
+    go (idle k a) h = elim (ℕ_discrete i j) [
+        yes e ↦ rw (← e, placed i reclaimed p, h) refl
+      | no diff ↦ ap observed (apart i j reclaimed p diff) ]
+
+-- Eviction order and batch length are arbitrary. This covers one LRU
+-- eviction, a partial flush, repeated candidates and constructor pressure.
+abbrev pub sweep : {A : Type 0} → List ℕ → Pool A → Pool A
+sweep [] p = p
+sweep (i ∷ rest) p = sweep rest (retire i p)
+
+pub pressure : {A : Type 0} (xs : List ℕ) (p : Pool A) → Stable p (sweep xs p)
+pressure [] p j = refl
+pressure (i ∷ rest) p j = pressure rest (retire i p) j ∙ retired i p j
+
+-- Reuse requires an idle binding to this very endpoint. Another owner
+-- can take the empty location but must load its own instance.
+abbrev pub cached : {A : Type 0} → ℕ → Slot A → Option A
+cached k reclaimed = none
+cached k (active _ _) = none
+cached k (idle e x) = cond (eqb k e) (some x) none
+
+pub warm : {A : Type 0} (k : ℕ) (x : A) → cached k (idle k x) ≡ some x
+warm k x = rw ((eqb-eq-true_iff k k).1 refl) refl
+
+pub cold : {A : Type 0} (k e : ℕ) (x : A) → k ≢ e → cached k (idle e x) ≡ none
+cold k e x diff = rw ((eqb-eq-false_iff k e).1 diff) refl
+
+pub data Exit : Type 0 where
+  completed : Exit
+  blocked : Exit
+  failed : Exit
+
+-- The stage function summarizes construction and the owner's own writes
+-- up to a synchronous reentry point. Its input is a usable warm binding
+-- or none. A none result means construction never reached the callback.
+pub record Request (A : Type 0) : Type 0 where
+  pub key : ℕ
+  pub index : ℕ
+  pub stage : Option A → Option A
+  pub drops : List ℕ
+  pub outcome : Exit
+
+abbrev pub staged : {A : Type 0} → Request A → Pool A → Option A
+staged r p = r.stage (cached r.key (peek p r.index))
+
+-- Called only on the granted branch. The lease starts before any pressure
+-- sweep and spans all nested calls. After an operation failure the entire
+-- binding is forgotten. A legacy-scope rejection does not poison the API.
+abbrev pub reserve : {A : Type 0} → Request A → Pool A → Pool A
+reserve r p = sweep r.drops (put r.index (active r.key (staged r p)) p)
+
+abbrev pub release : {A : Type 0} → Exit → ℕ → Option A → Slot A
+release _ _ none = reclaimed
+release completed k (some a) = idle k a
+release blocked k (some a) = idle k a
+release failed _ (some a) = reclaimed
+
+abbrev pub finish : {A : Type 0} → Exit → Slot A → Slot A
+finish out (active k x) = release out k x
+finish out (idle _ _) = reclaimed
+finish out reclaimed = reclaimed
+
+abbrev pub invoke : {A : Type 0} → Option A → (Pool A → Pool A) → Pool A → Pool A
+invoke none body p = p
+invoke (some _) body p = body p
+
+abbrev pub transact : {A : Type 0} → Request A → (Pool A → Pool A) → Pool A → Pool A
+transact r body p =
+    let q = invoke (staged r p) body (reserve r p) in
+    cond (allowed r.key r.index p) (put r.index (finish r.outcome (peek q r.index)) q) p
+
+-- An arbitrary finite trace of synchronous calls and idle evictions.
+-- Each call has a dynamic body and a continuation outside its finally.
+-- On an exception the continuation contains only actually executed work.
+pub data Trace (A : Type 0) : Type 0 where
+  stop : Trace A
+  evict : ℕ → Trace A → Trace A
+  call : Request A → Trace A → Trace A → Trace A
+
+abbrev pub run : {A : Type 0} → Trace A → Pool A → Pool A
+run stop p = p
+run (evict i rest) p = run rest (retire i p)
+run (call r body rest) p = run rest (transact r (run body) p)
+
+pub denied : {A : Type 0} (r : Request A) (body rest : Trace A) (p : Pool A) →
+    allowed r.key r.index p ≡ false → run (call r body rest) p ≡ run rest p
+denied r body rest p noLease = rw noLease refl
+
+reserved : {A : Type 0} (r : Request A) (p : Pool A) →
+    peek (reserve r p) r.index ≡ active r.key (staged r p)
+reserved r p =
+    let x = active r.key (staged r p) in
+    let q = put r.index x p in
+    preserve q (sweep r.drops q) r.index r.key (staged r p)
+        (pressure r.drops q) (placed r.index x p)
+
+pub exclusive : {A : Type 0} (r : Request A) (p : Pool A) (e j : ℕ) →
+    (allowed e r.index (reserve r p) ≡ false) ×
+    (allowed r.key j (reserve r p) ≡ false)
+exclusive r p e j = excluded r.key r.index (staged r p) (reserve r p) (reserved r p) e j
+
+unleased : {A : Type 0} (out : Exit) (c : Slot A) →
+    observed (finish out c) ≡ reclaimed
+unleased out reclaimed = refl
+unleased out (idle k x) = refl
+unleased out (active k none) = refl
+unleased completed (active k (some x)) = refl
+unleased blocked (active k (some x)) = refl
+unleased failed (active k (some x)) = refl
+
+invoked : {A : Type 0} (x : Option A) (body : Pool A → Pool A) →
+    ((p : Pool A) → Stable p (body p)) → (p : Pool A) → Stable p (invoke x body p)
+invoked none body law p i = refl
+invoked (some x) body law p i = law p i
+
+transaction : {A : Type 0} (r : Request A) (body : Pool A → Pool A) →
+    ((p : Pool A) → Stable p (body p)) → (p : Pool A) → Stable p (transact r body p)
+transaction {A} r body law p j =
+    let x = active r.key (staged r p) in
+    let root = put r.index x p in
+    let q = invoke (staged r p) body (reserve r p) in
+    let c = finish r.outcome (peek q r.index) in
+    let same : observed (peek q j) ≡ observed (peek root j) =
+        invoked (staged r p) body law (reserve r p) j ∙ pressure r.drops root j in
+    let back : (allowed r.key r.index p ≡ true) →
+            observed (peek (put r.index c q) j) ≡ observed (peek p j) =
+        λ permit. elim (ℕ_discrete r.index j) [
+          yes e ↦
+            let vacant : busy (peek p r.index) ≡ false = grind_qf only permit in
+            rw (← e, placed r.index c q)
+                (unleased r.outcome (peek q r.index) ∙ sym (available (peek p r.index) vacant))
+        | no diff ↦ ap observed (apart r.index j c q diff) ∙ same ∙
+            ap observed (apart r.index j x p diff) ] in
+    choose (allowed r.key r.index p) (put r.index c q) back
+  where
+    choose : (b : Bool) (next : Pool A) →
+        (b ≡ true → observed (peek next j) ≡ observed (peek p j)) →
+        observed (peek (cond b next p) j) ≡ observed (peek p j)
+    choose true next h = h refl
+    choose false next h = refl
+
+-- No fixed busy mask is assumed. The recursive call on the body starts
+-- with a newly pinned slot. The continuation starts after its release.
+pub balanced : {A : Type 0} (events : Trace A) (p : Pool A) → Stable p (run events p)
+balanced stop p j = refl
+balanced (evict i rest) p j = balanced rest (retire i p) j ∙ retired i p j
+balanced (call r body rest) p j =
+    balanced rest (transact r (run body) p) j ∙
+    transaction r (run body) (balanced body) p j
+
+pub protected : {A : Type 0} (events : Trace A) (p : Pool A)
+    (i k : ℕ) (x : Option A) → peek p i ≡ active k x →
+    peek (run events p) i ≡ active k x
+protected events p i k x = preserve p (run events p) i k x (balanced events p)
+
+-- Immediately before finally, nested evictions, errors and reentry
+-- attempts have left the caller's allocation intact.
+pub resumed : {A : Type 0} (r : Request A) (body : Trace A) (p : Pool A) →
+    peek (invoke (staged r p) (run body) (reserve r p)) r.index ≡ active r.key (staged r p)
+resumed r body p =
+    let q = reserve r p in
+    preserve q (invoke (staged r p) (run body) q) r.index r.key (staged r p)
+        (invoked (staged r p) (run body) (balanced body) q) (reserved r p)
+
+pub returned : {A : Type 0} (r : Request A) (body : Trace A) (p : Pool A) →
+    allowed r.key r.index p ≡ true →
+    peek (transact r (run body) p) r.index ≡ release r.outcome r.key (staged r p)
+returned r body p permit =
+    let q = invoke (staged r p) (run body) (reserve r p) in
+    rw permit (placed r.index (finish r.outcome (peek q r.index)) q ∙
+        ap (finish r.outcome) (resumed r body p))
+
+-- The callback is arbitrary here, even one which would corrupt every
+-- slot. No callback is run when construction did not produce an instance.
+pub constructor-failure : {A : Type 0} (r : Request A) (body : Pool A → Pool A) (p : Pool A) →
+    allowed r.key r.index p ≡ true → staged r p ≡ none →
+    transact r body p ≡ put r.index reclaimed (reserve r p)
+constructor-failure r body p permit refused =
+    let noEntry = subst (λ x. invoke x body (reserve r p) ≡ reserve r p) (sym refused) refl in
+    rw (permit, noEntry, reserved r p, refused) refl
+
+pub trap : {A : Type 0} (r : Request A) (body : Trace A) (p : Pool A) →
+    allowed r.key r.index p ≡ true → r.outcome ≡ failed →
+    peek (transact r (run body) p) r.index ≡ reclaimed
+trap {A} r body p permit err =
+    returned r body p permit ∙ rw err (drop (staged r p))
+  where
+    drop : (v : Option A) → release failed r.key v ≡ reclaimed
+    drop none = refl
+    drop (some x) = refl
+
+pub legacy : {A : Type 0} (r : Request A) (body : Trace A) (p : Pool A) (x : A) →
+    allowed r.key r.index p ≡ true → staged r p ≡ some x → r.outcome ≡ blocked →
+    peek (transact r (run body) p) r.index ≡ idle r.key x
+legacy r body p x permit ready err =
+    returned r body p permit ∙ rw (ready, err) refl
+
+-- Stack unwinding restores every admission decision, including keys
+-- which briefly owned a slot. The runtime separately checks whether
+-- an endpoint has failed and must be disabled.
+owner-view : {A : Type 0} (k : ℕ) (c : Slot A) → owns k c ≡ owns k (observed c)
+owner-view k reclaimed = refl
+owner-view k (idle e x) = refl
+owner-view k (active e x) = refl
+
+busy-view : {A : Type 0} (c : Slot A) → busy c ≡ busy (observed c)
+busy-view reclaimed = refl
+busy-view (idle e x) = refl
+busy-view (active e x) = refl
+
+same-head : {A : Type 0} (k : ℕ) (p q : Pool A) → Stable p q →
+    owns k (peek q 0) ≡ owns k (peek p 0)
+same-head k p q stable = owner-view k (peek q 0) ∙
+    ap (owns k) (stable 0) ∙ sym (owner-view k (peek p 0))
+
+same-keys : {A : Type 0} (k : ℕ) (p q : Pool A) → Stable p q → running k q ≡ running k p
+same-keys k [] [] stable = refl
+same-keys k [] (c ∷ rest) stable =
+    let h : owns k c ≡ false = same-head k [] (c ∷ rest) stable in
+    rw h (same-keys k [] rest (λ i. stable (suc i)))
+same-keys k (c ∷ rest) [] stable =
+    let h : false ≡ owns k c = same-head k (c ∷ rest) [] stable in
+    rw (← h) (same-keys k rest [] (λ i. stable (suc i)))
+same-keys k (c ∷ xs) (d ∷ ys) stable =
+    let h : owns k d ≡ owns k c = same-head k (c ∷ xs) (d ∷ ys) stable in
+    rw (h, same-keys k xs ys (λ i. stable (suc i))) refl
+
+same-busy : {A : Type 0} (p q : Pool A) → Stable p q → (i : ℕ) →
+    busy (peek q i) ≡ busy (peek p i)
+same-busy p q stable i =
+    busy-view (peek q i) ∙ ap busy (stable i) ∙ sym (busy-view (peek p i))
+
+pub eligibility : {A : Type 0} (events : Trace A) (p : Pool A) (k i : ℕ) →
+    allowed k i (run events p) ≡ allowed k i p
+eligibility events p k i =
+    let q = run events p in
+    let stable = balanced events p in
+    rw (same-keys k p q stable, same-busy p q stable i) refl
+
+-- At an arbitrary point after an accepted checkout, every older owner
+-- still has its own key, slot and unaltered payload. The prefix can include
+-- any number of complete nested calls interspersed with idle retirements.
+pub acquired : {A : Type 0} (r : Request A) (p : Pool A) (prefix : Trace A) →
+    allowed r.key r.index p ≡ true →
+    (k i : ℕ) (x : Option A) → peek p i ≡ active k x →
+    (r.key ≢ k) × (r.index ≢ i) × (peek (run prefix (reserve r p)) i ≡ active k x)
+acquired r p prefix permit k i x old =
+    let conflict = excluded k i x p old r.key r.index in
+    let keyDiff : r.key ≢ k = λ e. absurd (cc (conflict.1, permit, e)) in
+    let indexDiff : r.index ≢ i = λ e. absurd (cc (conflict.0, permit, e)) in
+    let c = active r.key (staged r p) in
+    let q = put r.index c p in
+    let held = apart r.index i c p indexDiff ∙ old in
+    let swept = preserve q (reserve r p) i k x (pressure r.drops q) held in
+    (keyDiff, indexDiff, protected prefix (reserve r p) i k x swept)
+
+-- Returning successfully enables another checkout of the same warmed
+-- binding. A nested fault or eviction attempt cannot change this binding.
+pub reusable : {A : Type 0} (r : Request A) (body : Trace A) (p : Pool A) (x : A) →
+    allowed r.key r.index p ≡ true → staged r p ≡ some x → r.outcome ≡ completed →
+    let q = run (call r body stop) p in
+    (allowed r.key r.index q ≡ true) × (cached r.key (peek q r.index) ≡ some x)
+reusable r body p x permit ready done =
+    (eligibility (call r body stop) p r.key r.index ∙ permit,
+        rw (returned r body p permit, ready, done) (warm r.key x))
+
+-- Specialization to a pool indexed by synchronous nesting depth. A dense
+-- prefix of n occupied slots grows by exactly one on entry and shrinks
+-- back to n on return. Idle cache entries beyond it can come and go.
+abbrev pub Dense : {A : Type 0} → Pool A → ℕ → Type 0
+Dense p n = (i : ℕ) → busy (peek p i) ≡ ltb i n
+
+push : {A : Type 0} (r : Request A) (p : Pool A) →
+    Dense p r.index → Dense (reserve r p) (suc r.index)
+push r p dense i =
+    let x = active r.key (staged r p) in
+    let q = put r.index x p in
+    elim (ℕ_discrete r.index i) [
+      yes e ↦ rw (← e, reserved r p, (ltb-eq-true_iff r.index (suc r.index)).1 omega) refl
+    | no diff ↦
+        let gap : ltb i r.index ≡ ltb i (suc r.index) = grind only diff in
+        same-busy q (reserve r p) (pressure r.drops q) i ∙
+            ap busy (apart r.index i x p diff) ∙ dense i ∙ gap ]
+
+pub stack : {A : Type 0} (r : Request A) (p : Pool A) (body : Trace A) →
+    Dense p r.index → running r.key p ≡ false →
+    (first p ≡ r.index) × (allowed r.key r.index p ≡ true) ×
+    Dense (reserve r p) (suc r.index) ×
+    Dense (invoke (staged r p) (run body) (reserve r p)) (suc r.index) ×
+    Dense (transact r (run body) p) r.index
+stack r p body dense free =
+    let n = r.index in
+    let vacant = dense n ∙ (ltb-eq-false_iff n n).1 omega in
+    let pos = (depth p n).1 (vacant, λ i h. dense i ∙ (ltb-eq-true_iff i n).1 h) in
+    let q = reserve r p in
+    let nested = invoke (staged r p) (run body) q in
+    let deeper = push r p dense in
+    let preserved = invoked (staged r p) (run body) (balanced body) q in
+    let final = transaction r (run body) (balanced body) p in
+    (pos, rw (free, vacant) refl, deeper,
+        (λ i. same-busy q nested preserved i ∙ deeper i),
+        λ i. same-busy p (transact r (run body) p) final i ∙ dense i)
+
+-- Each Worker has its own pool. Equal numeric keys and slot indices
+-- across realms are permitted. Independent steps commute on whole pools,
+-- even for idle entries, and arbitrary schedules preserve active payloads.
+abbrev pub Workers : Type 0 → Type 0
+Workers A = ℕ → Pool A
+
+abbrev pub dispatch : {A : Type 0} → ℕ → Trace A → Workers A → Workers A
+dispatch w t bank u = cond (eqb u w) (run t (bank u)) (bank u)
+
+pub separate : {A : Type 0} (w u : ℕ) (t : Trace A) (bank : Workers A) →
+    u ≢ w → dispatch w t bank u ≡ bank u
+separate w u t bank diff = rw ((eqb-eq-false_iff u w).1 diff) refl
+
+pub commute : {A : Type 0} (w u : ℕ) (t s : Trace A) (bank : Workers A) →
+    w ≢ u → dispatch w t (dispatch u s bank) ≡ dispatch u s (dispatch w t bank)
+commute w u t s bank diff = fun_ext λ v. elim (ℕ_discrete v w) [
+    yes atW ↦ rw (atW, (eqb-eq-false_iff w u).1 diff) refl
+  | no elsewhere ↦ rw ((eqb-eq-false_iff v w).1 elsewhere) refl ]
+
+abbrev pub schedule : {A : Type 0} → List (ℕ × Trace A) → Workers A → Workers A
+schedule [] bank = bank
+schedule (e ∷ rest) bank = schedule rest (dispatch e.0 e.1 bank)
+
+pub interleaved : {A : Type 0} (events : List (ℕ × Trace A)) (bank : Workers A)
+    (w i k : ℕ) (x : Option A) → peek (bank w) i ≡ active k x →
+    peek (schedule events bank w) i ≡ active k x
+interleaved [] bank w i k x live = live
+interleaved (e ∷ rest) bank w i k x live =
+    interleaved rest (dispatch e.0 e.1 bank) w i k x
+        (elim (ℕ_discrete w e.0) [
+          yes here ↦ rw ((eqb-eq-true_iff w e.0).1 here) (protected e.1 (bank w) i k x live)
+        | no elsewhere ↦ rw (separate e.0 w e.1 bank elsewhere) live ])

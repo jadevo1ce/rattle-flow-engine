@@ -1,0 +1,190 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Digit = (usize, usize, usize, usize);
+
+// The first live factor initializes the entire scratch vector. Do not
+// clear it and then add into zeros, or touch it for an invalid first row.
+fn load(t: &mut [u32], values: &[u32], base: usize) -> bool
+    ensures { result ≡ true → t.new ≡ specs.load t.old values.now base (length t.old) }
+{
+    if base > values.len() || t.len() > values.len() - base { return false; }
+    let mut i = 0usize;
+    while i < t.len() {
+        t[i] = values[base+i];
+        i += 1;
+    }
+    true
+}
+
+// Add the entire packed score, least significant word first. A spill
+// out of the final word invalidates the batch, never just a candidate.
+fn add(t: &mut [u32], values: &[u32], base: usize) -> bool
+    ensures {
+        result ≡ true → (t.new,0) ≡ specs.add t.old values.now base (length t.old)
+    }
+{
+    if base > values.len() || t.len() > values.len() - base { return false; }
+    let mut i = 0usize;
+    let mut carry = 0u64;
+    while i < t.len() {
+        let v = t[i] as u64 + values[base+i] as u64 + carry;
+        t[i] = (v % 4294967296) as u32;
+        carry = v / 4294967296;
+        i += 1;
+    }
+    carry == 0
+}
+
+// Offsets are one-based. A zero entry forbids this assignment even
+// for an all-zero objective. Mixed-radix digits use the bagstep layout.
+fn score(flat: usize, ds: &[Digit], offsets: &[usize], values: &[u32], t: &mut [u32]) -> Option<bool>
+    ensures {
+        (ok : Bool) → result ≡ Some ok →
+          (ok,t.new) ≡ specs.score flat ds.now offsets.now values.now t.old
+    }
+{
+    let mut ready = false;
+    let mut index = 0usize;
+    for &d in ds {
+        if d.0 == 0 || d.1 == 0 { return None; }
+        let Some(term) = ((flat / d.0) % d.1).checked_mul(d.2) else { return None; };
+        let Some(pos) = index.checked_add(term) else { return None; };
+        index = pos;
+        if d.3 != 0 {
+            let Some(row) = (d.3 - 1).checked_add(index) else { return None; };
+            if row >= offsets.len() { return None; }
+            let offset = offsets[row];
+            if offset == 0 { return Some(false); }
+            if ready {
+                if !add(t,values,offset-1) { return None; }
+            } else {
+                if !load(t,values,offset-1) { return None; }
+                ready = true;
+            }
+            index = 0;
+        }
+    }
+    Some(ready)
+}
+
+// The highest unequal word wins. Equal scores preserve the first label.
+fn less(t: &[u32], out: &[u32], start: usize) -> bool
+    requires { start + length t.now ≤ length out.now }
+    ensures { result ≡ specs.less t.now out.now start (length t.now) }
+{
+    let mut i = t.len();
+    while i > 0 {
+        i -= 1;
+        let x = t[i];
+        let y = out[start+i];
+        if x != y { return x < y; }
+    }
+    false
+}
+
+fn store(t: &[u32], out: &mut [u32], start: usize)
+    requires { start + length t.now ≤ length out.old }
+    ensures { out.new ≡ specs.store t.now out.old start (length t.now) }
+{
+    let mut i = 0usize;
+    while i < t.len() {
+        out[start+i] = t[i];
+        i += 1;
+    }
+}
+
+fn choose(base: usize, width: usize, ds: &[Digit], offsets: &[usize], values: &[u32],
+          t: &mut [u32], out: &mut [u32], start: usize) -> Option<usize>
+    requires { start + length t.old ≤ length out.old }
+    ensures {
+        (k : ℕ) → result ≡ Some k →
+        (k,t.new,out.new) ≡ specs.choose base ds.now offsets.now values.now t.old out.old start width
+    }
+{
+    let mut best = 8usize;
+    let mut label = 0usize;
+    while label < width {
+        let Some(flat) = base.checked_add(label) else { return None; };
+        let Some(ok) = score(flat,ds,offsets,values,t) else { return None; };
+        if ok && (best == 8 || less(t,out,start)) {
+            store(t,out,start);
+            best = label;
+        }
+        label += 1;
+    }
+    Some(best)
+}
+
+// Bound the input, result and scratch slices together. Each terminal
+// digit adds at most one vector per complete label assignment.
+fn admitted(width: usize, ds: &[Digit], cells: usize, packed: usize,
+            words: usize, parents: usize, output: usize) -> bool
+    ensures {
+        result ≡ true → specs.Admitted width ds.now cells packed words parents output
+    }
+{
+    if width < 2 || width > 8 || ds.len() == 0 || ds.len() > 1024 || cells > 131072 {
+        return false;
+    }
+    if words == 0 || words > 4112 || packed > 4194304 || output > 4194304 || parents > 32768 {
+        return false;
+    }
+    if 32*ds.len() + 8*cells + 8*parents + 4*(words+packed+output) > 16777216 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut factors = 0usize;
+    while i < ds.len() {
+        if ds[i].3 != 0 { factors += 1; }
+        i += 1;
+    }
+    if factors == 0 || factors > 64 || ds[ds.len()-1].3 == 0 { return false; }
+    let Some(total) = parents.checked_mul(width) else { return false; };
+    if total == 0 || total > 65536 { return false; }
+    let Some(size) = parents.checked_mul(words) else { return false; };
+    if size != output { return false; }
+    let Some(visits) = total.checked_mul(factors) else { return false; };
+    let Some(work) = visits.checked_mul(words) else { return false; };
+    work <= 16777216
+}
+
+// One scratch vector, one retained vector per parent. Tag 8 represents
+// a forbidden parent row. Its output vector need not be materialized.
+pub fn bag_wide(width: usize, ds: &[Digit], offsets: &[usize], values: &[u32],
+                t: &mut [u32], choices: &mut [usize], out: &mut [u32]) -> bool
+    ensures limits {
+        result ≡ true → specs.Admitted width ds.now (length offsets.now) (length values.now)
+            (length t.old) (length choices.old) (length out.old)
+    }
+    ensures exact {
+        result ≡ true → (choices.new,t.new,out.new) ≡
+          specs.table width ds.now offsets.now values.now choices.old t.old out.old (length choices.old)
+    }
+{
+    if !admitted(width,ds,offsets.len(),values.len(),t.len(),choices.len(),out.len()) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < choices.len() {
+        let Some(base) = i.checked_mul(width) else { return false; };
+        let Some(start) = i.checked_mul(t.len()) else { return false; };
+        if start > out.len() || t.len() > out.len() - start { return false; }
+        let Some(k) = choose(base,width,ds,offsets,values,t,out,start) else { return false; };
+        choices[i] = k;
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let ds = [(1usize,2usize,1usize,1usize),(1,2,1,3)];
+    let offsets = [1usize,3,5,7];
+    let values = [4294967295u32,0,2,1,1,0,0,0];
+    let mut t = [9u32;2];
+    let mut choices = [8usize;1];
+    let mut out = [5u32;2];
+    if !bag_wide(2,&ds,&offsets,&values,&mut t,&mut choices,&mut out) { return 1; }
+    if choices[0] != 0 || out[0] != 0 || out[1] != 1 { return 2; }
+    0
+}

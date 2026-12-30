@@ -1,0 +1,405 @@
+-- The three shape flags are hints. The order and the running cost are
+-- explicit, but no property of a hint is needed for correctness. This
+-- also covers an empty plan and a host recomputation of the flags.
+from Flow.CompactBase use ExcludedMiddle
+use Flow.FixedCoordinates as F
+use Flow.CadBox as B
+use Flow.CadBoxSearch as Q
+use Flow.CadReplay as R
+from Flow.CadReplay use Result, found, ruled-out, blocked, budget
+use Flow.CadBudget as K
+use Flow.CadCompiled as U
+use Flow.AlgebraicBounds as Z
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use length
+from native.Decide use dec_le
+from reals.Dedekind use ℝ
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+pub data Stage : Type 0 where
+  driver : Stage
+  load : Stage
+  face : Stage
+
+abbrev offer : Bool → Stage → List Stage → List Stage
+offer true s ss = s ∷ ss
+offer false s ss = ss
+
+abbrev pub order : Bool → Bool → Bool → List Stage
+order d l f = offer d driver (offer l load (offer f face []))
+
+-- The counts describe the constraint scan, with multiplicative zeroes
+-- suppressed. Two variable factors can be equal, as in a square.
+abbrev pub plan : (fuel axes discrete rows equal coupled goals : ℕ) → Bool → List Stage
+plan fuel axes discrete rows equal coupled goals nonlinear =
+    cond (ltb 0 fuel && ltb fuel 65537 && ltb 1 axes && ltb 0 rows)
+      (order (eqb discrete 1 && ltb (axes - 1) (suc equal))
+        (ltb 0 goals && ltb 0 coupled && ltb coupled 5 && not nonlinear)
+        (ltb 1 goals && nonlinear))
+      []
+
+-- Only proposals accompanied by a checked theorem on the source problem
+-- enter the ledger. Unavailable methods, undecided searches (even with a
+-- feasible incumbent), and failed replays all decline.
+pub data Reply (Y N : Type 1) : Type 1 where
+  decline : Reply Y N
+  proposal : (nodes : ℕ) → Y ⊎ N → Reply Y N
+
+abbrev pub Fits : ℕ → ℕ → Type 0
+Fits fuel nodes = (1 ≤ nodes) × (nodes ≤ fuel)
+
+abbrev fits : (fuel nodes : ℕ) → Dec (Fits fuel nodes)
+fits fuel nodes = elim (dec_le 1 nodes) [
+    yes positive ↦ elim (dec_le nodes fuel) [
+      yes small ↦ yes (positive, small)
+    | no over ↦ no (λ p. over p.1)
+    ]
+  | no empty ↦ no (λ p. empty p.0)
+  ]
+
+mod _ {Y N : Type 1} (fuel : ℕ) where
+  abbrev pub publish : (nodes : ℕ) → Fits fuel nodes → Y ⊎ N → Result Y N fuel
+  publish nodes h (inl ok) = found (fuel - nodes) omega ok
+  publish nodes h (inr bad) = ruled-out (fuel - nodes) omega bad
+
+  pub exact-cost : (nodes : ℕ) (h : Fits fuel nodes) (c : Y ⊎ N) →
+      R.used (publish nodes h c) ≡ nodes
+  exact-cost nodes h (inl ok) = omega only (h.1)
+  exact-cost nodes h (inr bad) = omega only (h.1)
+
+  pub final : (nodes : ℕ) (h : Fits fuel nodes) (c : Y ⊎ N) →
+      K.Finished nodes (publish nodes h c)
+  final nodes h (inl ok) = omega
+  final nodes h (inr bad) = omega
+
+  abbrev gate : (nodes : ℕ) → Y ⊎ N → Dec (Fits fuel nodes) → Result Y N fuel → Result Y N fuel
+  gate nodes c (yes h) rest = publish nodes h c
+  gate nodes c (no bad) rest = rest
+
+  abbrev pub step : Reply Y N → Result Y N fuel → Result Y N fuel
+  step decline rest = rest
+  step (proposal nodes c) rest = gate nodes c (fits fuel nodes) rest
+
+  abbrev pub run : (Stage → Reply Y N) → List Stage → Result Y N fuel → Result Y N fuel
+  run probe [] base = base
+  run probe (s ∷ ss) base = step (probe s) (run probe ss base)
+
+  abbrev pub Rejected : Reply Y N → Type 0
+  Rejected decline = 0 ≤ 0
+  Rejected (proposal nodes c) = ¬ Fits fuel nodes
+
+  pub rejected : (a : Reply Y N) → Rejected a → (rest : Result Y N fuel) →
+      step a rest ≡ rest
+  rejected decline h rest = refl
+  rejected (proposal n c) h rest = elim (fits fuel n) as (λ d. gate n c d rest ≡ rest) [
+      yes ok ↦ absurd (h ok)
+    | no bad ↦ refl
+    ]
+
+  pub over-budget : (nodes : ℕ) → fuel < nodes → (c : Y ⊎ N) (rest : Result Y N fuel) →
+      step (proposal nodes c) rest ≡ rest
+  over-budget nodes large c rest = rejected (proposal nodes c) (λ h. omega only (large, h.1)) rest
+
+  pub free-claim : (c : Y ⊎ N) (rest : Result Y N fuel) → step (proposal 0 c) rest ≡ rest
+  free-claim c rest = rejected (proposal 0 c) (λ h. omega only h.0) rest
+
+  within : (nodes : ℕ) (h : Fits fuel nodes) (c : Y ⊎ N) →
+      K.Finished fuel (publish nodes h c)
+  within nodes h (inl ok) = omega
+  within nodes h (inr bad) = omega
+
+  finished : (r : Result Y N fuel) (k : ℕ) → K.Finished k r → K.Finished fuel r
+  finished (found rest h w) k done = omega
+  finished (ruled-out rest h w) k done = omega
+  finished (blocked why rest h) k done = absurd done
+  finished budget k done = absurd done
+
+  mod _ (probe : Stage → Reply Y N) (base : Result Y N fuel) where
+    abbrev pub Miss : List Stage → Type 0
+    Miss [] = 0 ≤ 0
+    Miss (s ∷ ss) = Rejected (probe s) × Miss ss
+
+    abbrev pub First : List Stage → ℕ → Y ⊎ N → Type 1
+    First [] n c = Lift {0, 1} ⊥
+    First (s ∷ ss) n c = (probe s ≡ proposal n c) ⊎ (Rejected (probe s) × First ss n c)
+
+    abbrev pub Origin : List Stage → Result Y N fuel → Type 1
+    Origin ss r =
+        (Miss ss × (r ≡ base)) ⊎
+        ((n : ℕ) × (c : Y ⊎ N) × (h : Fits fuel n) × First ss n c × (r ≡ publish n h c))
+
+    skip : (s : Stage) (ss : List Stage) → Rejected (probe s) →
+        (r : Result Y N fuel) → Origin ss r → Origin (s ∷ ss) r
+    skip s ss miss r (inl m) = inl ((miss, m.0), m.1)
+    skip s ss miss r (inr t) = inr (t.0, t.1, t.2, inr (miss, t.3), t.4)
+
+    check : (s : Stage) (ss : List Stage) (n : ℕ) (c : Y ⊎ N) →
+        probe s ≡ proposal n c → (d : Dec (Fits fuel n)) →
+        (r : Result Y N fuel) → Origin ss r → Origin (s ∷ ss) (gate n c d r)
+    check s ss n c eq (yes h) r ih = inr (n, c, h, inl eq, refl)
+    check s ss n c eq (no bad) r ih = skip s ss (subst Rejected (sym eq) bad) r ih
+
+    try : (s : Stage) (ss : List Stage) (a : Reply Y N) → probe s ≡ a →
+        (r : Result Y N fuel) → Origin ss r → Origin (s ∷ ss) (step a r)
+    try s ss decline eq r ih = skip s ss (subst Rejected (sym eq) omega) r ih
+    try s ss (proposal n c) eq r ih = check s ss n c eq (fits fuel n) r ih
+
+    -- This records every skipped stage before the first success. A later
+    -- certificate cannot overwrite an earlier in-budget one.
+    pub trace : (ss : List Stage) → Origin ss (run probe ss base)
+    trace [] = inl (omega, refl)
+    trace (s ∷ ss) = try s ss (probe s) refl (run probe ss base) (trace ss)
+
+    pub empty : run probe [] base ≡ base
+    empty = refl
+
+    pub resume : (s : Stage) (ss : List Stage) → Rejected (probe s) →
+        run probe (s ∷ ss) base ≡ run probe ss base
+    resume s ss h = rejected (probe s) h (run probe ss base)
+
+    pub fallback : (ss : List Stage) → Miss ss → run probe ss base ≡ base
+    fallback [] misses = refl
+    fallback (s ∷ ss) misses = resume s ss misses.0 ∙ fallback ss misses.1
+
+    pub accounting : (ss : List Stage) →
+        (R.used (run probe ss base) + R.remaining (run probe ss base) ≡ fuel) ×
+        (R.used (run probe ss base) ≤ fuel)
+    accounting ss = R.accounting (run probe ss base)
+
+    -- In particular even a capacity/budget stop here must come from
+    -- the unchanged original solver, never from a rejected stage.
+    pub charged : (ss : List Stage) →
+        (Miss ss × (run probe ss base ≡ base)) ⊎
+        ((c : Y ⊎ N) × First ss (R.used (run probe ss base)) c ×
+          Fits fuel (R.used (run probe ss base)) ×
+          K.Finished (R.used (run probe ss base)) (run probe ss base))
+    charged ss = elim (trace ss) [
+        inl skip-all ↦ inl skip-all
+      | inr t ↦
+          let cost = ap R.used t.4 ∙ exact-cost t.0 t.2 t.1 in
+          let done = subst (λ r. K.Finished t.0 r) (sym t.4) (final t.0 t.2 t.1) in
+          inr (t.1, subst (λ n. First ss n t.1) (sym cost) t.3,
+            subst (Fits fuel) (sym cost) t.2,
+            subst (λ n. K.Finished n (run probe ss base)) (sym cost) done)
+      ]
+
+    pub unchanged : (ss : List Stage) → ¬ K.Finished fuel (run probe ss base) →
+        Miss ss × (run probe ss base ≡ base)
+    unchanged ss unfinished = elim (trace ss) [
+        inl all ↦ all
+      | inr t ↦ absurd (unfinished (subst (λ r. K.Finished fuel r) (sym t.4)
+          (within t.0 t.2 t.1)))
+      ]
+
+    pub preserved : (ss : List Stage) (k : ℕ) → K.Finished k base →
+        K.Finished fuel (run probe ss base)
+    preserved ss k complete = elim (trace ss) [
+        inl all ↦ subst (λ r. K.Finished fuel r) (sym all.1) (finished base k complete)
+      | inr t ↦ subst (λ r. K.Finished fuel r) (sym t.4) (within t.0 t.2 t.1)
+      ]
+
+-- Stages with no credit cannot suppress or change even a blocked answer.
+pub zero-budget : {Y N : Type 1} (probe : Stage → Reply Y N)
+    (base : Result Y N 0) (ss : List Stage) → run 0 probe ss base ≡ base
+zero-budget probe base ss = elim (trace 0 probe base ss) [
+    inl all ↦ all.1
+  | inr t ↦ let impossible : ⊥ = omega only (t.2.0, t.2.1) in absurd impossible
+  ]
+
+pub one-node : {Y N : Type 1} (probe : Stage → Reply Y N)
+    (base : Result Y N 1) (ss : List Stage) →
+    (run 1 probe ss base ≡ base) ⊎
+    ((R.used (run 1 probe ss base) ≡ 1) × K.Finished 1 (run 1 probe ss base))
+one-node probe base ss = elim (charged 1 probe base ss) [
+    inl all ↦ inl all.1
+  | inr t ↦
+      let e : R.used (run 1 probe ss base) ≡ 1 = omega only (t.2.0, t.2.1) in
+      inr (e, subst (λ n. K.Finished n (run 1 probe ss base)) e t.3)
+  ]
+
+-- The two secondary tests require opposite product bits.
+exclusive-order : (enabled d l f nonlinear : Bool) →
+    length (cond enabled (order d (l && not nonlinear) (f && nonlinear)) []) ≤ 2
+exclusive-order false d l f nonlinear = omega
+exclusive-order true d l f nonlinear = grind
+
+pub plan-size : (fuel axes discrete rows equal coupled goals : ℕ) (nonlinear : Bool) →
+    length (plan fuel axes discrete rows equal coupled goals nonlinear) ≤ 2
+plan-size fuel axes discrete rows equal coupled goals nonlinear =
+    exclusive-order (ltb 0 fuel && ltb fuel 65537 && ltb 1 axes && ltb 0 rows)
+      (eqb discrete 1 && ltb (axes - 1) (suc equal))
+      (ltb 0 goals && ltb 0 coupled && ltb coupled 5) (ltb 1 goals) nonlinear
+
+pub disabled : (fuel axes discrete rows equal coupled goals : ℕ) (nonlinear : Bool) →
+    ((fuel ≡ 0) ⊎ (65536 < fuel) ⊎ (axes ≤ 1) ⊎ (rows ≡ 0)) →
+    plan fuel axes discrete rows equal coupled goals nonlinear ≡ []
+disabled fuel axes discrete rows equal coupled goals nonlinear h =
+    let e : (ltb 0 fuel && ltb fuel 65537 && ltb 1 axes && ltb 0 rows) ≡ false = grind in
+    ap (λ b. cond b (order (eqb discrete 1 && ltb (axes - 1) (suc equal))
+        (ltb 0 goals && ltb 0 coupled && ltb coupled 5 && not nonlinear)
+        (ltb 1 goals && nonlinear)) []) e
+
+-- Constructor obligations for the accelerated paths. A projected or
+-- relaxed problem may have additional feasible points, but it must cover
+-- every feasible source point. A winner must itself pass the source
+-- constraints, including integer flags, and use all source objectives.
+mod _ (vs : F.Vars) (rs : F.Constraints) (ps : F.Goals) where
+  abbrev pub Checked : Type 1
+  Checked = Reply (F.Optimum vs rs ps) (¬ F.Solution vs rs)
+
+  abbrev pub Outcome : ℕ → Type 1
+  Outcome = Result (F.Optimum vs rs ps) (¬ F.Solution vs rs)
+
+  mod _ (outer : List ℝ → Type 1)
+      (cover : (xs : List ℝ) → F.Feasible vs rs xs → outer xs) where
+    pub winner : (xs : List ℝ) → F.Feasible vs rs xs →
+        ((ys : List ℝ) → outer ys → B.Lex (F.Values vs ps xs) (F.Values vs ps ys)) →
+        F.Optimum vs rs ps
+    winner xs h least = (xs, h, λ ys ok. least ys (cover ys ok))
+
+    pub conflict : ((ys : List ℝ) → ¬ outer ys) → ¬ F.Solution vs rs
+    conflict no-point sol = no-point sol.0 (cover sol.0 sol.1)
+
+  -- A check on a reduced fixed-coordinate model is also sufficient,
+  -- but only after mapping its certificate back to the original input.
+  pub restore : length vs ≤ 64 →
+      F.Optimum (F.rest (F.scan vs)) (F.reduced-rows (F.scan vs) rs)
+          (F.reduced-goals (F.scan vs) ps) ⊎
+        ¬ F.Solution (F.rest (F.scan vs)) (F.reduced-rows (F.scan vs) rs) →
+      F.Optimum vs rs ps ⊎ ¬ F.Solution vs rs
+  restore bound (inl a) = inl ((F.eliminate vs bound rs ps).0.1 a)
+  restore bound (inr b) = inr ((F.eliminate vs bound rs ps).1.1 b)
+
+  abbrev pub inspect : {fuel : ℕ} → Outcome fuel → Checked
+  inspect {fuel} (found k h a) = proposal (fuel - k) (inl a)
+  inspect {fuel} (ruled-out k h b) = proposal (fuel - k) (inr b)
+  inspect (blocked why k h) = decline
+  inspect budget = decline
+
+  abbrev pub Conclusion : R.Status → Type 1
+  Conclusion R.accepted = F.Optimum vs rs ps
+  Conclusion R.exhausted = ¬ F.Solution vs rs
+  Conclusion (R.undecided why) = Unit {1}
+  Conclusion R.out-of-fuel = Unit {1}
+
+  pub certified : {fuel : ℕ} (r : Outcome fuel) → Conclusion (R.status r)
+  certified (found k h x) = x
+  certified (ruled-out k h bad) = bad
+  certified (blocked why k h) = tt
+  certified budget = tt
+
+  -- Points may differ when the optimum is tied. All successful
+  -- certificates must give the same complete objective vector, including
+  -- repeated priorities. Refutation and success cannot coexist.
+  abbrev pub Answer : Type 1
+  Answer = F.Optimum vs rs ps ⊎ ¬ F.Solution vs rs
+
+  abbrev pub Agree : Answer → Answer → Type 1
+  Agree (inl x) (inl y) = F.Values vs ps x.0 ≡ F.Values vs ps y.0
+  Agree (inl x) (inr b) = Lift {0, 1} ⊥
+  Agree (inr a) (inl y) = Lift {0, 1} ⊥
+  Agree (inr a) (inr b) = Unit {1}
+
+  pub agreement : (a b : Answer) → Agree a b
+  agreement (inl x) (inl y) =
+      Q.antisymmetric _ _ (x.2 y.0 y.1) (y.2 x.0 x.1)
+  agreement (inl x) (inr b) = absurd (b (x.0, x.1))
+  agreement (inr a) (inl y) = absurd (a (y.0, y.1))
+  agreement (inr a) (inr b) = tt
+
+  mod _ (em : ExcludedMiddle) (bound : length vs ≤ 64)
+      (probe : Stage → Checked) where
+    abbrev pub original : (fuel : ℕ) → Outcome fuel
+    original = U.solve em vs bound rs ps (U.automatic em vs bound rs ps)
+
+    abbrev pub solve : (fuel : ℕ) → List Stage → Outcome fuel
+    solve fuel ss = run fuel probe ss (original fuel)
+
+    pub sound : (fuel : ℕ) (ss : List Stage) → Conclusion (R.status (solve fuel ss))
+    sound fuel ss = certified (solve fuel ss)
+
+    pub sufficient : (fuel : ℕ) (ss : List Stage) → U.budget em vs bound rs ps ≤ fuel →
+        K.Finished fuel (solve fuel ss)
+    sufficient fuel ss h =
+        preserved fuel probe (original fuel) ss (U.budget em vs bound rs ps)
+          (U.sufficient em vs bound rs ps (U.automatic em vs bound rs ps) fuel h)
+
+    pub complete : (fuel : ℕ) (ss : List Stage) → Z.budget em vs bound rs ps ≤ fuel →
+        K.Finished fuel (solve fuel ss) × (F.Optimum vs rs ps ⊎ ¬ F.Solution vs rs)
+    complete fuel ss h =
+        let done = sufficient fuel ss (omega only (Z.budget-bound em vs bound rs ps, h)) in
+        (done, K.extract fuel (solve fuel ss) done)
+
+    pub same-values : (fuel : ℕ) (ss : List Stage)
+        (h : U.budget em vs bound rs ps ≤ fuel) →
+        Agree (K.extract fuel (solve fuel ss) (sufficient fuel ss h))
+          (U.complete em vs bound rs ps (U.automatic em vs bound rs ps) fuel h)
+    same-values fuel ss h = agreement _ _
+
+-- highDimensional.subproblem checks for zero before trying a certificate.
+-- "base" is the full remaining solver, applied to the original budget.
+-- This variant does not need any assumption about its behavior at zero.
+mod _ {Y N : Type 1} (base : (n : ℕ) → Result Y N n)
+    (probe : Stage → Reply Y N) where
+  abbrev pub subproblem : (fuel : ℕ) → List Stage → Result Y N fuel
+  subproblem zero ss = budget
+  subproblem (suc fuel) ss = run (suc fuel) probe ss (base (suc fuel))
+
+  pub no-credit : (ss : List Stage) →
+      (R.status (subproblem 0 ss) ≡ R.out-of-fuel) × (R.used (subproblem 0 ss) ≡ 0)
+  no-credit ss = (refl, refl)
+
+  pub subproblem-complete : (fuel k : ℕ) → 0 < fuel → (ss : List Stage) →
+      K.Finished k (base fuel) → K.Finished fuel (subproblem fuel ss)
+  subproblem-complete zero k positive ss h = absurd (let impossible : ⊥ = omega in impossible)
+  subproblem-complete (suc fuel) k positive ss h =
+      preserved (suc fuel) probe (base (suc fuel)) ss k h
+
+  pub subproblem-cost : (fuel : ℕ) (ss : List Stage) →
+      (R.used (subproblem fuel ss) + R.remaining (subproblem fuel ss) ≡ fuel) ×
+      (R.used (subproblem fuel ss) ≤ fuel)
+  subproblem-cost fuel ss = R.accounting (subproblem fuel ss)
+
+-- Whole policy at the exactStructure boundary. Supplies the actual row
+-- and objective counts. The other statistics can come from either the
+-- native scan or the host. A faulty statistic still cannot certify a
+-- false conclusion or debit a second search.
+pub dispatch : (vs : F.Vars) (rs : F.Constraints) (ps : F.Goals)
+    (base : (n : ℕ) → Outcome vs rs ps n) (probe : Stage → Checked vs rs ps)
+    (fuel axes discrete equal coupled : ℕ) (nonlinear : Bool) →
+    let ss = plan fuel axes discrete (length rs) equal coupled (length ps) nonlinear in
+    let r = subproblem base probe fuel ss in
+    (length ss ≤ 2) × Conclusion vs rs ps (R.status r) × (R.used r ≤ fuel) ×
+      ((k : ℕ) → 0 < fuel → K.Finished k (base fuel) → K.Finished fuel r)
+dispatch vs rs ps base probe fuel axes discrete equal coupled nonlinear =
+    let ss = plan fuel axes discrete (length rs) equal coupled (length ps) nonlinear in
+    (plan-size fuel axes discrete (length rs) equal coupled (length ps) nonlinear,
+     certified vs rs ps (subproblem base probe fuel ss),
+     (subproblem-cost base probe fuel ss).1,
+     λ k h. subproblem-complete base probe fuel k h ss)
+
+-- The small counters in the kernel need only distinguish the cases
+-- visible in the host tests. The row count itself is used as a bit.
+pub saturated : (fuel axes discrete rows equal coupled goals : ℕ) (nonlinear : Bool) →
+    axes ≤ 64 →
+    plan fuel axes discrete (min rows 1) (min equal 64) (min coupled 5) goals nonlinear ≡
+      plan fuel axes discrete rows equal coupled goals nonlinear
+saturated fuel axes discrete rows equal coupled goals nonlinear cap =
+    let h : ltb 0 (min rows 1) ≡ ltb 0 rows = grind in
+    let e : ltb (axes - 1) (suc (min equal 64)) ≡ ltb (axes - 1) (suc equal) = grind in
+    let j : ltb 0 (min coupled 5) ≡ ltb 0 coupled = grind in
+    let k : ltb (min coupled 5) 5 ≡ ltb coupled 5 = grind in
+    let f = λ (a b c d : Bool). cond (ltb 0 fuel && ltb fuel 65537 && ltb 1 axes && a)
+          (order (eqb discrete 1 && b)
+            (ltb 0 goals && c && d && not nonlinear)
+            (ltb 1 goals && nonlinear)) [] in
+    let z = ltb 0 rows in
+    let u = ltb (axes - 1) (suc equal) in
+    let v = ltb (min coupled 5) 5 in
+    ap (λ a. f a (ltb (axes - 1) (suc (min equal 64))) (ltb 0 (min coupled 5)) v) h ∙
+      ap (λ b. f z b (ltb 0 (min coupled 5)) v) e ∙
+      ap (λ c. f z u c v) j ∙ ap (λ d. f z u (ltb 0 coupled) d) k

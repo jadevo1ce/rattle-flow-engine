@@ -1,0 +1,747 @@
+-- One program of bags shares a decision and a score buffer. An
+-- instruction may read earlier rows only. Prove that the exact
+-- Rattle postcondition keeps such rows available, including blocked
+-- rows whose score words were deliberately never initialized.
+use BagBatchSpec as S
+use BagWideSpec as V
+use Flow.BagWide as W
+use Flow.BagBias as B
+use Flow.BagPacked as P
+use Flow.BagIndex as I
+use Flow.BagElimination as E
+use Flow.BagPlan as G
+use Flow.BagTrace as A
+use Flow.BagReplay as R
+use Flow.BagFactors as F
+use Flow.IntegerTree as T
+use Flow.IntegerTreeTables as U
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌
+use native.Nat as N
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use length, get_or, set, get_or-set_same, get_or-set-ne, length-set, get_or_irrel,
+    ext_get_or
+from std.Bool use Bool, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Logic use inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+-- Bridge each indexed loop to the shared single-bag arithmetic.
+pub load : (t buf : S.Words) (base n : ℕ) → S.load t buf base n ≡ V.load t buf base n
+load t buf base zero = refl
+load t buf base (suc i) = ap (λ ys. set ys i (get_or buf (base + i) 0)) (load t buf base i)
+
+pub add : (t buf : S.Words) (base n : ℕ) → S.add t buf base n ≡ V.add t buf base n
+add t buf base zero = refl
+add t buf base (suc i) = ap (λ p.
+    let u = get_or p.0 i 0 + get_or buf (base + i) 0 + p.1 in
+    (set p.0 i (u % 4294967296),u / 4294967296)) (add t buf base i)
+
+pub less : (t buf : S.Words) (base n : ℕ) → S.less t buf base n ≡ V.less t buf base n
+less t buf base zero = refl
+less t buf base (suc i) = ap (λ q.
+    let x = get_or t i 0 in
+    let y = get_or buf (base + i) 0 in
+    cond (eqb x y) q (ltb x y)) (less t buf base i)
+
+pub store : (t buf : S.Words) (base n : ℕ) → S.store t buf base n ≡ V.store t buf base n
+store t buf base zero = refl
+store t buf base (suc i) = ap (λ xs. set xs (base + i) (get_or t i 0)) (store t buf base i)
+
+add-len : (t buf : S.Words) (base n : ℕ) → length (S.add t buf base n).0 ≡ length t
+add-len t buf base zero = refl
+add-len t buf base (suc i) = length-set _ _ _ ∙ add-len t buf base i
+
+abbrev pub Rows : Type 0
+Rows = ℕ → W.Cell
+
+abbrev pub cost : W.Cell → W.Cost
+cost none = none
+cost (some p) = some p.1
+
+abbrev pub fetch : Rows → List ℕ → List W.Cost
+fetch rows [] = []
+fetch rows (i ∷ is) = cost (rows i) ∷ fetch rows is
+
+abbrev pub Earlier : ℕ → List ℕ → Type 0
+Earlier stop [] = Unit
+Earlier stop (i ∷ is) = (i < stop) × Earlier stop is
+
+-- An input uses 1-based word offsets. Zero requires no slice and is
+-- the only way to encode an inadmissible local assignment.
+abbrev pub Local : ℕ → S.Words → ℕ → W.Cost → Type 0
+Local n values off none = off ≡ 0
+Local n values off (some xs) =
+    (0 < off) × (length xs ≡ n) × (off - 1 + n ≤ length values) ×
+    W.Slice values (off - 1) xs
+
+abbrev pub Prefix : ℕ → Rows → ℕ → S.Words → S.Words → Type 0
+Prefix n rows stop cs out = (i : ℕ) → i < stop →
+    P.Has n (i * n) (rows i) (get_or cs i 0,[],out)
+
+-- Already published entries survive arbitrary scratch contents and
+-- writes to one later window. In particular this permits an early
+-- candidate to win and be replaced again during the same label scan.
+stable : (n pos : ℕ) (row : W.Cell) (a b : ℕ) (out next : S.Words) →
+    a ≡ b → ((i : ℕ) → i < n → get_or next (pos + i) 0 ≡ get_or out (pos + i) 0) →
+    P.Has n pos row (a,[],out) → P.Has n pos row (b,[],next)
+stable n pos none a b out next e frame h = sym e ∙ h
+stable n pos (some p) a b out next e frame h =
+    (sym e ∙ h.0,h.1,h.2,λ i k. frame i (omega only (k,h.2)) ∙ h.3 i k)
+
+pub preserved : (n : ℕ) (rows : Rows) (stop row : ℕ) (cs ds out next : S.Words) →
+    stop ≤ row → Prefix n rows stop cs out →
+    ((i : ℕ) → i < stop → get_or cs i 0 ≡ get_or ds i 0) →
+    P.Away (row * n) n next out → Prefix n rows stop ds next
+preserved n rows stop row cs ds out next le h same away i lt =
+    let p : suc i ≤ row = omega in
+    let b : i * n + n ≤ row * n = omega only (N.mul-le-mul_right n p,N.suc-mul i n) in
+    stable n (i * n) (rows i) _ _ out next (same i lt)
+        (λ j k. away (i * n + j) (λ bad. absurd (omega only (b,k,bad)))) (h i lt)
+
+blocked : (xs : List W.Cost) → B.accumulate xs none ≡ none
+blocked [] = refl
+blocked (x ∷ xs) = blocked xs
+
+abbrev pub Result : ℕ → W.Cost → Bool × S.Words → Type 0
+Result n c r = (length r.1 ≡ n) × (P.cost r ≡ c)
+
+-- One child address terminates a digit group. A blocked child
+-- short-circuits the remaining additions. Otherwise the exact slice
+-- is read at row * words, including an arbitrary nonzero row offset.
+abbrev visit : ℕ → S.Words → S.Words → S.Words → (S.Words → Bool × S.Words) → Bool × S.Words
+visit j cs out t f =
+    cond (eqb (get_or cs j 0) 8) (false,t) (f (S.add t out (j * length t) (length t)).0)
+
+visit-law : (n j : ℕ) (cs out t : S.Words) (c : W.Cell)
+    (xs : List W.Cost) (f : S.Words → Bool × S.Words) →
+    length t ≡ n → P.Has n (j * n) c (get_or cs j 0,[],out) →
+    ((u : S.Words) → length u ≡ n → Result n (B.accumulate xs (some u)) (f u)) →
+    Result n (B.accumulate (cost c ∷ xs) (some t)) (visit j cs out t f)
+visit-law n j cs out t none xs f len slot ih =
+    rw ((eqb-eq-true_iff _ _).1 slot) (len,sym (blocked xs))
+visit-law n j cs out t (some p) xs f len slot ih =
+    let no = (eqb-eq-false_iff (get_or cs j 0) 8).1
+        (λ e. omega only (e,slot.0,slot.1)) in
+    let base = j * length t in
+    let frame : W.Slice out base p.1 =
+        subst (λ b. W.Slice out b p.1) (ap (j *◌) (sym len)) slot.3 in
+    let u = (S.add t out base (length t)).0 in
+    let rec = ih u (add-len t out base (length t) ∙ len) in
+    let e = add t out base (length t) ∙ P.add t out base (length t)
+          ∙ W.pass-sweep 0 t p.1 out base (len ∙ sym slot.2) frame in
+    rw no (rec.0,rec.1 ∙ ap (λ z. B.accumulate xs (some z.0)) e)
+
+pub scan : (n : ℕ) (rows : Rows) (stop k : ℕ) (ds : List S.Digit)
+    (cs out t : S.Words) (acc : ℕ) → length t ≡ n → Prefix n rows stop cs out →
+    Earlier stop (I.run ds k acc) →
+    Result n (B.accumulate (fetch rows (I.run ds k acc)) (some t))
+        (S.scan k ds cs out t acc)
+scan n rows stop k [] cs out t acc len prefix early = (len,refl)
+scan n rows stop k ((s,w,p,zero) ∷ ds) cs out t acc len prefix early =
+    scan n rows stop k ds cs out t (acc + (k / s % w) * p) len prefix early
+scan n rows stop k ((s,w,p,suc base) ∷ ds) cs out t acc len prefix early =
+    let j = base + (acc + (k / s % w) * p) in
+    let ih = λ (u : S.Words) (h : length u ≡ n).
+        scan n rows stop k ds cs out u 0 h prefix early.1 in
+    let f = λ (u : S.Words). S.scan k ds cs out u 0 in
+    let e : suc base - 1 ≡ base = omega in
+    rw ((eqb-eq-false_iff (suc base) 0).1 (λ bad. omega),e)
+        (visit-law n j cs out t (rows j) (fetch rows (I.run ds k 0)) f len
+          (prefix j early.0) ih)
+
+pub score : (n : ℕ) (rows : Rows) (k : ℕ) (b : S.Bag) (ds : List S.Digit)
+    (offsets values cs out t : S.Words) (c : W.Cost) →
+    length t ≡ n → Prefix n rows b.2 cs out → Earlier b.2 (I.run ds k 0) →
+    Local n values (get_or offsets (b.1 + k) 0) c →
+    Result n (B.accumulate (fetch rows (I.run ds k 0)) c)
+        (S.score k b ds offsets values cs out t)
+score n rows k b ds offsets values cs out t none len prefix early h =
+    rw ((eqb-eq-true_iff _ _).1 h) (len,sym (blocked (fetch rows (I.run ds k 0))))
+score n rows k b ds offsets values cs out t (some a) len prefix early h =
+    let z = get_or offsets (b.1 + k) 0 in
+    let no = (eqb-eq-false_iff z 0).1 (λ e. omega only (e,h.0)) in
+    let e = load t values (z - 1) (length t) ∙ P.load t values (z - 1) a (len ∙ sym h.1) h.3 in
+    rw (no,e) (scan n rows b.2 k ds cs out a 0 h.1 prefix early)
+
+-- A candidate reads one local vector and the indicated child
+-- addresses. The equality here concerns *input slices*, not any
+-- output or winning decision of the Rattle program.
+abbrev pub Candidate : ℕ → Rows → S.Bag → List S.Digit → S.Words → S.Words →
+    ℕ → W.Cost → Type 0
+Candidate n rows b ds offsets values flat r =
+    (c : W.Cost) × Local n values (get_or offsets (b.1 + flat) 0) c ×
+      Earlier b.2 (I.run ds flat 0) ×
+      (B.accumulate (fetch rows (I.run ds flat 0)) c ≡ r)
+
+abbrev pub Window : ℕ → P.Work → ℕ → Bool × S.Words → P.Work
+Window start p a r =
+    cond (r.0 && (eqb p.0 8 || S.less r.1 p.2 start (length r.1)))
+        (a,r.1,S.store r.1 p.2 start (length r.1)) (p.0,r.1,p.2)
+
+move : (start : ℕ) (p : P.Work) (a : ℕ) (r : Bool × S.Words) →
+    Window start p a r ≡ P.move start p a r
+move start p a r = λ i.
+    cond (r.0 && (eqb p.0 8 || less r.1 p.2 start (length r.1) i))
+        (a,r.1,store r.1 p.2 start (length r.1) i) (p.0,r.1,p.2)
+
+last : (xs : List ℕ) (i : ℕ) (f : ℕ → W.Cost) (c : W.Cell) →
+    W.scan (xs ++ [ i ]) f c ≡ W.choose (W.scan xs f c) (W.tag i (f i))
+last [] i f c = refl
+last (x ∷ xs) i f c = last xs i f (W.choose c (W.tag x (f x)))
+
+-- The old decision is not written back until all width labels have
+-- been inspected. The candidate may read the prior bags after *any*
+-- number of in-place replacements in this still-open window.
+pub choose : (n : ℕ) (rows : Rows) (b : S.Bag) (ds : List S.Digit)
+    (offsets values cs t out : S.Words) (row base width : ℕ) (f : ℕ → W.Cost) →
+    length t ≡ n → Prefix n rows b.2 cs out → b.2 ≤ row →
+    row * n + n ≤ length out → width ≤ 8 →
+    ((a : ℕ) → a < width → Candidate n rows b ds offsets values (base + a) (f a)) →
+    P.Kept n (row * n) (8,t,out) (W.scan (U.indices width) f none)
+      (S.choose base b ds offsets values cs t out (row * n) width)
+choose n rows b ds offsets values cs t out row base zero f len pref off cap bound ready =
+    (refl,len,refl,λ i h. refl)
+choose n rows b ds offsets values cs t out row base (suc w) f len pref off cap bound ready =
+    let start = row * n in
+    let prev = W.scan (U.indices w) f none in
+    let p = S.choose base b ds offsets values cs t out start w in
+    let old = choose n rows b ds offsets values cs t out row base w f
+         len pref off cap omega (λ i a. ready i omega) in
+    let valid = preserved n rows b.2 row cs cs out p.2 off pref (λ i h. refl) old.3 in
+    let r = S.score (base + w) b ds offsets values cs p.2 p.1 in
+    let z = ready w omega in
+    let attempt = score n rows (base + w) b ds offsets values cs p.2 p.1 z.0
+          old.1 valid z.2 z.1 in
+    let update = P.step n start p prev w r attempt.0 (omega only (cap,old.2))
+          (omega only bound) old.0 in
+    let eq = ap (λ c. W.choose prev (W.tag w c)) (attempt.1 ∙ z.3)
+         ∙ sym (last (U.indices w) w f none) in
+    let back : P.Kept n start (8,t,out) (W.scan (U.indices (suc w)) f none) (P.move start p w r) =
+         (subst (λ c. P.Has n start c (P.move start p w r)) eq update.0,
+          update.1,update.2 ∙ old.2,λ i away. update.3 i away ∙ old.3 i away) in
+    subst (P.Kept n start (8,t,out) (W.scan (U.indices (suc w)) f none))
+        (sym (move start p w r)) back
+
+-- A completed parent row extends the immutable prefix by one cell.
+pub commit : (n : ℕ) (rows : Rows) (row : ℕ) (cs t out : S.Words) (p : P.Work) →
+    row < length cs → Prefix n rows row cs out →
+    P.Kept n (row * n) (8,t,out) (rows row) p →
+    Prefix n rows (suc row) (set cs row p.0) p.2
+commit n rows row cs t out p room old h i lt =
+    elim (ℕ_discrete i row) [
+      yes e ↦ subst (λ j. P.Has n (j * n) (rows j) (get_or (set cs row p.0) j 0,[],p.2))
+            (sym e) (here (rows row) h.0)
+    | no ne ↦ preserved n rows row row cs (set cs row p.0) out p.2 omega old
+        (λ j a. sym (get_or-set-ne cs row j p.0 0 (λ bad. omega))) h.3 i omega ]
+  where
+    here : (r : W.Cell) → P.Has n (row * n) r p →
+        P.Has n (row * n) r (get_or (set cs row p.0) row 0,[],p.2)
+    here none a = get_or-set_same cs row p.0 0 room ∙ a
+    here (some c) a = (get_or-set_same cs row p.0 0 room ∙ a.0,a.1,a.2,a.3)
+
+abbrev pub Ready : ℕ → Rows → ℕ → ℕ → S.State → Type 0
+Ready n rows limit stop s =
+    (length s.0 ≡ limit) × (length s.1 ≡ n) × (limit * n ≤ length s.2) ×
+      Prefix n rows stop s.0 s.2
+
+-- The ideal row is described by its scores for every label. Later
+-- we construct this local specification from ordinary E.Bag factors.
+abbrev pub Rule : ℕ → Rows → S.Bag → List S.Digit → S.Words → S.Words → Type 0
+Rule n rows b ds offsets values =
+    (b.0 ≤ 8) × ((i : ℕ) → i < b.3 → (f : ℕ → W.Cost) ×
+       ((a : ℕ) → a < b.0 → Candidate n rows b ds offsets values (i * b.0 + a) (f a)) ×
+       (W.scan (U.indices b.0) f none ≡ rows (b.2 + i)))
+
+pub table : (n : ℕ) (rows : Rows) (limit : ℕ) (b : S.Bag) (ds : List S.Digit)
+    (offsets values : S.Words) (s : S.State) (count : ℕ) →
+    Ready n rows limit b.2 s → b.2 + b.3 ≤ limit →
+    Rule n rows b ds offsets values → count ≤ b.3 →
+    Ready n rows limit (b.2 + count) (S.table b ds offsets values s count)
+table n rows limit b ds offsets values s zero h room rule bound =
+    rw (N.add-zero b.2) h
+table n rows limit b ds offsets values s (suc i) h room rule bound =
+    let row = b.2 + i in
+    let p = S.table b ds offsets values s i in
+    let prev = table n rows limit b ds offsets values s i h room rule omega in
+    let index : row < limit = omega only (room,bound) in
+    let space : row * n + n ≤ length p.2 =
+        omega only (prev.2,N.mul-le-mul_right n index,N.suc-mul row n) in
+    let r = rule.1 i bound in
+    let q = S.choose (i * b.0) b ds offsets values p.0 p.1 p.2 (row * n) b.0 in
+    let k = choose n rows b ds offsets values p.0 p.1 p.2 row (i * b.0) b.0 r.0 prev.1
+         (λ j lt. prev.3 j (omega only lt)) omega space rule.0 r.1 in
+    let e = subst (λ c. P.Kept n (row * n) (8,p.1,p.2) c q) r.2 k in
+    let fresh = commit n rows row p.0 p.1 p.2 q (omega only (index,prev.0)) prev.3 e in
+    let align = ap (λ z. S.choose (i * b.0) b ds offsets values p.0 p.1 p.2 (row * z) b.0)
+          prev.1 in
+    rw (align,N.add-suc b.2 i)
+       (length-set p.0 row q.0 ∙ prev.0,e.1,omega only (e.2,prev.2),fresh)
+
+abbrev pub Chain : ℕ → Rows → ℕ → List S.Digit → S.Words → S.Words → ℕ → List S.Bag → Type 0
+Chain n rows limit ds offsets values off [] = off ≡ limit
+Chain n rows limit ds offsets values off (b ∷ bs) =
+    (b.2 ≡ off) × (b.2 + b.3 ≤ limit) × Rule n rows b (S.digits b ds) offsets values ×
+      Chain n rows limit ds offsets values (b.2 + b.3) bs
+
+pub batch : (n : ℕ) (rows : Rows) (limit : ℕ) (ds : List S.Digit) (offsets values : S.Words)
+    (off : ℕ) (bs : List S.Bag) (s : S.State) →
+    Ready n rows limit off s → Chain n rows limit ds offsets values off bs →
+    Ready n rows limit limit (S.batch bs ds offsets values s)
+batch n rows limit ds offsets values off [] s h plan =
+    subst (λ k. Ready n rows limit k s) plan h
+batch n rows limit ds offsets values off (b ∷ bs) s h plan =
+    let old = subst (λ k. Ready n rows limit k s) (sym plan.0) h in
+    let p = table n rows limit b (S.digits b ds) offsets values s b.3 old plan.1 plan.2 omega in
+    batch n rows limit ds offsets values (b.2 + b.3) bs _ p plan.3
+
+-- Compute the specification of all rows independently from the
+-- integer factor model. Neither the initial buffer nor a successful
+-- run is consulted. masses v counts original contributions, including
+-- all of v's children with their original (unrebased) biases.
+abbrev select : {i j : ℕ} → Dec (i < j) → W.Cell → W.Cell → W.Cell
+select (yes _) a b = a
+select (no _) a b = b
+
+mod _ (m : W.Columns) (is : List ℕ) (w masses : T.Labels) where
+  abbrev pub ideal : G.Graph → List ℕ → E.Bag → ℕ → Rows
+  ideal g [] fs off j = none
+  ideal g (v ∷ vs) fs off j =
+      let end = off + I.cells w (G.parents g v vs) in
+      select (dec_lt j end)
+        (W.wire m (masses v) is (I.choose w g v vs fs is (j - off)))
+        (ideal (G.fill g v) vs (E.step is (U.domains w v) v fs) end j)
+
+  abbrev pub Aligned : Rows → G.Graph → List ℕ → E.Bag → ℕ → Type 0
+  Aligned rows g vs fs off = (i : ℕ) → off ≤ i → rows i ≡ ideal g vs fs off i
+
+  pub current : (rows : Rows) (g : G.Graph) (v : ℕ) (vs : List ℕ) (fs : E.Bag) (off i : ℕ) →
+      Aligned rows g (v ∷ vs) fs off → i < I.cells w (G.parents g v vs) →
+      rows (off + i) ≡ W.wire m (masses v) is (I.choose w g v vs fs is i)
+  current rows g v vs fs off i h p =
+      let end = off + I.cells w (G.parents g v vs) in
+      let hi = ideal (G.fill g v) vs (E.step is (U.domains w v) v fs) end (off + i) in
+      let f = λ (k : ℕ). W.wire m (masses v) is (I.choose w g v vs fs is k) in
+      h (off + i) omega ∙
+      elim (dec_lt (off + i) end) as (λ d. select d (f (off + i - off)) hi ≡ f i) [
+          yes _ ↦ ap f omega | no n ↦ absurd (omega only (p,n)) ]
+
+  tail : (rows : Rows) (g : G.Graph) (v : ℕ) (vs : List ℕ) (fs : E.Bag) (off : ℕ) →
+      Aligned rows g (v ∷ vs) fs off →
+      Aligned rows (G.fill g v) vs (E.step is (U.domains w v) v fs)
+        (off + I.cells w (G.parents g v vs))
+  tail rows g v vs fs off h i bound =
+      let end = off + I.cells w (G.parents g v vs) in
+      let hi = ideal (G.fill g v) vs (E.step is (U.domains w v) v fs) end i in
+      let lo = W.wire m (masses v) is (I.choose w g v vs fs is (i - off)) in
+      h i (omega only bound) ∙
+      elim (dec_lt i end) as (λ d. select d lo hi ≡ hi) [
+          yes bad ↦ absurd (omega only (bad,bound)) | no _ ↦ refl ]
+
+  -- The adapter must supply local costs for the selected original
+  -- factors and reference the child messages in insertion order.
+  -- Checking I.run permits coalesced digits that address the same cells.
+  abbrev pub Sources : Rows → S.Bag → List S.Digit → S.Words → S.Words →
+      G.Graph → ℕ → List ℕ → E.Bag → Type 0
+  Sources rows b ds offsets values g v vs funds =
+      (gs : E.Bag) × (fs : E.Bag) × (counts : List ℕ) ×
+      (E.stack gs fs ≡ funds) × (masses v ≡ 1 + B.total counts) × (masses v ≤ 64) ×
+      ((i : ℕ) → i < b.3 →
+        let x = I.decode w (G.parents g v vs) i in
+        B.Input m is (U.domains w v) v gs fs x counts ×
+        ((a : ℕ) → a < w v →
+          let flat = i * w v + a in
+          let y = E.write x v a in
+          let ids = I.run ds flat 0 in
+          Local (W.slots m is) values (get_or offsets (b.1 + flat) 0)
+             (W.raw m 1 is (E.eval (E.hit v fs) y)) ×
+          Earlier b.2 ids ×
+          (fetch rows ids ≡ B.pack-input m is counts (E.hit v gs) y)))
+
+  pub transfer : (rows : Rows) (b : S.Bag) (ds : List S.Digit) (offsets values : S.Words)
+      (g : G.Graph) (v : ℕ) (vs : List ℕ) (funds : E.Bag) →
+      T.Distinct (v ∷ vs) → G.Ready g (v ∷ vs) funds → E.Sound funds →
+      Aligned rows g (v ∷ vs) funds b.2 →
+      b.0 ≤ 8 → b.0 ≡ w v → b.3 ≡ I.cells w (G.parents g v vs) →
+      Sources rows b ds offsets values g v vs funds →
+      Rule (W.slots m is) rows b ds offsets values
+  transfer rows b ds offsets values g v vs funds distinct ready sound here cap width size src =
+      (cap,λ i ok.
+        let gs = src.0 in
+        let fs = src.1 in
+        let cnt = src.2 in
+        let bound : i < I.cells w (G.parents g v vs) = omega only (size,ok) in
+        let x = I.decode w (G.parents g v vs) i in
+        let inp = src.6 i ok in
+        let f = B.score m is (U.domains w v) v gs fs x cnt in
+        let win = B.receive m is (U.domains w v) v gs fs x cnt (omega only (src.4,src.5)) inp.0 in
+        let eq = ap (λ z. E.best is (U.domains w v) v z x) src.3
+                  ∙ sym (I.decision w g v vs funds is i distinct ready sound bound) in
+        (f,λ a h.
+           let r = inp.1 a (omega only (width,h)) in
+           let c = W.raw m 1 is (E.eval (E.hit v fs) (E.write x v a)) in
+           subst (λ k. Candidate (W.slots m is) rows b ds offsets values (i * k + a) (f a))
+              (sym width) (c,r.0,r.1,ap (λ xs. B.accumulate xs c) r.2),
+         ap (λ k. W.scan (U.indices k) f none) width ∙ win.1
+           ∙ ap₂ (λ k z. W.wire m k is z) (sym src.4) eq
+           ∙ sym (current rows g v vs funds b.2 i here bound)))
+
+  abbrev pub Layout : Rows → List S.Digit → S.Words → S.Words →
+      G.Graph → List ℕ → E.Bag → ℕ → List S.Bag → Type 0
+  Layout rows ds offsets values g [] funds off [] = Unit
+  Layout rows ds offsets values g [] funds off (b ∷ bs) = ⊥
+  Layout rows ds offsets values g (v ∷ vs) funds off [] = ⊥
+  Layout rows ds offsets values g (v ∷ vs) funds off (b ∷ bs) =
+      (b.2 ≡ off) × (b.0 ≤ 8) × (b.0 ≡ w v) × (b.3 ≡ I.cells w (G.parents g v vs)) ×
+      Sources rows b (S.digits b ds) offsets values g v vs funds ×
+      Layout rows ds offsets values (G.fill g v) vs (E.step is (U.domains w v) v funds)
+        (off + I.cells w (G.parents g v vs)) bs
+
+  pub linked : (rows : Rows) (ds : List S.Digit) (offsets values : S.Words)
+      (g : G.Graph) (vs : List ℕ) (funds : E.Bag) (off limit : ℕ) (bs : List S.Bag) →
+      T.Distinct vs → G.Ready g vs funds → E.Sound funds →
+      Aligned rows g vs funds off → off + A.count w g vs ≡ limit →
+      Layout rows ds offsets values g vs funds off bs →
+      Chain (W.slots m is) rows limit ds offsets values off bs
+  linked rows ds offsets values g [] funds off limit [] d r s a e l = omega only e
+  linked rows ds offsets values g [] funds off limit (b ∷ bs) d r s a e l = absurd l
+  linked rows ds offsets values g (v ∷ vs) funds off limit [] d r s a e l = absurd l
+  linked rows ds offsets values g (v ∷ vs) funds off limit (b ∷ bs) d r s a e l =
+      let size = I.cells w (G.parents g v vs) in
+      let here = subst (Aligned rows g (v ∷ vs) funds) (sym l.0) a in
+      let rule = transfer rows b (S.digits b ds) offsets values g v vs funds
+          d r s here l.1 l.2 l.3 l.4 in
+      let next = linked rows ds offsets values (G.fill g v) vs
+           (E.step is (U.domains w v) v funds) (off + size) limit bs d.1
+           (G.advance g is (U.domains w v) v vs funds r)
+           (E.sound-step is (U.domains w v) v funds s) (tail rows g v vs funds off a)
+           (omega only e) l.5 in
+      (l.0,omega only (l.0,l.3,e),rule,
+        subst (λ z. Chain (W.slots m is) rows limit ds offsets values z bs)
+          (sym (ap₂ ◌+◌ l.0 l.3)) next)
+
+  -- At completion all prior slot invariants hold simultaneously.
+  -- The executable mark of a blocked cell does not require a payload.
+  label : (k : ℕ) (p : E.Cell) → W.mark (W.wire m k is p) ≡ A.encode p
+  label k none = refl
+  label k (some p) = refl
+
+  tag : (n pos : ℕ) (r : W.Cell) (p : P.Work) → P.Has n pos r p → p.0 ≡ W.mark r
+  tag n pos none p h = h
+  tag n pos (some q) p h = h.0
+
+  pub emitted : (rows : Rows) (g : G.Graph) (vs : List ℕ) (funds : E.Bag)
+      (off limit : ℕ) (cs out : S.Words) →
+      Aligned rows g vs funds off → off + A.count w g vs ≡ limit →
+      length cs ≡ limit → Prefix (W.slots m is) rows limit cs out →
+      A.Stored is w g vs funds (A.read cs) off
+  emitted rows g [] funds off limit cs out a e len ok = tt
+  emitted rows g (v ∷ vs) funds off limit cs out a e len ok =
+      let n = W.slots m is in
+      let size = I.cells w (G.parents g v vs) in
+      ((λ i h.
+         let j = off + i in
+         let row : P.Work = (get_or cs j 0,[],out) in
+         get_or_irrel cs 8 0 {n = j} (omega only (len,e,h))
+         ∙ tag n (j * n) (rows j) row (ok j (omega only (e,h)))
+         ∙ ap W.mark (current rows g v vs funds off i a h)
+         ∙ label (masses v) (I.choose w g v vs funds is i)),
+       emitted rows (G.fill g v) vs (E.step is (U.domains w v) v funds)
+           (off + size) limit cs out (tail rows g v vs funds off a) (omega only e) len ok)
+
+  pub agree : (g : G.Graph) (vs : List ℕ) (funds : E.Bag)
+      (x y : T.Labels) (off : ℕ) →
+      A.Stored is w g vs funds x off → A.Stored is w g vs funds y off →
+      (j : ℕ) → off ≤ j → j < off + A.count w g vs → x j ≡ y j
+  agree g [] funds x y off a b j lo hi = absurd (omega only (lo,hi))
+  agree g (v ∷ vs) funds x y off a b j lo hi =
+      let end = off + I.cells w (G.parents g v vs) in
+      elim (dec_lt j end) [
+        yes lt ↦
+          let k = j - off in
+          let u : off + k ≡ j = omega only lo in
+          sym (ap x u) ∙ a.0 k (omega only (lo,lt)) ∙ sym (b.0 k (omega only (lo,lt))) ∙ ap y u
+      | no after ↦ agree (G.fill g v) vs (E.step is (U.domains w v) v funds)
+           x y end a.1 b.1 j (omega only after) (omega only hi) ]
+
+  -- Accounting in the actual Rattle size guard counts every
+  -- parent/label pair, even if its local offset was zero.
+  head-count : (b : S.Bag) (bs : List S.Bag) (ds : List S.Digit) (n k : ℕ) →
+      let u = S.count (b ∷ bs) ds n (suc k) in
+      let v = S.count bs ds n k in
+      (u.0 ≡ b.0 * b.3 + v.0) × (u.1 ≡ b.3 + v.1)
+  head-count b bs ds n zero = (omega,omega)
+  head-count b bs ds n (suc k) =
+      let a = head-count b bs ds n k in (omega only a.0,omega only a.1)
+
+  pub budget : (rows : Rows) (ds : List S.Digit) (offsets values : S.Words)
+      (g : G.Graph) (vs : List ℕ) (funds : E.Bag) (off : ℕ) (bs : List S.Bag) (n : ℕ) →
+      Layout rows ds offsets values g vs funds off bs →
+      let tally = S.count bs ds n (length bs) in
+      (tally.0 ≡ I.cost w (G.bags g vs)) × (tally.1 ≡ A.count w g vs)
+  budget rows ds offsets values g [] funds off [] n h = (refl,refl)
+  budget rows ds offsets values g [] funds off (b ∷ bs) n h = absurd h
+  budget rows ds offsets values g (v ∷ vs) funds off [] n h = absurd h
+  budget rows ds offsets values g (v ∷ vs) funds off (b ∷ bs) n h =
+      let p = head-count b bs ds n (length bs) in
+      let q = budget rows ds offsets values (G.fill g v) vs (E.step is (U.domains w v) v funds)
+        (off + I.cells w (G.parents g v vs)) bs n h.5 in
+      (p.0 ∙ ap₂ ◌+◌ (ap₂ ◌*◌ h.2 h.3) q.0,p.1 ∙ ap₂ ◌+◌ h.3 q.1)
+
+  abbrev pub Assembled : List ℕ → E.Bag → List S.Bag → List S.Digit → S.Words → S.Words → Type 0
+  Assembled vs fs bs ds offsets values =
+      let g = G.clique fs in
+      Layout (ideal g vs fs 0) ds offsets values g vs fs 0 bs
+
+  -- These are precisely the two postconditions gated by true in
+  -- bag_batch. On a false return no prefix, or even label, is used.
+  abbrev pub Success : List S.Bag → List S.Digit → S.Words → S.Words → S.State → S.State → Type 0
+  Success bs ds offsets values s z =
+      S.Admitted bs ds (length offsets) (length values) (length s.1) (length s.0) (length s.2) ×
+      (z ≡ S.batch bs ds offsets values s)
+
+  pub checked : (vs : List ℕ) (fs : E.Bag) (bs : List S.Bag) (ds : List S.Digit)
+      (offsets values : S.Words) (s z : S.State) →
+      T.Distinct vs → E.Contained fs vs → E.Sound fs →
+      length s.1 ≡ W.slots m is → Assembled vs fs bs ds offsets values →
+      Success bs ds offsets values s z →
+      let g = G.clique fs in
+      let total = A.count w g vs in
+      (length offsets ≡ I.cost w (G.bags g vs)) ×
+      Ready (W.slots m is) (ideal g vs fs 0) total total z ×
+      (z.0 ≡ A.choices is w g vs fs)
+  checked vs fs bs ds offsets values s z d covered sound len layout ok =
+      let g = G.clique fs in
+      let total = A.count w g vs in
+      let n = W.slots m is in
+      let rows = ideal g vs fs 0 in
+      let tally = budget rows ds offsets values g vs fs 0 bs (length s.1) layout in
+      let cap = sym ok.0.8 ∙ tally.1 in
+      let room = ok.0.6 ∙ ap₂ ◌*◌ cap len in
+      let init : Ready n rows total 0 s = (cap,len,omega only room,λ i u. absurd (omega only u)) in
+      let start : Aligned rows g vs fs 0 = λ i h. refl in
+      let plan = linked rows ds offsets values g vs fs 0 total bs d (G.initial vs fs covered)
+          sound start (N.zero-add total) layout in
+      let end = subst (Ready n rows total total) (sym ok.1)
+          (batch n rows total ds offsets values 0 bs s init plan) in
+      let out = emitted rows g vs fs 0 total z.0 z.2 start (N.zero-add total) end.0 end.3 in
+      let norm = A.choices is w g vs fs in
+      let equal = ext_get_or 8 z.0 norm (end.0 ∙ sym (A.size is w g vs fs))
+          (λ i hi. agree g vs fs (A.read z.0) (A.read norm) 0 out (A.stored is w g vs fs []) i
+               omega (omega only (end.0,hi))) in
+      (sym ok.0.7 ∙ tally.0,end,equal)
+
+  -- Thus the very decision array produced by the batch can be
+  -- consumed by the independently verified reverse trace.
+  pub replay : (rho : T.Labels) (ws vs : List ℕ) (fs : E.Bag)
+      (bs : List S.Bag) (ds : List S.Digit) (offsets values : S.Words) (s z : S.State) →
+      T.Distinct vs → E.Contained fs vs → E.Sound fs →
+      length s.1 ≡ W.slots m is → Assembled vs fs bs ds offsets values →
+      Success bs ds offsets values s z →
+      A.Packed w rho (length ws) (A.widths ws) vs → A.Dense rho vs (length ws) →
+      length vs ≡ length ws → 0 < length ws → length ws ≤ 64 →
+      (x : T.Labels) (price : T.Score) → R.run is w vs fs ≡ R.solution x price →
+      (ys : List ℕ) × A.Bytecode ws z.0 (A.program w rho (G.clique fs) vs 0) ys ×
+        A.Maps rho vs (A.read ys) x
+  replay rho ws vs fs bs ds offsets values s z d covered sound len layout ok
+      packed dense shape pos bound x price hit =
+      let result = checked vs fs bs ds offsets values s z d covered sound len layout ok in
+      let run = A.run is w rho ws vs fs d covered sound packed dense shape pos bound
+           (omega only (result.0,ok.0.4)) x price hit in
+      (run.0,subst (λ cs. A.Bytecode ws cs (A.program w rho (G.clique fs) vs 0) run.0)
+        (sym result.2) run.1,run.2)
+
+-- A constant message is never consumed again. Keep a running
+-- aggregate only for these messages, so that components may finish
+-- in any order, including several components with blocked roots.
+abbrev carry : List ℕ → Option T.Score → Option T.Score → Option T.Score
+carry [] c s = E.combine s c
+carry (v ∷ vs) c s = s
+
+abbrev pub closed : E.Bag → Option T.Score
+closed [] = some T.nil
+closed (f ∷ fs) = carry f.0 (f.1 (λ _. 0)) (closed fs)
+
+pub initial : (v : ℕ) (fs : E.Bag) → closed (F.assign v fs) ≡ some T.nil
+initial v [] = refl
+initial v (([],c) ∷ fs) = initial v fs
+initial v ((i ∷ is,c) ∷ fs) = initial v fs
+
+kept-closed : (v : ℕ) (fs : E.Bag) → closed (E.keep v fs) ≡ closed fs
+kept-closed v [] = refl
+kept-closed v (([],c) ∷ fs) = ap (λ s. E.combine s (c (λ _. 0))) (kept-closed v fs)
+kept-closed v ((i ∷ is,c) ∷ fs) =
+    elim (E.contains v (i ∷ is)) as (λ d.
+      closed (E.keep-if d (i ∷ is,c) (E.keep v fs)) ≡ closed fs) [
+      inl _ ↦ kept-closed v fs | inr _ ↦ kept-closed v fs ]
+
+terminal : (fs : E.Bag) → E.Contained fs [] → closed fs ≡ E.eval fs (λ _. 0)
+terminal [] h = refl
+terminal (([],c) ∷ fs) h =
+    E.comm (closed fs) (c (λ _. 0)) ∙ ap (E.combine (c (λ _. 0))) (terminal fs h)
+terminal ((i ∷ is,c) ∷ fs) h = absurd (h i (inl refl))
+
+abbrev pub extract : ℕ → S.State → ℕ → W.Cost
+extract n z j = cond (eqb (get_or z.0 j 0) 8) none (some (P.slice z.2 (j * n) n))
+
+pub read : (n : ℕ) (z : S.State) (j : ℕ) (row : W.Cell) →
+    j * n + n ≤ length z.2 →
+    P.Has n (j * n) row (get_or z.0 j 0,[],z.2) →
+    extract n z j ≡ cost row
+read n z j none room h = rw ((eqb-eq-true_iff _ _).1 h) refl
+read n z j (some p) room h =
+    let e = (eqb-eq-false_iff (get_or z.0 j 0) 8).1 (λ q. omega only (h.0,h.1,q)) in
+    rw e (ap some (P.copied z.2 (j * n) n p.1 room h.2 h.3))
+
+wire-price : (m : W.Columns) (is : List ℕ) (k : ℕ) (p : E.Cell) →
+    cost (W.wire m k is p) ≡ W.raw m k is (E.price p)
+wire-price m is k none = refl
+wire-price m is k (some p) = refl
+
+price-safe : (m : W.Columns) (is : List ℕ) (k : ℕ) (p : E.Cell) →
+    W.Safe m k is p → W.Fits m k is (E.price p)
+price-safe m is k none h = tt
+price-safe m is k (some p) h = h
+
+abbrev pub Widths : T.Labels → List ℕ → Type 0
+Widths w vs = (i : ℕ) → T.Member i vs → 2 ≤ w i
+
+single : (w : T.Labels) (xs : List ℕ) → Widths w xs → I.cells w xs ≡ 1 → xs ≡ []
+single w [] h e = refl
+single w (v ∷ vs) h e =
+    let legal : I.Positive w vs = λ i m. omega only (h i (inr m)) in
+    absurd (omega only (e,h v (inl refl),N.le-mul_of_pos_right (w v) (I.volume w vs legal)))
+
+empty : (xs : List ℕ) → G.Subset xs [] → xs ≡ []
+empty [] h = refl
+empty (i ∷ is) h = absurd (h i (inl refl))
+
+skip : (xs : List ℕ) (c s : Option T.Score) → ¬ (xs ≡ []) → carry xs c s ≡ s
+skip [] c s n = absurd (n refl)
+skip (v ∷ vs) c s n = refl
+
+mod _ (m : W.Columns) (is : List ℕ) (w masses : T.Labels) where
+  abbrev pub collect : S.State → ℕ → S.Bag → Option T.Score → Option T.Score
+  collect z v b s =
+      cond (eqb b.3 1)
+        (E.combine s (B.read m is (masses v) (extract (W.slots m is) z b.2))) s
+
+  abbrev pub roots : S.State → List ℕ → List S.Bag → Option T.Score → Option T.Score
+  roots z [] bs s = s
+  roots z (v ∷ vs) [] s = none
+  roots z (v ∷ vs) (b ∷ bs) s = roots z vs bs (collect z v b s)
+
+  -- A single parent row can occur only at an empty separator,
+  -- because fixed coordinates were already removed from the graph.
+  complete : (rows : Rows) (g : G.Graph) (v : ℕ) (vs : List ℕ) (funds : E.Bag)
+      (b : S.Bag) (ds : List S.Digit) (offsets values : S.Words) (z : S.State) (limit : ℕ)
+      (s : Option T.Score) →
+      T.Distinct (v ∷ vs) → G.Ready g (v ∷ vs) funds → G.Exact g (v ∷ vs) funds →
+      E.Sound funds → Widths w vs → Aligned m is w masses rows g (v ∷ vs) funds b.2 →
+      Ready (W.slots m is) rows limit limit z → b.2 < limit →
+      b.3 ≡ I.cells w (G.parents g v vs) →
+      Sources m is w masses rows b ds offsets values g v vs funds →
+      B.Same is s (closed funds) →
+      B.Same is (collect z v b s) (closed (E.step is (U.domains w v) v funds))
+  complete rows g v vs funds b ds offsets values z limit s d plan exact sound widths aligned
+      ready within size src h =
+    let ps = G.parents g v vs in
+    let n = W.slots m is in
+    let k = masses v in
+    let active = E.active v funds in
+    let q = E.best is (U.domains w v) v funds (λ _. 0) in
+    let t = closed funds in
+    let c = E.price q in
+    let goal = λ (u : Option T.Score). B.Same is (collect z v b s) u in
+    let normalize = ap (carry active c) (kept-closed v funds) in
+    subst goal (sym normalize) (elim (ℕ_discrete b.3 1) [
+      no diff ↦
+        let nonempty : ¬ (active ≡ []) = λ e.
+            let sub = subst (G.Subset ps) e (G.complete g v vs funds d exact) in
+            diff (size ∙ ap (I.cells w) (empty ps sub)) in
+        rw ((eqb-eq-false_iff _ _).1 diff,skip active c t nonempty) h
+    | yes one ↦
+        let ep = single w ps (λ i a. widths i (G.parent-subset g v vs i a)) (sym size ∙ one) in
+        let ea = empty active (subst (G.Subset active) ep (G.active g v vs funds plan)) in
+        let room : 0 < I.cells w ps = omega only (size,one) in
+        let here = current m is w masses rows g v vs funds b.2 0 aligned room in
+        let dec = I.decision w g v vs funds is 0 d plan sound room
+               ∙ ap (λ xs. E.best is (U.domains w v) v funds (I.decode w xs 0)) ep in
+        let loc = sym (ap rows (N.add-zero b.2)) ∙ here ∙ ap (W.wire m k is) dec in
+        let cached = read n z b.2 (rows b.2)
+             (omega only (ready.2,P.room n limit b.2 within)) (ready.3 b.2 within) in
+        let payload = cached ∙ ap cost loc ∙ wire-price m is k q in
+        let x = I.decode w ps 0 in
+        let ok = B.receive m is (U.domains w v) v src.0 src.1 x src.2
+              (omega only (src.4,src.5)) (src.6 0 (omega only one)).0 in
+        let safe = subst (W.Safe m k is)
+               (ap (λ f. E.best is (U.domains w v) v f x) src.3
+                ∙ ap (λ xs. E.best is (U.domains w v) v funds (I.decode w xs 0)) ep)
+               (subst (λ l. W.Safe m l is (E.best is (U.domains w v) v (E.stack src.0 src.1) x))
+                  (sym src.4) ok.0) in
+        rw ((eqb-eq-true_iff _ _).1 one,ea,payload)
+           (B.decode m is k c s t src.5 (price-safe m is k q safe) h) ])
+
+  pub aggregate : (rows : Rows) (g : G.Graph) (vs : List ℕ) (fs : E.Bag)
+      (off limit : ℕ) (bs : List S.Bag) (ds : List S.Digit) (offsets values : S.Words)
+      (z : S.State) (s : Option T.Score) →
+      T.Distinct vs → G.Ready g vs fs → G.Exact g vs fs → E.Sound fs → Widths w vs →
+      Aligned m is w masses rows g vs fs off →
+      Ready (W.slots m is) rows limit limit z → off + A.count w g vs ≡ limit →
+      Layout m is w masses rows ds offsets values g vs fs off bs → B.Same is s (closed fs) →
+      B.Same is (roots z vs bs s)
+        (E.eval (R.end-bag is (U.domains w) vs fs) (λ _. 0))
+  aggregate rows g [] fs off limit [] ds offsets values z s d p e good widths align ready len l h =
+      subst (B.Same is s) (terminal fs p.0) h
+  aggregate rows g [] fs off limit (b ∷ bs) ds offsets values z s d p e good widths align ready len l h =
+      absurd l
+  aggregate rows g (v ∷ vs) fs off limit [] ds offsets values z s d p e good widths align ready len l h =
+      absurd l
+  aggregate rows g (v ∷ vs) fs off limit (b ∷ bs) ds offsets values z s d p e good widths align ready len l h =
+      let ps = G.parents g v vs in
+      let size = I.cells w ps in
+      let tail-width : Widths w vs = λ i a. widths i (inr a) in
+      let room = I.volume w ps (λ i a. omega only (tail-width i (G.parent-subset g v vs i a))) in
+      let here = subst (Aligned m is w masses rows g (v ∷ vs) fs) (sym l.0) align in
+      let r = complete rows g v vs fs b (S.digits b ds) offsets values z limit s
+           d p e good tail-width here ready (omega only (len,l.0,room)) l.3 l.4 h in
+      aggregate rows (G.fill g v) vs (E.step is (U.domains w v) v fs)
+           (off + size) limit bs ds offsets values z (collect z v b s)
+           d.1 (G.advance g is (U.domains w v) v vs fs p)
+           (G.exact-step g is (U.domains w v) v vs fs d e)
+           (E.sound-step is (U.domains w v) v fs good) tail-width
+           (tail m is w masses rows g v vs fs off align) ready (omega only len) l.5 r
+
+  -- The physical batch exposes exactly one label per parent row.
+  -- Only roots are decoded on the host, with the original signed
+  -- scores recovered at every active priority. Initial constant terms
+  -- are charged once to the first bag, so the host starts from zero.
+  pub result : (v : ℕ) (vs : List ℕ) (fs : E.Bag)
+      (bs : List S.Bag) (ds : List S.Digit) (offsets values : S.Words) (s z : S.State) →
+      T.Distinct (v ∷ vs) → E.Contained fs (v ∷ vs) → E.Sound fs → Widths w (v ∷ vs) →
+      length s.1 ≡ W.slots m is →
+      Assembled m is w masses (v ∷ vs) (F.assign v fs) bs ds offsets values →
+      Success m is w masses bs ds offsets values s z →
+      let us = v ∷ vs in
+      let funds = F.assign v fs in
+      let g = G.clique funds in
+      (length offsets ≡ I.cost w (G.bags g us)) ×
+      (z.0 ≡ A.choices is w g us funds) ×
+      B.Same is (roots z us bs (some T.nil))
+        (E.eval (R.end-bag is (U.domains w) us funds) (λ _. 0))
+  result v vs fs bs ds offsets values s z d cover good widths len layout ok =
+      let us = v ∷ vs in
+      let funds = F.assign v fs in
+      let sound = F.assign-sound v fs good in
+      let g = G.clique funds in
+      let rows = ideal m is w masses g us funds 0 in
+      let assigned = F.assign-covered v vs fs cover in
+      let accepted = checked m is w masses us funds bs ds offsets values s z
+           d assigned sound len layout ok in
+      let empty-sum : B.Same is (some T.nil) (closed funds) =
+            subst (B.Same is (some T.nil)) (sym (initial v fs)) (λ i h. refl) in
+      (accepted.0,accepted.2,
+        aggregate rows g us funds 0 (A.count w g us) bs ds offsets values z (some T.nil)
+           d (G.initial us funds assigned) (λ i j a b p. p) sound widths (λ i h. refl)
+           accepted.1 (N.zero-add _) layout empty-sum)

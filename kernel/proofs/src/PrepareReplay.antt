@@ -1,0 +1,858 @@
+-- Certified phase I preparation. As in CleanupRebuild a numerical
+-- entry is an opaque binary64 word, including the sign bit of zero.
+-- Rebuild, pricing and the phase I finish test use the original source.
+-- A successful run_prepare trace supplies the first image, final board
+-- and row decisions. This file treats the host scheduling around it.
+use Flow.CleanupRebuild as C
+use Flow.ResidentTrial as W
+use Flow.PhaseTwoTrial as P
+use RosterSpec.Roster as R
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.Bool use eqb, leb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Decide use ℕ_discrete
+from native.List use length, set, length-set, get_or-set_same, get_or-set-ne
+from std.Bool use Bool, true, false, cond, true≢false, ◌&&◌, not
+from std.List use [], ◌∷◌, List-discrete
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr, ite, if_pos
+from std.Option use Option, none, some, bind, none-ne-some, some-injective
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+-- The count in the nonzero reply is one plus the number of accepted
+-- exchanges. A scan may look at many columns. It writes at most one.
+abbrev pub different : W.Basis → W.Basis → ℕ → ℕ
+different b k zero = 0
+different b k (suc i) =
+    different b k i + cond (eqb (R.at b i) (R.at k i)) 0 1
+
+pub identical : (b : W.Basis) (m : ℕ) → different b b m ≡ 0
+identical b zero = refl
+identical b (suc i) = rw (identical b i,(eqb-eq-true_iff _ _).1 refl) refl
+
+pub absent : (b k : W.Basis) (m i j : ℕ) → m ≤ i →
+    different b (set k i j) m ≡ different b k m
+absent b k zero i j lt = refl
+absent b k (suc t) i j lt =
+    rw (absent b k t i j (omega only lt),get_or-set-ne k i t j 0 (omega only lt)) refl
+
+pub increment : (b k : W.Basis) (m i j : ℕ) → i < m → i < length k →
+    R.at b i ≡ R.at k i → R.at b i ≢ j →
+    different b (set k i j) m ≡ suc (different b k m)
+increment b k zero i j hi hl old new = absurd (omega only hi)
+increment b k (suc t) i j hi hl old new = elim (ℕ_discrete i t) [
+    yes same ↦
+      let at = ap (R.at b) (sym same) ∙ old ∙ ap (R.at k) same in
+      let changed : R.at b t ≢ j = λ h. new (ap (R.at b) same ∙ h) in
+      let next = ap (R.at (set k i j)) (sym same) ∙ get_or-set_same k i j 0 hl in
+      rw (absent b k t i j (omega only same),next,
+          (eqb-eq-false_iff _ _).1 changed,(eqb-eq-true_iff _ _).1 at) omega
+  | no ne ↦
+      rw (increment b k t i j (omega only (hi,ne)) hl old new,
+          get_or-set-ne k i t j 0 (omega only ne)) omega ]
+
+-- A host rollback or an unsuccessful direct attempt is never counted.
+-- The prior table may be dirty inside the host's private pivot.
+pub installed : (o : C.Ops) (pivot : C.Pivot) (u : C.Board)
+    (i j : ℕ) (direct : Bool) →
+    let t = set (C.copy u.0) i j in let r = C.attempt o pivot u i t direct in
+    r.0 ≡ true → r.1.0 ≡ set u.0 i j
+installed o pivot u i j true h =
+    let k = set (C.copy u.0) i j in
+    let eq = C.written u.0 (C.copy u.0) i j (λ l. ap (λ b. set b i l) (C.copied u.0)) ∙
+             ap (λ b. set b i j) (C.copied u.0) in
+    take k eq (W.rebuild o k) h
+  where
+    take : (k : W.Basis) → set u.0 i (R.at k i) ≡ set u.0 i j →
+        (v : Option (W.Image R.Vec)) →
+        let r = C.receive o u (set u.0 i (R.at k i)) v in
+        r.0 ≡ true → r.1.0 ≡ set u.0 i j
+    take k eq none h = absurd (true≢false (sym h))
+    take k eq (some t) h = eq
+installed o pivot u i j false h =
+    let k = set (C.copy u.0) i j in let l = R.at k i in
+    let tmp = C.install (set u.0 i l) (pivot u l i) in
+    let eq = C.written u.0 (C.copy u.0) i j (λ z. ap (λ b. set b i z) (C.copied u.0)) ∙
+             ap (λ b. set b i j) (C.copied u.0) in
+    take tmp eq (C.rebuild o tmp.0) h
+  where
+    take : (tmp : C.Board) → tmp.0 ≡ set u.0 i j → (v : Option C.Table) →
+        let r = C.settle o (C.save u) (C.overwrite o tmp v) in
+        r.0 ≡ true → r.1.0 ≡ set u.0 i j
+    take tmp eq none h = absurd (true≢false (sym h))
+    take tmp eq (some t) h = eq' (W.admissible (o.aboveFloor t.1) o.m) h
+      where
+        eq' : (b : Bool) →
+            let r : Bool × C.Board = cond b (true,C.install tmp.0 t) (false,C.save u) in
+            r.0 ≡ true → r.1.0 ≡ set u.0 i j
+        eq' true pass = eq
+        eq' false pass = absurd (true≢false (sym pass))
+
+-- Only the first eligible pair in a nonempty row can contribute to a
+-- successful proposal. A rejected first trial restarts the entire
+-- legacy loop, which is free to try further columns. On that path no
+-- assumption about the trace below is made.
+abbrev pub taken : C.Cols → ℕ
+taken [] = 0
+taken (_ ∷ _) = 1
+
+abbrev pub moves : C.Rows → ℕ
+moves [] = 0
+moves ((i,cols) ∷ rest) = taken cols + moves rest
+
+abbrev pub Suffix : W.Basis → W.Basis → ℕ → Type 0
+Suffix a b first = (length a ≡ length b) ×
+    ((j : ℕ) → first ≤ j → R.at a j ≡ R.at b j)
+
+mod _ (o : C.Ops) (pivot : C.Pivot) (n : ℕ) where
+  abbrev pub Row : C.Board → ℕ → C.Cols → Type 0
+  Row u i [] = Unit
+  Row u i ((j,direct) ∷ more) =
+      (j < n) × (n ≤ R.at u.0 i) ×
+      ((C.attempt o pivot u i (set (C.copy u.0) i j) direct).0 ≡ true)
+
+  abbrev pub Finished : C.Board → ℕ → C.Rows → Type 0
+  Finished u first [] = Unit
+  Finished u first ((i,cols) ∷ rest) =
+    (first ≤ i) × (i < length u.0) × Row u i cols ×
+      Finished (C.scan o pivot u i (C.copy u.0) cols) (suc i) rest
+
+  pub step : (k : W.Basis) (u : C.Board) (first i : ℕ) (cols : C.Cols) →
+      Suffix k u.0 first → first ≤ i → i < length u.0 → Row u i cols →
+      let v = C.scan o pivot u i (C.copy u.0) cols in
+      Suffix k v.0 (suc i) ×
+      (different k v.0 (length k) ≡ different k u.0 (length k) + taken cols)
+  step k u first i [] prior lo hi ok =
+      ((prior.0,λ t lt. prior.1 t (omega only (lo,lt))),sym (N.add-zero _))
+  step k u first i ((j,direct) ∷ more) prior lo hi ok =
+      let eq : (C.scan o pivot u i (C.copy u.0) ((j,direct) ∷ more)).0 ≡ set u.0 i j =
+           rw ok.2 (installed o pivot u i j direct ok.2) in
+      let unchanged = prior.1 i lo in let before = different k u.0 (length k) in
+      let next = increment k u.0 (length k) i j (omega only (hi,prior.0)) hi
+                   unchanged (omega only (unchanged,ok.0,ok.1)) in
+      rw eq ((prior.0 ∙ sym (length-set u.0 i j),
+        λ t lt. prior.1 t (omega only (lo,lt)) ∙ sym (get_or-set-ne u.0 i t j 0 (omega only lt))),
+        next ∙ omega)
+
+  pub mileage : (k : W.Basis) (u : C.Board) (first : ℕ) (rows : C.Rows) →
+      Suffix k u.0 first → first ≤ length k → Finished u first rows →
+      let v = C.cleanup o pivot u rows in
+      (length v.0 ≡ length k) × (moves rows ≤ length rows) ×
+      (first + length rows ≤ length k) ×
+      (different k v.0 (length k) ≡ different k u.0 (length k) + moves rows)
+  mileage k u first [] prior lo ok =
+      (sym prior.0,omega,omega only lo,sym (N.add-zero _))
+  mileage k u first ((i,cols) ∷ rest) prior lo ok =
+      let one = step k u first i cols prior ok.0 ok.1 ok.2 in
+      let more = mileage k (C.scan o pivot u i (C.copy u.0) cols) (suc i) rest
+            one.0 (omega only (ok.1,prior.0)) ok.3 in
+      (more.0,omega only (one-per-row cols,more.1),omega only (more.2,ok.0),
+         omega only (more.3,one.1))
+    where
+      one-per-row : (cols : C.Cols) → taken cols ≤ 1
+      one-per-row [] = omega
+      one-per-row (_ ∷ _) = omega
+
+  pub counted : (u : C.Board) (rows : C.Rows) → Finished u 0 rows →
+      let v = C.cleanup o pivot u rows in
+      (length v.0 ≡ length u.0) × (moves rows ≤ length u.0) ×
+      (different u.0 v.0 (length u.0) ≡ moves rows)
+  counted u rows ok =
+      let h = mileage u.0 u 0 rows (refl,λ i hi. refl) omega ok in
+      (h.0,omega only (h.1,h.2),omega only (h.3,identical u.0 (length u.0)))
+
+
+-- Artificial rows can change to original columns only. As a result,
+-- every original basic survives at its initial index. Final uniqueness
+-- therefore excludes every initially basic column at a changed index.
+abbrev pub Edits : ℕ → W.Basis → W.Basis → Type 0
+Edits n k h = (length k ≡ length h) ×
+    ((i : ℕ) → i < length k →
+        (R.at h i ≡ R.at k i) ⊎ ((n ≤ R.at k i) × (R.at h i < n)))
+
+pub extends : (n : ℕ) (k h b : W.Basis) → Edits n k h → Edits n h b → Edits n k b
+extends n k h b prior next =
+    (prior.0 ∙ next.0,λ i hi. elim (next.1 i (omega only (prior.0,hi))) [
+         inl same ↦ subst (λ x. (x ≡ R.at k i) ⊎ ((n ≤ R.at k i) × (x < n)))
+                       (sym same) (prior.1 i hi)
+       | inr change ↦ inr (elim (prior.1 i hi) [
+            inl eq ↦ omega only (eq,change.0)
+          | inr bad ↦ absurd (omega only (bad.1,change.0)) ],change.1) ])
+
+pub unrelated : (n w : ℕ) (k b : W.Basis) → Edits n k b → R.Legal b w →
+    (i : ℕ) → i < length k → R.at b i ≢ R.at k i →
+    (n ≤ R.at k i) × (R.at b i < n) ×
+        ((j : ℕ) → j < length k → R.at k j ≢ R.at b i)
+unrelated n w k b edit valid i hi ne = elim (edit.1 i hi) [
+    inl same ↦ absurd (ne same)
+  | inr change ↦ (change.0,change.1,λ j hj used.
+       let neq : i ≢ j = λ same. ne (sym used ∙ ap (R.at k) (sym same)) in
+       let retained : R.at b j ≡ R.at b i = elim (edit.1 j hj) [
+          inl eq ↦ eq ∙ used
+        | inr impossible ↦ absurd (omega only (used,change.1,impossible.0)) ] in
+       let order : (i < j) ⊎ (j < i) = omega only neq in
+       elim order [
+           inl less ↦ (valid j (omega only (hj,edit.0))).1 i less (sym retained)
+         | inr less ↦ (valid i (omega only (hi,edit.0))).1 j less retained ]) ]
+
+mod _ (o : C.Ops) (pivot : C.Pivot) (n : ℕ) where
+  pub change : (u : C.Board) (i : ℕ) (cols : C.Cols) → i < length u.0 → Row o pivot n u i cols →
+      Edits n u.0 (C.scan o pivot u i (C.copy u.0) cols).0
+  change u i [] hi r = (refl,λ t lt. inl refl)
+  change u i ((j,direct) ∷ rest) hi r =
+      let key : (C.scan o pivot u i (C.copy u.0) ((j,direct) ∷ rest)).0 ≡ set u.0 i j =
+          rw r.2 (installed o pivot u i j direct r.2) in
+      rw key (sym (length-set u.0 i j),λ t lt. elim (ℕ_discrete t i) [
+            no other ↦ inl (get_or-set-ne u.0 i t j 0 (omega only other))
+          | yes same ↦ rw same (inr (r.1,rw (get_or-set_same u.0 i j 0 hi) r.0)) ])
+
+  pub edits : (u : C.Board) (i : ℕ) (rows : C.Rows) → Finished o pivot n u i rows →
+      Edits n u.0 (C.cleanup o pivot u rows).0
+  edits u i [] ok = (refl,λ t lt. inl refl)
+  edits u i ((j,cols) ∷ rows) ok =
+      extends n u.0 _ _ (change u j cols ok.1 ok.2)
+         (edits (C.scan o pivot u j (C.copy u.0) cols) (suc j) rows ok.3)
+
+pub stationary : (o : C.Ops) (pivot : C.Pivot) (u : C.Board) (rows : C.Rows) →
+    moves rows ≡ 0 → C.cleanup o pivot u rows ≡ u
+stationary o pivot u [] h = refl
+stationary o pivot u ((i,[]) ∷ rows) h = stationary o pivot u rows (omega only h)
+stationary o pivot u ((i,_ ∷ rest) ∷ rows) h = absurd (omega only h)
+
+-- The exact-mode phaseOneFinish command can return undefined, null, or
+-- both copied vectors. Only the third form can commit a speculative
+-- preparation. The old branch still has its scalar test for undefined.
+abbrev pub Reply : Type 0
+Reply = Option (Option (R.Vec × R.Vec))
+
+abbrev pub status : Reply → Option Bool
+status none = none
+status (some none) = some false
+status (some (some x)) = some true
+
+-- Use the ordered binary64 sum from lp.ts as a parameterized word
+-- calculation. In particular, even a zero cost is multiplied and
+-- included. No arithmetic associativity or conversion to real numbers
+-- is assumed. Above means the strict comparison against the tolerance.
+pub record Objective : Type 0 where
+    pub initial : ℕ
+    pub add : ℕ → ℕ → ℕ
+    pub product : Bool → ℕ → ℕ
+    pub above : ℕ → Bool
+
+abbrev pub sum : Objective → ℕ → W.Basis → R.Vec → ℕ → ℕ
+sum a n k b zero = a.initial
+sum a n k b (suc i) =
+    a.add (sum a n k b i) (a.product (leb n (R.at k i)) (R.at b i))
+
+abbrev pub fallback : Objective → ℕ → W.Basis → R.Vec → Bool
+fallback a n k b = not (a.above (sum a n k b (length k)))
+
+abbrev pub Finish : Type 0
+Finish = W.Basis → R.Vec → Reply
+
+abbrev pub gate : Objective → ℕ → Finish → C.Gate
+gate a n f = (λ u. status (f u.0 u.2),λ u. fallback a n u.0 u.2)
+
+abbrev pub readback : ℕ → R.Vec → R.Vec → Reply → Option R.Vec
+readback m b rhs none = none
+readback m b rhs (some none) = none
+readback m b rhs (some (some x)) =
+    ite (ℕ_discrete (length x.0) m)
+      (ite (ℕ_discrete (length x.1) m)
+        (ite (List-discrete ℕ_discrete x.0 b)
+          (ite (List-discrete ℕ_discrete x.1 rhs) (some x.1) none) none) none) none
+
+abbrev pub Copied : ℕ → R.Vec → R.Vec → Reply → R.Vec → Type 0
+Copied m b rhs reply out =
+    (length b ≡ m) × (length rhs ≡ m) × (reply ≡ some (some (b,rhs))) × (out ≡ rhs)
+
+pub approved : (m : ℕ) (b rhs : R.Vec) (reply : Reply) (out : R.Vec) →
+    (readback m b rhs reply ≡ some out) ↔ Copied m b rhs reply out
+approved m b rhs none out =
+    (λ h. absurd (none-ne-some out h),λ h. absurd (none-ne-some _ h.2))
+approved m b rhs (some none) out =
+    (λ h. absurd (none-ne-some out h),λ h. absurd (none-ne-some _ (some-injective _ _ h.2)))
+approved m b rhs (some (some x)) out =
+    let one = ℕ_discrete (length x.0) m in let two = ℕ_discrete (length x.1) m in
+    let three = List-discrete ℕ_discrete x.0 b in let four = List-discrete ℕ_discrete x.1 rhs in
+    let q : Option R.Vec = ite four (some x.1) none in
+    let r : Option R.Vec = ite three q none in let s : Option R.Vec = ite two r none in
+    ((λ e.
+       let l : length x.0 ≡ m = force _ one s e in
+       let e2 = sym (if_pos one l _ _) ∙ e in
+       let k : length x.1 ≡ m = force _ two r e2 in
+       let e3 = sym (if_pos two k _ _) ∙ e2 in
+       let copy : x.0 ≡ b = force _ three q e3 in
+       let e4 = sym (if_pos three copy _ _) ∙ e3 in
+       let exact : x.1 ≡ rhs = force _ four (some x.1) e4 in
+       (sym (ap length copy) ∙ l,sym (ap length exact) ∙ k,
+          ap₂ (λ z y. some (some (z,y))) copy exact,
+          sym (some-injective _ _ (sym (if_pos four exact _ _) ∙ e4)) ∙ exact)),
+     λ h.
+        let same = some-injective _ _ (some-injective _ _ h.2) in
+        let e1 = ap (λ z. z.0) same in let e2 = ap (λ z. z.1) same in
+        if_pos one (ap length e1 ∙ h.0) _ _ ∙ if_pos two (ap length e2 ∙ h.1) _ _ ∙
+        if_pos three e1 _ _ ∙ if_pos four e2 _ _ ∙ ap some (e2 ∙ sym h.3))
+  where
+    force : (A : Type 0) (d : Dec A) (v : Option R.Vec) → ite d v none ≡ some out → A
+    force A (yes h) v ok = h
+    force A (no bad) v ok = absurd (none-ne-some _ ok)
+
+pub record Packet : Type 0 where
+    pub initial : R.Vec
+    pub final : C.Board
+    pub code : ℕ
+
+abbrev pub Trace : Type 0
+Trace = C.Board → C.Rows
+
+-- The row trace itself is relative to the reference scan's eligibility
+-- decisions. The contract here is for a successful preparation on the
+-- selected basis. It is never required of a disabled or rejected trial.
+abbrev pub Evidence : C.Ops → C.Pivot → Trace → ℕ → W.Basis → Packet → Type 0
+Evidence o pivot trace n k p =
+    (t : W.Image R.Vec) ×
+    let u = C.install k (C.logical t) in let rows = trace u in
+    (W.rebuild o k ≡ some t) × (length k ≡ o.m) ×
+    (p.initial ≡ u.2) × (p.final ≡ C.cleanup o pivot u rows) ×
+    Finished o pivot n u 0 rows × (p.code ≡ suc (moves rows)) × R.Legal p.final.0 o.width
+
+pub receipt : (o : C.Ops) (pivot : C.Pivot) (trace : Trace) (n : ℕ)
+    (k : W.Basis) (p : Packet) → Evidence o pivot trace n k p →
+    (0 < p.code) × (p.code ≤ o.m + 1) × (length p.final.0 ≡ o.m) ×
+    (p.code - 1 ≡ different k p.final.0 o.m) ×
+    (p.code ≡ 1 → (p.final.0 ≡ k) × (p.final.2 ≡ p.initial)) ×
+    ((i : ℕ) → i < length k → R.at p.final.0 i ≢ R.at k i →
+        (n ≤ R.at k i) × (R.at p.final.0 i < n) ×
+        ((j : ℕ) → j < length k → R.at k j ≢ R.at p.final.0 i))
+receipt o pivot trace n k p evidence =
+    let u = C.install k (C.logical evidence.0) in let rows = trace u in
+    let h = evidence.1 in let step = counted o pivot n u rows h.4 in
+    let change = subst (Edits n k) (sym (ap (λ b. b.0) h.3)) (edits o pivot n u 0 rows h.4) in
+    let basisEq = ap (λ b. b.0) h.3 in
+    let eq = ap₂ (different k) basisEq (sym h.1) ∙ step.2 in
+    (omega only h.5,omega only (step.1,h.5,h.1),ap length basisEq ∙ step.0 ∙ h.1,
+     omega only (h.5,eq),λ one.
+       let same = h.3 ∙ stationary o pivot u rows (omega only (one,h.5)) in
+       (ap (λ b. b.0) same,ap (λ b. b.2) same ∙ sym h.2),
+     unrelated n o.width k p.final.0 change h.6)
+
+-- This relation is equality of the public computation, not equality
+-- of runtime counters such as the number of kernels attempted.
+abbrev pub scheduled : Bool → Bool → Bool → ℕ → ℕ → Bool
+scheduled certify selected hint m n =
+    certify && selected && hint && leb 12 m && leb m 192 && leb (m + n) 512
+
+pub eligible : (certify selected hint : Bool) (m n : ℕ) →
+    scheduled certify selected hint m n ≡ true ↔
+    ((certify ≡ true) × (selected ≡ true) × (hint ≡ true) ×
+     (12 ≤ m) × (m ≤ 192) × (m + n ≤ 512))
+eligible certify selected hint m n =
+    (λ h. (grind,grind,grind,grind,grind,grind),
+     λ h. grind only (h.0,h.1,h.2,h.3,h.4,h.5))
+
+-- phaseOneFinish sees precisely the original ordered basis k and the
+-- initial rebuilt solution. Neither the basis nor the solution of the
+-- already-executed cleanup may be substituted here.
+abbrev pub test : C.Ops → W.Basis → Finish → Packet → Option R.Vec
+test o k f p = readback o.m p.initial o.rhs (f k p.initial)
+
+abbrev pub Ready : Type 0
+Ready = C.Board × R.Vec × ℕ
+
+abbrev pub candidate : C.Ops → W.Basis → Finish → Packet → Option Ready
+candidate o k f p = bind (test o k f p) (λ rhs. some (p.final,rhs,p.code - 1))
+
+abbrev pub offer : C.Ops → W.Basis → Finish → Bool → Option Packet → Option Ready
+offer o k f false _ = none
+offer o k f true none = none
+offer o k f true (some p) = candidate o k f p
+
+pub stopped : (o : C.Ops) (k : W.Basis) (f : Finish) (p : Packet) →
+    ((f k p.initial ≡ none) ⊎ (f k p.initial ≡ some none) ⊎
+       ((b rhs : R.Vec) × (f k p.initial ≡ some (some (b,rhs))) ×
+       ((length b ≢ o.m) ⊎ (length rhs ≢ o.m) ⊎ (b ≢ p.initial) ⊎ (rhs ≢ o.rhs)))) →
+    candidate o k f p ≡ none
+unfolding bind
+stopped o k f p issue = cases (test o k f p) refl
+  where
+    cases : (r : Option R.Vec) → test o k f p ≡ r →
+        bind {B = Ready} r (λ rhs. some (p.final,rhs,p.code - 1)) ≡ none
+    cases none eq = refl
+    cases (some y) eq =
+       let checked = (approved o.m p.initial o.rhs (f k p.initial) y).0 eq in
+       absurd (elim issue [
+          inl missing ↦ none-ne-some _ (sym missing ∙ checked.2)
+        | inr rest ↦ elim rest [
+            inl denied ↦ none-ne-some _ (some-injective _ _ (sym denied ∙ checked.2))
+          | inr bad ↦
+              let same = some-injective _ _ (some-injective _ _ (sym bad.2 ∙ checked.2)) in
+              let b = ap (λ pair. pair.0) same in let r = ap (λ pair. pair.1) same in
+              elim bad.3 [
+                  inl short ↦ short (ap length b ∙ checked.0)
+                | inr more ↦ elim more [
+                    inl short ↦ short (ap length r ∙ checked.1)
+                  | inr wrong ↦ elim wrong [
+                      inl corrupt ↦ corrupt b
+                    | inr corrupt ↦ corrupt r ] ] ] ] ])
+
+-- Tally all successful pivots on the original path. In contrast to
+-- moves, attempts that fail and leave the row unchanged do not count.
+-- Only a completed preparation, never a rejected speculative prefix,
+-- contributes to the visible tally.
+mod _ (o : C.Ops) (pivot : C.Pivot) where
+  abbrev pub attempts : C.Board → ℕ → W.Basis → C.Cols → ℕ
+  attempts u i trial [] = 0
+  attempts u i trial ((j,direct) ∷ rest) =
+      let proposal = set trial i j in
+      let r = C.attempt o pivot u i proposal direct in
+      cond r.0 1 (attempts r.1 i proposal rest)
+
+  abbrev pub tally : C.Board → C.Rows → ℕ
+  tally u [] = 0
+  tally u ((i,cols) ∷ rest) =
+      attempts u i (C.copy u.0) cols +
+        tally (C.scan o pivot u i (C.copy u.0) cols) rest
+
+  pub counted-again : (n : ℕ) (u : C.Board) (first : ℕ) (rows : C.Rows) →
+      Finished o pivot n u first rows → tally u rows ≡ moves rows
+  counted-again n u first [] ok = refl
+  counted-again n u first ((i,[]) ∷ rest) ok =
+      ap (0 +◌) (counted-again n u (suc i) rest ok.3)
+  counted-again n u first ((i,(j,b) ∷ more) ∷ rest) ok =
+      let t = set (C.copy u.0) i j in let v = C.attempt o pivot u i t b in
+      let hit = ap (λ flag. cond flag 1 (attempts v.1 i t more)) ok.2.2 in
+      ap₂ (◌+◌) hit (counted-again n (C.scan o pivot u i (C.copy u.0) ((j,b) ∷ more)) (suc i) rest ok.3)
+
+-- A different availability outcome of phaseOneFinish is harmless if
+-- both defined calls use the same ordered test. Alternatively a single
+-- fixed oracle suffices without any assumption about its arithmetic.
+abbrev pub Faithful : Objective → ℕ → Finish → Type 0
+Faithful a n f = (k : W.Basis) (b : R.Vec) (v : Bool) →
+    status (f k b) ≡ some v → v ≡ fallback a n k b
+
+abbrev pub Compatible : Objective → ℕ → Finish → Finish → Type 0
+Compatible a n old late = (k : W.Basis) (b rhs : R.Vec) →
+    late k b ≡ some (some (b,rhs)) →
+    (status (old k b) ≡ some true) ⊎
+       ((status (old k b) ≡ none) × (fallback a n k b ≡ true))
+
+pub fixed : (a : Objective) (n : ℕ) (f : Finish) → Compatible a n f f
+fixed a n f k b rhs h = inl (ap status h)
+
+pub compatible : (a : Objective) (n : ℕ) (old late : Finish) →
+    Faithful a n old → Faithful a n late → Compatible a n old late
+compatible a n old late one two k b rhs h = cases (status (old k b)) refl
+  where
+    pass : fallback a n k b ≡ true
+    pass = sym (two k b true (ap status h))
+    cases : (v : Option Bool) → status (old k b) ≡ v →
+        (status (old k b) ≡ some true) ⊎
+           ((status (old k b) ≡ none) × (fallback a n k b ≡ true))
+    cases none missing = inr (missing,pass)
+    cases (some v) hit = inl (hit ∙ ap some (one k b v hit ∙ pass))
+
+abbrev pub unpack : C.Ops → C.Pivot → Trace → Option C.Board → Option Ready
+unpack o pivot trace none = none
+unpack o pivot trace (some u) =
+    bind (C.run o pivot trace true (some u))
+      (λ b. some (b,C.copy o.rhs,tally (C.effective o) pivot u (trace u)))
+
+-- The optional backup is the ordered key returned by the entire
+-- recovery branch. No assumption about its existence or success.
+abbrev pub baseline : C.Ops → C.Pivot → Trace → Objective → ℕ → W.Basis →
+    Option W.Basis → Finish → Option Ready
+baseline o pivot trace a n k backup old =
+    unpack o pivot trace (C.prepare o k backup (gate a n old))
+
+pub early : (o : C.Ops) (a : Objective) (n : ℕ) (k : W.Basis)
+    (backup : Option W.Basis) (old late : Finish) (t : W.Image R.Vec) →
+    W.rebuild o k ≡ some t → Compatible a n old late →
+    late k t.2 ≡ some (some (t.2,o.rhs)) →
+    let u = C.install k (C.logical t) in C.prepare o k backup (gate a n old) ≡ some u
+unfolding bind
+early o a n k backup old late t loaded agrees ok =
+    let u = C.install k (C.logical t) in
+    let ordinary = (C.same o u).0 (C.direct o k t loaded) in
+    rw ordinary (elim (agrees k t.2 o.rhs ok) [
+        inl passed ↦ rw (passed,C.copied t.2) refl
+      | inr scalar ↦ rw (scalar.0,scalar.1) refl ])
+
+pub replay : (o : C.Ops) (pivot : C.Pivot) (trace : Trace) (a : Objective)
+    (n : ℕ) (k : W.Basis) (backup : Option W.Basis) (old late : Finish)
+    (p : Packet) (rhs : R.Vec) →
+    Evidence o pivot trace n k p → Compatible a n old late →
+    test o k late p ≡ some rhs →
+    (rhs ≡ o.rhs) ×
+    (baseline o pivot trace a n k backup old ≡ some (p.final,rhs,p.code - 1)) ×
+    (C.reload (C.effective o) p.final.0 ≡ some p.final) ×
+    (p.code - 1 ≡ different k p.final.0 o.m)
+unfolding bind
+replay o pivot trace a n k backup old late p rhs evidence agrees checked =
+    let t = evidence.0 in let h = evidence.1 in
+    let u = C.install k (C.logical t) in let rows = trace u in
+    let confirm = (approved o.m p.initial o.rhs (late k p.initial) rhs).0 checked in
+    let late-pass = subst (λ b. late k b ≡ some (some (b,o.rhs))) h.2 confirm.2 in
+    let init = early o a n k backup old late t h.0 agrees late-pass in
+    let repeat = C.shortcut o pivot trace k backup (gate a n old) in
+    let done : C.run o pivot trace true (some u) ≡ some p.final =
+        ap (C.run o pivot trace true) (sym init) ∙ repeat ∙ ap (C.run o pivot trace false) init ∙
+        ap some (ap (λ x. C.cleanup x pivot u rows) (C.fixed o) ∙ sym h.3) in
+    let key = ap (λ x. x.0) (h.3 ∙ ap (λ x. C.cleanup x pivot u rows) (sym (C.fixed o))) in
+    let count = ap (λ x. tally x pivot u rows) (C.fixed o) ∙ counted-again o pivot n u 0 rows h.4 in
+    let correct : tally (C.effective o) pivot u rows ≡ p.code - 1 = omega only (count,h.5) in
+    let result = C.copied o.rhs ∙ sym confirm.3 in
+    (confirm.3,rw (init,done,correct,result) refl,
+       ap (C.reload (C.effective o)) key ∙ done,(receipt o pivot trace n k p evidence).3)
+
+-- The request is read-only. The immutable source, certified RHS and
+-- numerical oracles belong to o. Trial scratch never appears in the
+-- continuation that retries from beforeFine or the artificial basis.
+pub record Budget : Type 0 where
+    pub operations : ℕ
+    pub exhausted : Option Bool
+    pub pivots : ℕ
+    pub ambiguous : Option Bool
+
+pub record Start : Type 0 where
+    pub current : C.Board
+    pub coarse : Option W.Basis
+    pub budget : Budget
+
+abbrev pub duplicate : Option W.Basis → Option W.Basis
+duplicate none = none
+duplicate (some b) = some (C.copy b)
+
+pub duplicated : (k : Option W.Basis) → duplicate k ≡ k
+duplicated none = refl
+duplicated (some b) = ap some (C.copied b)
+
+abbrev pub freeze : Start → Start
+freeze st = record st { current = C.save st.current; coarse = duplicate st.coarse }
+
+pub frozen : (st : Start) → freeze st ≡ st
+frozen st = rw (C.restored st.current,duplicated st.coarse) refl
+
+-- A missing response always invokes the original procedure, including
+-- on a rejected gate after successful numerical cleanup. Its recovery
+-- and separation tests, cache and scale retries may all depend on st.
+abbrev pub dispatch {ℓ} : {Y : Type ℓ} → Start → Option Ready →
+    (Start → Y) → (Start → Ready → Y) → Y
+dispatch st none legacy publish = legacy (freeze st)
+dispatch st (some r) legacy publish = publish st r
+
+pub rollback {ℓ} : {Y : Type ℓ} (st : Start) (legacy : Start → Y)
+    (publish : Start → Ready → Y) (proposal : Option Ready) →
+    proposal ≡ none → dispatch st proposal legacy publish ≡ legacy st
+rollback st legacy publish proposal miss = rw miss (ap legacy (frozen st))
+
+-- An unaccepted reply needs no numerical soundness premise. On the
+-- successful path the witness comes from run_prepare, independently of
+-- the hint. The two calls to phaseOneFinish may use different routes.
+abbrev pub Safe : C.Ops → C.Pivot → Trace → Objective → ℕ → W.Basis →
+    Finish → Finish → Bool → Option Packet → Type 0
+Safe o pivot trace a n k old late false raw = Unit
+Safe o pivot trace a n k old late true none = Unit
+Safe o pivot trace a n k old late true (some p) =
+    (rhs : R.Vec) → test o k late p ≡ some rhs →
+       Evidence o pivot trace n k p × Compatible a n old late
+
+mod _ (o : C.Ops) (pivot : C.Pivot) (trace : Trace) (a : Objective)
+    (n : ℕ) (old late : Finish) (recover : Start → Option W.Basis) where
+  abbrev pub reference : Start → Option Ready
+  reference st = baseline o pivot trace a n st.current.0 (recover st) old
+
+  pub accepted : (st : Start) (on : Bool) (raw : Option Packet) (r : Ready) →
+      Safe o pivot trace a n st.current.0 old late on raw →
+      offer o st.current.0 late on raw ≡ some r →
+      (reference st ≡ some r) × (r.1 ≡ o.rhs) ×
+      (C.reload (C.effective o) r.0.0 ≡ some r.0) ×
+      (r.2 ≡ different st.current.0 r.0.0 o.m) × (r.2 ≤ o.m) × (length r.0.0 ≡ o.m)
+  unfolding bind
+  accepted st false raw r h hit = absurd (none-ne-some _ hit)
+  accepted st true none r h hit = absurd (none-ne-some _ hit)
+  accepted st true (some p) r h hit = cases (test o st.current.0 late p) refl hit
+    where
+      cases : (answer : Option R.Vec) → test o st.current.0 late p ≡ answer →
+          bind {B = Ready} answer (λ rhs. some (p.final,rhs,p.code - 1)) ≡ some r →
+          (reference st ≡ some r) × (r.1 ≡ o.rhs) ×
+          (C.reload (C.effective o) r.0.0 ≡ some r.0) ×
+          (r.2 ≡ different st.current.0 r.0.0 o.m) × (r.2 ≤ o.m) × (length r.0.0 ≡ o.m)
+      cases none eq bad = absurd (none-ne-some r bad)
+      cases (some rhs) eq done =
+          let ok = h rhs eq in
+          let same = replay o pivot trace a n st.current.0 (recover st) old late p rhs ok.0 ok.1 eq in
+          let stat = receipt o pivot trace n st.current.0 p ok.0 in
+          rw (← some-injective _ _ done) (same.1,same.0,same.2,same.3,omega only stat.1,stat.2)
+
+  -- This generic form permits failPreparation to use its exact cache,
+  -- failure basis and objective on the old route. Only the successful
+  -- continuation of the reference path has to be identified.
+  pub unchanged {ℓ} : {Y : Type ℓ} (st : Start) (on : Bool) (raw : Option Packet)
+      (legacy : Start → Y) (publish : Start → Ready → Y) →
+      Safe o pivot trace a n st.current.0 old late on raw →
+      ((r : Ready) → reference st ≡ some r → publish st r ≡ legacy st) →
+      dispatch st (offer o st.current.0 late on raw) legacy publish ≡ legacy st
+  unchanged st on raw legacy publish h same = cases (offer o st.current.0 late on raw) refl
+    where
+      cases : (answer : Option Ready) → offer o st.current.0 late on raw ≡ answer →
+          dispatch st answer legacy publish ≡ legacy st
+      cases none miss = ap legacy (frozen st)
+      cases (some r) ok = same r (accepted st on raw r h ok).0
+
+  abbrev pub execute : Start → Bool → Bool → Option Packet → Option Ready
+  execute st selected hint raw =
+      dispatch st (offer o st.current.0 late (scheduled true selected hint o.m n) raw)
+         reference (λ _ r. some r)
+
+  pub equivalent : (st : Start) (selected hint : Bool) (raw : Option Packet) →
+      Safe o pivot trace a n st.current.0 old late (scheduled true selected hint o.m n) raw →
+      execute st selected hint raw ≡ reference st
+  equivalent st selected hint raw h =
+      unchanged st (scheduled true selected hint o.m n) raw reference (λ _ r. some r)
+        h (λ r ok. sym ok)
+
+-- Publish exactly the table sent to Phase II, copying both RHS vectors
+-- separately. The immutable original and recovery equations are carried
+-- through. Neither the uncommitted cleanup nor its accepted exchange
+-- count is part of the 16-pivot refinement budget.
+pub record Snapshot : Type 0 where
+    pub equations : ℕ → R.Vec
+    pub source : ℕ → R.Vec
+    pub certified : R.Vec
+    pub active : C.Board
+    pub effective : R.Vec
+
+abbrev pub cache : (ℕ → R.Vec) → C.Ops → Ready → Snapshot
+cache A o r = record {
+    equations = A; source = o.source; certified = o.rhs;
+    active = C.save r.0; effective = C.copy r.1;
+  }
+
+abbrev pub reopen : Snapshot → C.Board × R.Vec
+reopen snapshot = (C.save snapshot.active,C.copy snapshot.effective)
+
+pub restored : (A : ℕ → R.Vec) (o : C.Ops) (r : Ready) →
+    reopen (cache A o r) ≡ (r.0,r.1)
+restored A o r =
+    ap₂ (λ v w. (v,w)) (C.restored (C.save r.0) ∙ C.restored r.0)
+                       (C.copied (C.copy r.1) ∙ C.copied r.1)
+
+abbrev pub trial : Bool → ℕ → ℕ → Budget → Option ℕ
+trial retain m n b =
+    cond (P.attempt (P.reserve true retain m n b.pivots) m b.pivots) (some (16 - b.pivots)) none
+
+pub remaining : (retain : Bool) (m n : ℕ) (b : Budget) →
+    (trial retain m n b ≡ some (16 - b.pivots)) ↔
+    (12 ≤ m) × (b.pivots < 16) ×
+       ((retain ≡ true) → m ≡ n → m ≢ 16 - b.pivots)
+remaining retain m n b =
+    let k = b.pivots in let gate = P.gate true retain m n k in
+    let eq = cond-ok (P.attempt (P.reserve true retain m n k) m k) in
+    ((λ some-limit. let h = gate.0 (eq.0 some-limit) in (h.0,h.1,h.2 refl)),
+     λ h. eq.1 (gate.1 (h.0,h.1,λ _. h.2)))
+  where
+    cond-ok : (x : Bool) → (cond x (some (16 - b.pivots)) none ≡ some (16 - b.pivots)) ↔ (x ≡ true)
+    cond-ok true = (λ _. refl,λ _. refl)
+    cond-ok false = (λ h. absurd (none-ne-some _ h),λ h. absurd (true≢false (sym h)))
+
+abbrev pub point : Ready → P.Point C.Table
+point r = ((r.0.1,r.0.2),r.0.0)
+
+abbrev pub Boundary : Type 0
+Boundary = Snapshot × P.Point C.Table × R.Vec × Budget × Option ℕ
+
+abbrev pub publish : (ℕ → R.Vec) → C.Ops → Bool → ℕ → Start → Ready → Boundary
+publish A o retain n st r =
+    (cache A o r,point r,r.1,st.budget,trial retain o.m n st.budget)
+
+mod _ (o : C.Ops) (pivot : C.Pivot) (trace : Trace) (a : Objective)
+    (n : ℕ) (old late : Finish) (recover : Start → Option W.Basis) where
+  abbrev pub enable : Bool → Bool → Bool
+  enable selected hint = scheduled true selected hint o.m n
+
+  pub continuation {ℓ} : {Y : Type ℓ} (st : Start) (selected hint : Bool)
+      (raw : Option Packet) (A : ℕ → R.Vec) (retain : Bool)
+      (failure : Start → Y) (success : Boundary → Y) →
+      Safe o pivot trace a n st.current.0 old late (enable selected hint) raw →
+      let after = λ (v : Start) (r : Ready). success (publish A o retain n v r) in
+      let retry = λ (v : Start). dispatch v (reference o pivot trace a n old late recover v) failure after in
+      dispatch st (offer o st.current.0 late (enable selected hint) raw) retry after ≡ retry st
+  continuation st selected hint raw A retain failure success safe =
+      let after = λ (v : Start) (r : Ready). success (publish A o retain n v r) in
+      let retry = λ (v : Start). dispatch v (reference o pivot trace a n old late recover v) failure after in
+      unchanged o pivot trace a n old late recover st (enable selected hint) raw retry after safe
+        (λ r seen. rw seen refl)
+
+  pub handoff : (st : Start) (selected hint : Bool) (raw : Option Packet)
+      (A : ℕ → R.Vec) (retain : Bool) (r : Ready) →
+      Safe o pivot trace a n st.current.0 old late (enable selected hint) raw →
+      offer o st.current.0 late (enable selected hint) raw ≡ some r →
+      let next = publish A o retain n st r in
+      (reference o pivot trace a n old late recover st ≡ some r) ×
+      (next.3 ≡ st.budget) × (next.4 ≡ trial retain o.m n st.budget) ×
+      (reopen next.0 ≡ (r.0,o.rhs)) × (next.2 ≡ o.rhs) ×
+      (r.2 ≡ different st.current.0 r.0.0 o.m) × (r.2 ≤ o.m) × (length r.0.0 ≡ o.m)
+  handoff st selected hint raw A retain r safe hit =
+      let ready = accepted o pivot trace a n old late recover st (enable selected hint) raw r safe hit in
+      (ready.0,refl,refl,restored A o r ∙ ap (λ b. (r.0,b)) ready.1,ready.1,ready.3,ready.4,ready.5)
+
+  -- This directly joins the Phase II transaction. The hints in the two
+  -- phases need not agree. A coarse ray, a completed pass, a repeated
+  -- exchange, a handoff to the scalar scan and a failed call all use the
+  -- original paid count, including square-domain reserve cases.
+  pub phase-two : (st : Start) (selected hint : Bool) (raw : Option Packet) (r : Ready)
+      (s : P.Ops C.Table) (coarse : P.Coarse C.Table) (retain mixed : Bool)
+      (artificial : W.Basis → Bool) (budget credit : ℕ) (ok : Bool)
+      (wire : Option (P.Wire C.Table)) →
+      Safe o pivot trace a n st.current.0 old late (enable selected hint) raw →
+      offer o st.current.0 late (enable selected hint) raw ≡ some r →
+      let t = point r in let paid = st.budget.pivots in
+      let reserve = P.reserve true retain o.m n paid in
+      ((w : P.Wire C.Table) → wire ≡ some w → ok ≡ true →
+          P.valid-code (16 - paid) w.2 ≡ true →
+          P.Complete s coarse t budget credit (16 - paid) w) →
+      let legacy = P.ordinary s coarse true mixed reserve artificial t budget credit paid in
+      let next = P.accept s coarse true mixed paid (P.attempt reserve o.m paid) ok wire in
+      (reference o pivot trace a n old late recover st ≡ some r) ×
+      (P.resume legacy next ≡ legacy)
+  phase-two st selected hint raw r s coarse retain mixed artificial budget credit ok wire safe hit valid =
+      let run = enable selected hint in let paid = st.budget.pivots in
+      let reserve = P.reserve true retain o.m n paid in
+      let ready = accepted o pivot trace a n old late recover st run raw r safe hit in
+      let length' = ready.5 in
+      let same = P.complete-equivalent s coarse true mixed reserve artificial
+                    (point r) budget credit paid ok wire valid in
+      (ready.0,rw length' at same)
+
+-- Construct the host witness from individual successful refactors.
+-- The trace supplies the eligible columns of the ordinary scan. The
+-- speculative computation only looks at the first one, without using
+-- the ordinary incremental pivot, scratch basis, or direct/host bit.
+all-rows : (f : ℕ → Bool) (m : ℕ) →
+    ((i : ℕ) → i < m → f i ≡ true) → W.admissible f m ≡ true
+all-rows f zero ok = refl
+all-rows f (suc m) ok =
+    rw (all-rows f m (λ i lt. ok i (omega only lt)),ok m omega) refl
+
+pub physical : (o : C.Ops) (k : W.Basis) (t : W.Image R.Vec) → W.rebuild o k ≡ some t →
+    W.admissible (o.aboveFloor t.2) o.m ≡ true
+physical o k t h =
+    let safe = (W.rebuilt o k t h).10 in
+    all-rows _ o.m (λ i lt. (safe.5 i lt).1)
+
+pub simulate : (o : C.Ops) (pivot : C.Pivot) (u : C.Board) (i j : ℕ)
+    (route : Bool) (t : W.Image R.Vec) →
+    let k = set u.0 i j in W.rebuild o k ≡ some t →
+    C.attempt o pivot u i (set (C.copy u.0) i j) route ≡ (true,C.install k (C.logical t))
+simulate o pivot u i j true t accepted =
+    let key = C.written u.0 u.0 i j (λ z. refl) in
+    rw (C.copied u.0,key,accepted) refl
+simulate o pivot u i j false t accepted =
+    let k = set u.0 i j in
+    let key = C.written u.0 u.0 i j (λ z. refl) in
+    let current : C.rebuild o k ≡ some (C.logical t) = C.direct o k t accepted in
+    let above = physical o k t accepted in
+    rw (C.copied u.0,key,current,above) refl
+
+mod _ (o : C.Ops) (n : ℕ) where
+  abbrev pub Projected : C.Board → ℕ → C.Rows → C.Board → ℕ → Type 0
+  Projected u first [] last count = (last ≡ u) × (count ≡ 0)
+  Projected u first ((i,[]) ∷ rest) last count =
+      (first ≤ i) × (i < length u.0) × Projected u (suc i) rest last count
+  Projected u first ((i,(j,route) ∷ later) ∷ rest) last count =
+      let k = set u.0 i j in
+      (first ≤ i) × (i < length u.0) × (j < n) × (n ≤ R.at u.0 i) ×
+      (t : W.Image R.Vec) × (changes : ℕ) × (W.rebuild o k ≡ some t) ×
+      (count ≡ suc changes) × Projected (C.install k (C.logical t)) (suc i) rest last changes
+
+  pub projected : (pivot : C.Pivot) (u : C.Board) (first : ℕ) (rows : C.Rows)
+      (last : C.Board) (count : ℕ) → Projected u first rows last count →
+      Finished o pivot n u first rows × (last ≡ C.cleanup o pivot u rows) ×
+      (count ≡ moves rows)
+  projected pivot u first [] last count h = (tt,h.0,h.1)
+  projected pivot u first ((i,[]) ∷ rest) last count h =
+      let tail = projected pivot u (suc i) rest last count h.2 in
+      ((h.0,h.1,tt,tail.0),tail.1,omega only tail.2)
+  projected pivot u first ((i,(j,route) ∷ later) ∷ rest) last count h =
+      let k = set u.0 i j in let v = C.install k (C.logical h.4) in
+      let tail = projected pivot v (suc i) rest last h.5 h.8 in
+      let eq = simulate o pivot u i j route h.4 h.6 in
+      let row : Row o pivot n u i ((j,route) ∷ later) = (h.2,h.3,ap (λ r. r.0) eq) in
+      let board : C.scan o pivot u i (C.copy u.0) ((j,route) ∷ later) ≡ v = rw eq refl in
+      ((h.0,h.1,row,rw board tail.0),rw board tail.1,omega only (tail.2,h.7))
+
+  abbrev pub Completed : Trace → W.Basis → Packet → Type 0
+  Completed trace k p =
+      (t : W.Image R.Vec) ×
+      let u = C.install k (C.logical t) in
+      (W.rebuild o k ≡ some t) × (length k ≡ o.m) × (p.initial ≡ t.2) ×
+      (s : ℕ) × (p.code ≡ suc s) × Projected u 0 (trace u) p.final s × R.Legal p.final.0 o.width
+
+  pub evidence : (pivot : C.Pivot) (trace : Trace) (k : W.Basis) (p : Packet) →
+      Completed trace k p → Evidence o pivot trace n k p
+  evidence pivot trace k p h =
+      let u = C.install k (C.logical h.0) in let e = h.1 in
+      let same = projected pivot u 0 (trace u) p.final e.3 e.5 in
+      (h.0,(e.0,e.1,e.2,same.1,same.0,e.4 ∙ ap suc same.2,e.6))
+
+-- Link a nonzero kernel trace to the whole speculative transaction.
+-- The hint is unconstrained. A malformed reply filtered out by the
+-- adapter is none. No trace proof is needed for such a reply.
+pub safe : (o : C.Ops) (pivot : C.Pivot) (trace : Trace) (a : Objective)
+    (n : ℕ) (k : W.Basis) (old late : Finish) (on : Bool) (raw : Option Packet) →
+    Compatible a n old late →
+    ((p : Packet) → on ≡ true → raw ≡ some p → Completed o n trace k p) →
+    Safe o pivot trace a n k old late on raw
+safe o pivot trace a n k old late false raw agrees valid = tt
+safe o pivot trace a n k old late true none agrees valid = tt
+safe o pivot trace a n k old late true (some p) agrees valid =
+    λ rhs eq. (evidence o n pivot trace k p (valid p refl refl),agrees)
+
+pub complete {ℓ} : {Y : Type ℓ} (o : C.Ops) (pivot : C.Pivot) (trace : Trace) (a : Objective)
+    (n : ℕ) (finish : Finish) (recover : Start → Option W.Basis) (st : Start)
+    (selected hint : Bool) (raw : Option Packet)
+    (A : ℕ → R.Vec) (retain : Bool) (failure : Start → Y) (success : Boundary → Y) →
+    let on = scheduled true selected hint o.m n in
+    ((p : Packet) → on ≡ true → raw ≡ some p → Completed o n trace st.current.0 p) →
+    let after = λ (v : Start) (r : Ready). success (publish A o retain n v r) in
+    let retry = λ (v : Start). dispatch v (baseline o pivot trace a n v.current.0 (recover v) finish)
+                                 failure after in
+    dispatch st (offer o st.current.0 finish on raw) retry after ≡ retry st
+complete o pivot trace a n finish recover st selected hint raw A retain failure success valid =
+    continuation o pivot trace a n finish finish recover st selected hint raw A retain failure success
+      (safe o pivot trace a n st.current.0 finish finish _ raw (fixed a n finish) valid)
+
+pub hints : (o : C.Ops) (pivot : C.Pivot) (trace : Trace) (a : Objective)
+    (n : ℕ) (old late : Finish) (recover : Start → Option W.Basis) (st : Start)
+    (selected left right : Bool) (p q : Option Packet) →
+    Safe o pivot trace a n st.current.0 old late (scheduled true selected left o.m n) p →
+    Safe o pivot trace a n st.current.0 old late (scheduled true selected right o.m n) q →
+    let run = execute o pivot trace a n old late recover st selected in run left p ≡ run right q
+hints o pivot trace a n old late recover st selected left right p q l r =
+    equivalent o pivot trace a n old late recover st selected left p l ∙
+       sym (equivalent o pivot trace a n old late recover st selected right q r)
+
+-- In the raw representation +0 and -0 compare differently. A mismatch
+-- in either vector, or in its length, rejects the entire gate result.
+pub signed-zero :
+    let positive = [ 0 ] in let negative = [ 9223372036854775808 ] in
+    let read = readback 1 positive negative in
+    (read none ≡ none) × (read (some none) ≡ none) ×
+    (read (some (some (negative,negative))) ≡ none) ×
+    (read (some (some (positive,positive))) ≡ none) ×
+    (read (some (some (positive,[]))) ≡ none) ×
+    (read (some (some (positive,negative))) ≡ some negative)
+unfolding ℕ_discrete List-discrete
+signed-zero = (refl,refl,refl,refl,refl,refl)
+
+-- A selected fine basis admits a trial at 12 rows. The square case
+-- with exactly those 12 refinement pivots left must still be reserved.
+pub reserve-example : (b : Budget) → b.pivots ≡ 4 →
+    (scheduled true true true 12 12 ≡ true) ×
+    (scheduled true true false 12 12 ≡ false) ×
+    (scheduled true true true 192 320 ≡ true) ×
+    (scheduled true true true 192 321 ≡ false) ×
+    (trial true 12 12 b ≡ none) × (trial false 12 12 b ≡ some 12) ×
+    (trial true 12 13 b ≡ some 12)
+reserve-example b paid = rw paid (refl,refl,refl,refl,refl,refl,refl)

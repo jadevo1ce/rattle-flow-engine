@@ -1,0 +1,1440 @@
+-- Phase II dispatch and accounting. Numerical oracles are shared
+-- between the scalar loop and the projection of tableau.Fine below.
+-- No floating pricing result is a certificate of exact optimality.
+use RosterSpec.Roster as R
+use Flow.ResidentTrial as W
+use Flow.PhaseSchedule as P
+from Flow.Simplex use Distinct
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌
+use native.Nat as N
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_or, set, length-set, get_or-set_same, get_or-set-ne
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Option use Option, none, some, none-ne-some
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+-- Exact definitions of the comparison and scratch writes used by
+-- tableau. Only slots that have been overwritten may enter the log.
+abbrev pub same : R.Vec → ℕ → W.Basis → ℕ → Bool
+same _ _ _ zero = true
+same hist base basis (suc i) =
+    same hist base basis i && eqb (get_or basis i 0) (get_or hist (base + i) 0)
+
+abbrev pub Fresh : R.Vec → W.Basis → ℕ → Type 0
+Fresh hist basis used =
+    (k : ℕ) → k < used → same hist (k * length basis) basis (length basis) ≡ false
+
+abbrev pub save : R.Vec → ℕ → W.Basis → ℕ → R.Vec
+save hist _ _ zero = hist
+save hist base basis (suc i) = set (save hist base basis i) (base + i) (get_or basis i 0)
+
+pub comparison : (h : R.Vec) (base : ℕ) (b : W.Basis) (n : ℕ) →
+    same h base b n ≡ true ↔ R.Match b h base n
+comparison h base b zero = (λ _ i hi. absurd (omega),λ _. refl)
+comparison h base b (suc n) =
+    let ih = comparison h base b n in
+    (λ ok i hi. read i hi (ih.0 grind) grind (eqb i n) refl,
+     λ all. grind (ih.1 (λ i hi. all i omega),all n omega))
+  where
+    read : (i : ℕ) → i < suc n → R.Match b h base n → R.at h (base + n) ≡ R.at b n →
+        (z : Bool) → eqb i n ≡ z → R.at h (base + i) ≡ R.at b i
+    read i hi earlier last false eq = earlier i grind
+    read i hi earlier last true eq = subst (λ j. R.at h (base + j) ≡ R.at b j) (grind) last
+
+pub freshness : (h : R.Vec) (b : W.Basis) (k : ℕ) → Fresh h b k ↔ R.Fresh b h k
+freshness h b k =
+    (λ f i hi eq. absurd (grind (f i hi,(comparison h (i * length b) b (length b)).1 eq)),
+     λ f i hi. let bad : same h (i * length b) b (length b) ≢ true = λ yes. f i hi ((comparison h (i * length b) b (length b)).0 yes) in grind)
+
+pub saved : (h : R.Vec) (base : ℕ) (b : W.Basis) (n : ℕ) →
+    base + n ≤ length h →
+    (length (save h base b n) ≡ length h) × R.Stored b h (save h base b n) base n
+saved h base b zero fits = (refl,(λ i hi. absurd (omega),λ _ _. refl,λ _ _. refl))
+saved h base b (suc n) fits =
+    let old = save h base b n in
+    let ih = saved h base b n omega in
+    let tail = length-set old (base + n) (R.at b n) in
+    (tail ∙ ih.0,
+     (λ i hi. read old ih.1.0 ih.0 i hi (eqb i n) refl,
+     λ i hi. get_or-set-ne old (base + n) i (R.at b n) 0 (λ eq. absurd (omega)) ∙ ih.1.1 i hi,
+     λ i hi. get_or-set-ne old (base + n) i (R.at b n) 0 (λ eq. absurd (omega)) ∙ ih.1.2 i omega))
+  where
+    read : (old : R.Vec) → R.Match b old base n → length old ≡ length h →
+        (i : ℕ) → i < suc n → (z : Bool) → eqb i n ≡ z →
+        R.at (set old (base + n) (R.at b n)) (base + i) ≡ R.at b i
+    read old earlier len i hi true eq =
+        let k : i ≡ n = grind in
+        subst (λ j. R.at (set old (base + n) (R.at b n)) (base + j) ≡ R.at b j)
+              (sym k) (get_or-set_same old (base + n) (R.at b n) 0 omega)
+    read old earlier len i hi false eq =
+        get_or-set-ne old (base + n) (base + i) (R.at b n) 0 (λ e. absurd (grind)) ∙ earlier i grind
+
+abbrev pub Skipped : (ℕ → ℕ) → ℕ → Type 0
+Skipped test end = (j : ℕ) → j < end → test j ≡ 0
+
+abbrev pub First : (ℕ → ℕ) → ℕ → ℕ → ℕ → Type 0
+First test end j code =
+    Skipped test j × (((j ≡ end) × (code ≡ 0)) ⊎
+      ((j < end) × (0 < code) × (test j ≡ code)))
+
+-- A point contains the complete tableau (including RHS) and the
+-- ordered basis. A zero leaving-row code means no leaving row.
+abbrev pub Point : Type 0 → Type 0
+Point X = X × W.Basis
+
+pub record Ops (X : Type 0) : Type 0 where
+  pub end : ℕ
+  pub width : ℕ
+  -- The comparison here is rc < -(noise * magnitude), including its
+  -- unordered behaviour. Membership and comparison are separate.
+  pub strict : Point X → ℕ → Bool
+  pub leave : Point X → ℕ → ℕ
+  pub sweep : Point X → ℕ → ℕ → X
+  -- Ray and ambiguous-column observations when there is no exit.
+  pub missing : Point X → ℕ → Bool × Bool
+
+abbrev pub nonbasic : W.Basis → ℕ → Bool
+nonbasic b j = W.admissible (λ i. not (eqb (R.at b i) j)) (length b)
+
+abbrev pub wanted : W.Basis → ℕ → Bool → Bool
+wanted b j strict = nonbasic b j && strict
+
+abbrev pub Result : Type 0 → Type 0
+Result X = Bool × Point X × W.History × ℕ × Bool
+
+mod _ {X : Type 0} (o : Ops X) where
+  abbrev pub offer : Point X → ℕ → ℕ
+  offer t j = cond (wanted t.1 j (o.strict t j)) (o.leave t j + 1) 0
+
+  abbrev pub skip : Point X → ℕ → Bool
+  skip t j = not (wanted t.1 j (o.strict t j))
+
+  abbrev pub scan : Point X → ℕ
+  scan t = W.scan (skip t) 0 o.end
+
+  pub ignored : (t : Point X) (j : ℕ) → offer t j ≡ 0 ↔ skip t j ≡ true
+  ignored t j = (λ h. grind,λ h. grind)
+
+  pub quiet : (t : Point X) → Skipped (offer t) o.end → scan t ≡ 0
+  quiet t h = W.first (skip t) 0 o.end 0 (λ j lo hi. (ignored t j).0 (h j omega))
+
+  pub selected : (t : Point X) (j code : ℕ) → First (offer t) o.end j code →
+      0 < code → (scan t ≡ suc j) × (o.leave t j + 1 ≡ code) × (j < o.end) ×
+      ((i : ℕ) → i < length t.1 → R.at t.1 i ≢ j)
+  selected t j code (prior,inl end) positive = absurd (omega only (end.1,positive))
+  selected t j code (prior,inr hit) positive =
+      let win : wanted t.1 j (o.strict t j) ≡ true = grind (hit.2) in
+      let nb : nonbasic t.1 j ≡ true = grind in
+      (W.first (skip t) 0 o.end (suc j)
+        (omega,omega only hit.0,grind,λ i lo hi. (ignored t i).0 (prior i hi)),
+       grind (hit.2),hit.0,λ i hi eq.
+       absurd (grind (W.at-row (λ k. not (eqb (R.at t.1 k) j)) (length t.1) nb i hi)))
+
+  abbrev pub pivot : Point X → ℕ → ℕ → Point X
+  pivot t i j = (o.sweep t i j,P.exchange t.1 (i,j))
+
+  -- Reference loop. Its head is already in the visited set. Rejected
+  -- leaves can set solver flags and a repeated basis ends the loop
+  -- without spending a pivot. Both are reasons to replay the old path.
+  abbrev prior : Point X → W.History → ℕ → ℕ → ℕ →
+      (Point X → W.History → ℕ → Result X) → Result X
+  prior t h paid j zero next = ((o.missing t j).0,t,t.1 ∷ h,paid,(o.missing t j).1)
+  prior t h paid j (suc i) next =
+      let z = pivot t i j in
+      let unique = W.fresh (t.1 ∷ h) z.1 in
+      let charge = P.commit_step paid 16 unique in
+      cond (eqb charge paid) (false,t,t.1 ∷ h,paid,false) (next z (t.1 ∷ h) charge)
+
+  abbrev choose : Point X → W.History → ℕ → ℕ →
+      (Point X → W.History → ℕ → Result X) → Result X
+  choose t h paid zero _ = (false,t,t.1 ∷ h,paid,false)
+  choose t h paid (suc j) next = prior t h paid j (o.leave t j) next
+
+  abbrev pub legacy : ℕ → Point X → W.History → ℕ → Result X
+  legacy zero t h paid = (false,t,t.1 ∷ h,paid,false)
+  legacy (suc budget) t h paid = choose t h paid (scan t) (legacy budget)
+
+  pub transition : (t : Point X) (h : W.History) (i j paid k : ℕ) →
+      scan t ≡ suc j → o.leave t j ≡ suc i →
+      P.Fresh P.basisEq (t.1 ∷ h) (P.exchange t.1 (i,j)) → paid < 16 →
+      legacy (suc k) t h paid ≡ legacy k (pivot t i j) (t.1 ∷ h) (suc paid)
+  transition t h i j paid k entry exit fresh room =
+      let b = P.exchange t.1 (i,j) in
+      let fee = (P.commit_budget paid 16 (W.fresh (t.1 ∷ h) b)).0.1
+          (room,(P.fresh_iff P.basisEq (t.1 ∷ h) b).1 fresh) in
+      let diff : eqb (suc paid) paid ≡ false = grind in
+      ap (λ c. choose t h paid c (legacy k)) entry ∙
+      ap (λ r. prior t h paid j r (legacy k)) exit ∙
+      ap (λ d. cond (eqb d paid) (false,t,t.1 ∷ h,paid,false)
+                  (legacy k (pivot t i j) (t.1 ∷ h) d)) fee ∙
+      ap (λ x. cond x (false,t,t.1 ∷ h,paid,false)
+                   (legacy k (pivot t i j) (t.1 ∷ h) (suc paid))) diff
+
+-- Host-side checks, phrased on ordered blocks, newest first.
+abbrev pub Change : ℕ → W.Basis → W.Basis → Type 0
+Change end a b =
+    (i : ℕ) × (i < length a) × (R.at b i < end) × (R.at a i ≢ R.at b i) ×
+    ((j : ℕ) → i ≢ j → R.at b j ≡ R.at a j)
+
+abbrev pub Audit : ℕ → ℕ → W.Basis → W.Basis → W.History → Type 0
+Audit w end start b [] = (b ≡ start) × R.Legal b w
+Audit w end start b (a ∷ h) = Change end a b × R.Legal b w × Audit w end start a h
+
+pub last-valid : (w end : ℕ) (start b : W.Basis) (h : W.History) →
+    Audit w end start b h → R.Legal b w
+last-valid w end start b [] h = h.1
+last-valid w end start b (_ ∷ _) h = h.1
+
+pub exchange : (a b : W.Basis) (i j end w : ℕ) →
+    R.Legal a w → i < length a → j < end → end ≤ w →
+    ((l : ℕ) → l < length a → R.at a l ≢ j) →
+    b ≡ P.exchange a (i,j) → Change end a b × R.Legal b w
+exchange a b i j end w old row col width nb next =
+    let len = ap length next ∙ length-set a i j in
+    let slot = ap (λ v. R.at v i) next ∙ get_or-set_same a i j 0 row in
+    let fixed : (r : ℕ) → i ≢ r → R.at b r ≡ R.at a r =
+          λ r ne. ap (λ v. R.at v r) next ∙ get_or-set-ne a i r j 0 ne in
+    ((i,row,omega,λ e. nb i row (e ∙ slot),fixed),
+     λ r hr. (range slot fixed r omega (eqb i r) refl,
+        λ l lo. unique slot fixed r l omega lo (eqb i r) (eqb i l) refl refl))
+  where
+    range : R.at b i ≡ j → ((r : ℕ) → i ≢ r → R.at b r ≡ R.at a r) →
+        (r : ℕ) → r < length a → (hit : Bool) → eqb i r ≡ hit → R.at b r < w
+    range slot fixed r hr true eq = grind
+    range slot fixed r hr false eq = omega only ((old r hr).0,fixed r (λ e. absurd (grind)))
+    unique : R.at b i ≡ j → ((r : ℕ) → i ≢ r → R.at b r ≡ R.at a r) →
+        (r l : ℕ) → r < length a → l < r → (x y : Bool) →
+        eqb i r ≡ x → eqb i l ≡ y → R.at b l ≢ R.at b r
+    unique slot fixed r l hr lo true _ eq _ =
+        λ e. nb l omega (sym (fixed l (λ q. absurd (grind))) ∙ e ∙ grind)
+    unique slot fixed r l hr lo false true eq hit =
+        λ e. nb r hr (sym (fixed r (λ q. absurd (grind))) ∙ sym e ∙ grind)
+    unique slot fixed r l hr lo false false eq ne =
+        λ e. (old r hr).1 l lo
+            (sym (fixed l (λ q. absurd (grind))) ∙ e ∙ fixed r (λ q. absurd (grind)))
+
+mod _ {X : Type 0} (o : Ops X) where
+  -- The scalar oracles above replace price, leave and sweep. All other
+  -- Fine and Refined fields are the actual column, row and buffer tests.
+  abbrev pub Fine : Point X → R.Vec → ℕ → Point X → R.Vec → Type 0
+  Fine t initial zero z mem = (z ≡ t) × (mem ≡ initial)
+  Fine t initial (suc k) z mem =
+      (prev : Point X) × (j code : ℕ) × (before : R.Vec) ×
+      Fine t initial k prev before × Fresh before prev.1 k ×
+      (mem ≡ save before (k * length prev.1) prev.1 (length prev.1)) ×
+      First (offer o prev) o.end j code × (2 ≤ code) × (code ≤ length prev.1 + 1) ×
+      (z.0 ≡ o.sweep prev (code - 2) j) × (z.1 ≡ set prev.1 (code - 2) j)
+
+  abbrev pub Refined : Point X → R.Vec → Point X → R.Vec → ℕ → ℕ → Type 0
+  Refined t initial z out k limit =
+      (prior : R.Vec) × Fine t initial k z prior × Fresh prior z.1 k ×
+      (out ≡ save prior (k * length z.1) z.1 (length z.1)) ×
+      ((k ≡ limit) ⊎ ((k < limit) × Skipped (offer o z) o.end))
+
+  pub width : (t : Point X) (initial : R.Vec) (k : ℕ) (z : Point X) (mem : R.Vec) →
+      Fine t initial k z mem → length z.1 ≡ length t.1
+  width t init zero z mem trace = ap (λ v. length v.1) trace.0
+  width t init (suc k) z mem trace =
+      ap length trace.11 ∙ length-set trace.0.1 (trace.2 - 2) trace.1 ∙
+      width t init k trace.0 trace.3 trace.4
+
+
+
+pub save-length : (h : R.Vec) (base : ℕ) (b : W.Basis) (n : ℕ) →
+    length (save h base b n) ≡ length h
+save-length h base b zero = refl
+save-length h base b (suc n) =
+    length-set (save h base b n) (base + n) (R.at b n) ∙ save-length h base b n
+
+pub recorded : (a : W.Basis) (h : W.History) (before mem : R.Vec) (k : ℕ) →
+    length h ≡ k → W.Ordered (length a) h → W.Packed (length a) h before →
+    Fresh before a k → mem ≡ save before (k * length a) a (length a) →
+    suc k * length a ≤ length mem →
+    W.Ordered (length a) (a ∷ h) × W.Packed (length a) (a ∷ h) mem
+recorded a h before mem k count order storage fr eq room =
+    let off = k * length a in
+    let size = ap length eq ∙ save-length before off a (length a) in
+    let copy = (saved before off a (length a) (omega only (size,room,N.suc-mul k (length a)))).1 in
+    let stored = subst (λ m. R.Stored a before m off (length a)) (sym eq) copy in
+    W.remember a h before mem order storage
+      (subst (R.Fresh a before) (sym count) ((freshness before a k).0 fr))
+      (subst (λ n. R.Stored a before mem (n * length a) (length a)) (sym count) stored)
+
+mod _ {X : Type 0} (o : Ops X) where
+  -- Prefix equivalence for any residual budget. The scratch arena can
+  -- start with an arbitrary stale prefix left over by the coarse pass.
+  abbrev pub Prefix : Point X → ℕ → Point X → R.Vec → Type 0
+  Prefix t k z mem =
+      (h : W.History) × (length h ≡ k) ×
+      W.Ordered (length z.1) (z.1 ∷ h) × W.Packed (length z.1) (z.1 ∷ h) mem ×
+      Audit o.width o.end t.1 z.1 h ×
+      ((paid r : ℕ) → paid + k ≤ 16 →
+         legacy o (k + r) t [] paid ≡ legacy o r z h (paid + k))
+
+  pub stored : (t : Point X) (initial : R.Vec) (k : ℕ) (z : Point X) (prior out : R.Vec) →
+      o.end ≤ o.width → R.Legal t.1 o.width → Fine o t initial k z prior → Fresh prior z.1 k →
+      out ≡ save prior (k * length z.1) z.1 (length z.1) →
+      suc k * length z.1 ≤ length out → Prefix t k z out
+  stored t initial zero z prior out end legal trace fr eq room =
+      let seed = recorded z.1 [] prior out 0 refl tt tt fr eq room in
+      let key = ap (λ v. v.1) trace.0 in
+      ([],refl,seed.0,seed.1,(key,subst (λ v. R.Legal v o.width) (sym key) legal),
+       λ paid r _.
+         ap (λ k. legacy o k t [] paid) (N.zero-add r) ∙
+         ap (λ v. legacy o r v [] paid) (sym trace.0) ∙
+         ap (legacy o r z []) (sym (N.add-zero paid)))
+  stored t initial (suc k) z prior out end legal trace fr eq room =
+      let prev = trace.0 in let j = trace.1 in let i = trace.2 - 2 in
+      let len = ap length trace.11 ∙ length-set prev.1 i j in
+      let mem = ap length eq ∙ save-length prior (suc k * length z.1) z.1 (length z.1) in
+      let fit = ap (λ m. suc k * m) len in
+      let remaining : suc k * length prev.1 ≤ length prior =
+           omega only (mem,fit,room,N.suc-mul (suc k) (length z.1)) in
+      let ih = stored t initial k prev trace.3 prior end legal trace.4 trace.5 trace.6 remaining in
+      let h = prev.1 ∷ ih.0 in
+      let here = recorded z.1 h prior out (suc k) (ap suc ih.1)
+          (subst (λ m. W.Ordered m h) (sym len) ih.2)
+          (subst (λ m. W.Packed m h prior) (sym len) ih.3) fr eq room in
+      let choice = selected o prev j trace.2 trace.7 (omega only trace.8) in
+      let old = last-valid o.width o.end t.1 prev.1 ih.0 ih.4 in
+      let safe = exchange prev.1 z.1 i j o.end o.width old (omega only (trace.8,trace.9))
+                      choice.2 end choice.3 trace.11 in
+      let step : z ≡ pivot o prev i j = ap₂ (λ a b. (a,b)) trace.10 trace.11 in
+      let fresh = subst (P.Fresh P.basisEq h) trace.11 here.0.1 in
+      (h,ap suc ih.1,here.0,here.1,(safe.0,safe.1,ih.4),λ paid r cap.
+          ap (λ d. legacy o d t [] paid) (N.suc-add k r ∙ sym (N.add-suc k r)) ∙
+          ih.5 paid (suc r) (omega only cap) ∙
+          transition o prev ih.0 i j (paid + k) r choice.0
+            (omega only (choice.1,trace.8)) fresh (omega only cap) ∙
+          ap (λ v. legacy o r v h (suc (paid + k))) (sym step) ∙
+          ap (legacy o r z h) (sym (N.add-suc paid k)))
+
+-- Read exactly the returned slots. A successful result has one more
+-- snapshot than the number of charged pivots, even when the cap is 0.
+abbrev pub read : R.Vec → ℕ → ℕ → W.Basis
+read mem base zero = []
+read mem base (suc m) = R.at mem base ∷ read mem (suc base) m
+
+abbrev pub unpack : R.Vec → ℕ → ℕ → W.History
+unpack mem m zero = []
+unpack mem m (suc k) = read mem (k * m) m ∷ unpack mem m k
+
+pub block : (mem : R.Vec) (base : ℕ) (b : W.Basis) →
+    R.Match b mem base (length b) → read mem base (length b) ≡ b
+block mem base [] ok = refl
+block mem base (x ∷ b) ok =
+    ap₂ (λ l r. l ∷ r)
+      (ap (R.at mem) (sym (N.add-zero base)) ∙ ok 0 omega)
+      (block mem (suc base) b (λ i hi. ap (R.at mem) (N.suc-add base i ∙ sym (N.add-suc base i)) ∙
+                  ok (suc i) omega))
+
+pub unpacked : (mem : R.Vec) (m : ℕ) (h : W.History) →
+    W.Ordered m h → W.Packed m h mem → unpack mem m (length h) ≡ h
+unpacked mem m [] order packed = refl
+unpacked mem m (b ∷ h) order packed =
+    let base = length h * m in
+    let part = subst (R.Match b mem base) (sym order.0) packed.0 in
+    ap₂ (λ l r. l ∷ r)
+        (ap (read mem base) (sym order.0) ∙ block mem base b part)
+        (unpacked mem m h order.2 packed.1)
+
+pub distinct : (m : ℕ) (h : W.History) → W.Ordered m h → Distinct h
+distinct m [] _ = tt
+distinct m (b ∷ h) order = (order.1,distinct m h order.2)
+
+mod _ {X : Type 0} (o : Ops X) where
+  pub terminal : (z : Point X) (h : W.History) (paid k limit : ℕ) →
+      (k ≡ limit) ⊎ ((k < limit) × Skipped (offer o z) o.end) →
+      legacy o (limit - k) z h paid ≡ (false,z,z.1 ∷ h,paid,false)
+  terminal z h paid k limit (inl full) =
+      let e : limit - k ≡ 0 = omega in ap (λ n. legacy o n z h paid) e
+  terminal z h paid k limit (inr stop) =
+      let r = limit - k - 1 in
+      let more : limit - k ≡ suc r = omega only stop.0 in
+      ap (λ n. legacy o n z h paid) more ∙
+      ap (λ j. choose o z h paid j (legacy o r)) (quiet o z stop.1)
+
+  abbrev pub Checked : Point X → Point X → R.Vec → ℕ → ℕ → Type 0
+  Checked t z out k limit =
+      (h : W.History) × (unpack out (length z.1) (suc k) ≡ z.1 ∷ h) ×
+      (length h ≡ k) × W.Ordered (length z.1) (z.1 ∷ h) × Audit o.width o.end t.1 z.1 h ×
+      ((j : ℕ) → j < (suc k) * length z.1 → R.at out j ≡ R.at (W.blocks (z.1 ∷ h)) j) ×
+      ((paid : ℕ) → paid + limit ≤ 16 →
+         legacy o limit t [] paid ≡ (false,z,z.1 ∷ h,paid + k,false))
+
+  -- This is the refinement equivalence, including prior pivot debt.
+  -- The coarse solver's scratch history is deliberately unconstrained.
+  pub forward : (t : Point X) (initial : R.Vec) (z : Point X) (out : R.Vec) (k limit : ℕ) →
+      o.end ≤ o.width → R.Legal t.1 o.width → suc k * length z.1 ≤ length out →
+      Refined o t initial z out k limit → Checked t z out k limit
+  forward t initial z out k limit end legal room receipt =
+      let path = stored o t initial k z receipt.0 out end legal receipt.1 receipt.2 receipt.3 room in
+      let h = path.0 in
+      let le : k ≤ limit = elim receipt.4 [ inl e ↦ omega | inr p ↦ omega only p.0 ] in
+      let count : length (z.1 ∷ h) ≡ suc k = ap suc path.1 in
+      let cells = (W.prefix (length z.1) (z.1 ∷ h) out path.2).0 path.3 in
+      let extent = ap (λ n. n * length z.1) count in
+      (h,ap (unpack out (length z.1)) (sym count) ∙ unpacked out (length z.1) (z.1 ∷ h) path.2 path.3,
+       path.1,path.2,path.4,λ j hi. cells j (omega only (hi,extent)),λ paid cap.
+         ap (λ n. legacy o n t [] paid) (omega only le) ∙
+         path.5 paid (limit - k) (omega only (cap,le)) ∙ terminal z h (paid + k) k limit receipt.4)
+
+
+-- Recreate the host visit set. Scanning for a changed index is sound:
+-- there is exactly one changed row, so the returned index is in range.
+abbrev pub unchanged : W.Basis → W.Basis → ℕ → Bool
+unchanged a b r = eqb (R.at b r) (R.at a r)
+
+pub changed-row : (end : ℕ) (a b : W.Basis) → Change end a b →
+    (i : ℕ) × (W.scan (unchanged a b) 0 (length a) ≡ suc i) ×
+    (i < length a) × (R.at b i < end) × (R.at a i ≢ R.at b i)
+changed-row end a b step =
+    (step.0,W.first (unchanged a b) 0 (length a) (suc step.0)
+       (omega,omega only step.1,grind (step.3),
+        λ i lo hi. grind (step.4 i (λ e. absurd (omega)))),step.1,step.2,step.3)
+
+abbrev pub replay : W.History → W.History
+replay [] = []
+replay (b ∷ h) = let earlier = replay h in cond (W.fresh earlier b) (b ∷ earlier) earlier
+
+pub replayed : (m : ℕ) (h : W.History) → W.Ordered m h → replay h ≡ h
+replayed m [] _ = refl
+replayed m (b ∷ h) order =
+    ap (λ v. cond (W.fresh v b) (b ∷ v) v) (replayed m h order.2) ∙
+    ap (λ e. cond e (b ∷ h) h) ((P.fresh_iff P.basisEq h b).1 order.1)
+
+-- The exact phase sees the entire ordinary history unless mixed RHS
+-- starts a new epoch. With no exact pass that set is dead, represented
+-- by the current singleton. Mixed may elide replay even with no debit.
+abbrev pub handoff : Bool → Bool → W.Basis → W.History → ℕ → W.History
+handoff cert mixed b h paid = cond cert (cond (mixed && ltb 0 paid) [ b ] h) [ b ]
+
+abbrev pub install : Bool → Bool → W.Basis → W.History → W.History
+install cert mixed b h = cond (cert && not mixed) (replay h) [ b ]
+
+pub history : (cert mixed : Bool) (b : W.Basis) (h : W.History) (paid : ℕ) →
+    W.Ordered (length b) (b ∷ h) → length h ≤ paid →
+    install cert mixed b (b ∷ h) ≡ handoff cert mixed b (b ∷ h) paid
+history false _ _ _ _ _ _ = refl
+history true false b h _ order _ = replayed (length b) (b ∷ h) order
+history true true b [] paid _ _ = elim (ltb 0 paid) as (λ e. [ b ] ≡ cond e [ b ] [ b ]) [ true ↦ refl | false ↦ refl ]
+history true true b (a ∷ h) paid _ charged =
+    let reset : ltb 0 paid ≡ true = grind in
+    sym (ap (λ flag. cond flag [ b ] (b ∷ a ∷ h)) reset)
+
+pub epoch : (cert mixed : Bool) (b : W.Basis) (h : W.History) (paid : ℕ)
+    (repairs : List (P.Request ℕ ℕ)) →
+    W.Ordered (length b) (b ∷ h) → paid ≤ 16 →
+    P.PathOK P.basisEq P.exchange 16 b (install cert mixed b (b ∷ h)) paid repairs →
+    Distinct (P.finish P.basisEq P.exchange 16 b (install cert mixed b (b ∷ h)) repairs).1 ×
+    (paid + length (P.pivots repairs) ≤ 16) × (paid + suc (P.retries repairs) ≤ 17)
+epoch cert mixed b h paid repairs order cap path =
+    let live = install cert mixed b (b ∷ h) in
+    let uniq = active (cert && not mixed) (replayed (length b) (b ∷ h) order) in
+    let theorem = P.epoch P.basisEq P.exchange 16 b live paid repairs uniq cap path in
+    (theorem.0,theorem.1,omega only (theorem.1,P.retry_count repairs))
+  where
+    active : (keep : Bool) → replay (b ∷ h) ≡ b ∷ h →
+        Distinct (cond keep (replay (b ∷ h)) [ b ])
+    active false eq = (tt,tt)
+    active true eq = subst Distinct (sym eq) (distinct (length b) (b ∷ h) order)
+
+
+-- run_distinct already has its own coarse semantics and internal scan
+-- credits. Treat it as the same deterministic observation in both calls.
+-- The Boolean in Coarse and Result denotes unbounded, not successful.
+abbrev pub Coarse : Type 0 → Type 0
+Coarse X = Point X → ℕ → ℕ → Bool × Point X
+
+abbrev pub Wire : Type 0 → Type 0
+Wire X = Point X × R.Vec × ℕ
+
+abbrev pub reserve : Bool → Bool → ℕ → ℕ → ℕ → Bool
+reserve cert retain m n paid = cert && retain && eqb m n && eqb m (16 - paid)
+
+abbrev pub attempt : Bool → ℕ → ℕ → Bool
+attempt maybe m paid = leb 12 m && ltb paid 16 && not maybe
+
+pub gate : (cert retain : Bool) (m n paid : ℕ) →
+    attempt (reserve cert retain m n paid) m paid ≡ true ↔
+    (12 ≤ m) × (paid < 16) × ((cert ≡ true) → (retain ≡ true) → m ≡ n → m ≢ 16 - paid)
+gate cert retain m n paid = ((λ e. (grind,grind,λ a b c d. absurd (grind))),back)
+  where
+    back : (12 ≤ m) × (paid < 16) × ((cert ≡ true) → (retain ≡ true) → m ≡ n → m ≢ 16 - paid) →
+        attempt (reserve cert retain m n paid) m paid ≡ true
+    back h =
+        let blocked : reserve cert retain m n paid ≢ true = λ e. h.2 grind grind grind grind in
+        grind (h.0,h.1)
+
+abbrev pub observed : {X : Type 0} → Bool → Bool → Result X → Result X
+observed cert mixed a = (a.0,a.1,handoff cert mixed a.1.1 a.2 a.3,a.3,a.4)
+
+-- Code 1 is a coarse ray. An optimal pass charges exactly the number
+-- of history records after the first. This is the caller's accounting,
+-- computed from the copied blocks, independently of the trace proof.
+abbrev pub decode : {X : Type 0} → Bool → Bool → ℕ → Wire X → Result X
+decode cert mixed paid a =
+    let log = unpack a.1 (length a.0.1) (a.2 - 1) in
+    cond (eqb a.2 1) (true,a.0,[],paid,false)
+      (false,a.0,install cert mixed a.0.1 log,paid + (length log - 1),false)
+
+mod _ {X : Type 0} (o : Ops X) (coarse : Coarse X) where
+  -- The width and valid-basis conditions at the coarse boundary also
+  -- follow from the host's readHistory checks. They are explicit here.
+  abbrev pub PhaseTwo : Point X → ℕ → ℕ → ℕ → Wire X → Type 0
+  PhaseTwo t budget credit limit a =
+      (o.end ≤ o.width) × (limit ≤ 16) × (limit < budget) ×
+      (length a.1 ≡ budget * length a.0.1) ×
+      (((a.2 ≡ 1) × (coarse t budget credit ≡ (true,a.0))) ⊎
+       ((mid : Point X) × (prior : R.Vec) × (coarse t budget credit ≡ (false,mid)) ×
+        R.Legal mid.1 o.width × (used : ℕ) × (used ≤ limit) × (a.2 ≡ used + 2) ×
+        Refined o mid prior a.0 a.1 used limit))
+
+  pub status : (t : Point X) (budget credit limit : ℕ) (a : Wire X) →
+      PhaseTwo t budget credit limit a →
+      ((a.2 ≡ 1) ⊎ ((2 ≤ a.2) × (a.2 ≤ limit + 2))) ×
+      (a.2 ≤ 18) × (a.2 - 1 ≤ budget)
+  status t budget credit limit a ok = elim ok.4 [
+        inl ray ↦ (inl ray.0,omega only ray.0,omega only ray.0)
+      | inr fine ↦ (inr (omega only fine.6,omega only (fine.5,fine.6)),
+           omega only (ok.1,fine.5,fine.6),omega only (ok.2,fine.5,fine.6)) ]
+
+  abbrev pub settle : Bool → Bool → ℕ → Bool × Point X → Result X
+  settle cert mixed paid (true,z) = (true,z,[],paid,false)
+  settle cert mixed paid (false,z) =
+      observed cert mixed (legacy o (16 - paid) z [] paid)
+
+  pub publish : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ) (a : Wire X) →
+      paid ≤ 16 → PhaseTwo t budget credit (16 - paid) a →
+      decode cert mixed paid a ≡ settle cert mixed paid (coarse t budget credit)
+  publish cert mixed t budget credit paid a cap (end,lim,scans,shape,inl ray) =
+      let is-ray : eqb a.2 1 ≡ true = grind (ray.0) in
+      rw (is-ray,ray.1) refl
+  publish cert mixed t budget credit paid a cap (end,lim,scans,shape,inr fine) =
+      let k = fine.4 in let m = length a.0.1 in
+      let le : suc k ≤ budget = omega only (fine.5,scans) in
+      let room : suc k * m ≤ length a.1 =
+            omega only (shape,N.mul-le-mul_right m le) in
+      let proof = forward o fine.0 fine.1 a.0 a.1 k (16 - paid) end fine.3 room fine.7 in
+      let h = proof.0 in
+      let hist = a.0.1 ∷ h in
+      let full : eqb a.2 1 ≡ false = grind (fine.6) in
+      let count : a.2 - 1 ≡ suc k = omega only fine.6 in
+      let readback = ap (unpack a.1 m) count ∙ proof.1 in
+      let debit : paid + (length hist - 1) ≡ paid + k = omega only proof.2 in
+      let restored = history cert mixed a.0.1 h (paid + k) proof.3 (omega only proof.2) in
+      let cost : paid + (16 - paid) ≤ 16 = omega only cap in
+      let confirmed = proof.6 paid cost in
+      rw (full,readback,debit,restored,fine.2,confirmed) refl
+
+
+-- Both the guard in lp.ts and the adapter may decline the staged pass.
+-- An absent packet covers a trap. Code 0, stale memory, bad outputs and
+-- a failed final host copy have the same externally invisible effect.
+abbrev pub receive : {X : Type 0} → Bool → Bool → ℕ → Bool → Bool →
+    Option (Wire X) → Option (Result X)
+receive cert mixed paid launch ok none = none
+receive cert mixed paid launch ok (some a) =
+    cond (launch && ok && ltb 0 a.2) (some (decode cert mixed paid a)) none
+
+abbrev pub transaction : {X B : Type 0} → Result X → B → Option (Result X) → Bool × Result X × B
+transaction initial extra none = (false,initial,extra)
+transaction initial extra (some z) = (true,z,extra)
+
+pub rollback : {X B : Type 0} (cert mixed : Bool) (paid : ℕ) (launch ok : Bool)
+    (raw : Option (Wire X)) (initial : Result X) (extra : B) →
+    (launch ≡ false) ⊎ (ok ≡ false) ⊎ (raw ≡ none) ⊎
+      ((a : Wire X) × (raw ≡ some a) × (a.2 ≡ 0)) →
+    transaction initial extra (receive cert mixed paid launch ok raw) ≡ (false,initial,extra)
+rollback _ _ _ _ _ none initial extra _ = refl
+rollback cert mixed paid launch ok (some a) initial extra reject =
+    let refused : launch && ok && ltb 0 a.2 ≡ false = elim reject [
+         inl off ↦ grind
+       | inr rest ↦ elim rest [
+            inl fail ↦ grind
+          | inr other ↦ elim other [
+               inl missing ↦ absurd (none-ne-some a (sym missing))
+             | inr zeroed ↦ grind (zeroed.1,zeroed.2) ] ] ] in
+    rw refused refl
+
+abbrev pub resume : {X : Type 0} → Result X → Option (Result X) → Result X
+resume ordinary none = ordinary
+resume ordinary (some z) = z
+
+mod _ {X : Type 0} (o : Ops X) (coarse : Coarse X) where
+  -- A reserved exact exchange must be decided using the coarse basis.
+  -- If such a reserve is even possible no fused call is launched.
+  abbrev pub ordinary : Bool → Bool → Bool → (W.Basis → Bool) →
+      Point X → ℕ → ℕ → ℕ → Result X
+  ordinary cert mixed maybe artificial t budget credit paid =
+      let stage = coarse t budget credit in
+      cond (not stage.0 && maybe && artificial stage.1.1)
+           (false,stage.1,[ stage.1.1 ],paid,false)
+           (settle o coarse cert mixed paid stage)
+
+  -- A valid success presupposes the arithmetic contract of run_phase_two.
+  -- A structural history check alone does not verify arbitrary table values.
+  abbrev pub Valid : Point X → ℕ → ℕ → ℕ → Bool → Option (Wire X) → Type 0
+  Valid t budget credit paid ok raw =
+      (a : Wire X) → raw ≡ some a → ok ≡ true → 0 < a.2 →
+      PhaseTwo o coarse t budget credit (16 - paid) a
+
+  pub equivalent : (cert mixed maybe : Bool) (artificial : W.Basis → Bool)
+      (t : Point X) (budget credit paid : ℕ) (ok : Bool) (raw : Option (Wire X)) →
+      Valid t budget credit paid ok raw →
+      let original = ordinary cert mixed maybe artificial t budget credit paid in
+      let call = receive cert mixed paid (attempt maybe (length t.1) paid) ok raw in
+      resume original call ≡ original
+  equivalent _ _ _ _ _ _ _ _ _ none _ = refl
+  equivalent cert mixed maybe artificial t budget credit paid ok (some a) valid =
+      let flag = attempt maybe (length t.1) paid && ok && ltb 0 a.2 in
+      choose-commit flag refl
+    where
+      choose-commit : (flag : Bool) → attempt maybe (length t.1) paid && ok && ltb 0 a.2 ≡ flag →
+          let original = ordinary cert mixed maybe artificial t budget credit paid in
+          resume original (cond flag (some (decode cert mixed paid a)) none) ≡ original
+      choose-commit false eq = refl
+      choose-commit true eq =
+          let done = valid a refl grind grind in
+          let s = coarse t budget credit in
+          let disabled : not s.0 && maybe && artificial s.1.1 ≡ false = grind in
+          publish o coarse cert mixed t budget credit paid a grind done ∙
+            sym (ap (λ x. cond x (false,s.1,[ s.1.1 ],paid,false)
+                    (settle o coarse cert mixed paid s)) disabled)
+
+
+-- A cycle is detected after the speculative write, at the next loop
+-- head. In the scalar path it is detected before committing that pivot.
+abbrev pub Repeated : R.Vec → W.Basis → ℕ → Type 0
+Repeated mem b k = (r : ℕ) × (r < k) × same mem (r * length b) b (length b) ≡ true
+
+pub stale : (mem : R.Vec) (b : W.Basis) (h : W.History) (k : ℕ) →
+    W.Ordered (length b) h → W.Packed (length b) h mem → length h ≡ k →
+    Repeated mem b k → ¬ P.Fresh P.basisEq h b
+stale mem b h k order packed count repeated fr =
+    let free = (W.roster b h mem order packed).1 fr in
+    free repeated.0 (omega only (repeated.1,count))
+        ((comparison mem (repeated.0 * length b) b (length b)).0 repeated.2)
+
+mod _ {X : Type 0} (o : Ops X) where
+  pub repeat-stop : (t : Point X) (h : W.History) (i j paid r : ℕ) →
+      scan o t ≡ suc j → o.leave t j ≡ suc i →
+      ¬ P.Fresh P.basisEq (t.1 ∷ h) (P.exchange t.1 (i,j)) →
+      legacy o (suc r) t h paid ≡ (false,t,t.1 ∷ h,paid,false)
+  repeat-stop t h i j paid r entry exit repeated =
+      let b = P.exchange t.1 (i,j) in
+      let same-charge = (P.cycle_free P.basisEq (t.1 ∷ h) b paid 16 repeated).1 in
+      let unchanged : eqb paid paid ≡ true = grind in
+      ap (λ c. choose o t h paid c (legacy o r)) entry ∙
+      ap (λ row. prior o t h paid j row (legacy o r)) exit ∙
+      ap (λ d. cond (eqb d paid) (false,t,t.1 ∷ h,paid,false)
+                  (legacy o r (pivot o t i j) (t.1 ∷ h) d)) same-charge ∙
+      ap (λ x. cond x (false,t,t.1 ∷ h,paid,false)
+                   (legacy o r (pivot o t i j) (t.1 ∷ h) paid)) unchanged
+
+  pub repeated : (t : Point X) (initial : R.Vec) (k : ℕ) (z : Point X) (prior : R.Vec)
+      (paid limit : ℕ) → o.end ≤ o.width → R.Legal t.1 o.width →
+      paid + limit ≤ 16 → suc k ≤ limit → suc k * length z.1 ≤ length prior →
+      Fine o t initial (suc k) z prior → Repeated prior z.1 (suc k) →
+      (prev : Point X) × (h : W.History) × (length h ≡ k) × (prev.1 ≢ z.1) ×
+      (legacy o limit t [] paid ≡ (false,prev,prev.1 ∷ h,paid + k,false))
+  repeated t init k z mem paid limit end valid cap room slots trace repeat =
+      let prev = trace.0 in let i = trace.2 - 2 in let j = trace.1 in
+      let len = ap length trace.11 ∙ length-set prev.1 i j in
+      let fit = ap (λ m. suc k * m) len in
+      let pre = stored o t init k prev trace.3 mem end valid trace.4 trace.5 trace.6
+                       (omega only (fit,slots)) in
+      let h = prev.1 ∷ pre.0 in
+      let old = stale mem z.1 h (suc k)
+           (subst (λ m. W.Ordered m h) (sym len) pre.2)
+           (subst (λ m. W.Packed m h mem) (sym len) pre.3)
+           (ap suc pre.1) repeat in
+      let decision = selected o prev j trace.2 trace.7 (omega only trace.8) in
+      let row : i < length prev.1 = omega only (trace.8,trace.9) in
+      let changed : prev.1 ≢ z.1 = λ eq. decision.3 i row
+           (ap (λ b. R.at b i) (eq ∙ trace.11) ∙ get_or-set_same prev.1 i j 0 row) in
+      let suffix = limit - suc k in
+      (prev,pre.0,pre.1,changed,
+       ap (λ n. legacy o n t [] paid) (omega only room) ∙
+       pre.5 paid (suc suffix) (omega only (cap,room)) ∙
+       repeat-stop prev pre.0 i j (paid + k) suffix decision.0
+         (omega only (trace.8,decision.1)) (λ f. old (subst (P.Fresh P.basisEq h) (sym trace.11) f)))
+
+  -- A no-leave proposal cannot be silently skipped. Replay produces
+  -- the old ray and ambiguity observations exactly at that first column.
+  pub no-leave : (t : Point X) (initial : R.Vec) (k : ℕ) (z : Point X) (mem : R.Vec)
+      (paid limit j : ℕ) → o.end ≤ o.width → R.Legal t.1 o.width →
+      paid + limit ≤ 16 → k < limit → suc k * length z.1 ≤ length mem →
+      Fine o t initial k z mem → Fresh mem z.1 k → First (offer o z) o.end j 1 →
+      (h : W.History) × (length h ≡ k) × (scan o z ≡ suc j) × (o.leave z j ≡ 0) ×
+      (legacy o limit t [] paid ≡
+          ((o.missing z j).0,z,z.1 ∷ h,paid + k,(o.missing z j).1))
+  no-leave t init k z mem paid limit j end valid cap room slots trace fr first =
+      let final = save mem (k * length z.1) z.1 (length z.1) in
+      let cells = save-length mem (k * length z.1) z.1 (length z.1) in
+      let pre = stored o t init k z mem final end valid trace fr refl (omega only (cells,slots)) in
+      let hit = selected o z j 1 first omega in
+      let missing : o.leave z j ≡ 0 = omega only hit.1 in
+      let suffix = limit - suc k in
+      (pre.0,pre.1,hit.0,missing,ap (λ n. legacy o n t [] paid) (omega only room) ∙
+        pre.5 paid (suc suffix) (omega only (cap,room)) ∙
+        ap (λ c. choose o z pre.0 (paid + k) c (legacy o suffix)) hit.0 ∙
+        ap (λ r. prior o z pre.0 (paid + k) j r (legacy o suffix)) missing)
+
+
+-- Fine room is a suffix of the *same* external 16-pivot allowance.
+-- A ray does not debit refinement. The separate coarse scan credit
+-- never enters the paid counter, nor is it reused as extra fuel.
+pub records : (mem : R.Vec) (m k : ℕ) → length (unpack mem m k) ≡ k
+records mem m zero = refl
+records mem m (suc k) = ap suc (records mem m k)
+
+pub debit : {X : Type 0} (cert mixed : Bool) (paid : ℕ) (a : Wire X) →
+    (decode cert mixed paid a).3 ≡ paid + (a.2 - 2)
+debit {X = X} cert mixed paid a = bill (eqb a.2 1) refl
+  where
+    bill : (ray : Bool) → eqb a.2 1 ≡ ray →
+        let log = unpack a.1 (length a.0.1) (a.2 - 1) in
+        (cond {A = Result X} ray (true,a.0,[],paid,false)
+          (false,a.0,install cert mixed a.0.1 log,paid + (length log - 1),false)).3
+        ≡ paid + (a.2 - 2)
+    bill true eq = grind
+    bill false _ = omega only (records a.1 (length a.0.1) (a.2 - 1))
+
+mod _ {X : Type 0} (o : Ops X) (coarse : Coarse X) where
+  pub ledger : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ) (a : Wire X) →
+      paid ≤ 16 → PhaseTwo o coarse t budget credit (16 - paid) a →
+      let state = decode cert mixed paid a in
+      (state.3 ≡ paid + (a.2 - 2)) × (paid ≤ state.3) × (state.3 ≤ 16) ×
+      (16 - state.3 + (a.2 - 2) ≡ 16 - paid) × Distinct state.2
+  ledger cert mixed t budget credit paid a cap (end,lim,scans,shape,inl ray) =
+      let code : eqb a.2 1 ≡ true = grind (ray.0) in
+      rw code (omega only ray.0,omega,cap,omega only ray.0,tt)
+  ledger cert mixed t budget credit paid a cap (end,lim,scans,shape,inr fine) =
+      let k = fine.4 in let m = length a.0.1 in
+      let le : suc k ≤ budget = omega only (fine.5,scans) in
+      let room : suc k * m ≤ length a.1 = omega only (shape,N.mul-le-mul_right m le) in
+      let check = forward o fine.0 fine.1 a.0 a.1 k (16 - paid) end fine.3 room fine.7 in
+      let full : eqb a.2 1 ≡ false = grind (fine.6) in
+      let count : a.2 - 1 ≡ suc k = omega only fine.6 in
+      let readback = ap (unpack a.1 m) count ∙ check.1 in
+      let unique = (epoch cert mixed a.0.1 check.0 (paid + k) []
+            check.3 (omega only (cap,fine.5)) tt).0 in
+      let q : length (a.0.1 ∷ check.0) - 1 ≡ a.2 - 2 = omega only (check.2,fine.6) in
+      rw (full,readback,q) (refl,omega,omega only (cap,fine.5,fine.6),
+         omega only (cap,fine.5,fine.6),unique)
+
+  pub shared : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ) (a : Wire X)
+      (repairs : List (P.Request ℕ ℕ)) →
+      paid ≤ 16 → PhaseTwo o coarse t budget credit (16 - paid) a →
+      let s = decode cert mixed paid a in
+      P.PathOK P.basisEq P.exchange 16 s.1.1 s.2 s.3 repairs →
+      Distinct (P.finish P.basisEq P.exchange 16 s.1.1 s.2 repairs).1 ×
+      (paid + (a.2 - 2) + length (P.pivots repairs) ≤ 16) ×
+      (paid + (a.2 - 2) + suc (P.retries repairs) ≤ 17)
+  shared cert mixed t budget credit paid a repairs cap done legal =
+      let s = decode cert mixed paid a in
+      let bill = ledger cert mixed t budget credit paid a cap done in
+      let steps = P.epoch P.basisEq P.exchange 16 s.1.1 s.2 s.3 repairs bill.4 bill.2 legal in
+      (steps.0,omega only (steps.1,bill.0),omega only (steps.1,bill.0,P.retry_count repairs))
+
+
+-- A concrete two-column check. Both prices are negative, so scanning
+-- alternates the nonbasic index. A second exchange writes a repeated
+-- basis privately and must never be committed. Initial memory is dirty.
+abbrev pub toggle : Ops ℕ
+toggle = record { end = 2; width = 2;
+    strict = λ _ _. true; leave = λ _ _. 1;
+    sweep = λ t _ _. suc t.0; missing = λ _ _. (false,true) }
+
+abbrev pub example-start : Point ℕ
+example-start = (0,[ 0 ])
+
+abbrev pub example-end : Point ℕ
+example-end = (1,[ 1 ])
+
+example-legal : R.Legal example-start.1 2
+example-legal i hi =
+    let eq : i ≡ 0 = omega in
+    (subst (λ j. R.at example-start.1 j < 2) (sym eq) omega,λ j lo. absurd (omega))
+
+example-first : First (offer toggle example-start) 2 1 2
+example-first =
+    (λ j lt. subst (λ k. offer toggle example-start k ≡ 0)
+           (let e : 0 ≡ j = omega in e) refl,
+     inr (omega,omega,refl))
+
+example-stage : Fine toggle example-start [ 1,1,0 ] 1 example-end [ 0,1,0 ]
+example-stage = (example-start,1,2,[ 1,1,0 ],(refl,refl),
+    λ i hi. absurd (omega),refl,example-first,omega,omega,refl,refl)
+
+example-fresh : Fresh [ 0,1,0 ] example-end.1 1
+example-fresh i hi = subst
+    (λ k. same [ 0,1,0 ] (k * length example-end.1) example-end.1 (length example-end.1) ≡ false)
+    (let e : 0 ≡ i = omega in e) refl
+
+pub last-pivot :
+    Refined toggle example-start [ 1,1,0 ] example-end [ 0,1,0 ] 1 1 ×
+    (legacy toggle 1 example-start [] 15 ≡ (false,example-end,[ [ 1 ],[ 0 ] ],16,false)) ×
+    (scan toggle example-end ≡ 1)
+last-pivot =
+    let receipt : Refined toggle example-start [ 1,1,0 ] example-end [ 0,1,0 ] 1 1 =
+         ([ 0,1,0 ],example-stage,example-fresh,refl,inl refl) in
+    let w = forward toggle example-start [ 1,1,0 ] example-end [ 0,1,0 ] 1 1
+                    omega example-legal omega receipt in
+    (receipt,w.6 15 omega ∙
+         ap (λ h. (false,example-end,h,16,false)) (sym w.1),refl)
+
+pub cycle :
+    (prev : Point ℕ) × (h : W.History) × (length h ≡ 1) × (prev.1 ≢ [ 0 ]) ×
+    (legacy toggle 2 example-start [] 14 ≡ (false,prev,prev.1 ∷ h,15,false))
+cycle =
+    repeated toggle example-start [ 1,1,0 ] 1 (2,[ 0 ]) [ 0,1,0 ] 14 2
+        omega example-legal omega omega omega
+        (example-end,0,2,[ 0,1,0 ],example-stage,example-fresh,refl,
+          (λ i lt. absurd (omega),inr (omega,omega,refl)),omega,omega,refl,refl)
+        (0,omega,refl)
+
+pub zero-limit : Refined toggle example-start [ 1 ] example-start [ 0 ] 0 0 ×
+    (unpack [ 0 ] 1 1 ≡ [ [ 0 ] ]) × (scan toggle example-start ≡ 2)
+zero-limit = (([ 1 ],(refl,refl),λ r hi. absurd (omega),refl,inl refl),refl,refl)
+
+
+-- The new terminal event is *before* the already visited exchange.
+-- The last stored block is the current basis. A match is required
+-- strictly before this block, so the current basis cannot witness it.
+mod _ {X : Type 0} (o : Ops X) where
+  abbrev pub FineRepeat : Point X → R.Vec → Point X → R.Vec → ℕ → ℕ → Type 0
+  FineRepeat t initial z out k limit =
+      (0 < k) × (k < limit) × (prior : R.Vec) × Fine o t initial k z prior ×
+      Fresh prior z.1 k × (out ≡ save prior (k * length z.1) z.1 (length z.1)) ×
+      (j code : ℕ) × First (offer o z) o.end j code × (2 ≤ code) ×
+      (code ≤ length z.1 + 1) × Repeated out (P.exchange z.1 (code - 2,j)) k
+
+  -- The legacy caller sees the same ordered proposal, but does not
+  -- install or bill it. In particular neither the ray nor ambiguity
+  -- branch for a missing leaving row can be reported this way.
+  abbrev pub RepeatChoice : Point X → W.History → ℕ → ℕ → Type 0
+  RepeatChoice z h i j =
+      (scan o z ≡ suc j) × (o.leave z j ≡ suc i) × (j < o.end) × (i < length z.1) ×
+      (z.1 ≢ P.exchange z.1 (i,j)) × (¬ P.Fresh P.basisEq h (P.exchange z.1 (i,j)))
+
+  pub blocked : (z : Point X) (out : R.Vec) (k j code : ℕ) (h : W.History) →
+      length h ≡ k → W.Ordered (length z.1) (z.1 ∷ h) →
+      W.Packed (length z.1) (z.1 ∷ h) out →
+      First (offer o z) o.end j code → 2 ≤ code → code ≤ length z.1 + 1 →
+      Repeated out (P.exchange z.1 (code - 2,j)) k →
+      RepeatChoice z h (code - 2) j
+  blocked z out k j code h count order pack first lo hi repeat =
+      let i = code - 2 in
+      let key = P.exchange z.1 (i,j) in
+      let chosen = selected o z j code first omega in
+      let fit = length-set z.1 i j in
+      let row : i < length z.1 = omega in
+      let change : z.1 ≢ key = λ eq. chosen.3 i row
+          (ap (λ b. R.at b i) eq ∙ get_or-set_same z.1 i j 0 row) in
+      let hit = stale out key h k
+          (subst (λ m. W.Ordered m h) (sym fit) order.2)
+          (subst (λ m. W.Packed m h out) (sym fit) pack.1) count repeat in
+      (chosen.0,omega only (chosen.1,lo),chosen.2,row,change,hit)
+
+  pub revisit-forward : (t : Point X) (initial : R.Vec) (z : Point X) (out : R.Vec) (k limit : ℕ) →
+      o.end ≤ o.width → R.Legal t.1 o.width → suc k * length z.1 ≤ length out →
+      (s : FineRepeat t initial z out k limit) →
+      (audit : Checked o t z out k limit) × RepeatChoice z audit.0
+          (s.7 - 2) s.6
+  revisit-forward t initial z out k limit end legal room stop =
+      let path = stored o t initial k z stop.2 out end legal stop.3 stop.4 stop.5 room in
+      let h = path.0 in let i = stop.7 - 2 in let j = stop.6 in
+      let last = blocked z out k j stop.7 h path.1 path.2 path.3 stop.8 stop.9 stop.10 stop.11 in
+      let bad : ¬ P.Fresh P.basisEq (z.1 ∷ h) (P.exchange z.1 (i,j)) = λ fresh. last.5 fresh.1 in
+      let count : length (z.1 ∷ h) ≡ suc k = ap suc path.1 in
+      let cells = (W.prefix (length z.1) (z.1 ∷ h) out path.2).0 path.3 in
+      let extent = ap (λ n. n * length z.1) count in
+      let suffix = limit - suc k in
+      let audit : Checked o t z out k limit =
+          (h,ap (unpack out (length z.1)) (sym count) ∙ unpacked out (length z.1) (z.1 ∷ h) path.2 path.3,
+           path.1,path.2,path.4,λ r hi. cells r (omega only (hi,extent)),λ paid cap.
+             ap (λ n. legacy o n t [] paid) (omega only stop.1) ∙
+             path.5 paid (suc suffix) (omega only (cap,stop.1)) ∙
+             repeat-stop o z h i j (paid + k) suffix last.0 last.1 bad) in
+      (audit,last)
+
+  pub requires-leave : (z : Point X) (h : W.History) (i j enter : ℕ) →
+      RepeatChoice z h i j → First (offer o z) o.end enter 1 → ⊥
+  requires-leave z h i j enter stop missing =
+      let choose = selected o z enter 1 missing omega in
+      let e : enter ≡ j = omega only (choose.0,stop.0) in
+      absurd (omega only (ap (o.leave z) e,choose.1,stop.1))
+
+
+  -- With ordinary pricing the exact pass must still reject the
+  -- repeated key. Mixed RHS creates a new epoch. That makes this
+  -- *different* key fresh, without spending a pivot in advance.
+  pub repair-history : (z : Point X) (h : W.History) (i j paid : ℕ) →
+      W.Ordered (length z.1) (z.1 ∷ h) → RepeatChoice z h i j → paid < 16 →
+      let key = P.exchange z.1 (i,j) in
+      let ordinary = install true false z.1 (z.1 ∷ h) in
+      let mixed = install true true z.1 (z.1 ∷ h) in
+      (P.visit P.basisEq ordinary key 2 ≡ 0) ×
+      (P.commit_step paid 16 (W.fresh ordinary key) ≡ paid) ×
+      (P.visit P.basisEq mixed key 2 ≡ 2) ×
+      (P.commit_step paid 16 (W.fresh mixed key) ≡ suc paid)
+  repair-history z h i j paid order stop cap =
+      let key = P.exchange z.1 (i,j) in
+      let tape = install true false z.1 (z.1 ∷ h) in
+      let stored = replayed (length z.1) (z.1 ∷ h) order in
+      let old : ¬ P.Fresh P.basisEq tape key = λ x.
+            stop.5 (subst (λ v. P.Fresh P.basisEq v key) stored x).1 in
+      let refuse = P.cycle_free P.basisEq tape key paid 16 old in
+      let fresh : P.Fresh P.basisEq [ z.1 ] key = (stop.4,tt) in
+      (refuse.0,refuse.1,(P.visit_iff P.basisEq [ z.1 ] key 2).1 (refl,fresh),
+       (P.commit_budget paid 16 (W.fresh [ z.1 ] key)).0.1
+         (cap,(P.fresh_iff P.basisEq [ z.1 ] key).1 fresh))
+
+-- The old wire convention is preserved. A revisit is normalized
+-- only for *reading* the log and computing the pivot debit.
+abbrev pub signal : ℕ → ℕ → Bool
+signal limit code =
+    (ltb 0 code && leb code (limit + 2)) || (ltb 19 code && ltb code (limit + 19))
+
+abbrev pub count : ℕ → ℕ
+count code = cond (ltb 19 code) (code - 19) (code - 2)
+
+abbrev pub normalized : {X : Type 0} → Wire X → Wire X
+normalized a = cond (ltb 19 a.2) (a.0,a.1,a.2 - 17) a
+
+pub disjoint : (limit code : ℕ) → limit ≤ 16 →
+    (signal limit code ≡ true ↔
+      ((code ≡ 1) ⊎ ((2 ≤ code) × (code ≤ limit + 2)) ⊎
+        ((20 ≤ code) × (code < limit + 19)))) ×
+    (signal limit 19 ≡ false) × (signal limit 0 ≡ false) ×
+    (signal limit code ≡ true → code ≤ 34)
+disjoint limit code small =
+    ((split (ltb 19 code) (eqb 1 code) refl refl,
+      λ alt. elim alt [ inl ray ↦ grind
+                      | inr fine ↦ elim fine [ inl old ↦ grind (old.0,old.1)
+                                             | inr stop ↦ grind (stop.0,stop.1) ] ]),
+      grind,refl,λ yes-code. grind)
+  where
+    split : (new ray : Bool) → ltb 19 code ≡ new → eqb 1 code ≡ ray →
+        signal limit code ≡ true → (code ≡ 1) ⊎ ((2 ≤ code) × (code ≤ limit + 2)) ⊎
+        ((20 ≤ code) × (code < limit + 19))
+    split true _ x y ok = inr (inr (grind,grind))
+    split false true x y ok = inl grind
+    split false false x y ok = inr (inl (grind,grind))
+
+pub converted : {X : Type 0} (a : Wire X) (k : ℕ) →
+    a.2 ≡ k + 19 → 0 < k → (normalized a ≡ (a.0,a.1,k + 2)) × (count a.2 ≡ k)
+converted a k code pos =
+    let yes-code : ltb 19 a.2 ≡ true = grind in
+    let steps : a.2 - 17 ≡ k + 2 = omega in
+    rw (yes-code,steps) (refl,omega)
+
+
+mod _ {X : Type 0} (o : Ops X) (coarse : Coarse X) where
+  abbrev pub Revisit : Point X → ℕ → ℕ → ℕ → Wire X → Type 0
+  Revisit t budget credit limit a =
+      (o.end ≤ o.width) × (limit ≤ 16) × (limit < budget) ×
+      (length a.1 ≡ budget * length a.0.1) ×
+      (mid : Point X) × (prior : R.Vec) × (coarse t budget credit ≡ (false,mid)) ×
+      R.Legal mid.1 o.width × (used : ℕ) × (a.2 ≡ used + 19) ×
+      FineRepeat o mid prior a.0 a.1 used limit
+
+  abbrev pub Accepted : Point X → ℕ → ℕ → ℕ → Wire X → Type 0
+  Accepted t budget credit limit a =
+      PhaseTwo o coarse t budget credit limit a ⊎ Revisit t budget credit limit a
+
+  pub bounds : (t : Point X) (budget credit limit : ℕ) (a : Wire X) →
+      Accepted t budget credit limit a →
+      (signal limit a.2 ≡ true) × (a.2 ≤ 34) × (count a.2 ≤ limit) ×
+      (suc (count a.2) ≤ budget) ×
+      ((a.2 ≤ 18) × (a.2 ≤ limit + 2) ⊎
+       (20 ≤ a.2) × (a.2 < limit + 19) × (0 < count a.2) × (count a.2 < limit))
+  bounds t budget credit limit a (inl old) =
+      let bound = status o coarse t budget credit limit a old in
+      let test : ltb 19 a.2 ≡ false = grind (bound.1) in
+      let cases : (0 < a.2) × (a.2 ≤ limit + 2) =
+            elim bound.0 [ inl ray ↦ (omega,omega) | inr ready ↦ (omega only ready.0,ready.1) ] in
+      rw test (grind (cases.0,cases.1),omega only bound.1,omega only cases.1,
+               omega only (cases.1,old.2),inl (bound.1,cases.1))
+  bounds t budget credit limit a (inr event) =
+      let changes = (converted a event.8 event.9 event.10.0).1 in
+      let lo : 20 ≤ a.2 = omega only (event.9,event.10.0) in
+      let hi : a.2 < limit + 19 = omega only (event.9,event.10.1) in
+      (grind,omega only (event.1,hi),omega only (changes,event.10.1),
+       omega only (changes,event.2,event.10.1),
+       inr (lo,hi,omega only (changes,event.10.0),omega only (changes,event.10.1)))
+
+  pub event : (t : Point X) (budget credit limit : ℕ) (a : Wire X)
+      (e : Revisit t budget credit limit a) →
+      (audit : Checked o e.4 a.0 a.1 e.8 limit) ×
+      RepeatChoice o a.0 audit.0 (e.10.7 - 2) e.10.6
+  event t budget credit limit a e =
+      let inside : suc e.8 ≤ budget = omega only (e.2,e.10.1) in
+      let room = N.mul-le-mul_right (length a.0.1) inside in
+      revisit-forward o e.4 e.5 a.0 a.1 e.8 limit e.0 e.7 (omega only (room,e.3)) e.10
+
+  pub accepted-publish : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ) (a : Wire X) →
+      paid ≤ 16 → Accepted t budget credit (16 - paid) a →
+      decode cert mixed paid (normalized a) ≡ settle o coarse cert mixed paid (coarse t budget credit)
+  accepted-publish cert mixed t budget credit paid a cap (inl old) =
+      let test : ltb 19 a.2 ≡ false = grind ((status o coarse t budget credit (16 - paid) a old).1) in
+      rw test (publish o coarse cert mixed t budget credit paid a cap old)
+  accepted-publish cert mixed t budget credit paid a cap (inr e) =
+      let audit = (event t budget credit (16 - paid) a e).0 in
+      let k = e.8 in let h = audit.0 in let m = length a.0.1 in
+      let fixed = (converted a k e.9 e.10.0).0 in
+      let coarse-hit = e.6 in
+      let done : eqb (k + 2) 1 ≡ false = grind in
+      let readback = ap (unpack a.1 m) (let n : k + 2 - 1 ≡ suc k = omega in n) ∙ audit.1 in
+      let debit : paid + (length (a.0.1 ∷ h) - 1) ≡ paid + k = omega only audit.2 in
+      let restored = history cert mixed a.0.1 h (paid + k) audit.3 (omega only audit.2) in
+      let final = audit.6 paid (omega only cap) in
+      rw (fixed,done,readback,debit,restored,coarse-hit,final) refl
+
+
+  pub accepted-ledger : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ) (a : Wire X) →
+      paid ≤ 16 → Accepted t budget credit (16 - paid) a →
+      let s = decode cert mixed paid (normalized a) in
+      (s.3 ≡ paid + count a.2) × (paid ≤ s.3) × (s.3 ≤ 16) ×
+      (16 - s.3 + count a.2 ≡ 16 - paid) × Distinct s.2 × (20 ≤ a.2 → s.3 < 16)
+  accepted-ledger cert mixed t budget credit paid a cap (inl old) =
+      let hi = (status o coarse t budget credit (16 - paid) a old).1 in
+      let test : ltb 19 a.2 ≡ false = grind in
+      let q = ledger o coarse cert mixed t budget credit paid a cap old in
+      rw test (q.0,q.1,q.2,q.3,q.4,λ impossible. absurd (omega only (hi,impossible)))
+  accepted-ledger cert mixed t budget credit paid a cap (inr e) =
+      let path = event t budget credit (16 - paid) a e in
+      let k = e.8 in let h = path.0.0 in let m = length a.0.1 in
+      let fixed = converted a k e.9 e.10.0 in
+      let finished : eqb (k + 2) 1 ≡ false = grind in
+      let readback = ap (unpack a.1 m) (let n : k + 2 - 1 ≡ suc k = omega in n) ∙ path.0.1 in
+      let charge : paid + (length (a.0.1 ∷ h) - 1) ≡ paid + k = omega only path.0.2 in
+      let extra : paid + k < 16 = omega only (e.10.1,cap) in
+      let unique = (epoch cert mixed a.0.1 h (paid + k) [] path.0.3
+            (omega only extra) tt).0 in
+      rw (fixed.0,fixed.1,finished,readback,charge)
+           (refl,omega,omega only extra,omega only extra,unique,λ _. extra)
+
+  pub accepted-shared : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ) (a : Wire X)
+      (repairs : List (P.Request ℕ ℕ)) →
+      paid ≤ 16 → Accepted t budget credit (16 - paid) a →
+      let s = decode cert mixed paid (normalized a) in
+      P.PathOK P.basisEq P.exchange 16 s.1.1 s.2 s.3 repairs →
+      Distinct (P.finish P.basisEq P.exchange 16 s.1.1 s.2 repairs).1 ×
+      (paid + count a.2 + length (P.pivots repairs) ≤ 16) ×
+      (paid + count a.2 + suc (P.retries repairs) ≤ 17)
+  accepted-shared cert mixed t budget credit paid a repairs cap done legal =
+      let s = decode cert mixed paid (normalized a) in
+      let bill = accepted-ledger cert mixed t budget credit paid a cap done in
+      let steps = P.epoch P.basisEq P.exchange 16 s.1.1 s.2 s.3 repairs bill.4 bill.2 legal in
+      (steps.0,omega only (steps.1,bill.0),omega only (steps.1,bill.0,P.retry_count repairs))
+
+-- Expose the adapter's actual split at code 20. A coarse ray has no
+-- history and no charge. The 19 gap is never a second zero-step code.
+abbrev pub admitted : ℕ → ℕ → Bool
+admitted limit code = ltb 0 code &&
+    cond (leb 20 code) (ltb (code - 19) limit) (leb code (limit + 2))
+
+pub adapter : (limit code : ℕ) → limit ≤ 16 → admitted limit code ≡ signal limit code
+adapter limit code small = grind
+
+abbrev pub deliver : {X : Type 0} → Bool → Bool → ℕ → Bool → Bool →
+    Option (Wire X) → Option (Result X)
+deliver cert mixed paid launch ok none = none
+deliver cert mixed paid launch ok (some a) =
+    cond (launch && ok && admitted (16 - paid) a.2)
+         (some (decode cert mixed paid (normalized a))) none
+
+pub discard : {X B : Type 0} (cert mixed : Bool) (paid : ℕ) (launch ok : Bool)
+    (raw : Option (Wire X)) (initial : Result X) (extra : B) →
+    (launch ≡ false) ⊎ (ok ≡ false) ⊎ (raw ≡ none) ⊎
+      ((a : Wire X) × (raw ≡ some a) × (signal (16 - paid) a.2 ≡ false)) →
+    transaction initial extra (deliver cert mixed paid launch ok raw) ≡ (false,initial,extra)
+discard _ _ _ _ _ none initial extra _ = refl
+discard cert mixed paid launch ok (some a) initial extra reject =
+    let test = adapter (16 - paid) a.2 omega in
+    let failed : launch && ok && admitted (16 - paid) a.2 ≡ false = elim reject [
+         inl off ↦ grind
+       | inr rest ↦ elim rest [
+            inl fail ↦ grind
+          | inr other ↦ elim other [
+               inl missing ↦ absurd (none-ne-some a (sym missing))
+             | inr invalid ↦ grind (invalid.1,invalid.2) ] ] ] in
+    rw failed refl
+
+mod _ {X : Type 0} (o : Ops X) (coarse : Coarse X) where
+  pub accepted-equivalent : (cert mixed maybe : Bool) (artificial : W.Basis → Bool)
+      (t : Point X) (budget credit paid : ℕ) (ok : Bool) (raw : Option (Wire X)) →
+      ((a : Wire X) → raw ≡ some a → ok ≡ true → signal (16 - paid) a.2 ≡ true →
+          Accepted o coarse t budget credit (16 - paid) a) →
+      let original = ordinary o coarse cert mixed maybe artificial t budget credit paid in
+      let call = deliver cert mixed paid (attempt maybe (length t.1) paid) ok raw in
+      resume original call ≡ original
+  accepted-equivalent _ _ _ _ _ _ _ _ _ none _ = refl
+  accepted-equivalent cert mixed maybe artificial t budget credit paid ok (some a) valid =
+      let flag = attempt maybe (length t.1) paid && ok && admitted (16 - paid) a.2 in
+      choose-commit flag refl
+    where
+      choose-commit : (flag : Bool) →
+          attempt maybe (length t.1) paid && ok && admitted (16 - paid) a.2 ≡ flag →
+          let original = ordinary o coarse cert mixed maybe artificial t budget credit paid in
+          resume original (cond flag (some (decode cert mixed paid (normalized a))) none) ≡ original
+      choose-commit false eq = refl
+      choose-commit true eq =
+          let done = valid a refl grind (sym (adapter (16 - paid) a.2 omega) ∙ grind) in
+          let s = coarse t budget credit in
+          let disabled : not s.0 && maybe && artificial s.1.1 ≡ false = grind in
+          accepted-publish o coarse cert mixed t budget credit paid a grind done ∙
+            sym (ap (λ x. cond x (false,s.1,[ s.1.1 ],paid,false)
+                    (settle o coarse cert mixed paid s)) disabled)
+
+
+-- Old cycle example, now observed immediately *before* the attempted
+-- second exchange. Decoding code 20 preserves both audited snapshots.
+abbrev pub cycle-wire : Wire ℕ
+cycle-wire = (example-end,[ 0,1,0 ],20)
+
+abbrev pub coarse-example : Coarse ℕ
+coarse-example t _ _ = (false,t)
+
+pub witnessed : Revisit toggle coarse-example example-start 3 0 2 cycle-wire
+witnessed =
+    (omega,omega,omega,refl,example-start,[ 1,1,0 ],refl,example-legal,1,refl,
+      (omega,omega,[ 0,1,0 ],example-stage,example-fresh,refl,0,2,
+       (λ i hi. absurd (omega),inr (omega,omega,refl)),omega,omega,(0,omega,refl)))
+
+pub repeat-example :
+    (deliver true false 14 true true (some cycle-wire) ≡
+       some (false,example-end,[ [ 1 ],[ 0 ] ],15,false)) ×
+    (deliver true true 14 true true (some cycle-wire) ≡
+       some (false,example-end,[ [ 1 ] ],15,false)) ×
+    (legacy toggle 2 example-start [] 14 ≡ (false,example-end,[ [ 1 ],[ 0 ] ],15,false))
+unfolding witnessed
+repeat-example =
+    let w = event toggle coarse-example example-start 3 0 2 cycle-wire witnessed in
+    let k : [ [ 1 ],[ 0 ] ] ≡ example-end.1 ∷ w.0.0 = w.0.1 in
+    let replayed-log = ap replay k ∙ replayed 1 (example-end.1 ∷ w.0.0) w.0.3 ∙ sym k in
+    (ap (λ h. some (false,example-end,h,15,false)) replayed-log,
+     refl,w.0.6 14 omega ∙ ap (λ h. (false,example-end,h,15,false)) (sym k))
+
+pub boundaries :
+    (admitted 16 0 ≡ false) × (admitted 16 1 ≡ true) ×
+    (admitted 0 2 ≡ true) × (admitted 16 18 ≡ true) × (admitted 16 19 ≡ false) ×
+    (admitted 1 20 ≡ false) × (admitted 2 20 ≡ true) × (admitted 16 34 ≡ true) ×
+    (count 34 ≡ 15) × (admitted 16 35 ≡ false)
+boundaries = (refl,refl,refl,refl,refl,refl,refl,refl,refl,refl)
+
+
+-- A third, disjoint event returns a proper fine prefix for rechecking.
+-- The wire status is not a decision about rays or optimality. The
+-- ordinary final scan alone sets both no-leave observations.
+abbrev pub earlier : W.History → W.History
+earlier [] = []
+earlier (_ ∷ h) = h
+
+pub retained : (cert mixed : Bool) (b : W.Basis) (h : W.History) (paid : ℕ) →
+    W.Ordered (length b) (b ∷ h) → length h ≤ paid →
+    handoff cert mixed b (b ∷ earlier (install cert mixed b (b ∷ h))) paid ≡
+    handoff cert mixed b (b ∷ h) paid
+retained cert mixed b h paid order enough =
+    ap (λ log. handoff cert mixed b (b ∷ earlier log) paid)
+        (history cert mixed b h paid order enough) ∙
+    stable cert (mixed && ltb 0 paid)
+  where
+    stable : (enabled reset : Bool) →
+        let pass = λ (log : W.History). cond enabled (cond reset [ b ] log) [ b ] in
+        pass (b ∷ earlier (pass (b ∷ h))) ≡ pass (b ∷ h)
+    stable false _ = refl
+    stable true false = refl
+    stable true true = refl
+
+mod _ {X : Type 0} (o : Ops X) where
+  abbrev pub FineResume : Point X → R.Vec → Point X → R.Vec → ℕ → ℕ → Type 0
+  FineResume t initial z mem k limit =
+      (k < limit) × (prior : R.Vec) × Fine o t initial k z prior × Fresh prior z.1 k ×
+      (mem ≡ save prior (k * length z.1) z.1 (length z.1)) ×
+      (j : ℕ) × First (offer o z) o.end j 1
+
+  -- This result is independent of which history was installed.
+  -- It uses the actual scalar scan and leave selection once more.
+  pub recheck : (z : Point X) (j : ℕ) → First (offer o z) o.end j 1 →
+      (scan o z ≡ suc j) × (o.leave z j ≡ 0) ×
+      ((h : W.History) (paid r : ℕ) → 0 < r →
+        legacy o r z h paid ≡ ((o.missing z j).0,z,z.1 ∷ h,paid,(o.missing z j).1))
+  recheck z j hit =
+      let entry = selected o z j 1 hit omega in
+      let exit : o.leave z j ≡ 0 = omega only entry.1 in
+      (entry.0,exit,λ h paid r positive.
+          ap (λ n. legacy o n z h paid) (let e : r ≡ suc (r - 1) = omega in e) ∙
+          ap (λ c. choose o z h paid c (legacy o (r - 1))) entry.0 ∙
+          ap (λ i. prior o z h paid j i (legacy o (r - 1))) exit)
+
+  abbrev pub continued : Bool → Bool → ℕ → Wire X → Result X
+  continued cert mixed paid a =
+      let z = a.0 in
+      let log = unpack a.1 (length z.1) (a.2 - 34) in
+      let charge = paid + (length log - 1) in
+      let h = earlier (install cert mixed z.1 log) in
+      observed cert mixed (legacy o (16 - charge) z h charge)
+
+  pub resume-prefix : (t : Point X) (initial : R.Vec) (z : Point X) (mem : R.Vec) (k limit : ℕ) →
+      o.end ≤ o.width → R.Legal t.1 o.width → suc k * length z.1 ≤ length mem →
+      (s : FineResume t initial z mem k limit) →
+      (audit : Prefix o t k z mem) ×
+      (unpack mem (length z.1) (suc k) ≡ z.1 ∷ audit.0) ×
+      (scan o z ≡ suc s.5) × (o.leave z s.5 ≡ 0) ×
+      ((paid : ℕ) → paid + limit ≤ 16 →
+        legacy o limit t [] paid ≡
+          ((o.missing z s.5).0,z,z.1 ∷ audit.0,paid + k,(o.missing z s.5).1))
+  resume-prefix t initial z mem k limit end legal room s =
+      let audit = stored o t initial k z s.1 mem end legal s.2 s.3 s.4 room in
+      let shape = ap suc audit.1 in
+      let last = recheck z s.5 s.6 in
+      (audit,ap (unpack mem (length z.1)) (sym shape) ∙
+        unpacked mem (length z.1) (z.1 ∷ audit.0) audit.2 audit.3,
+       last.0,last.1,λ paid cap.
+         ap (λ n. legacy o n t [] paid) (let e : limit ≡ k + (limit - k) = omega only s.0 in e) ∙
+         audit.5 paid (limit - k) (omega only (s.0,cap)) ∙
+         last.2 audit.0 (paid + k) (limit - k) (omega only s.0))
+
+
+  pub resumed : (cert mixed : Bool) (t : Point X) (initial : R.Vec)
+      (paid : ℕ) (a : Wire X) (k : ℕ) → a.2 ≡ k + 35 →
+      o.end ≤ o.width → R.Legal t.1 o.width → suc k * length a.0.1 ≤ length a.1 →
+      (s : FineResume t initial a.0 a.1 k (16 - paid)) →
+      let old = legacy o (16 - paid) t [] paid in
+      let out = continued cert mixed paid a in
+      (out ≡ observed cert mixed old) × (out.0 ≡ (o.missing a.0 s.5).0) × (out.1 ≡ a.0) ×
+      (out.3 ≡ paid + k) × (out.3 < 16) × (out.4 ≡ (o.missing a.0 s.5).1) ×
+      (out.2 ≡ install cert mixed a.0.1 (unpack a.1 (length a.0.1) (a.2 - 34))) × Distinct out.2
+  resumed cert mixed t init paid a k code end valid room s =
+      let p = resume-prefix t init a.0 a.1 k (16 - paid) end valid room s in
+      let h = p.0.0 in let b = a.0.1 in
+      let n : a.2 - 34 ≡ suc k = omega only code in
+      let log-hit = ap (unpack a.1 (length b)) n ∙ p.1 in
+      let debit : paid + (length (b ∷ h) - 1) ≡ paid + k = omega only p.0.1 in
+      let again = earlier (install cert mixed b (b ∷ h)) in
+      let extra : paid + k < 16 = omega only s.0 in
+      let retry = (recheck a.0 s.5 s.6).2 again (paid + k) (16 - (paid + k)) (omega only extra) in
+      let bound : length h ≤ paid + k = omega only p.0.1 in
+      let same = retained cert mixed b h (paid + k) p.0.2 bound in
+      let restore = history cert mixed b h (paid + k) p.0.2 bound in
+      let unique = (epoch cert mixed b h (paid + k) [] p.0.2 (omega only extra) tt).0 in
+      let complete = p.4 paid (omega only extra) in
+      rw (log-hit,debit,retry,complete,same,sym restore)
+          (refl,refl,refl,refl,extra,refl,refl,unique)
+
+-- Keep the old dispatch intact below 35. Status 19 is still invalid.
+abbrev pub valid-code : ℕ → ℕ → Bool
+valid-code limit code = cond (leb 35 code) (ltb (code - 35) limit) (admitted limit code)
+
+abbrev pub used : ℕ → ℕ
+used code = cond (leb 35 code) (code - 35) (count code)
+
+pub split-code : (limit code : ℕ) → limit ≤ 16 →
+    (valid-code limit code ≡ true ↔
+       ((signal limit code ≡ true) ⊎ ((35 ≤ code) × (code < 35 + limit)))) ×
+    (valid-code limit 0 ≡ false) × (valid-code limit 19 ≡ false) ×
+    (valid-code limit code ≡ true → code ≤ 50)
+split-code limit code small =
+    let test = adapter limit code small in
+    let hi = (disjoint limit code small).3 in
+    ((cases (leb 35 code) refl test,λ yes-code. elim yes-code [
+         inl old ↦ grind (hi old)
+       | inr now ↦ grind (now.0,now.1) ]),refl,grind,λ pass. grind)
+  where
+    cases : (later : Bool) → leb 35 code ≡ later → admitted limit code ≡ signal limit code →
+        valid-code limit code ≡ true → (signal limit code ≡ true) ⊎ ((35 ≤ code) × (code < 35 + limit))
+    cases false eq same check = inl grind
+    cases true eq same check = inr (grind,grind)
+
+mod _ {X : Type 0} (o : Ops X) (coarse : Coarse X) where
+  abbrev pub Resume : Point X → ℕ → ℕ → ℕ → Wire X → Type 0
+  Resume t budget credit limit a =
+      (o.end ≤ o.width) × (limit ≤ 16) × (limit < budget) ×
+      (mid : Point X) × (prior : R.Vec) × (coarse t budget credit ≡ (false,mid)) ×
+      R.Legal mid.1 o.width × (k : ℕ) × (a.2 ≡ k + 35) ×
+      FineResume o mid prior a.0 a.1 k limit × (length a.1 ≡ budget * length a.0.1)
+
+  -- Accepted is the original union of coarse and repeat-stop receipts.
+  -- Complete adds the disjoint resume signal to that closed set.
+  abbrev pub Complete : Point X → ℕ → ℕ → ℕ → Wire X → Type 0
+  Complete t budget credit limit a =
+      Accepted o coarse t budget credit limit a ⊎ Resume t budget credit limit a
+
+  pub protocol : (t : Point X) (budget credit limit : ℕ) (a : Wire X) →
+      Complete t budget credit limit a →
+      (valid-code limit a.2 ≡ true) × (a.2 ≤ 50) × (used a.2 ≤ limit) ×
+      (suc (used a.2) ≤ budget) × (35 ≤ a.2 → used a.2 < limit)
+  protocol t budget credit limit a (inl old) =
+      let bound = bounds o coarse t budget credit limit a old in
+      let early : leb 35 a.2 ≡ false = grind (bound.1) in
+      let m : limit ≤ 16 = elim old [ inl settle ↦ settle.1 | inr repeat ↦ repeat.1 ] in
+      rw (early,adapter limit a.2 m)
+         (bound.0,omega only bound.1,bound.2,bound.3,λ bad. absurd (omega only (bad,bound.1)))
+  protocol t budget credit limit a (inr event) =
+      let hi : 35 ≤ a.2 = omega only event.8 in
+      let n : a.2 - 35 ≡ event.7 = omega only event.8 in
+      let room : event.7 < limit = event.9.0 in
+      let code : leb 35 a.2 ≡ true = grind in
+      rw (code,n) (grind,omega only (event.1,event.8,room),omega only room,
+          omega only (event.2,room),λ _. room)
+
+
+  -- For 35..50 only, the staged prefix is handed to the scalar loop.
+  -- The result of that call includes the original ambiguity side effect.
+  abbrev pub resolve : Bool → Bool → ℕ → Wire X → Result X
+  resolve cert mixed paid a =
+      cond (leb 35 a.2) (continued o cert mixed paid a) (decode cert mixed paid (normalized a))
+
+  pub final : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ) (a : Wire X) →
+      paid ≤ 16 → Complete t budget credit (16 - paid) a →
+      let s = resolve cert mixed paid a in
+      (s ≡ settle o coarse cert mixed paid (coarse t budget credit)) ×
+      (s.3 ≡ paid + used a.2) × (s.3 ≤ 16) × (16 - s.3 + used a.2 ≡ 16 - paid) ×
+      Distinct s.2 × (35 ≤ a.2 → s.3 < 16)
+  final cert mixed t budget credit paid a cap (inl old) =
+      let hi = (bounds o coarse t budget credit (16 - paid) a old).1 in
+      let early : leb 35 a.2 ≡ false = grind in
+      let bound = accepted-ledger o coarse cert mixed t budget credit paid a cap old in
+      rw early (accepted-publish o coarse cert mixed t budget credit paid a cap old,
+        bound.0,bound.2,bound.3,bound.4,λ e. absurd (omega only (e,hi)))
+  final cert mixed t budget credit paid a cap (inr event) =
+      let late : leb 35 a.2 ≡ true = grind (event.8) in
+      let n : a.2 - 35 ≡ event.7 = omega only event.8 in
+      let inside : suc event.7 ≤ budget = omega only (event.2,event.9.0) in
+      let room = N.mul-le-mul_right (length a.0.1) inside in
+      let r = resumed o cert mixed event.3 event.4 paid a event.7 event.8 event.0 event.6
+                    (omega only (room,event.10)) event.9 in
+      rw (late,n,event.5) (r.0,r.3,omega only r.4,omega only (r.3,r.4),r.7,λ _. r.4)
+
+  pub complete-shared : (cert mixed : Bool) (t : Point X) (budget credit paid : ℕ)
+      (a : Wire X) (repairs : List (P.Request ℕ ℕ)) →
+      paid ≤ 16 → Complete t budget credit (16 - paid) a →
+      let s = resolve cert mixed paid a in
+      P.PathOK P.basisEq P.exchange 16 s.1.1 s.2 s.3 repairs →
+      Distinct (P.finish P.basisEq P.exchange 16 s.1.1 s.2 repairs).1 ×
+      (paid + used a.2 + length (P.pivots repairs) ≤ 16) ×
+      (paid + used a.2 + suc (P.retries repairs) ≤ 17)
+  complete-shared cert mixed t budget credit paid a repairs cap done legal =
+      let s = resolve cert mixed paid a in
+      let bill = final cert mixed t budget credit paid a cap done in
+      let steps = P.epoch P.basisEq P.exchange 16 s.1.1 s.2 s.3 repairs bill.4 bill.2 legal in
+      (steps.0,omega only (steps.1,bill.1),omega only (steps.1,bill.1,P.retry_count repairs))
+
+  -- A missing packet or a failed adapter check cannot commit a prefix.
+  abbrev pub accept : Bool → Bool → ℕ → Bool → Bool → Option (Wire X) → Option (Result X)
+  accept cert mixed paid launch ok none = none
+  accept cert mixed paid launch ok (some a) =
+      cond (launch && ok && valid-code (16 - paid) a.2)
+           (some (resolve cert mixed paid a)) none
+
+  pub restore : {B : Type 0} (cert mixed : Bool) (paid : ℕ) (launch ok : Bool)
+      (raw : Option (Wire X)) (initial : Result X) (extra : B) →
+      (launch ≡ false) ⊎ (ok ≡ false) ⊎ (raw ≡ none) ⊎
+        ((a : Wire X) × (raw ≡ some a) × (valid-code (16 - paid) a.2 ≡ false)) →
+      transaction initial extra (accept cert mixed paid launch ok raw) ≡ (false,initial,extra)
+  restore _ _ _ _ _ none initial extra _ = refl
+  restore cert mixed paid launch ok (some a) initial extra reject =
+      let refused : launch && ok && valid-code (16 - paid) a.2 ≡ false = elim reject [
+          inl off ↦ grind
+        | inr other ↦ elim other [
+              inl reject ↦ grind
+            | inr last ↦ elim last [
+                 inl trap ↦ absurd (none-ne-some a (sym trap))
+               | inr bad ↦ grind (bad.1,bad.2) ] ] ] in
+      rw refused refl
+
+  pub complete-equivalent : (cert mixed maybe : Bool) (artificial : W.Basis → Bool)
+      (t : Point X) (budget credit paid : ℕ) (ok : Bool) (raw : Option (Wire X)) →
+      ((a : Wire X) → raw ≡ some a → ok ≡ true → valid-code (16 - paid) a.2 ≡ true →
+          Complete t budget credit (16 - paid) a) →
+      let original = ordinary o coarse cert mixed maybe artificial t budget credit paid in
+      let call = accept cert mixed paid (attempt maybe (length t.1) paid) ok raw in
+      resume original call ≡ original
+  complete-equivalent _ _ _ _ _ _ _ _ _ none _ = refl
+  complete-equivalent cert mixed maybe artificial t budget credit paid ok (some a) valid =
+      let enabled = attempt maybe (length t.1) paid && ok && valid-code (16 - paid) a.2 in
+      commit enabled refl
+    where
+      commit : (flag : Bool) →
+          attempt maybe (length t.1) paid && ok && valid-code (16 - paid) a.2 ≡ flag →
+          let old = ordinary o coarse cert mixed maybe artificial t budget credit paid in
+          resume old (cond flag (some (resolve cert mixed paid a)) none) ≡ old
+      commit false eq = refl
+      commit true eq =
+          let done = valid a refl grind grind in
+          let s = coarse t budget credit in
+          let disabled : not s.0 && maybe && artificial s.1.1 ≡ false = grind in
+          (final cert mixed t budget credit paid a grind done).0 ∙
+            sym (ap (λ x. cond x (false,s.1,[ s.1.1 ],paid,false)
+                    (settle o coarse cert mixed paid s)) disabled)
+
+
+-- Before the first pivot the sole leaving row exists. Afterwards the
+-- newly nonbasic column has no leaving row. The same staged prefix
+-- can lead to different scalar observations, never a predeclared ray.
+abbrev pub unavailable : Bool → Bool → Ops ℕ
+unavailable ray ambiguous = record { end = 2; width = 2;
+    strict = λ _ _. true; leave = λ t _. cond (eqb t.0 0) 1 0;
+    sweep = λ t _ _. suc t.0; missing = λ _ _. (ray,ambiguous) }
+
+abbrev pub partial : Wire ℕ
+partial = (example-end,[ 0,1,9 ],36)
+
+pub resume-example : (ray ambiguous mixed : Bool) →
+    let o = unavailable ray ambiguous in
+    Resume o coarse-example example-start 3 0 2 partial ×
+    (resolve o coarse-example true mixed 14 partial ≡
+        (ray,example-end,cond mixed [ [ 1 ] ] [ [ 1 ],[ 0 ] ],15,ambiguous))
+resume-example ray ambiguous mixed =
+    let o = unavailable ray ambiguous in
+    let history : Fine o example-start [ 1,1,9 ] 1 example-end [ 0,1,9 ] =
+         (example-start,1,2,[ 1,1,9 ],(refl,refl),λ i hi. absurd (omega),refl,
+           example-first,omega,omega,refl,refl) in
+    let unique : Fresh [ 0,1,9 ] example-end.1 1 =
+         λ r hi. subst
+             (λ i. same [ 0,1,9 ] (i * length example-end.1) example-end.1 (length example-end.1) ≡ false)
+             (let e : 0 ≡ r = omega in e) refl in
+    let prefix : FineResume o example-start [ 1,1,9 ] example-end [ 0,1,9 ] 1 2 =
+         (omega,[ 0,1,9 ],history,unique,refl,0,
+          (λ i hi. absurd (omega),inr (omega,omega,refl))) in
+    let hit : Resume o coarse-example example-start 3 0 2 partial =
+         (omega,omega,omega,example-start,[ 1,1,9 ],refl,example-legal,1,refl,prefix,refl) in
+    let path = resume-prefix o example-start [ 1,1,9 ] example-end [ 0,1,9 ] 1 2
+                        omega example-legal omega prefix in
+    let old = path.4 14 omega in
+    let exact = (final o coarse-example true mixed example-start 3 0 14 partial omega (inr hit)).0 in
+    let k : [ [ 1 ],[ 0 ] ] ≡ example-end.1 ∷ path.0.0 = path.1 in
+    (hit,exact ∙ ap (observed true mixed) old ∙
+        ap (λ h. observed true mixed (ray,example-end,h,15,ambiguous)) (sym k) ∙ ending mixed)
+  where
+    ending : (m : Bool) → observed true m (ray,example-end,[ [ 1 ],[ 0 ] ],15,ambiguous) ≡
+        (ray,example-end,cond m [ [ 1 ] ] [ [ 1 ],[ 0 ] ],15,ambiguous)
+    ending true = refl
+    ending false = refl
+
+pub no-pivot : (ray ambiguous : Bool) →
+    let o = unavailable ray ambiguous in
+    let a : Wire ℕ = (example-end,[ 1,9 ],35) in
+    Resume o coarse-example example-end 2 0 1 a ×
+    (resolve o coarse-example false false 15 a ≡ (ray,example-end,[ [ 1 ] ],15,ambiguous))
+no-pivot ray ambiguous =
+    ((omega,omega,omega,example-end,[ 0,9 ],refl,
+       (λ i hi. (subst (λ j. R.at example-end.1 j < 2) (let e : 0 ≡ i = omega in e) omega,
+                           λ j lo. absurd (omega))),0,refl,
+       (omega,[ 0,9 ],(refl,refl),λ r hi. absurd (omega),refl,0,
+        (λ i hi. absurd (omega),inr (omega,omega,refl))),refl),refl)
+
+pub resume-boundaries :
+    (valid-code 16 0 ≡ false) × (valid-code 16 1 ≡ true) ×
+    (valid-code 16 18 ≡ true) × (valid-code 16 19 ≡ false) ×
+    (valid-code 16 20 ≡ true) × (valid-code 16 34 ≡ true) ×
+    (valid-code 0 35 ≡ false) × (valid-code 1 35 ≡ true) × (used 35 ≡ 0) ×
+    (valid-code 15 50 ≡ false) × (valid-code 16 50 ≡ true) ×
+    (used 50 ≡ 15) × (valid-code 16 51 ≡ false)
+resume-boundaries = (refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl)

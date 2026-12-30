@@ -1,0 +1,566 @@
+-- The integer IDs below label the removable user groups, not the rows
+-- or variable offsets of an assembled LP. Each trial may reallocate its
+-- slack columns and change the number and order of its exact equations.
+use Flow.Certificates as C
+use Flow.PhaseSeparation as P
+use Flow.ProbeRetry as B
+use Flow.LockedEquations as L
+from Flow.ConvexCertificate use dot
+from reals.Field.CompleteField use OrderedField, rat, 𝟘, ◌≤◌
+use Flow.Simplex as S
+use Flow.SpillOptimalFace as O
+use native.Rat as Q
+use native.Int as Z
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Rat use ℚ
+from std.Bool use Bool, true, false, not, cond, false≢true, ◌||◌
+from std.Option use Option, none, some, some_inj, none-ne-some
+from std.List use List, [], ◌∷◌, get_or
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+abbrev pub Ids : Type 0
+Ids = List ℕ
+
+abbrev pub Vec : Type 0
+Vec = ℕ → ℚ
+
+abbrev pub Rows : Type 0
+Rows = ℕ → P.Row
+
+abbrev pub Base : Type 1
+Base = Vec → Type 0
+
+abbrev pub User : Type 1
+User = ℕ → Vec → Type 0
+
+abbrev pub Domain : Ids → Ids → Rows → Vec → Type 0
+Domain rs js rows = B.Domain rs js (λ i. P.entry (rows i)) (λ i. P.rhs (rows i))
+
+abbrev pub Evidence : Ids → Ids → Rows → Type 0
+Evidence rs js rows =
+    (v : Vec) × B.Refutes rs js (λ i. P.entry (rows i)) (λ i. P.rhs (rows i)) v
+
+abbrev pub Feasible : Base → User → Ids → Vec → Type 0
+Feasible base user ids x = base x × C.On ids (λ i. user i x)
+
+abbrev pub Blocked : Base → User → Ids → Type 0
+Blocked base user ids = (x : Vec) → ¬ Feasible base user ids x
+
+abbrev pub Possible : Base → User → Ids → Type 0
+Possible base user ids = (x : Vec) × Feasible base user ids x
+
+-- A physical feasible plan must extend to the *same* system against
+-- which the separating dual was checked. Adding a temporary bound or
+-- using a rounded surrogate cannot establish this map by itself.
+abbrev pub Cover : Base → User → Ids → Ids → Ids → Rows → Type 0
+Cover base user ids rs js rows =
+    (x : Vec) → Feasible base user ids x → (y : Vec) × Domain rs js rows y
+
+pub proved : (base : Base) (user : User) (ids rs js : Ids) (rows : Rows) →
+    Cover base user ids rs js rows → Evidence rs js rows → Blocked base user ids
+proved base user ids rs js rows cover evidence x h =
+    let plan = cover x h in
+    B.contradiction rs js (λ i. P.entry (rows i)) (λ i. P.rhs (rows i))
+        evidence.0 evidence.1 plan.0 plan.1
+
+abbrev pub Request : Type 0
+Request = Ids → Bool
+
+abbrev pub erase : ℕ → Ids → Ids
+erase i ids = O.pending (λ j. not (eqb j i)) ids
+
+abbrev pub advance : Ids → ℕ → Request → Ids
+advance current i request =
+    let trial = erase i current in cond (request trial) trial current
+
+abbrev pub scan : Ids → Ids → Request → Ids
+scan current [] request = current
+scan current (i ∷ rest) request = scan (advance current i request) rest request
+
+abbrev pub run : Ids → Request → Ids
+run ids request = scan ids ids request
+
+abbrev pub Audited : Base → User → Ids → Ids → Request → Type 0
+Audited base user current [] request = Unit
+Audited base user current (i ∷ rest) request =
+    let trial = erase i current in
+    (request trial ≡ true → Blocked base user trial) ×
+      Audited base user (advance current i request) rest request
+
+pub audited : (base : Base) (user : User) (current todo : Ids) (request : Request) →
+    Audited base user current todo request → Blocked base user current →
+    Blocked base user (scan current todo request)
+audited base user current [] request checks first = first
+audited base user current (i ∷ rest) request checks first =
+    let trial = erase i current in
+    let next : Blocked base user (advance current i request) =
+          pick (request trial) refl in
+    audited base user (advance current i request) rest request checks.1 next
+  where
+    pick : (answer : Bool) → request (erase i current) ≡ answer →
+        Blocked base user (cond answer (erase i current) current)
+    pick true h = checks.0 h
+    pick false _ = first
+
+pub safe : (base : Base) (user : User) (ids : Ids) (request : Request) →
+    ((d : Ids) → request d ≡ true → Blocked base user d) →
+    Blocked base user ids → Blocked base user (run ids request)
+safe base user ids request ok =
+    audited base user ids ids request (all ids ids)
+  where
+    all : (current todo : Ids) → Audited base user current todo request
+    all current [] = tt
+    all current (i ∷ rest) = (ok (erase i current),all (advance current i request) rest)
+
+-- Deletion is by ID (Set.delete), not by position after earlier probes.
+abbrev pub Sub : Ids → Ids → Type 0
+Sub small large = (i : ℕ) → S.Present i small → S.Present i large
+
+pub trans : (a b c : Ids) → Sub a b → Sub b c → Sub a c
+trans a b c h k i hit = k i (h i hit)
+
+pub erased : (i j : ℕ) (ids : Ids) →
+    S.Present j (erase i ids) ↔ (S.Present j ids × (j ≢ i))
+erased i j ids =
+    (read ids,λ pair. O.selected (λ k. not (eqb k i)) j ids pair.0
+       (rw ((eqb-eq-false_iff j i).1 pair.1) refl))
+  where
+    read : (xs : Ids) → S.Present j (erase i xs) → S.Present j xs × (j ≢ i)
+    read [] h = absurd h
+    read (x ∷ xs) h = step (eqb x i) refl h (read xs)
+      where
+        step : (flag : Bool) → eqb x i ≡ flag →
+            S.Present j (cond (not flag) (x ∷ erase i xs) (erase i xs)) →
+            (S.Present j (erase i xs) → S.Present j xs × (j ≢ i)) →
+            S.Present j (x ∷ xs) × (j ≢ i)
+        step true eq hit ih = (inr (ih hit).0,(ih hit).1)
+        step false eq (inl e) ih =
+            (inl e,λ f. (eqb-eq-false_iff x i).0 eq (e ∙ f))
+        step false eq (inr hit) ih = (inr (ih hit).0,(ih hit).1)
+
+pub smaller : (ids : Ids) (i : ℕ) (request : Request) → Sub (advance ids i request) ids
+smaller ids i request =
+    elim (request (erase i ids)) as (λ flag. Sub (cond flag (erase i ids) ids) ids) [
+      true ↦ λ j h. ((erased i j ids).0 h).0
+    | false ↦ λ j h. h ]
+
+pub subset : (current todo : Ids) (request : Request) → Sub (scan current todo request) current
+subset current [] request = λ i h. h
+subset current (i ∷ todo) request =
+    trans _ (advance current i request) current
+        (subset (advance current i request) todo request) (smaller current i request)
+
+pub omit : (i : ℕ) (small large : Ids) → Sub small large → Sub (erase i small) (erase i large)
+omit i small large sub j x =
+    let mem = (erased i j small).0 x in
+    (erased i j large).1 (sub j mem.0,mem.1)
+
+pub relax : (base : Base) (user : User) (small large : Ids) → Sub small large →
+    (x : Vec) → Feasible base user large x → Feasible base user small x
+relax base user small large sub x h = (h.0,collect small sub)
+  where
+    collect : (js : Ids) → Sub js large → C.On js (λ i. user i x)
+    collect [] _ = tt
+    collect (i ∷ js) sub =
+        (O.member i large (λ j. user j x) (sub i (inl refl)) h.1,
+         collect js (λ j h. sub j (inr h)))
+
+pub stronger : (base : Base) (user : User) (small large : Ids) → Sub small large →
+    Blocked base user small → Blocked base user large
+stronger base user small large sub bad x h = bad x (relax base user small large sub x h)
+
+pub point : (base : Base) (user : User) (small large : Ids) → Sub small large →
+    Possible base user large → Possible base user small
+point base user small large sub h = (h.0,relax base user small large sub h.0 h.1)
+
+-- Every inconsistent subfamily of the final core must contain any
+-- constraint for which we have a plan after its removal.
+abbrev pub Necessary : Base → User → Ids → ℕ → Type 0
+Necessary base user ids i =
+    Possible base user (erase i ids) ×
+    ((x : Vec) → Feasible base user (erase i ids) x → ¬ user i x) ×
+    ((smaller : Ids) → Sub smaller ids → ¬ S.Present i smaller → Possible base user smaller)
+
+pub necessary : (base : Base) (user : User) (ids : Ids) (i : ℕ) →
+    Blocked base user ids → Possible base user (erase i ids) → Necessary base user ids i
+necessary base user ids i bad witness =
+    (witness,
+     (λ x h hit. bad x (h.0,restore ids x h.1 hit)),
+     λ smaller sub absent. point base user smaller (erase i ids)
+        (λ j mem. (erased i j ids).1 (sub j mem,
+          λ eq. absent (subst (λ k. S.Present k smaller) eq mem))) witness)
+  where
+    restore : (xs : Ids) (x : Vec) → C.On (erase i xs) (λ j. user j x) →
+        user i x → C.On xs (λ j. user j x)
+    restore [] x h add = tt
+    restore (j ∷ xs) x h add = step (eqb j i) refl h (λ t. restore xs x t add)
+      where
+        step : (flag : Bool) → eqb j i ≡ flag →
+            C.On (cond (not flag) (j ∷ erase i xs) (erase i xs)) (λ k. user k x) →
+            (C.On (erase i xs) (λ k. user k x) → C.On xs (λ k. user k x)) →
+            C.On (j ∷ xs) (λ k. user k x)
+        step true eq tail ih = (subst (λ k. user k x) (sym ((eqb-eq-true_iff j i).0 eq)) add,
+                             ih tail)
+        step false eq tail ih = (tail.0,ih tail.1)
+
+-- The ledger refers to the *then-current* trial, not to the final
+-- smaller set. Later deletions never invalidate this feasible point.
+abbrev pub Visited : Ids → Ids → Request → ℕ → Ids → Type 0
+Visited current [] ask j trial = ⊥
+Visited current (i ∷ rest) ask j trial =
+    ((i ≡ j) × (erase i current ≡ trial)) ⊎ Visited (advance current i ask) rest ask j trial
+
+pub visited : (current todo : Ids) (ask : Request) (j : ℕ) → S.Present j todo →
+    (d : Ids) × Visited current todo ask j d
+visited current [] ask j h = absurd h
+visited current (i ∷ rest) ask j (inl h) = (erase i current,inl (h,refl))
+visited current (i ∷ rest) ask j (inr h) =
+    let tail = visited (advance current i ask) rest ask j h in (tail.0,inr tail.1)
+
+pub remaining : (current todo : Ids) (ask : Request) (j : ℕ) (trial : Ids) →
+    Visited current todo ask j trial →
+    let final = scan current todo ask in
+    Sub (erase j final) trial × (ask trial ≡ true → ¬ S.Present j final)
+remaining current [] ask j trial v = absurd v
+remaining current (i ∷ rest) ask j trial (inl here) =
+    let final = scan current (i ∷ rest) ask in
+    let gone : Sub (erase j final) (erase j current) =
+             omit j final current (subset current (i ∷ rest) ask) in
+    let same = sym (ap (λ k. erase k current) here.0) ∙ here.1 in
+    (subst (Sub (erase j final)) same gone,
+     λ ok mem.
+       let prior = subset (advance current i ask) rest ask j mem in
+       let hit = ap ask here.1 ∙ ok in
+       let loc : S.Present j (erase i current) = rw hit at prior in
+       ((erased i j current).0 loc).1 (sym here.0))
+remaining current (i ∷ rest) ask j trial (inr later) =
+    remaining (advance current i ask) rest ask j trial later
+
+-- Inclusion minimality among removable constraints relative to the
+-- fixed background. This does not imply minimum cardinality.
+abbrev pub Irreducible : Base → User → Ids → Type 0
+Irreducible base user core =
+    Blocked base user core ×
+    ((small : Ids) → Sub small core → (i : ℕ) → S.Present i core →
+       ¬ S.Present i small → Possible base user small)
+
+-- Every trial may have its own (rows, columns, coefficients). A
+-- separating receipt gives only the negative direction. A positive
+-- claim needs the opposite map and an actual nonnegative solution.
+abbrev pub Certified : Base → User → Ids → Type 0
+Certified base user ids =
+    (rs : Ids) × (js : Ids) × (rows : Rows) ×
+      Cover base user ids rs js rows × Evidence rs js rows
+
+abbrev pub Witness : Base → User → Ids → Type 0
+Witness base user ids =
+    (rs : Ids) × (js : Ids) × (rows : Rows) ×
+      ((y : Vec) → Domain rs js rows y → Possible base user ids) ×
+      ((y : Vec) × Domain rs js rows y)
+
+pub denial : (base : Base) (user : User) (ids : Ids) →
+    Certified base user ids → Blocked base user ids
+denial base user ids h = proved base user ids h.0 h.1 h.2 h.3 h.4
+
+-- Production keeps only a Boolean. False includes nonconvergence,
+-- untrusted evidence and genuinely feasible trials, indistinguishably.
+-- Only a positive deletion consumes a new proof about the trial itself.
+abbrev pub Removals : Base → User → Ids → Ids → Request → Type 0
+Removals base user current [] ask = Unit
+Removals base user current (i ∷ rest) ask =
+    let trial = erase i current in
+    (ask trial ≡ true → Certified base user trial) ×
+    Removals base user (advance current i ask) rest ask
+
+pub last : (base : Base) (user : User) (current todo : Ids) (ask : Request) →
+    Certified base user current → Removals base user current todo ask →
+    Certified base user (scan current todo ask)
+last base user current [] ask initial _ = initial
+last base user current (i ∷ rest) ask initial checks =
+    last base user (advance current i ask) rest ask (next (ask (erase i current)) refl) checks.1
+  where
+    next : (answer : Bool) → ask (erase i current) ≡ answer →
+        Certified base user (cond answer (erase i current) current)
+    next true h = checks.0 h
+    next false _ = initial
+
+pub removed : (base : Base) (user : User) (ids : Ids) (ask : Request) →
+    Certified base user ids → Removals base user ids ids ask →
+    let final = run ids ask in
+    Certified base user final × Blocked base user ids × Blocked base user final × Sub final ids
+removed base user ids ask first checks =
+    let proof = last base user ids ids ask first checks in
+    (proof,denial base user ids first,denial base user (run ids ask) proof,subset ids ids ask)
+
+-- A kept item gets a necessity certificate only after a separate
+-- feasible-plan replay. This works even after unknown later trials.
+pub reviewed : (base : Base) (user : User) (ids : Ids) (ask : Request) (i : ℕ) (trial : Ids) →
+    Blocked base user (run ids ask) → Visited ids ids ask i trial →
+    Possible base user trial → Necessary base user (run ids ask) i
+reviewed base user ids ask i trial bad seen good =
+    let final = run ids ask in
+    necessary base user final i bad
+       (point base user (erase i final) trial (remaining ids ids ask i trial seen).0 good)
+
+-- Checked source coefficients may be ordinary, locked rational or
+-- wide. Satisfiability of the original rows maps into every probe LP.
+pub replay : (base : Base) (user : User) (ids rs js : Ids) (rows : Rows) (y : P.Vec) →
+    Cover base user ids rs js rows → P.separation rs js rows y ≡ true →
+    Certified base user ids
+replay base user ids rs js rows y cover checked = (rs,js,rows,cover,L.replay rs js rows y checked)
+
+
+-- A negative reply is the only unconditional fact we know about a
+-- retained group's attempted deletion. A certified feasible LP point
+-- with a decoder on that same trial gives the stronger conclusion.
+pub kept : (base : Base) (user : User) (ids : Ids) (ask : Request) →
+    let final = run ids ask in
+    Blocked base user final → (i : ℕ) → S.Present i final →
+    (d : Ids) × Visited ids ids ask i d × (ask d ≡ false) ×
+       (Witness base user d → Necessary base user final i)
+kept base user ids ask bad i mem =
+    let tested = visited ids ids ask i (subset ids ids ask i mem) in
+    let d = tested.0 in
+    let stayed = remaining ids ids ask i d tested.1 in
+    (d,tested.1,negative (ask d) (λ e. stayed.1 e mem),
+      λ p. reviewed base user ids ask i d bad tested.1 (p.3 p.4.0 p.4.1))
+  where
+    negative : (answer : Bool) → answer ≢ true → answer ≡ false
+    negative true h = absurd (h refl)
+    negative false h = refl
+
+-- This extra hypothesis is not supplied by the production Boolean.
+-- Every *retained* group needs a separate positive witness.
+pub minimal : (base : Base) (user : User) (ids : Ids) (ask : Request) →
+    Blocked base user (run ids ask) →
+    ((i : ℕ) (d : Ids) → Visited ids ids ask i d → ask d ≡ false → Witness base user d) →
+    Irreducible base user (run ids ask)
+minimal base user ids ask bad all =
+    (bad,λ small sub i mem absent.
+        let item = kept base user ids ask bad i mem in
+        (item.3 (all i item.0 item.1 item.2)).2 small sub absent)
+
+-- The certificate carried by removed also excludes real coordinates:
+-- use the physical-to-assembled map for that very trial over the
+-- ordered field. A rational cover alone is not such a map.
+mod _ {ℓ} {R : Type ℓ} ⦃field : OrderedField R⦄ where
+  pub physical : (base : Base) (user : User) (ids : Ids)
+      (proof : Certified base user ids) (allowed : (ℕ → R) → Type ℓ) →
+      ((x : ℕ → R) → allowed x → (y : ℕ → R) ×
+        ((j : ℕ) → S.Present j proof.1 → 𝟘 ≤ y j) ×
+        ((i : ℕ) → S.Present i proof.0 →
+           dot proof.1 y (λ j. rat (P.entry (proof.2 i) j)) ≡ rat (P.rhs (proof.2 i)))) →
+      (x : ℕ → R) → ¬ allowed x
+  physical base user ids proof allowed project x h =
+      let y = project x h in
+      L.exclude proof.0 proof.1 (λ i. P.entry (proof.2 i)) (λ i. P.rhs (proof.2 i))
+        proof.4.0 proof.4.1 y.0 y.1 y.2
+
+-- Concrete instance with a redundant third group. The two original
+-- fixed values on one nonnegative coordinate are x=0 and x=1.
+mod _ where
+  abbrev rows : Rows
+  rows i = P.ordinary (λ _. Z.𝟙) (λ _. 0) (Z.of_nat i) 0
+
+  abbrev y : P.Vec
+  y i = cond (eqb i 0) (Z.neg Z.𝟙) Z.𝟙
+
+  abbrev positive : Base
+  positive x = Q.𝟘 Q.≤ x 0
+
+  abbrev demand : User
+  demand i x = cond (eqb i 2) (positive x)
+        (C.apply_rows [ 0 ] (λ j. P.entry (rows j)) x i ≡ P.rhs (rows i))
+
+  abbrev three : Ids
+  three = [ 0,1,2 ]
+
+  abbrev two : Ids
+  two = [ 0,1 ]
+
+  valid : P.separation two [ 0 ] rows y ≡ true
+  unfolding Z.computes
+  valid = refl
+
+  initial : Certified positive demand three
+  initial = replay positive demand three two [ 0 ] rows y
+      (λ x f. (x,((f.0,tt),(f.1.0,(f.1.1.0,tt))))) valid
+
+  reduced : Certified positive demand two
+  reduced = replay positive demand two two [ 0 ] rows y (λ x f. (x,((f.0,tt),f.1))) valid
+
+  pub unknown :
+      let ask = λ (_ : Ids). false in
+      (run three ask ≡ three) × Certified positive demand (run three ask) ×
+      Blocked positive demand (run three ask) × ¬ Irreducible positive demand (run three ask)
+  unknown =
+      let ask : Request = λ _. false in
+      let checks : Removals positive demand three three ask =
+        (λ t. absurd (false≢true t),(λ t. absurd (false≢true t),(λ t. absurd (false≢true t),tt))) in
+      let final = removed positive demand three ask initial checks in
+      (refl,final.0,final.2,
+       λ irr. let hit = irr.1 two (λ j m. ((erased 2 j three).0 m).0) 2
+                        (inr (inr (inl refl))) (λ m. ((erased 2 2 three).0 m).1 refl) in
+              denial positive demand two reduced hit.0 hit.1)
+
+
+  -- On the same input an actual replay for both failed removals
+  -- supports a stronger conclusion, while the third group drops out.
+  abbrev accept-pair : Request
+  accept-pair d = eqb (get_or d 1 0) 1
+
+  witness-one : Witness positive demand [ 1,2 ]
+  unfolding Q.computes Z.computes C.dot
+  witness-one =
+      ([ 1 ],[ 0 ],rows,λ x h. (x,(h.0.0,(h.1.0,(h.0.0,tt)))),
+       (λ _. Q.𝟙,((Q.total Q.𝟙 Q.𝟘 Q.zero-lt-one,tt),(Q.sound refl,tt))))
+
+  witness-zero : Witness positive demand [ 0,2 ]
+  unfolding Q.computes Z.computes C.dot
+  witness-zero =
+      ([ 0 ],[ 0 ],rows,λ x h. (x,(h.0.0,(h.1.0,(h.0.0,tt)))),
+       (λ _. Q.𝟘,((Q.≤_refl Q.𝟘,tt),(Q.sound refl,tt))))
+
+  pub confirmed :
+      (run three accept-pair ≡ two) × Certified positive demand (run three accept-pair) ×
+      Irreducible positive demand (run three accept-pair)
+  confirmed =
+      let log : Removals positive demand three three accept-pair =
+        (λ t. absurd (false≢true t),(λ t. absurd (false≢true t),(λ _. reduced,tt))) in
+      let final = removed positive demand three accept-pair initial log in
+      (refl,final.0,minimal positive demand three accept-pair final.2 answers)
+    where
+      answers : (i : ℕ) (d : Ids) → Visited three three accept-pair i d →
+          accept-pair d ≡ false → Witness positive demand d
+      answers i d (inl h) _ = subst (Witness positive demand) h.1 witness-one
+      answers i d (inr (inl h)) _ = subst (Witness positive demand) h.1 witness-zero
+      answers i d (inr (inr (inl h))) no' = absurd (false≢true (sym (ap accept-pair h.1 ∙ no')))
+      answers i d (inr (inr (inr h))) _ = absurd h
+
+
+-- hard excludes temporary rows. Every remaining row either belongs to
+-- one removable group (possibly spanning many rows), or is permanent.
+-- A trial filters the original row IDs without rebuilding coefficients.
+abbrev pub Owner : Type 0
+Owner = ℕ → Option ℕ
+
+abbrev has : ℕ → Ids → Bool
+has k [] = false
+has k (i ∷ is) = eqb i k || has k is
+
+contains : (k : ℕ) (ids : Ids) → (has k ids ≡ true) ↔ S.Present k ids
+contains k [] = (λ h. absurd (false≢true h),λ h. absurd h)
+contains k (i ∷ is) = decide (eqb i k) refl (contains k is)
+  where
+    decide : (b : Bool) → eqb i k ≡ b → ((has k is ≡ true) ↔ S.Present k is) → ((b || has k is) ≡ true) ↔ S.Present k (i ∷ is)
+    decide true eq ih = (λ _. inl ((eqb-eq-true_iff i k).0 eq),λ _. refl)
+    decide false eq ih = (λ hit. inr (ih.0 hit),λ h. elim h [
+        inl e ↦ absurd ((eqb-eq-false_iff i k).0 eq e)
+      | inr tail ↦ ih.1 tail ])
+
+abbrev pub keep : Owner → Ids → ℕ → Bool
+keep owner ids i = elim (owner i) [ none ↦ true | some k ↦ has k ids ]
+
+pub keep-iff : (owner : Owner) (ids : Ids) (i : ℕ) →
+    (keep owner ids i ≡ true) ↔ ((k : ℕ) → owner i ≡ some k → S.Present k ids)
+keep-iff owner ids i = test (owner i)
+  where
+    test : (v : Option ℕ) → ((elim v [ none ↦ true | some k ↦ has k ids ]) ≡ true)
+                    ↔ ((k : ℕ) → v ≡ some k → S.Present k ids)
+    test none = (λ _ k e. absurd (none-ne-some k e),λ _. refl)
+    test (some j) = (λ h k e. subst (λ u. S.Present u ids) (some_inj.0 e)
+       ((contains j ids).0 h),λ h. (contains j ids).1 (h j refl))
+
+abbrev pub select : Ids → Owner → Ids → Ids
+select hard owner ids = O.pending (keep owner ids) hard
+
+abbrev equation : Ids → Rows → Vec → ℕ → Type 0
+equation js rows x i = C.apply_rows js (λ k. P.entry (rows k)) x i ≡ P.rhs (rows i)
+
+abbrev pub root : Ids → Owner → Ids → Rows → Base
+root hard owner js rows x = C.On js (λ j. Q.𝟘 Q.≤ x j) ×
+    ((i : ℕ) → S.Present i hard → owner i ≡ none → equation js rows x i)
+
+abbrev pub control : Ids → Owner → Ids → Rows → User
+control hard owner js rows k x =
+    (i : ℕ) → S.Present i hard → owner i ≡ some k → equation js rows x i
+
+on : (xs : Ids) (p : ℕ → Type 0) → ((i : ℕ) → S.Present i xs → p i) → C.On xs p
+on [] p f = tt
+on (i ∷ is) p f = (f i (inl refl), on is p (λ j hit. f j (inr hit)))
+
+
+pub selected : (hard : Ids) (owner : Owner) (ids : Ids) (i : ℕ) →
+    S.Present i (select hard owner ids) ↔ (S.Present i hard × (keep owner ids i ≡ true))
+selected hard owner ids i = (origin hard,λ h. O.selected (keep owner ids) i hard h.0 h.1)
+  where
+    origin : (rs : Ids) → S.Present i (select rs owner ids) →
+        S.Present i rs × (keep owner ids i ≡ true)
+    origin [] h = absurd h
+    origin (r ∷ rs) h = pick (keep owner ids r) refl h (origin rs)
+      where
+        pick : (f : Bool) → keep owner ids r ≡ f →
+            S.Present i (cond f (r ∷ select rs owner ids) (select rs owner ids)) →
+            (S.Present i (select rs owner ids) → S.Present i rs × (keep owner ids i ≡ true)) →
+            S.Present i (r ∷ rs) × (keep owner ids i ≡ true)
+        pick true e (inl eq) prev = (inl eq,sym (ap (keep owner ids) eq) ∙ e)
+        pick true e (inr h) prev = (inr (prev h).0,(prev h).1)
+        pick false e h prev = (inr (prev h).0,(prev h).1)
+
+pub aligned : (hard : Ids) (owner : Owner) (ids js : Ids) (rows : Rows) (x : Vec) →
+    Feasible (root hard owner js rows) (control hard owner js rows) ids x ↔
+    Domain (select hard owner ids) js rows x
+aligned hard owner ids js rows x =
+    (λ h. (h.0.0,on (select hard owner ids) (equation js rows x)
+         λ i hit. let here = (selected hard owner ids i).0 hit in
+            require h i here.0 ((keep-iff owner ids i).0 here.1) (owner i) refl),
+     λ h. ((h.0,λ i m e. demanded h i m (λ k f. absurd (none-ne-some k (sym e ∙ f)))),
+       on ids (λ k. control hard owner js rows k x)
+         λ k mem i hit e. demanded h i hit λ j f.
+             subst (λ t. S.Present t ids) (some_inj.0 (sym e ∙ f)) mem))
+  where
+    require : Feasible (root hard owner js rows) (control hard owner js rows) ids x →
+        (i : ℕ) → S.Present i hard →
+        ((k : ℕ) → owner i ≡ some k → S.Present k ids) →
+        (o : Option ℕ) → owner i ≡ o → equation js rows x i
+    require h i m sel none e = h.0.1 i m e
+    require h i m sel (some k) e =
+        O.member k ids (λ j. control hard owner js rows j x) (sel k e) h.1 i m e
+
+    demanded : Domain (select hard owner ids) js rows x → (i : ℕ) → S.Present i hard →
+        ((k : ℕ) → owner i ≡ some k → S.Present k ids) → equation js rows x i
+    demanded h i m live = O.member i (select hard owner ids) (equation js rows x)
+        ((selected hard owner ids i).1 (m,(keep-iff owner ids i).1 live)) h.1
+
+pub restricted : (hard : Ids) (owner : Owner) (ids js : Ids) (rows : Rows) →
+    Cover (root hard owner js rows) (control hard owner js rows) ids
+       (select hard owner ids) js rows
+restricted hard owner ids js rows x h = (x,(aligned hard owner ids js rows x).0 h)
+
+pub whole : (hard : Ids) (owner : Owner) (ids : Ids) →
+    ((i k : ℕ) → S.Present i hard → owner i ≡ some k → S.Present k ids) →
+    select hard owner ids ≡ hard
+whole [] owner ids h = refl
+whole (i ∷ rs) owner ids h =
+    let e = (keep-iff owner ids i).1 (λ k. h i k (inl refl)) in
+    let tail = whole rs owner ids (λ j k m. h j k (inr m)) in
+    rw (e,tail) refl
+
+pub all : (hard : Ids) (owner : Owner) (ids js : Ids) (rows : Rows) →
+    ((i k : ℕ) → S.Present i hard → owner i ≡ some k → S.Present k ids) →
+    Cover (root hard owner js rows) (control hard owner js rows) ids hard js rows
+all hard owner ids js rows h =
+    subst (λ rs. Cover (root hard owner js rows) (control hard owner js rows) ids rs js rows)
+        (whole hard owner ids h) (restricted hard owner ids js rows)
+
+
+-- A complete solution on the selected rows witnesses the corresponding
+-- failed deletion; a solver timeout or the absence of evidence cannot.
+pub solved : (hard : Ids) (owner : Owner) (ids js : Ids) (rows : Rows) (x : Vec) →
+    Domain (select hard owner ids) js rows x →
+    Witness (root hard owner js rows) (control hard owner js rows) ids
+solved hard owner ids js rows x h =
+    (select hard owner ids,js,rows,
+     λ y e. (y,(aligned hard owner ids js rows y).1 e),(x,h))

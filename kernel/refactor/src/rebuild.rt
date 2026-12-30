@@ -1,0 +1,316 @@
+use crate::Scalar;
+use std::num::MaybeNan;
+
+ghost { from Rattle.refactor.specs.Rebuild use best, usable, Exchanged, cell, Rebuilt, Scaled, scale, Factored, applied, Prefix, difference_rows, Coupled, Skipped, applies };
+ghost { from Rattle.refactor.specs use entry };
+ghost { from Rattle.refactor.specs.Pivot use Region, Tableau, difference };
+
+// Scores use the initial scales, carried along with the rows. Index zero
+// denotes the empty candidate, so the first inspected row always wins.
+fn best_row(table: &[Scalar], scales: &[Scalar], rows: usize, column: usize) -> usize
+    requires { (column < rows) × (rows ≤ 1024) × (rows * 1032 ≤ length table.now) × (rows ≤ length scales.now) }
+    ensures exact { result ≡ best table.now scales.now rows column }
+    ensures range { (column ≤ result) × (result < rows) }
+{
+    let mut choice: (u32, Scalar, Scalar) = (0, 0.0, 0.0);
+    let mut i = column;
+    while i < rows {
+        let x = table[i * 1032 + column];
+        // Zero cannot improve or tie a positive score, even if the
+        // scale yields NaN. Retain the original scan for ties at zero.
+        if choice.0 != 0 && choice.1 > 0.0 && x == 0.0 {
+            if rows - i >= 4
+                && (table[(i + 1) * 1032 + column] == 0.0)
+                 & (table[(i + 2) * 1032 + column] == 0.0)
+                 & (table[(i + 3) * 1032 + column] == 0.0) {
+                i += 4;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        choice = crate::select::choose(choice, (i + 1) as u32, x, scales[i]);
+        i += 1;
+    }
+    choice.0 as usize - 1
+}
+
+fn valid(value: Scalar) -> bool
+    ensures { result ≡ usable value }
+{
+    (value != 0.0) & (value.abs() < MaybeNan::new(f64::INFINITY))
+}
+
+// Exchange two disjoint intervals, or leave a row in place.
+pub fn exchange(xs: &mut [Scalar], a: usize, b: usize, width: usize)
+    requires { ((a ≡ b) ⊎ (a + width ≤ b)) × (b + width ≤ length xs.old) }
+    ensures { Exchanged xs.old xs.new a b width }
+{
+    if a == b { return; }
+    let mut j = 0usize;
+    while j < width {
+        let x = xs[a + j];
+        let y = xs[b + j];
+        xs[a + j] = y;
+        xs[b + j] = x;
+        j += 1;
+    }
+}
+
+fn subtract_rows(src: &[Scalar], dst: &mut [Scalar], cols: usize, factor: Scalar)
+    requires { (cols ≤ length src.now) × (cols ≤ length dst.old) × (cols ≤ 1024) }
+    ensures { Prefix dst.old dst.new cols (difference_rows src.now dst.old factor) }
+{
+    // Columns are independent. Each product is rounded before the
+    // subtraction, in the same order within every destination cell.
+    let mut k = 0usize;
+    while k + 7 < cols {
+        dst[k] = dst[k] - factor * src[k];
+        dst[k + 1] = dst[k + 1] - factor * src[k + 1];
+        dst[k + 2] = dst[k + 2] - factor * src[k + 2];
+        dst[k + 3] = dst[k + 3] - factor * src[k + 3];
+        dst[k + 4] = dst[k + 4] - factor * src[k + 4];
+        dst[k + 5] = dst[k + 5] - factor * src[k + 5];
+        dst[k + 6] = dst[k + 6] - factor * src[k + 6];
+        dst[k + 7] = dst[k + 7] - factor * src[k + 7];
+        k += 8;
+    }
+    let mut j = k;
+    while j + 1 < cols {
+        let first = factor * src[j];
+        let second = factor * src[j + 1];
+        let a = dst[j];
+        let b = dst[j + 1];
+        dst[j] = a - first;
+        dst[j + 1] = b - second;
+        j += 2;
+    }
+    if j < cols {
+        let product = factor * src[j];
+        dst[j] = dst[j] - product;
+    }
+}
+
+// Even when pivot[j] == 0, subtraction can change a signed zero or
+// produce NaN from an infinite multiplier. Visit every active column.
+fn subtract(table: &mut [Scalar], leave: usize, cols: usize, i: usize, factor: Scalar)
+    requires {
+        ((i + 1) * 1032 ≤ length table.old) × (cols ≤ 1024) ×
+        ((leave + 1) * 1032 ≤ length table.old) × (i ≢ leave)
+    }
+    ensures { Region table.old table.new (i * 1032) cols (difference table.old leave i factor) }
+{
+    if i < leave {
+        let (before, pivot) = table.split_at_mut(leave * 1032);
+        let row = before.split_at_mut(i * 1032).1;
+        subtract_rows(pivot, row, cols, factor);
+    } else {
+        let (before, row) = table.split_at_mut(i * 1032);
+        let pivot = before.split_at(leave * 1032).1;
+        subtract_rows(pivot, row, cols, factor);
+    }
+}
+
+// The same pivot value is needed by each destination. Load it once,
+// then round the two products and the two differences independently.
+fn pair(src: &[Scalar], a: &mut [Scalar], b: &mut [Scalar], cols: usize, f: Scalar, g: Scalar)
+    requires {
+        (cols ≤ length src.now) × (cols ≤ length a.old) × (cols ≤ length b.old) × (cols ≤ 1024)
+    }
+    ensures first { Prefix a.old a.new cols (difference_rows src.now a.old f) }
+    ensures second { Prefix b.old b.new cols (difference_rows src.now b.old g) }
+{
+    let mut k = 0usize;
+    while k + 7 < cols {
+        let x0 = src[k];
+        a[k] = a[k] - f * x0;
+        b[k] = b[k] - g * x0;
+        let x1 = src[k + 1];
+        a[k + 1] = a[k + 1] - f * x1;
+        b[k + 1] = b[k + 1] - g * x1;
+        let x2 = src[k + 2];
+        a[k + 2] = a[k + 2] - f * x2;
+        b[k + 2] = b[k + 2] - g * x2;
+        let x3 = src[k + 3];
+        a[k + 3] = a[k + 3] - f * x3;
+        b[k + 3] = b[k + 3] - g * x3;
+        let x4 = src[k + 4];
+        a[k + 4] = a[k + 4] - f * x4;
+        b[k + 4] = b[k + 4] - g * x4;
+        let x5 = src[k + 5];
+        a[k + 5] = a[k + 5] - f * x5;
+        b[k + 5] = b[k + 5] - g * x5;
+        let x6 = src[k + 6];
+        a[k + 6] = a[k + 6] - f * x6;
+        b[k + 6] = b[k + 6] - g * x6;
+        let x7 = src[k + 7];
+        a[k + 7] = a[k + 7] - f * x7;
+        b[k + 7] = b[k + 7] - g * x7;
+        k += 8;
+    }
+    let mut h = k;
+    while h < cols {
+        let x = src[h];
+        a[h] = a[h] - f * x;
+        b[h] = b[h] - g * x;
+        h += 1;
+    }
+}
+
+// Pair only rows on the same side of the pivot, so all three slices
+// are disjoint even when the input contains unused columns and rows.
+fn tandem(table: &mut [Scalar], leave: usize, cols: usize, i: usize, j: usize, f: Scalar, g: Scalar)
+    requires {
+        (i < j) × ((j + 1) * 1032 ≤ length table.old) × (cols ≤ 1024) ×
+        ((leave + 1) * 1032 ≤ length table.old) × ((j < leave) ⊎ (leave < i))
+    }
+    ensures {
+        Coupled table.old table.new (i * 1032) (j * 1032) cols
+            (difference table.old leave i f) (difference table.old leave j g)
+    }
+{
+    if j < leave {
+        let (before, pivot) = table.split_at_mut(leave * 1032);
+        let (left, second) = before.split_at_mut(j * 1032);
+        let first = left.split_at_mut(i * 1032).1;
+        pair(pivot, first, second, cols, f, g);
+    } else {
+        let (left, second) = table.split_at_mut(j * 1032);
+        let (before, first) = left.split_at_mut(i * 1032);
+        let pivot = before.split_at(leave * 1032).1;
+        pair(pivot, first, second, cols, f, g);
+    }
+}
+
+// Preserve the original row order, including zero multipliers. Stop
+// at the pivot itself so neither destination can overlap the source.
+fn next(table: &[Scalar], start: usize, end: usize, column: usize) -> usize
+    requires { (start ≤ end) × (end * 1032 ≤ length table.now) × (column < 1024) }
+    ensures range { (start ≤ result) × (result ≤ end) }
+    ensures skipped { Skipped table.now column start result }
+    ensures active { result < end → applies (entry table.now (result * 1032 + column)) ≡ true }
+{
+    let mut j = start;
+    while j < end {
+        if table[j * 1032 + column] != 0.0 { return j; }
+        j += 1;
+    }
+    j
+}
+
+// The pivot row is already normalized. Its region stays read-only
+// while the rows on either side are processed in their original order.
+fn propagate(table: &mut [Scalar], rows: usize, cols: usize, column: usize, leave: usize, quiet: bool)
+    requires { (rows * 1032 ≤ length table.old) × (cols ≤ 1024) × (column < cols) × (leave < rows) }
+    ensures { Tableau table.old table.new rows cols (applied table.old column leave) }
+{
+    let mut i = 0usize;
+    while i < rows {
+        if i != leave {
+            let factor = table[i * 1032 + column];
+            if factor != 0.0 {
+                // Raw factor callers may supply different NaN payloads.
+                // Keep their single-row instruction order: the IEEE model
+                // identifies NaNs, but a host can inspect the raw bytes.
+                if !quiet {
+                    subtract(table, leave, cols, i, factor);
+                    i += 1;
+                    continue;
+                }
+                let end = if i < leave { leave } else { rows };
+                let j = next(table, i + 1, end, column);
+                if j < end {
+                    let second = table[j * 1032 + column];
+                    tandem(table, leave, cols, i, j, factor, second);
+                    i = j + 1;
+                    continue;
+                }
+                subtract(table, leave, cols, i, factor);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn eliminate(table: &mut [Scalar], rows: usize, cols: usize, column: usize, leave: usize, quiet: bool)
+    requires { (rows * 1032 ≤ length table.old) × (cols ≤ 1024) × (column < cols) × (leave < rows) }
+    ensures { Tableau table.old table.new rows cols (cell table.old column leave) }
+{
+    crate::pivot::normalize(table, cols, column, leave, quiet);
+    propagate(table, rows, cols, column, leave, quiet);
+}
+
+// The leading square block is the basis. Every successful Gauss-Jordan
+// elimination also updates all remaining columns, including the RHS.
+pub fn rebuild(table: &mut [Scalar], scales: &mut [Scalar], rows: usize, cols: usize, quiet: bool) -> u32
+    requires {
+        (0 < rows) × (rows < cols) × (cols ≤ 1024) ×
+        (rows * 1032 ≤ length table.old) × (rows ≤ length scales.old)
+    }
+    ensures { Rebuilt table.old scales.old table.new scales.new rows cols result }
+{
+    let mut column = 0usize;
+    while column < rows {
+        let selected = best_row(table, scales, rows, column);
+        let divisor = table[selected * 1032 + column];
+        if !valid(divisor) { return 0; }
+        exchange(table, column * 1032, selected * 1032, cols);
+        exchange(scales, column, selected, 1);
+        eliminate(table, rows, cols, column, column, quiet);
+        column += 1;
+    }
+    1
+}
+
+fn row_scale(table: &[Scalar], row: usize, cols: usize) -> Scalar
+    requires { ((row + 1) * 1032 ≤ length table.now) × (cols ≤ 1024) }
+    ensures { result ≡ scale table.now row cols }
+{
+    let mut peak: Scalar = 0.0;
+    let mut col = 0usize;
+    while col < cols {
+        let magnitude = table[row * 1032 + col].abs();
+        // An unordered coefficient makes the scale NaN for the whole row.
+        if peak == peak && !(peak >= magnitude) {
+            peak = magnitude;
+        }
+        col += 1;
+    }
+    peak
+}
+
+fn measure(table: &[Scalar], scales: &mut [Scalar], rows: usize)
+    requires { (rows ≤ 1024) × (rows * 1032 ≤ length table.now) × (rows ≤ length scales.old) }
+    ensures { Scaled table.now scales.new rows rows }
+{
+    let mut row = 0usize;
+    while row < rows {
+        scales[row] = row_scale(table, row, rows);
+        row += 1;
+    }
+}
+
+// Scales are scratch. On failure only the successfully reduced prefix is
+// defined by the trace, and callers retain the previously published system.
+pub fn factor(table: &mut [Scalar], scales: &mut [Scalar], rows: usize, cols: usize) -> u32
+    requires {
+        (0 < rows) × (rows < cols) × (cols ≤ 1024) ×
+        (rows * 1032 ≤ length table.old) × (rows ≤ length scales.old)
+    }
+    ensures { Factored table.old table.new scales.new rows cols result }
+{
+    factoring(table, scales, rows, cols, false)
+}
+
+pub fn factoring(table: &mut [Scalar], scales: &mut [Scalar], rows: usize, cols: usize, quiet: bool) -> u32
+    requires {
+        (0 < rows) × (rows < cols) × (cols ≤ 1024) ×
+        (rows * 1032 ≤ length table.old) × (rows ≤ length scales.old)
+    }
+    ensures { Factored table.old table.new scales.new rows cols result }
+{
+    measure(table, scales, rows);
+    rebuild(table, scales, rows, cols, quiet)
+}

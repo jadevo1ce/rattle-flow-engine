@@ -1,0 +1,865 @@
+#![total]
+#![targets("x86_64-linux")]
+
+mod wide;
+
+type Step = (u32, u32, u32);
+
+// Number roots in first-appearance order. In basis mode the table instead
+// stores twice the block number plus one bit for membership in the basis.
+// Repeated columns retain their owner, including in a singular trial.
+fn visit(binding: bool, old: u32, count: u32) -> Step
+    requires { count ≤ 67108864 }
+    ensures { result ≡ specs.visit binding old count }
+    ensures bounded { result.2 ≤ count + 1 }
+{
+    if binding {
+        let owner = old / 2;
+        return (owner, owner * 2 + 1, count);
+    }
+    if old != 0 { return (old, old, count); }
+    let next = count + 1;
+    (next, next, next)
+}
+
+// The complete 512 MiB forest domain permits up to 2^26 vertices.
+// A failed lookup invalidates both private buffers. Return one plus the
+// number of newly named blocks (one for a successful basis gather).
+pub fn assign(keys: &mut [u32], slots: &mut [u32], binding: bool) -> u32
+    ensures empty { length keys.old ≡ 0 → length slots.old ≡ 0 → result ≡ 1 }
+    ensures done {
+        0 < result → (keys.new, slots.new, result - 1) ≡ specs.plan binding keys.old slots.old (length keys.old)
+    }
+{
+    if keys.len() > 67108864 || slots.len() > 67108864 { return 0; }
+    let mut count: u32 = 0;
+    let mut i = 0;
+    while i < keys.len() {
+        let key = keys[i] as usize;
+        if key >= slots.len() { return 0; }
+        let old = slots[key];
+        let step = visit(binding, old, count);
+        keys[i] = step.0;
+        slots[key] = step.1;
+        count = step.2;
+        i += 1;
+    }
+    count + 1
+}
+
+// 0 malformed, 1 end, 2 free negative, 3 free zero or already basic,
+// 4 free positive, 5 free above threshold, 6 singular, 7 verified cache,
+// 8 budget, 9 request the exact primal/dual solve for this component.
+pub fn next_block(index: u32, total: u32, rows: u32, variables: u32, basics: u32, free: u32,
+                  cached: bool, exhausted: bool, row_limit: u32, cells: u32) -> u32
+    ensures { result ≡ specs.action index total rows variables basics free cached exhausted row_limit cells }
+    ensures stop { result ≡ 1 ↔ index ≡ total }
+    ensures compute {
+        result ≡ 9 → (index < total × 0 < rows × rows ≡ basics × cached ≡ false ×
+                     exhausted ≡ false × rows ≤ row_limit × rows * (rows + variables + 1) ≤ cells)
+    }
+{
+    if index >= total {
+        if index == total { return 1; }
+        return 0;
+    }
+    if rows == 0 {
+        if free < 1 || free > 4 { return 0; }
+        return 1 + free;
+    }
+    if rows != basics { return 6; }
+    if cached { return 7; }
+    let m = rows as u128;
+    let n = variables as u128;
+    if exhausted || rows > row_limit || m * (m + n + 1) > cells as u128 { return 8; }
+    9
+}
+
+// Failure never stops a later, independent component. Keep the first
+// blocking inverse, collect every repair in block order, and do not allow
+// a subsequent accepted block to clear the incomplete status.
+pub fn collect(index: u32, total: u32, complete: bool, blocked: bool, failed: bool,
+               inverse: bool, repair: bool, primal: bool) -> (u32, bool, bool, bool, bool)
+    ensures { result ≡ specs.collect index total complete blocked failed inverse repair primal }
+    ensures advance { index < total → (result.0 ≡ index + 1 × result.0 ≤ total) }
+    ensures sticky { complete ≡ false → result.1 ≡ false }
+    ensures first { blocked ≡ true → result.2 ≡ false }
+{
+    if index >= total { return (total, complete, false, false, false); }
+    (index + 1, complete & !failed, failed & !blocked & inverse, failed & repair, failed & primal)
+}
+
+// Stable, duplicate-free projection in original variable order. 0 means
+// verified; 1 is an unresolved variable; 2 also requests a repair.
+pub fn issue_order(marks: &[u32], out: &mut [u32]) -> u32
+    ensures empty { length marks.now ≡ 0 → length out.old ≡ 0 → result ≡ 1 }
+    ensures complete {
+        length marks.now ≡ length out.old → length marks.now ≤ 67108864 →
+        ((j : ℕ) → j < length marks.now → specs.at marks.now j ≤ 2) → 0 < result
+    }
+    ensures done {
+        0 < result → specs.Order marks.now out.new (length marks.now) (result - 1)
+    }
+{
+    if marks.len() != out.len() || marks.len() > 67108864 { return 0; }
+    let mut at = 0;
+    let mut i = 0;
+    while i < marks.len() {
+        let mark = marks[i];
+        if mark > 2 { return 0; }
+        if mark > 0 {
+            out[at] = (2 * i as u32) + (mark - 1);
+            at += 1;
+        }
+        i += 1;
+    }
+    at as u32 + 1
+}
+
+// One dispatch before reading any coefficients. 1 tries the dense i64
+// solver then the wide machine. 2 runs only the wide machine, which must
+// still stop at the first failing prefix. Sparse commands prepare first:
+// 3 charges a short budget, 4 solves normally, 5 also permits replay.
+pub fn dense_fee(n: u32) -> u32
+    ensures { result ≡ specs.fee n }
+{
+    if n == 0 || n > 192 { return 0; }
+    let forward = (n - 1) * n * (n + 1) / 3;
+    let back = (n - 1) * (n + 2) / 2;
+    forward + back
+}
+
+pub fn basis_plan(n: u32, used: u32, limit: u32, mixed: bool, receipt: bool) -> (u32, u32)
+    ensures { result ≡ specs.basis_plan n used limit mixed receipt }
+    ensures replay {
+        result.0 ≡ 5 → (receipt ≡ true × mixed ≡ true × 12 ≤ n ×
+                           used + result.1 + n * n ≤ limit)
+    }
+    ensures short { result.0 ≡ 3 → limit < used + result.1 }
+{
+    if n == 0 || n > 192 { return (0, 0); }
+    let fee = dense_fee(n);
+    let paid = used as u64 + fee as u64;
+    let cap = limit as u64;
+    if mixed && n >= 12 {
+        if paid > cap { return (3, fee); }
+        if receipt && paid + (n * n) as u64 <= cap { return (5, fee); }
+        return (4, fee);
+    }
+    if paid > cap { return (2, fee); }
+    (1, fee)
+}
+
+// Optional certificate for a sparse ordinary LP basis. A positive grant
+// reserves the same elimination fee as a complete dense solve. An audited
+// primal/dual must also fit every row of the independent equation check.
+pub fn sparse_trial(n: u32, entries: u32, used: u32, limit: u32, audit: bool) -> u32
+    ensures { result ≡ specs.sparse_trial n entries used limit audit }
+    ensures paid { 0 < result → (used + result ≤ limit × result ≡ specs.basis_fee n) }
+    ensures audit_room { 0 < result → audit ≡ true → used + result + n * n ≤ limit }
+{
+    if n < 24 || n > 64 || entries < n || entries > n * 6 { return 0; }
+    let fee = dense_fee(n);
+    let extra = if audit { n * n } else { 0 };
+    if used as u64 + fee as u64 + extra as u64 > limit as u64 { return 0; }
+    fee
+}
+
+// A declined accelerator advances the cursor without spending any
+// operations. Only a fully funded replay can use a cached certificate.
+pub fn audit_plan(n: u32, used: u32, limit: u32, stage: u32, exhausted: bool,
+                  cached: bool, batch: bool, radix: bool) -> (u32,u32)
+    ensures { result ≡ specs.audit_plan n used limit stage exhausted cached batch radix }
+    ensures reuse {
+        result.0 ≡ 5 → stage ≡ 0 × cached ≡ true × exhausted ≡ false ×
+            used + n * n ≤ limit × result.1 ≡ n * n
+    }
+    ensures progress { 0 < result.0 → stage < result.0 }
+    ensures bounded { result.1 ≤ n * n × result.1 ≤ limit - used }
+    ensures funded { 0 < result.0 → result.0 < 4 → used + n * n ≤ limit × result.1 ≡ n * n }
+{
+    if n > 192 || stage > 3 { return (0,0); }
+    let fee = n * n;
+    let room = if limit > used { limit - used } else { 0 };
+    if exhausted || (used as u64) + (fee as u64) > limit as u64 {
+        return (4, if room < fee { room } else { fee });
+    }
+    if stage == 0 && cached { return (5,fee); }
+    if stage == 0 && batch { return (1,fee); }
+    if stage < 2 && radix { return (2,fee); }
+    if stage < 3 { return (3,fee); }
+    (4,fee)
+}
+
+pub fn audit_finish(n: u32, used: u32, limit: u32, count: u32, event: u32) -> (u32,u32)
+    ensures { result ≡ specs.audit_finish n used limit count event }
+    ensures complete { result.0 ≡ 1 → event ≡ 0 × count ≡ n * n × result.1 ≡ count }
+    ensures mismatch { result.0 ≡ 2 → event ≡ 1 × result.1 ≡ count }
+    ensures overflow { result.0 ≡ 3 → event ≡ 2 → result.1 ≡ count }
+    ensures short {
+        result.0 ≡ 3 → event ≢ 2 → event ≡ 0 × count < n * n × limit ≤ used + count × result.1 ≡ count + 1
+    }
+{
+    if n > 192 || event > 2 { return (0,0); }
+    let fee = n * n;
+    let room = if limit > used { limit - used } else { 0 };
+    if count > fee || count > room { return (0,0); }
+    if event == 2 { return (3,count); }
+    if event == 1 { return (2,count); }
+    if count == fee { return (1,count); }
+    if (used as u64) + (count as u64) >= limit as u64 { return (3,count+1); }
+    (0,0)
+}
+
+pub fn review_audit_finish(n: u32, used: u32, limit: u32, count: u32, event: u32) -> (u32,u32)
+    ensures { result ≡ specs.prefix n used limit count event }
+{
+    if event != 0 && count == 0 { return (0,0); }
+    if event == 1 {
+        if n == 0 { return (0,0); }
+        if count % n != 0 { return (0,0); }
+    }
+    audit_finish(n,used,limit,count,event)
+}
+
+// Account for a rectangular prefix without performing any lossy host sum.
+pub fn meter(used: u64, limit: u64, rows: u32, jobs: u32) -> (u32,u64)
+    ensures { result ≡ specs.meter used limit rows jobs }
+{
+    let fee = (rows as u64) * (jobs as u64);
+    if used > 9007199254740991 { return (0,0); }
+    if fee > 9007199254740991 - used { return (0,0); }
+    let total = used + fee;
+    (if total <= limit { 1 } else { 2 },total)
+}
+
+// The inverse check uses the increment, independently of the forward sum.
+pub fn meter_ok(used: u64, limit: u64, rows: u32, jobs: u32, verdict: u32, total: u64) -> bool
+    ensures { result ≡ specs.matchesMeter used limit rows jobs verdict total }
+{
+    if total > 9007199254740991 || total < used { return false; }
+    let code = if total <= limit { 1u32 } else { 2u32 };
+    ((total - used) == (rows as u64) * (jobs as u64)) & (verdict == code)
+}
+
+// A comparison has priority over stopping at the very last paid term.
+// Only a read (1) can advance the counter. A comparison (2) never does.
+pub fn audit_visit(n: u32, quota: u32, k: u32, signal: u32) -> (u32,u32,u32,u32)
+    ensures { result ≡ specs.auditVisit n quota k signal }
+    ensures advance { result.0 ≡ 1 → (result.1 ≡ k + 1) × (result.1 ≤ quota) }
+    ensures compare { result.0 ≡ 2 → (result.1 ≡ k) × (0 < k) × (signal ≡ 1) }
+{
+    if n > 192 || signal > 3 { return (0,0,0,0); }
+    if quota > n*n || k > quota { return (0,0,0,0); }
+    if signal == 2 { return (5,k,0,0); }
+    if signal == 3 { return (4,k,0,0); }
+    if n == 0 { return (3,k,0,0); }
+    if signal == 1 && k > 0 && k % n == 0 { return (2,k,(k-1)/n,0); }
+    if k == quota { return (3,k,0,0); }
+    (1,k+1,k/n,k%n)
+}
+
+fn smoke_meter() {
+    assert!(review_dense_fee(12) == 649);
+    assert!(review_audit_visit(3,6,6,1).0 == 2);
+    assert!(audit_visit(3,6,6,0).0 == 3);
+    assert!(audit_visit(3,6,4,1).3 == 1);
+    assert!(review_audit_finish(12,1,144,143,1).0 == 0);
+    assert!(review_audit_finish(12,1,144,132,1).0 == 2);
+    assert!(meter(11,23,3,4).0 == 1);
+    assert!(meter(11,22,3,4).0 == 2);
+    assert!(meter(9007199254740991,0,1,1).0 == 0);
+    assert!(meter_ok(11,23,3,4,1,23));
+    assert!(!meter_ok(11,23,3,4,1,22));
+}
+
+// Spendable suffix, clipped at a caller's ABI limit. The reverse
+// calculation tests the two end points without adding untrusted u64s.
+pub fn credit(used: u64, limit: u64, cap: u64) -> u64
+    ensures { result ≡ specs.credit used limit cap }
+    ensures bounded { result ≤ cap × result ≤ limit - used }
+{
+    if limit <= used { return 0; }
+    let left = limit - used;
+    if left < cap { left } else { cap }
+}
+
+pub fn credit_ok(used: u64, limit: u64, cap: u64, left: u64) -> bool
+    ensures { result ≡ true ↔ left ≡ specs.credit used limit cap }
+{
+    if used >= limit { return left == 0; }
+    if left > cap || left > limit { return false; }
+    let prefix = limit - left;
+    if left == cap { used <= prefix } else { used == prefix }
+}
+
+// Scalar reduced cost. Only admitted, completed operations are charged,
+// except for one denied attempt. A zero term still advances the cursor.
+// The first product includes the denominator even for a zero matrix term.
+pub fn price_visit(n: u32, room: u64, k: u32, live: bool) -> (u32,u32)
+    ensures { result ≡ specs.priceVisit n room k live }
+    ensures read { (result.0 ≡ 1 ⊎ result.0 ≡ 2) → k < n × k < room }
+{
+    if k > n || (k as u64) > room { return (0,0); }
+    if k == n { return (5,k); }
+    let next = k + 1;
+    if (k as u64) == room { return (4,next); }
+    if k == 0 { return (1,next); }
+    if live { (2,next) } else { (3,next) }
+}
+
+pub fn review_price_visit(n: u32, room: u64, k: u32, live: bool) -> (u32,u32)
+    ensures { result ≡ specs.priceVisit n room k live }
+{
+    if (k as u64) > room || n < k { return (0,0); }
+    if k == n { return (5,n); }
+    let action = if (k as u64) >= room { 4u32 }
+        else if k == 0 { 1u32 } else if !live { 3u32 } else { 2u32 };
+    (action,k+1)
+}
+
+// Price storage is a planning decision, independent of the LP itself.
+// Charge each wide lock as a dense row, even if all of its hints were zero.
+pub fn index_prices(rows: u32, cols: u32, entries: u32, wide: u32) -> bool
+    ensures { result ≡ specs.indexPrices rows cols entries wide }
+{
+    if rows < 24 { return false; }
+    let width = cols as u128;
+    let count = (entries as u128) + (wide as u128)*width;
+    4*count < (rows as u128)*width
+}
+
+pub fn check_index(rows: u32, cols: u32, entries: u32, wide: u32, indexed: bool) -> bool
+    ensures { result ≡ true ↔ indexed ≡ specs.indexPrices rows cols entries wide }
+{
+    if rows < 24 { return !indexed; }
+    let area = (rows as u128)*(cols as u128);
+    let charge = 4*((entries as u128) + (wide as u128)*(cols as u128));
+    if area <= charge { !indexed } else { indexed }
+}
+
+pub fn price_storage(m: u32, n: u32) -> u32
+    ensures { result ≡ specs.storage m n }
+{
+    if m == 0 || m >= 192 { return 0; }
+    let rows = m as u128;
+    if rows * (rows + (n as u128) + 1) > 100000 { return 0; }
+    if m < 24 { 1 } else { 2 }
+}
+
+pub fn check_storage(m: u32, n: u32, code: u32) -> bool
+    ensures { result ≡ true ↔ code ≡ specs.storage m n }
+{
+    let rows = m as u128;
+    let fits = rows * (rows + (n as u128) + 1) <= 100000;
+    if code == 2 { return 24 <= m && m < 192 && fits; }
+    if code == 1 { return 0 < m && m < 24 && fits; }
+    code == 0 && (m == 0 || m >= 192 || !fits)
+}
+
+pub fn probe_scope(mode: u32, m: u32, n: u32, rows: u32, cells: u32, spent: bool) -> bool
+    ensures { result ≡ specs.scope mode m n rows cells spent }
+{
+    if spent || m == 0 { return false; }
+    if mode == 0 { return m <= 64 && n <= 64; }
+    if m > rows { return false; }
+    let a = m as u128;
+    let b = n as u128;
+    let limit = cells as u128;
+    if mode == 1 { return n <= rows && a * (b + 2) <= limit; }
+    if mode == 2 { return a * (a + b + 2) <= limit; }
+    mode == 3 && a * (a + b + 1) <= limit
+}
+
+pub fn accept_scope(mode: u32, m: u32, n: u32, rows: u32, cells: u32, spent: bool, take: bool) -> bool
+    ensures { result ≡ true ↔ take ≡ specs.scope mode m n rows cells spent }
+{
+    if spent || m == 0 || mode > 3 { return !take; }
+    if mode == 0 { return take == (m <= 64 && n <= 64); }
+    if rows < m || (mode == 1 && rows < n) { return !take; }
+    let a = m as u128;
+    let b = n as u128;
+    let width = if mode == 1 { b + 2 } else if mode == 2 { a + b + 2 } else { a + b + 1 };
+    if (cells as u128) < a * width { !take } else { take }
+}
+
+fn main() -> u8 {
+    let mut layout = [0u32; 2];
+    if locate_basis(&[1,3], &[2,4], &[8,4], &mut layout, 5) != 1 { return 4; }
+    if layout[0] != u32::MAX - 1 || layout[1] != 1 { return 5; }
+    if review_locate_basis(&[1,3], &[2,4], &[8,4], &layout, 5) != 1 { return 6; }
+    if review_locate_basis(&[1,3], &[2,4], &[6,4], &layout, 5) != 0 { return 7; }
+    if locate_basis(&[1,3], &[2,4], &[8,1], &mut layout, 5) != 0 { return 8; }
+    if locate_prices(&[1,2,4,7], &[2,7], &mut layout) != 1 { return 9; }
+    if layout[0] != 1 || layout[1] != 3 { return 10; }
+    if review_locate_prices(&[1,2,4,7], &[2,7], &layout) != 1 { return 11; }
+    if review_locate_prices(&[1,2,4,7], &[2,2], &[1,1]) != 0 { return 12; }
+    if locate_prices(&[1,2,4,7], &[7,2], &mut layout) != 0 { return 13; }
+    assert!(wide::wide_term(4095, 1, 1).1 == 4096);
+    assert!(wide::review_wide_term(4096, 0x8000000000000000, 1).0 == 2);
+    assert!(wide::wide_step(1, 16385, 0, 1, false) == 1);
+    assert!(wide::review_wide_step(2, 0, 0, 0, false) == 6);
+    assert!(wide::wide_publish(0, false, true, true, true, 0) == 2);
+    assert!(wide::review_wide_publish(1, false, true, true, true, 0xfff0000000000000) == 3);
+    assert!(wide::wide_coordinate(true, 0x8000000000000000));
+    assert!(!wide::review_wide_coordinate(true, 0x8000000000000001));
+    assert!(wide::wide_coverage(1, 1, true));
+    assert!(!wide::review_wide_coverage(1, 2, true));
+    assert!(wide::wide_retry(1, true, true, true, true, false) == 4);
+    assert!(wide::review_wide_retry(1, false, true, true, true, false) == 5);
+    assert!(probe_scope(0,64,64,0,0,false));
+    assert!(accept_scope(0,64,64,0,0,false,true));
+    assert!(probe_scope(1,2,3,3,10,false));
+    assert!(!probe_scope(1,2,3,2,10,false));
+    assert!(!probe_scope(2,2,3,2,13,false));
+    assert!(probe_scope(3,2,3,2,12,false));
+    assert!(!accept_scope(3,u32::MAX,u32::MAX,u32::MAX,u32::MAX,false,true));
+    assert!(price_storage(25,3974) == 2);
+    assert!(price_storage(25,3975) == 0);
+    assert!(check_storage(25,3975,0));
+    assert!(check_storage(23,10,1));
+    assert!(!check_storage(192,0,2));
+    assert!(!check_storage(u32::MAX,u32::MAX,3));
+    assert!(index_prices(24,8,39,1));
+    assert!(!index_prices(24,8,40,1));
+    assert!(check_index(24,8,39,1,true));
+    assert!(!check_index(24,8,40,1,true));
+    assert!(check_index(23,u32::MAX,0,0,false));
+    assert!(credit(3,10,5) == 5 && credit_ok(3,10,5,5));
+    assert!(!credit_ok(3,10,6,5));
+    assert!(credit_ok(u64::MAX,0,u64::MAX,0));
+    let (first,paid) = price_visit(4,1,0,false);
+    let (deny,attempt) = review_price_visit(4,1,1,true);
+    assert!(first == 1 && paid == 1 && deny == 4 && attempt == 2);
+    smoke_meter();
+    assert!(review_audit_plan(12,1,145,0,false,true,true,true).0 == 5);
+    assert!(audit_plan(12,1,144,0,false,true,true,true).0 == 4);
+    assert!(audit_finish(12,1,144,143,0).1 == 144);
+    assert!(audit_finish(12,1,144,143,1).0 == 2);
+    assert!(audit_finish(12,1,145,144,0).0 == 1);
+    assert!(scalar_price(true,false,false,false).0 == 5);
+    assert!(review_scalar_price(false,false,true,false).0 == 1);
+    assert!(slab_price(true,4).1);
+    assert!(!review_slab_price(true,0).1);
+    let mut primal = [5u32,0,2,3];
+    let mut prices = [0u32,2,1,3];
+    let mut out = [0u32;4];
+    let first = review_project_prices(&mut primal, &mut out, 0);
+    if first.0 != 2 || first.1 != 2 || out[0] != 2 { return 1; }
+    let next = project_prices(&mut prices, &mut out, 2);
+    if next.0 != 5 || next.1 != 3 || out[0] != 3 || out[1] != 4 { return 2; }
+    if project_prices(&mut [3u32,0], &mut [0u32;2],1).0 != 0 { return 3; }
+    assert!(review_sparse_trial(24, 24, 0, 4899, false) == 4899);
+    assert!(sparse_trial(24, 144, 0, 5475, true) == 4899);
+    assert!(sparse_trial(24, 144, 1, 5475, true) == 0);
+    assert!(sparse_trial(24, 145, 0, 5475, true) == 0);
+    let short = review_basis_plan(12, 1, 649, true, true);
+    assert!(short.0 == 3 && short.1 == 649);
+    assert!(basis_plan(12, 0, 649, true, true).0 == 4);
+    assert!(basis_plan(12, 0, 792, true, true).0 == 4);
+    assert!(basis_plan(12, 0, 793, true, true).0 == 5);
+    assert!(basis_plan(12, 0, 793, true, false).0 == 4);
+    assert!(basis_plan(12, 0, 648, false, true).0 == 2);
+    assert!(basis_plan(12, 0, 649, false, true).0 == 1);
+    assert!(review_assign(&mut [], &mut [], false) == 1);
+    assert!(review_issue_order(&[], &mut []) == 1);
+    assert!(review_next_block(2, 2, 1, 1, 1, 0, false, false, 1, 3) == 1);
+    assert!(next_block(1, 2, 1, 1, 1, 0, false, false, 1, 3) == 9);
+    assert!(next_block(1, 2, 1, 1, 1, 0, false, false, 1, 2) == 8);
+    assert!(next_block(1, 2, 1, 1, 1, 0, true, true, 0, 0) == 7);
+    assert!(next_block(1, 2, 1, 1, 0, 0, true, true, 0, 0) == 6);
+    assert!(next_block(1, 2, 0, 1, 0, 1, false, true, 0, 0) == 2);
+    let merged = review_collect(0, 1, true, false, true, true, true, false);
+    assert!(merged.0 == 1 && !merged.1 && merged.2 && merged.3 && !merged.4);
+    0
+}
+
+// Classification consumes exact comparisons only. Artificial zero (5)
+// is valid but cannot name an original column. A negative, including
+// an artificial one, stops before any later coordinate is inspected.
+// Mark 6 is an invalid packet and cannot enter project_prices.
+pub fn scalar_price(artificial: bool, negative: bool, positive: bool, above: bool) -> (u32, bool)
+    ensures { result ≡ specs.scalarPrice artificial negative positive above }
+    ensures terminal { result.1 ≡ true ↔ (result.0 ≡ 3 ⊎ result.0 ≡ 4) }
+{
+    if (negative && positive) || (above && !positive) { return (6, false); }
+    if negative { return (3, true); }
+    if !positive {
+        if artificial { return (5, false); }
+        return (0, false);
+    }
+    if artificial { return (4, true); }
+    if above { return (2, false); }
+    (1, false)
+}
+
+pub fn review_scalar_price(artificial: bool, negative: bool, positive: bool, above: bool) -> (u32, bool)
+    ensures { result ≡ specs.scalarPrice artificial negative positive above }
+{
+    if positive {
+        if negative { return (6, false); }
+        if artificial { return (4, true); }
+        return (if above { 2 } else { 1 }, false);
+    }
+    if above { return (6, false); }
+    if negative { return (3, true); }
+    (if artificial { 5 } else { 0 }, false)
+}
+
+// Reuse the existing slab proof and prefix. It supplies code 0 for
+// either zero and returns a single consumed slot even at a terminal.
+pub fn slab_price(artificial: bool, code: u32) -> (u32, bool)
+    ensures { result ≡ specs.slabPrice artificial code }
+    ensures terminal { result.1 ≡ true ↔ (result.0 ≡ 3 ⊎ result.0 ≡ 4) }
+{
+    if code == 3 { return (3, true); }
+    if artificial {
+        if code == 0 { return (5, false); }
+        if code == 4 { return (4, true); }
+        return (6, false);
+    }
+    if code > 2 { return (6, false); }
+    (code, false)
+}
+
+pub fn review_slab_price(artificial: bool, code: u32) -> (u32, bool)
+    ensures { result ≡ specs.slabPrice artificial code }
+{
+    if code > 4 || (!artificial && code == 4) { return (6, false); }
+    if code >= 3 { return (code, true); }
+    if !artificial { return (code, false); }
+    if code == 0 { return (5, false); }
+    (6, false)
+}
+
+// Group 1 names an original zero basic or a weak positive price.
+// Group 2 names a positive price strictly above the cutoff. An
+// infeasible primal cannot freeze any variable at a price.
+fn price(mode: u32, mark: u32) -> (u32, u32)
+    ensures { result ≡ specs.price mode mark }
+{
+    if mode < 2 {
+        if mark > 5 { return (0, 0); }
+        if mark == 3 {
+            if mode == 0 { return (2, 0); }
+            return (3, 0);
+        }
+        if mark == 4 { return (4, 0); }
+        if mark == 0 { return (1, 1); }
+        return (1, 0);
+    }
+    if mark > 3 { return (0, 0); }
+    if mark == 3 {
+        if mode == 2 { return (5, 0); }
+        return (3, 0);
+    }
+    if mode == 2 { return (1, mark); }
+    (1, 0)
+}
+
+// 1 continue, 2 inspect dual for primal repair, 3 reject infeasible
+// primal, 4 reject an artificial residual, 5 request a reduced-price
+// repair. A terminal code can occur only on the final consumed item.
+// The second result field counts projected indices plus one.
+pub fn project_prices(marks: &mut [u32], out: &mut [u32], mode: u32) -> (u32,u32)
+    ensures complete { specs.PricePacket mode marks.old out.old → 0 < result.0 }
+    ensures valid { 0 < result.0 → specs.PricePacket mode marks.old out.old }
+    ensures done {
+        0 < result.0 → (0 < result.1 × specs.Projection mode marks.old marks.new out.new result.0 (result.1 - 1))
+    }
+{
+    if mode > 3 || marks.len() != out.len() || marks.len() > 67108864 { return (0,0); }
+    let mut action = 1u32;
+    let mut i = 0;
+    while i < marks.len() {
+        let step = price(mode, marks[i]);
+        if step.0 == 0 || (step.0 != 1 && i + 1 != marks.len()) { return (0,0); }
+        action = step.0;
+        marks[i] = step.1;
+        i += 1;
+    }
+    let count = issue_order(&*marks, out);
+    if count == 0 { return (0,0); }
+    (action, count)
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_assign(keys: &mut [u32], slots: &mut [u32], binding: bool) -> u32
+    ensures empty { length keys.old ≡ 0 → length slots.old ≡ 0 → result ≡ 1 }
+    ensures done {
+        0 < result → (keys.new, slots.new, result - 1) ≡ specs.plan binding keys.old slots.old (length keys.old)
+    }
+{
+    assign(keys,slots,binding)
+}
+
+pub fn review_next_block(index: u32, total: u32, rows: u32, variables: u32, basics: u32, free: u32,
+                  cached: bool, exhausted: bool, row_limit: u32, cells: u32) -> u32
+    ensures { result ≡ specs.action index total rows variables basics free cached exhausted row_limit cells }
+    ensures stop { result ≡ 1 ↔ index ≡ total }
+    ensures compute {
+        result ≡ 9 → (index < total × 0 < rows × rows ≡ basics × cached ≡ false ×
+                     exhausted ≡ false × rows ≤ row_limit × rows * (rows + variables + 1) ≤ cells)
+    }
+{
+    next_block(index,total,rows,variables,basics,free,cached,exhausted,row_limit,cells)
+}
+
+pub fn review_collect(index: u32, total: u32, complete: bool, blocked: bool, failed: bool,
+               inverse: bool, repair: bool, primal: bool) -> (u32, bool, bool, bool, bool)
+    ensures { result ≡ specs.collect index total complete blocked failed inverse repair primal }
+    ensures advance { index < total → (result.0 ≡ index + 1 × result.0 ≤ total) }
+    ensures sticky { complete ≡ false → result.1 ≡ false }
+    ensures first { blocked ≡ true → result.2 ≡ false }
+{
+    collect(index,total,complete,blocked,failed,inverse,repair,primal)
+}
+
+pub fn review_issue_order(marks: &[u32], out: &mut [u32]) -> u32
+    ensures empty { length marks.now ≡ 0 → length out.old ≡ 0 → result ≡ 1 }
+    ensures done {
+        0 < result → specs.Order marks.now out.new (length marks.now) (result - 1)
+    }
+{
+    issue_order(marks,out)
+}
+
+pub fn review_basis_plan(n: u32, used: u32, limit: u32, mixed: bool, receipt: bool) -> (u32, u32)
+    ensures { result ≡ specs.basis_plan n used limit mixed receipt }
+    ensures replay {
+        result.0 ≡ 5 → (receipt ≡ true × mixed ≡ true × 12 ≤ n ×
+                           used + result.1 + n * n ≤ limit)
+    }
+    ensures short { result.0 ≡ 3 → limit < used + result.1 }
+{
+    basis_plan(n,used,limit,mixed,receipt)
+}
+
+// The reviewer classifies by sign first, then by the two primal and
+// two dual modes. Its single traversal emits each qualifying slot as
+// soon as it is classified, without calling price or issue_order.
+fn review_mark(mode: u32, mark: u32) -> (u32,u32)
+    ensures { result ≡ specs.price mode mark }
+    ensures group { result.1 ≤ 2 }
+{
+    if mark == 3 {
+        if mode == 2 { return (5,0); }
+        if mode == 0 { return (2,0); }
+        return (3,0);
+    }
+    if mark >= 4 {
+        if mode >= 2 || mark >= 6 { return (0,0); }
+        if mark == 4 { return (4,0); }
+        return (1,0);
+    }
+    if mode == 2 { return (1,mark); }
+    if mode < 2 && mark == 0 { return (1,1); }
+    (1,0)
+}
+
+pub fn review_project_prices(marks: &mut [u32], out: &mut [u32], mode: u32) -> (u32,u32)
+    ensures complete { specs.PricePacket mode marks.old out.old → 0 < result.0 }
+    ensures valid { 0 < result.0 → specs.PricePacket mode marks.old out.old }
+    ensures done {
+        0 < result.0 → (0 < result.1 × specs.Projection mode marks.old marks.new out.new result.0 (result.1 - 1))
+    }
+{
+    if mode > 3 || marks.len() != out.len() || marks.len() > 67108864 { return (0,0); }
+    let mut action = 1u32;
+    let mut at = 0;
+    let mut i = 0;
+    while i < marks.len() {
+        let step = review_mark(mode, marks[i]);
+        if step.0 == 0 || (step.0 != 1 && i + 1 != marks.len()) { return (0,0); }
+        action = step.0;
+        let flag = step.1;
+        marks[i] = flag;
+        if flag > 0 {
+            out[at] = (2 * i as u32) + (flag - 1);
+            at += 1;
+        }
+        i += 1;
+    }
+    (action, at as u32 + 1)
+}
+
+pub fn review_audit_plan(n: u32, used: u32, limit: u32, stage: u32, exhausted: bool,
+                  cached: bool, batch: bool, radix: bool) -> (u32,u32)
+    ensures { result ≡ specs.audit_plan n used limit stage exhausted cached batch radix }
+    ensures reuse {
+        result.0 ≡ 5 → stage ≡ 0 × cached ≡ true × exhausted ≡ false ×
+            used + n * n ≤ limit × result.1 ≡ n * n
+    }
+    ensures progress { 0 < result.0 → stage < result.0 }
+    ensures bounded { result.1 ≤ n * n × result.1 ≤ limit - used }
+    ensures funded { 0 < result.0 → result.0 < 4 → used + n * n ≤ limit × result.1 ≡ n * n }
+{
+    audit_plan(n,used,limit,stage,exhausted,cached,batch,radix)
+}
+
+pub fn review_sparse_trial(n: u32, entries: u32, used: u32, limit: u32, audit: bool) -> u32
+    ensures { result ≡ specs.sparse_trial n entries used limit audit }
+    ensures paid { 0 < result → (used + result ≤ limit × result ≡ specs.basis_fee n) }
+    ensures audit_room { 0 < result → audit ≡ true → used + result + n * n ≤ limit }
+{
+    sparse_trial(n,entries,used,limit,audit)
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_dense_fee(n: u32) -> u32
+    ensures { result ≡ specs.fee n }
+{
+    dense_fee(n)
+}
+
+pub fn review_audit_visit(n: u32, quota: u32, k: u32, signal: u32) -> (u32,u32,u32,u32)
+    ensures { result ≡ specs.auditVisit n quota k signal }
+    ensures advance { result.0 ≡ 1 → (result.1 ≡ k + 1) × (result.1 ≤ quota) }
+    ensures compare { result.0 ≡ 2 → (result.1 ≡ k) × (0 < k) × (signal ≡ 1) }
+{
+    audit_visit(n,quota,k,signal)
+}
+
+// The common connected case has identity numbering. The entire scan
+// across a component, including non-contiguous ownership, is bounded by
+// the same rows * (variables + rows + 1) admission as the exact solve.
+fn home(ids: &[u32], key: u32) -> usize
+    ensures hit { result < length ids.now → specs.at ids.now result ≡ key }
+    ensures found { (j : ℕ) → j < length ids.now → specs.at ids.now j ≡ key → result < length ids.now }
+{
+    let direct = key as usize;
+    if direct < ids.len() {
+        if ids[direct] == key { return direct; }
+    }
+    let mut i = 0;
+    while i < ids.len() {
+        if ids[i] == key { return i; }
+        i += 1;
+    }
+    ids.len()
+}
+
+// The unused middle word cannot be an original column or a unit row.
+fn slot_for(rows: &[u32], vars: &[u32], key: u32, n: u32) -> u32
+    requires { length rows.now ≤ 192 × length vars.now ≤ 100000 }
+    ensures hit { result ≢ 2147483647 → specs.BasisSlot rows.now vars.now n key result }
+    ensures found { (word : ℕ) → specs.BasisSlot rows.now vars.now n key word → result ≢ 2147483647 }
+{
+    if key < n {
+        let j = home(vars, key);
+        if j >= vars.len() { return 2147483647; }
+        return j as u32;
+    }
+    let i = home(rows, key - n);
+    if i >= rows.len() { return 2147483647; }
+    u32::MAX - i as u32
+}
+
+// Preserve order, including repeated keys. A repeated basis column is
+// still a singular system for the usual exact solve and its budget.
+pub fn locate_basis(rows: &[u32], vars: &[u32], keys: &[u32], out: &mut [u32], n: u32) -> u32
+    ensures bound { result ≤ 1 }
+    ensures checked {
+        result ≡ 1 → specs.BasisShape rows.now vars.now keys.now out.new ×
+        specs.BasisPrefix rows.now vars.now keys.now out.new n (length keys.now)
+    }
+    ensures complete {
+        specs.BasisShape rows.now vars.now keys.now out.old →
+        specs.Addressable rows.now vars.now keys.now n → result ≡ 1
+    }
+{
+    if rows.len() > 192 || vars.len() > 100000 { return 0; }
+    if rows.len() != keys.len() || keys.len() != out.len() { return 0; }
+    let mut i = 0;
+    while i < keys.len() {
+        let word = slot_for(rows, vars, keys[i], n);
+        if word == 2147483647 { return 0; }
+        out[i] = word;
+        i += 1;
+    }
+    1
+}
+
+// Independently reconstruct the global key from a proposed local slot.
+// The reviewer never uses the forward search or writes its result.
+fn slot_matches(rows: &[u32], vars: &[u32], key: u32, word: u32, n: u32) -> bool
+    requires { length rows.now ≤ 192 × length vars.now ≤ 100000 }
+    ensures { result ≡ true ↔ specs.BasisSlot rows.now vars.now n key word }
+{
+    if word < 2147483648 {
+        let j = word as usize;
+        if j >= vars.len() || key >= n { return false; }
+        return vars[j] == key;
+    }
+    let i = (u32::MAX - word) as usize;
+    if i >= rows.len() || key < n { return false; }
+    rows[i] == key - n
+}
+
+pub fn review_locate_basis(rows: &[u32], vars: &[u32], keys: &[u32], out: &[u32], n: u32) -> u32
+    ensures bound { result ≤ 1 }
+    ensures checked {
+        result ≡ 1 ↔ (specs.BasisShape rows.now vars.now keys.now out.now ×
+        specs.BasisPrefix rows.now vars.now keys.now out.now n (length keys.now))
+    }
+{
+    if rows.len() != keys.len() || out.len() != keys.len() { return 0; }
+    if keys.len() > 192 || vars.len() > 100000 { return 0; }
+    let mut i = 0;
+    while i < keys.len() {
+        if !slot_matches(rows, vars, keys[i], out[i], n) { return 0; }
+        i += 1;
+    }
+    1
+}
+
+// One forward pass through the component. The caller supplies the whole
+// list of nonbasic variables or an ordered subset. Every selected item
+// advances the source once, including the last matching column.
+pub fn locate_prices(vars: &[u32], keys: &[u32], out: &mut [u32]) -> u32
+    ensures bound { result ≤ 1 }
+    ensures checked {
+        result ≡ 1 → specs.PriceShape vars.now keys.now out.new ×
+        specs.PriceSlots vars.now keys.now out.new (length keys.now)
+    }
+    ensures complete {
+        specs.PriceShape vars.now keys.now out.old → (alt : List ℕ) →
+        specs.PriceSlots vars.now keys.now alt (length keys.now) → result ≡ 1
+    }
+{
+    if vars.len() > 100000 || keys.len() > vars.len() || keys.len() != out.len() { return 0; }
+    let mut pos = 0;
+    let mut i = 0;
+    while i < keys.len() {
+        if pos == vars.len() { return 0; }
+        if vars[pos] == keys[i] {
+            out[i] = pos as u32;
+            i += 1;
+        }
+        pos += 1;
+    }
+    1
+}
+
+// This second pass reads only the selected slots. It checks the
+// projected variable at each slot and the strict order between slots.
+pub fn review_locate_prices(vars: &[u32], keys: &[u32], out: &[u32]) -> u32
+    ensures bound { result ≤ 1 }
+    ensures checked {
+        result ≡ 1 ↔ (specs.PriceShape vars.now keys.now out.now ×
+        specs.PriceSlots vars.now keys.now out.now (length keys.now))
+    }
+{
+    if out.len() != keys.len() || out.len() > vars.len() || vars.len() > 100000 { return 0; }
+    let mut i = 0;
+    while i < keys.len() {
+        let slot = out[i] as usize;
+        if slot >= vars.len() { return 0; }
+        if vars[slot] != keys[i] { return 0; }
+        if i > 0 && out[i-1] >= out[i] { return 0; }
+        i += 1;
+    }
+    1
+}

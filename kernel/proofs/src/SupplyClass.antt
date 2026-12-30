@@ -1,0 +1,140 @@
+-- A row packs a material ID, hold, maximize, penalty, presence of a
+-- numeric boundary and its signed value. IDs preserve material equality.
+use SupplySpec as S
+use SpillSpec as P
+use Flow.BranchDispatch as D
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌*◌
+from native.Bool use eqb
+from native.List use length
+from RattleIeee.Float use Float, binary64, inf, nan
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use lt
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌, refl
+
+abbrev pub Row : Type 0
+Row = ℕ × Bool × Bool × Float × Bool × Float
+
+abbrev pub code : Row → Float → ℕ
+code r t = S.supply_class r.1 r.2 r.3 r.4 r.5 t
+
+abbrev pub requested : Row → Bool
+requested r = not r.1 && (r.2 || lt r.3 S.zero64)
+
+abbrev pub above : Row → Float → Bool
+above r t = r.4 && lt t r.5
+
+-- Negating <= would incorrectly include unordered values.
+pub explicit : (r : Row) (t : Float) →
+    not (eqb (code r t) 0) ≡ requested r
+explicit r t = grind_qf
+
+pub target : (r : Row) (t : Float) →
+    eqb (code r t) 2 ≡ (requested r && above r t)
+target r t = grind_qf
+
+pub direction-only : (r : Row) (t : Float) →
+    (code r t ≡ 1) ↔ ((requested r ≡ true) × (above r t ≡ false))
+direction-only r t = grind_qf
+
+-- Host receipt after the JS type and exact signed-zero check. A missing
+-- receipt or a mismatch cannot authorize either material list.
+abbrev pub accept : Row → Float → Option ℕ → Option ℕ
+accept r t none = none
+accept r t (some k) =
+    let expected = cond (not (requested r)) 0 (cond (above r t) 2 1) in
+    cond (eqb k expected) (some k) none
+
+pub receipt : (r : Row) (t : Float) (k : ℕ) →
+    (accept r t (some k) ≡ some k) ↔ (k ≡ code r t)
+receipt r t k = grind_qf
+
+pub reject : (r : Row) (t : Float) (k : ℕ) →
+    k ≢ code r t → accept r t (some k) ≡ none
+reject r t k bad = grind_qf
+
+pub absent : (r : Row) (t : Float) → accept r t none ≡ none
+absent r t = refl
+
+-- Targets retain the original quantities, multiplicities and order. The
+-- explicit set is instead queried by membership regardless of capacity.
+abbrev pub targets : List Row → Float → List (ℕ × Float)
+targets [] t = []
+targets (r ∷ rs) t =
+    let rest = targets rs t in cond (eqb (code r t) 2) ((r.0,r.5) ∷ rest) rest
+
+abbrev pub limits : List Row → Float → List (ℕ × Float)
+limits [] t = []
+limits (r ∷ rs) t =
+    let rest = limits rs t in cond (requested r && above r t) ((r.0,r.5) ∷ rest) rest
+
+pub ordered : (rows : List Row) (t : Float) → targets rows t ≡ limits rows t
+ordered [] t = refl
+ordered (r ∷ rs) t = rw (target r t,ordered rs t) refl
+
+abbrev pub member : List Row → Float → ℕ → Bool
+member [] t key = false
+member (r ∷ rs) t key =
+    (eqb key r.0 && not (eqb (code r t) 0)) || member rs t key
+
+abbrev pub sources : List Row → ℕ → Bool
+sources [] key = false
+sources (r ∷ rs) key = (eqb key r.0 && requested r) || sources rs key
+
+pub membership : (rows : List Row) (t : Float) (key : ℕ) →
+    member rows t key ≡ sources rows key
+membership [] t key = refl
+membership (r ∷ rs) t key = rw (explicit r t,membership rs t key) refl
+
+abbrev pub ordinary : List Row → Float → Bool
+ordinary rows t = eqb (length (targets rows t)) 0
+
+-- D.planned identifies the two fields of branching::root_plan. Its
+-- all-outlets and certified-retry guards use only the ordered targets.
+pub root : (rows : List Row) (t : Float) (bad conflict vents selected : Bool) →
+    ((D.root-plan bad conflict (ordinary rows t) vents selected).0 ≡ 2 ↔
+      ((length (limits rows t) ≡ 0) ×
+        ((conflict ≡ true) ⊎ ((bad ≡ true) × (vents ≡ true))))) ×
+    ((D.root-plan bad conflict (ordinary rows t) vents selected).1 ≡ 2 ↔
+      ((length (limits rows t) ≡ 0) × (bad ≡ true) × (conflict ≡ false) × (vents ≡ true)))
+root rows t bad conflict vents selected = rw (ordered rows t) grind_qf
+
+pub probe : (rows : List Row) (t : Float) (bad done : Bool) →
+    (P.probe 0 (length (targets rows t)) 0 bad done ≡ 1) ↔
+    ((0 < length (limits rows t)) × (bad ≡ false) × (done ≡ false))
+probe rows t bad done = rw (ordered rows t) grind_qf
+
+-- The remaining three flags occupy higher bits. They cannot give a
+-- material membership in the explicit set or erase that membership.
+abbrev pub flags : Bool → ℕ → ℕ
+flags present others = cond present 1 0 + 2 * others
+
+pub low-bit : (present : Bool) (others : ℕ) → P.bit (flags present others) 1 ≡ present
+low-bit true others = grind_qf
+low-bit false others = grind_qf
+
+pub spill : (rows : List Row) (t rate : Float) (key others : ℕ) (p : P.Ports) →
+    (P.gather p (rate,flags (member rows t key) others)).0 ≡
+      (p.0 || (lt rate P.zero64 && sources rows key))
+spill rows t rate key others p =
+    rw (low-bit (member rows t key) others,membership rows t key) refl
+
+-- Threshold and successor are adjacent binary64 payloads. The exact cap
+-- at tolerance still belongs to the explicit material set.
+pub boundary : (code (0,false,true,S.zero64,true,P.tol) P.tol ≡ 1) ×
+    (code (0,false,true,S.zero64,true,of_bits binary64 4502148214488346441) P.tol ≡ 2) ×
+    (code (0,false,true,S.zero64,true,inf false) P.tol ≡ 2) ×
+    (code (0,false,true,S.zero64,false,S.zero64) P.tol ≡ 1)
+boundary = (refl,refl,refl,refl)
+
+pub held : (id : ℕ) (maximize bounded : Bool) (penalty limit t : Float) →
+    code (id,true,maximize,penalty,bounded,limit) t ≡ 0
+held id maximize bounded penalty limit t = refl
+
+pub unordered : (sign quiet : Bool) (payload : ℕ) →
+    (code (0,false,true,S.zero64,true,nan sign quiet payload) P.tol ≡ 1) ×
+    (code (0,false,false,nan sign quiet payload,true,inf false) P.tol ≡ 0)
+unordered sign quiet payload = (refl,refl)

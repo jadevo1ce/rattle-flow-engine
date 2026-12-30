@@ -1,0 +1,276 @@
+-- The supply adapter compares every returned binary64 slot against
+-- the original instructions. This module uses observations at the Float
+-- boundary, preserving signed zeros. NaNs carry no JS payload identity.
+-- No real-number reassociation is used in the ordered assembly proof.
+use SupplySpec as S
+from RattleIeee.Float use Float, binary64, canonicalize, fin
+from RattleIeee.Bits use to_bits
+from RattleIntegers.Integer use pos
+from RattleIeee.Arithmetic use mul, sub
+from RattleIeee.Compare use lt
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌
+from native.List use get_or-map, length-map, length, get_or, replicate, length-set, length-replicate, get_or-replicate,
+    get_or-set_same, get_or-set-ne, ext_get_or
+from native.Decide use ℕ_discrete, dec_lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-true_iff, ltb-eq-false_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.List use List, map, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+abbrev pub Row : Type 0
+Row = List Float
+
+abbrev pub read : Row → ℕ → Float
+read row i = get_or row i S.zero64
+
+abbrev pub Observed : Row → ℕ → (ℕ → Float) → Type 0
+Observed row n value =
+    (length row ≡ n) × ((i : ℕ) → i < n → read row i ≡ value i)
+
+pub exact : (expected out : Row) (n : ℕ) (value : ℕ → Float) → Observed expected n value →
+    (Observed out n value ↔ out ≡ expected)
+exact want out n v witness = (
+    λ h. ext_get_or S.zero64 out want (h.0 ∙ sym witness.0)
+      (λ i hi. h.1 i (omega only (hi,h.0)) ∙ sym (witness.1 i (omega only (hi,h.0)))),
+    λ e. rw e witness)
+
+-- Fold one column independently. All other writes, including interleaved
+-- updates to different columns, leave its value untouched.
+abbrev pub replay : List ℕ → List ℕ → Row → ℕ → ℕ → Float
+replay slots kinds rates zero j = S.zero64
+replay slots kinds rates (suc i) j =
+    let old = replay slots kinds rates i j in
+    cond (eqb (get_or slots i 0) j)
+      (S.write (get_or kinds i 0) old (read rates i)) old
+
+apply-length : (row : Row) (i k : ℕ) (v : Float) → length (S.apply row i k v) ≡ length row
+apply-length row i k v = elim (dec_lt i (length row)) [
+    yes h ↦ rw ((ltb-eq-true_iff _ _).1 h) (length-set row i _)
+  | no h ↦ rw ((ltb-eq-false_iff i (length row)).1 omega) ]
+
+apply-read : (row : Row) (i k : ℕ) (v : Float) (j : ℕ) → j < length row →
+    read (S.apply row i k v) j ≡ cond (eqb i j) (S.write k (read row j) v) (read row j)
+apply-read row i k v j h = elim (ℕ_discrete i j) [
+    yes e ↦ rw (e, (ltb-eq-true_iff _ _).1 h, (eqb-eq-true_iff j j).1 refl)
+        (get_or-set_same row j _ _ h)
+  | no ne ↦ rw ((eqb-eq-false_iff i j).1 ne)
+      (elim (dec_lt i (length row)) [
+          yes hit ↦ rw ((ltb-eq-true_iff _ _).1 hit) (get_or-set-ne row i j _ _ ne)
+        | no miss ↦ rw ((ltb-eq-false_iff i (length row)).1 omega) ]) ]
+
+abbrev pub built : ℕ → List ℕ → List ℕ → Row → ℕ → Row
+built n slots kinds rates steps =
+    S.assembled (replicate n S.zero64) slots kinds rates steps
+
+ordered : (n : ℕ) (slots kinds : List ℕ) (rates : Row) (steps : ℕ) →
+    Observed (built n slots kinds rates steps) n (replay slots kinds rates steps)
+ordered n slots kinds rates zero = (length-replicate n S.zero64, λ j h. get_or-replicate _ _ n h)
+ordered n slots kinds rates (suc i) =
+    let row = built n slots kinds rates i in
+    let old = ordered n slots kinds rates i in
+    let k = get_or kinds i 0 in
+    let a = get_or slots i 0 in
+    let v = read rates i in
+    (apply-length row a k v ∙ old.0,
+     λ j h. apply-read row a k v j (omega only (old.0,h)) ∙
+       ap (λ x. cond (eqb a j) (S.write k x v) x) (old.1 j h))
+
+pub assembly : (n : ℕ) (slots kinds : List ℕ) (rates out : Row) →
+    Observed out n (replay slots kinds rates (length slots)) ↔
+    out ≡ built n slots kinds rates (length slots)
+assembly n slots kinds rates out = exact _ out _ _ (ordered n slots kinds rates (length slots))
+
+-- A genuine source_row overwrites every cell. An unused position is
+-- checked as well, irrespective of the prior contents of the workspace.
+size : (row : Row) (roles : List ℕ) (f : ℕ → Float) (i : ℕ) →
+    length (S.build row roles f i) ≡ length row
+size row roles f zero = refl
+size row roles f (suc i) = length-set (S.build row roles f i) i _ ∙ size row roles f i
+
+entry : (row : Row) (roles : List ℕ) (f : ℕ → Float) (i j : ℕ) →
+    j < i → j < length row → read (S.build row roles f i) j ≡ f (get_or roles j 0)
+entry row roles f zero j hi h = absurd omega
+entry row roles f (suc i) j hi h = elim (ℕ_discrete i j) [
+    yes e ↦ rw e (get_or-set_same (S.build row roles f j) j _ _ (omega (size row roles f j)))
+  | no ne ↦ get_or-set-ne (S.build row roles f i) i j _ _ ne ∙ entry row roles f i j omega h ]
+
+-- Direct outside rows have three independent coefficients, whereas
+-- cut rows scale the allocation and slack by the first coefficient.
+-- Only factored rows have part columns.
+abbrev pub coefficient : ℕ → ℕ → Bool → Bool → Float → Float → Float → Float → Float → Float → Float
+coefficient role enc fair cut target a b c rhs sign =
+    let plain = eqb enc 0 || eqb enc 3 in
+    let direct = eqb enc 1 in
+    let factored = eqb enc 2 in
+    cond (eqb role 4)
+      (cond direct (S.flip rhs) (cond factored S.zero64
+         (cond cut (S.flip target) (sub binary64 S.zero64 target))))
+      (cond (eqb role 5) (S.flip sign)
+       (cond cut
+         (let raw = cond (eqb role 1) S.one64 (cond (eqb role 3) (S.slack fair S.one64) S.zero64) in
+          cond plain raw (mul binary64 raw a))
+         (cond (eqb role 1) (cond plain S.one64 a)
+           (cond (eqb role 2) (cond direct b (cond factored (S.flip a) (S.flip S.one64)))
+             (cond (eqb role 3) (S.slack fair (cond direct c (cond factored a S.one64))) S.zero64)))))
+
+abbrev pub Role : ℕ → ℕ → Bool → Type 0
+Role r e cut = (e ≤ 3) × (e ≡ 3 → cut ≡ false) × (r ≡ 5 → e ≡ 2)
+
+pub role-law : (r e : ℕ) (fair cut : Bool) (t a b c v s : Float) → Role r e cut →
+    coefficient r e fair cut t a b c v s ≡ S.cell r e fair cut t a b c v s
+role-law r e fair false t a b c v s h = grind
+role-law r e fair true t a b c v s h = grind
+
+abbrev pub rhs : ℕ → Bool → Float → Float → Float
+rhs e fair target right = cond (fair || eqb e 2) S.zero64
+    (cond (eqb e 1) right (cond (eqb e 3) (S.directional false target) target))
+
+pub source : (row out : Row) (roles : List ℕ) (e : ℕ) (fair cut : Bool) (t a b c v s y : Float) →
+    length row ≡ length roles →
+    ((i : ℕ) → i < length roles → Role (get_or roles i 0) e cut) →
+    ((Observed out (length roles) (λ i. coefficient (get_or roles i 0) e fair cut t a b c v s)) ×
+      (y ≡ rhs e fair t v)) ↔
+    ((out ≡ S.build row roles (λ r. S.cell r e fair cut t a b c v s) (length roles)) ×
+      (y ≡ S.right e fair t v))
+source row out roles e fair cut t a b c v s y h valid =
+    let f : ℕ → Float = λ r. S.cell r e fair cut t a b c v s in
+    let law = exact (S.build row roles f (length roles)) out (length roles)
+              (λ i. coefficient (get_or roles i 0) e fair cut t a b c v s)
+              (size row roles f (length roles) ∙ h,
+               λ i hi. entry row roles f (length roles) i hi (omega only (hi,h)) ∙
+                 sym (role-law _ e fair cut t a b c v s (valid i hi))) in
+    (λ p. (law.0 p.0,p.1), λ p. (law.1 p.0,p.1))
+
+-- source_part and clear_row start with new +0 rows. The auxiliary
+-- column is distinct from the utilization column when the latter exists.
+fresh : (n : ℕ) → Observed (replicate n S.zero64) n (λ _. S.zero64)
+fresh n = (length-replicate n _, λ i h. get_or-replicate _ _ n h)
+
+changed : (r : Row) (n k : ℕ) (x : Float) (f : ℕ → Float) →
+    Observed r n f → k < n → Observed (S.sparse r k x) n (λ i. cond (eqb i k) x (f i))
+changed r n k x f h hk =
+    let valid : k < length r = omega only (h.0,hk) in
+    rw ((ltb-eq-true_iff _ _).1 valid)
+      (length-set r k x ∙ h.0, λ i hi. elim (ℕ_discrete i k) [
+         yes e ↦ rw (e, (eqb-eq-true_iff k k).1 refl) (get_or-set_same r k x _ valid)
+       | no ne ↦ rw ((eqb-eq-false_iff i k).1 ne)
+          (get_or-set-ne r k i x _ (λ p. ne (sym p)) ∙ h.1 i hi) ])
+
+abbrev pub part : ℕ → ℕ → Bool → Float → ℕ → Float
+part k u fair value i = cond (eqb i k) S.one64 (cond (fair && eqb i u) (S.flip value) S.zero64)
+
+part-law : (n k u : ℕ) (fair : Bool) (x : Float) → k < n → (fair ≡ true → (u < n) × (k ≢ u)) →
+    Observed (S.auxiliary (replicate n S.zero64) k u fair x) n (part k u fair x)
+part-law n k u false x hk _ = changed _ n k S.one64 _ (fresh n) hk
+part-law n k u true x hk hu =
+    let first = changed _ n k S.one64 _ (fresh n) hk in
+    let next = changed _ n u (S.flip x) _ first (hu refl).0 in
+    (next.0, λ i hi. next.1 i hi ∙ grind ((hu refl).1))
+
+pub auxiliary : (out : Row) (n k u : ℕ) (fair : Bool) (x y : Float) →
+    k < n → (fair ≡ true → (u < n) × (k ≢ u)) →
+    ((Observed out n (part k u fair x)) × (y ≡ cond fair S.zero64 x)) ↔
+    ((out ≡ S.auxiliary (replicate n S.zero64) k u fair x) × (y ≡ cond fair S.zero64 x))
+auxiliary out n k u fair x y hk hu =
+    let law = exact _ out _ _ (part-law n k u fair x hk hu) in
+    (λ p. (law.0 p.0,p.1), λ p. (law.1 p.0,p.1))
+
+pub clear : (out : Row) (n port slack : ℕ) (pinned : Bool) (limit : Float) →
+    port < n → (pinned ≡ true → slack < n) →
+    Observed out n (λ i. cond (eqb i (cond (pinned && lt limit S.zero64) slack port))
+       S.one64 S.zero64) ↔ out ≡ S.cleared (replicate n S.zero64) port slack pinned limit
+clear out n port slack pinned limit hp hs =
+    let k = cond (pinned && lt limit S.zero64) slack port in
+    exact _ out _ _ (changed _ n k S.one64 _ (fresh n) grind)
+
+-- Object.is comparisons after encoding to binary64: identify NaNs,
+-- retain the sign of zero. No injectivity assumption on Float is needed.
+abbrev pub word : Float → ℕ
+word x = to_bits binary64 (canonicalize x)
+
+abbrev pub Verified : Option Row → ℕ → (ℕ → Float) → Type 0
+Verified none _ _ = ⊥
+Verified (some row) n f =
+    (length row ≡ n) × ((i : ℕ) → i < n → word (read row i) ≡ word (f i))
+
+pub received : (raw : Option Row) (n : ℕ) (f : ℕ → Float) (expected : Row) →
+    Observed expected n f → Verified raw n f →
+    (row : Row) × (raw ≡ some row) × (map word row ≡ map word expected)
+received none n f expected ok bad = absurd bad
+received (some row) n f expected ok h =
+    let len = length-map row word ∙ h.0 ∙ sym ok.0 ∙ sym (length-map expected word) in
+    (row, refl, ext_get_or (word S.zero64) _ _ len λ i hi.
+        let valid : i < n = omega only (hi,h.0,length-map row word) in
+        get_or-map row S.zero64 i word ∙ h.1 i valid ∙ sym (ap word (ok.1 i valid))
+          ∙ sym (get_or-map expected S.zero64 i word))
+
+pub projection : (raw : Option Row) (n : ℕ) (slots kinds : List ℕ) (rates : Row) →
+    Verified raw n (replay slots kinds rates (length slots)) →
+    (row : Row) × (raw ≡ some row) ×
+    (map word row ≡ map word (built n slots kinds rates (length slots)))
+projection raw n slots kinds rates = received raw n _ _ (ordered n slots kinds rates (length slots))
+
+-- Both the main and the auxiliary equation must match, including RHS.
+abbrev pub Equation : Option Row → ℕ → (ℕ → Float) → Option Float → Float → Type 0
+Equation raw n f none _ = ⊥
+Equation raw n f (some y) right = Verified raw n f × (word y ≡ word right)
+
+pub equation : (raw : Option Row) (n : ℕ) (f : ℕ → Float) (expected : Row) (y : Option Float) (v : Float) →
+    Observed expected n f → Equation raw n f y v →
+    (row : Row) × (got : Float) × (raw ≡ some row) × (y ≡ some got) ×
+    (map word row ≡ map word expected) × (word got ≡ word v)
+equation raw n f exp none v ok h = absurd h
+equation raw n f exp (some y) v ok h =
+    let rec = received raw n f exp ok h.0 in (rec.0,y,rec.1,refl,rec.2,h.1)
+
+pub source-packet : (row : Row) (out : Option Row) (roles : List ℕ) (e : ℕ) (fair cut : Bool)
+    (t a b c v s : Float) (y : Option Float) → length row ≡ length roles →
+    ((i : ℕ) → i < length roles → Role (get_or roles i 0) e cut) →
+    Equation out (length roles) (λ i. coefficient (get_or roles i 0) e fair cut t a b c v s)
+      y (rhs e fair t v) →
+    (r : Row) × (z : Float) × (out ≡ some r) × (y ≡ some z) ×
+    (map word r ≡ map word (S.build row roles (λ j. S.cell j e fair cut t a b c v s) (length roles))) ×
+    (word z ≡ word (S.right e fair t v))
+source-packet row out roles e fair cut t a b c v s y h valid =
+    let want = S.build row roles (λ j. S.cell j e fair cut t a b c v s) (length roles) in
+    let full = source row want roles e fair cut t a b c v s (rhs e fair t v) h valid in
+    equation out _ _ want y _ (full.1 (refl,refl)).0
+
+pub auxiliary-packet : (out : Option Row) (n k u : ℕ) (fair : Bool) (x : Float) (y : Option Float) →
+    k < n → (fair ≡ true → (u < n) × (k ≢ u)) →
+    Equation out n (part k u fair x) y (cond fair S.zero64 x) →
+    (r : Row) × (z : Float) × (out ≡ some r) × (y ≡ some z) ×
+    (map word r ≡ map word (S.auxiliary (replicate n S.zero64) k u fair x)) ×
+    (word z ≡ word (cond fair S.zero64 x))
+auxiliary-packet out n k u fair x y hk hu =
+    equation out _ _ _ y _ (part-law n k u fair x hk hu)
+
+pub clear-packet : (out : Option Row) (n port slack : ℕ) (pinned : Bool) (limit : Float) →
+    port < n → (pinned ≡ true → slack < n) →
+    Verified out n (λ i. cond (eqb i (cond (pinned && lt limit S.zero64) slack port)) S.one64 S.zero64) →
+    (r : Row) × (out ≡ some r) ×
+    (map word r ≡ map word (S.cleared (replicate n S.zero64) port slack pinned limit))
+clear-packet out n port slack pinned limit hp hs =
+    let want = S.cleared (replicate n S.zero64) port slack pinned limit in
+    received out n _ want ((clear want n port slack pinned limit hp hs).1 refl)
+
+-- Two real failures: a fixed producer contributes 10 to a cut, and a
+-- consumer of 5 exactly saturates the allowed import. A zero projection
+-- or a zero import bound cannot be authenticated by the corresponding row.
+pub no-lost-supply : ¬ Verified (some [ S.zero64 ]) 1 (replay [ 0 ] [ 0 ] [ fin false 5 (pos 1) ] 1)
+no-lost-supply h = neq (h.1 0 omega)
+  where
+    neq : word S.zero64 ≢ word (replay [ 0 ] [ 0 ] [ fin false 5 (pos 1) ] 1 0)
+    neq h = falsehood (ap (eqb 0) h)
+      where
+        falsehood : true ≢ false
+        falsehood eq = grind only eq
+
+pub no-zero-limit : (raw : Option Row) (n : ℕ) (f : ℕ → Float) →
+    ¬ Equation raw n f (some S.zero64) (S.right 1 false (fin false 5 (pos 0)) (fin false 5 (pos 0)))
+no-zero-limit raw n f h = falsehood (ap (eqb 0) h.1)
+  where
+    falsehood : true ≢ false
+    falsehood eq = grind only eq

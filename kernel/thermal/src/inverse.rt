@@ -1,0 +1,192 @@
+use crate::Scalar;
+
+ghost { from Rattle.thermal.specs.Inverse use cursor, tolerance as error_limit, ceiling as upper_limit, middle, trial, direction, begin, expand };
+
+fn tolerance(target: Scalar) -> Scalar
+    ensures { result ≡ error_limit target }
+{
+    let scaled = target.abs() * 1e-9;
+    if scaled < 1e-8 { 1e-8 } else { scaled }
+}
+
+fn ceiling(known: Scalar) -> Scalar
+    ensures { result ≡ upper_limit known }
+{
+    let raised = known + 10000.0;
+    if raised < 10000.0 { 10000.0 } else { raised }
+}
+
+fn midpoint(low: Scalar, high: Scalar) -> Scalar
+    ensures { result ≡ middle low high }
+{
+    (low + high) / 2.0
+}
+
+fn sign(known_input: bool, target: Scalar) -> Scalar
+    ensures { result ≡ direction known_input target }
+{
+    if known_input {
+        if target > 0.0 { -1.0 } else { 1.0 }
+    } else {
+        if target > 0.0 { 1.0 } else { -1.0 }
+    }
+}
+
+fn clamp(known: Scalar, direction: Scalar, step: Scalar, lower: Scalar, upper: Scalar) -> Scalar
+    ensures { result ≡ trial known direction step lower upper }
+{
+    let temp = known + direction * step;
+    let capped = if temp > upper { upper } else { temp };
+    if capped < lower { lower } else { capped }
+}
+
+fn start(s: &mut [Scalar], known_input: bool) -> u32
+    requires { length s.old ≡ 14 }
+    ensures { (s.new, result) ≡ begin s.old known_input }
+{
+    let known = s[0];
+    let target = s[1];
+    let tol = tolerance(target);
+    s[3] = tol;
+    s[4] = ceiling(known);
+    s[5] = sign(known_input, target);
+    s[6] = 1.0;
+    s[7] = known;
+    if target.abs() <= tol {
+        s[12] = known;
+        s[13] = 0.0;
+        return 5;
+    }
+    1
+}
+
+fn left(s: &mut [Scalar], heat: Scalar) -> u32
+    requires { length s.old ≡ 14 }
+    ensures { (s.new, result) ≡ expand s.old heat }
+{
+    let residual = heat - s[1];
+    let next = clamp(s[0], s[5], s[6], s[2], s[4]);
+    s[8] = residual;
+    s[7] = next;
+    2
+}
+
+ghost { from Rattle.thermal.specs.Inverse use seek, lower, halve, transition };
+
+fn right(s: &mut [Scalar], round: u32, heat: Scalar) -> u32
+    requires { length s.old ≡ 14 }
+    ensures { (s.new, result) ≡ seek s.old round heat }
+{
+    let known = s[0];
+    let right_c = s[7];
+    let r = heat - s[1];
+    if r.abs() <= s[3] {
+        s[12] = right_c;
+        s[13] = r;
+        return 5;
+    }
+    if s[8] * r <= 0.0 {
+        let lo = if right_c < known { right_c } else { known };
+        let hi = if right_c < known { known } else { right_c };
+        s[12] = right_c;
+        s[13] = r;
+        s[9] = lo;
+        s[10] = hi;
+        s[7] = lo;
+        return 3;
+    }
+    if (right_c == s[2]) | (right_c == s[4]) | (round == 63) { return 6; }
+    let step = s[6] * 2.0;
+    let next = clamp(known, s[5], step, s[2], s[4]);
+    s[6] = step;
+    s[7] = next;
+    2
+}
+
+fn bracketed(s: &mut [Scalar], heat: Scalar) -> u32
+    requires { length s.old ≡ 14 }
+    ensures { (s.new, result) ≡ lower s.old heat }
+{
+    let r = heat - s[1];
+    let lo = s[9];
+    let hi = s[10];
+    let replace = r.abs() <= s[13].abs();
+    s[11] = r;
+    if replace {
+        s[12] = lo;
+        s[13] = r;
+    }
+    s[7] = midpoint(lo, hi);
+    4
+}
+
+fn bisect(s: &mut [Scalar], round: u32, heat: Scalar) -> u32
+    requires { length s.old ≡ 14 }
+    ensures { (s.new, result) ≡ halve s.old round heat }
+{
+    let mid = s[7];
+    let lo = s[9];
+    let hi = s[10];
+    let r = heat - s[1];
+    let done = (r.abs() <= s[3]) | (hi - lo <= 1e-9) | (round == 95);
+    let left_half = s[11] * r <= 0.0;
+    if r.abs() < s[13].abs() {
+        s[12] = mid;
+        s[13] = r;
+    }
+    if done { return 5; }
+    if left_half {
+        s[10] = mid;
+        s[7] = midpoint(lo, mid);
+    } else {
+        s[9] = mid;
+        s[11] = r;
+        s[7] = midpoint(mid, hi);
+    }
+    4
+}
+
+// The host evaluates a material plan at s[7] between transitions.
+// 0 initializes from [known, target, minimum]; 1 requests the left
+// residual, 2 expands, 3 samples the lower bracket and 4 bisects.
+// Return 0 for invalid shape/stage, 5 for completion at s[12], or 6
+// for no bracket. The host retains the plan corresponding to s[12].
+pub fn heat_step(s: &mut [Scalar], mode: u32, round: u32, known_input: bool, heat: Scalar) -> u32
+    ensures { (s.new, result) ≡ transition s.old mode round known_input heat }
+{
+    if s.len() != 14 { return 0; }
+    if mode == 0 { return start(s, known_input); }
+    if mode == 1 { return left(s, heat); }
+    if (mode == 2) & (round < 64) { return right(s, round, heat); }
+    if mode == 3 { return bracketed(s, heat); }
+    if (mode == 4) & (round < 96) { return bisect(s, round, heat); }
+    0
+}
+
+// Return the next local round and which plan to retain. The physical
+// callback is evaluated only once per query, never during a replay.
+pub fn heat_cursor(mode: u32, round: u32, code: u32, heat: Scalar, target: Scalar, best: Scalar) -> (u32,u32)
+    ensures exact { result ≡ cursor mode round code heat target best }
+    ensures bounds { result.0 ≤ 95 × result.1 ≤ 1 }
+{
+    let next = if code == mode && round < 95 { round + 1 } else { 0 };
+    let r = (heat - target).abs();
+    let take = ((mode == 2) & ((code == 3) | (code == 5))) |
+               ((mode == 3) & (r <= best.abs())) | ((mode == 4) & (r < best.abs()));
+    (next,if take { 1 } else { 0 })
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_heat_step(s: &mut [Scalar], mode: u32, round: u32, known_input: bool, heat: Scalar) -> u32
+    ensures { (s.new, result) ≡ transition s.old mode round known_input heat }
+{
+    heat_step(s,mode,round,known_input,heat)
+}
+
+pub fn review_heat_cursor(mode: u32, round: u32, code: u32, heat: Scalar, target: Scalar, best: Scalar) -> (u32,u32)
+    ensures exact { result ≡ cursor mode round code heat target best }
+    ensures bounds { result.0 ≤ 95 × result.1 ≤ 1 }
+{
+    heat_cursor(mode,round,code,heat,target,best)
+}

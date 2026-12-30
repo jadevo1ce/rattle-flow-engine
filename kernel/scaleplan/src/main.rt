@@ -1,0 +1,375 @@
+#![total]
+#![targets("x86_64-linux")]
+
+mod wide;
+
+ghost { from native.List use get_or };
+
+// Common small entries use native word arithmetic. Narrowing is exact
+// after both bounds have been checked, including at u64::MAX.
+fn residue(x: u128, y: u128) -> u128
+    requires { 0 < y }
+    ensures { result ≡ x % y }
+{
+    if x <= 18446744073709551615 && y <= 18446744073709551615 {
+        return ((x as u64) % (y as u64)) as u128;
+    }
+    x % y
+}
+
+// At the cap retain the last nonzero remainder. A truncated prefix is
+// still a multiple of the true gcd and is used only to rule out scaling.
+fn prefix(a: u128, b: u128, fuel: u32) -> u128
+    ensures { result ≡ specs.prefix fuel a b }
+{
+    if a == 1 && fuel >= 3 { return 1; }
+    let mut x = a;
+    let mut y = b;
+    let mut k = fuel;
+    while k > 0 {
+        if y == 0 { return x; }
+        let r = residue(x, y);
+        x = y;
+        y = r;
+        k -= 1;
+    }
+    if y == 0 { x } else { y }
+}
+
+fn fold(values: &[u128], start: u128, fuel: u32) -> u128
+    ensures { result ≡ specs.fold values.now start fuel (length values.now) }
+{
+    let mut g = start;
+    let mut i = 0usize;
+    while i < values.len() {
+        if g == 1 && fuel >= 3 { return 1; }
+        g = prefix(g,values[i],fuel);
+        i += 1;
+    }
+    g
+}
+
+// Magnitudes. The sign bit accounts for -2^63 being representable.
+// A common row factor r followed by column factor c can remove at most
+// r*c from the selected entry. Use division to avoid overflowing r*c.
+pub fn probe_scale(seed: &[u128], row: &[u128], column: &[u128], negative: u32) -> u32
+    requires { length seed.now ≡ 1 }
+    ensures { result ≡ specs.probe (get_or seed.now 0 0) row.now column.now negative }
+{
+    let x = seed[0];
+    if x == 0 { return 0; }
+    let limit = if negative == 0 { x } else { x - 1 };
+    let r = fold(row,x,32);
+    if r == 0 { return 0; }
+    let c = fold(column,x,32);
+    if c > 0 && c <= limit / 9223372036854775808 / r { 1 } else { 0 }
+}
+
+// An all-zero line uses the unit. Nonzero factors retain RHS-first
+// order. Return the two unsigned halves without relying on a u128 ABI.
+pub fn common_scale(values: &[u128]) -> (u64,u64)
+    ensures { result ≡ specs.split (specs.fold values.now 0 4096 (length values.now)) }
+{
+    let g = fold(values,0,4096);
+    if g == 0 { return (1,0); }
+    ((g % 18446744073709551616) as u64,(g / 18446744073709551616) as u64)
+}
+
+// Each span is a whole line, starting with the seed. Keep zero for an
+// all-zero line, which the receiver normalizes to the unit. A failed
+// batch leaves only scratch data and cannot authorize any line.
+pub fn common_batch(values: &[u128], spans: &[(u32,u32)], out: &mut [u128]) -> bool
+    requires { length spans.now ≡ length out.old }
+    ensures { result ≡ true → specs.Checked values.now spans.now out.new (length spans.now) }
+{
+    let mut i = 0usize;
+    while i < spans.len() {
+        let p = spans[i];
+        let lo = p.0 as usize;
+        let hi = p.1 as usize;
+        if lo > hi || hi > values.len() { return false; }
+        out[i] = fold(&values[lo..hi],0,4096);
+        i += 1;
+    }
+    true
+}
+
+// Each row and column contributes 0 for a unit, 1 for a nonunit
+// below 2^63 and 128 otherwise. RHS uses the same classes separately:
+// it can prevent deferral but does not count toward the 127 factors.
+pub fn restore_plan(tags: &[u32], rhs: u32) -> u32
+    requires { length tags.now ≤ 384 }
+    ensures { result ≡ specs.order (specs.score tags.now (length tags.now)) rhs }
+{
+    let mut score = 0u64;
+    let mut i = 0usize;
+    while i < tags.len() {
+        score += tags[i] as u64;
+        i += 1;
+    }
+    if score == 0 && rhs == 0 { return 0; }
+    if score < 128 && rhs < 128 { 2 } else { 1 }
+}
+
+// Different arithmetic from the producer's remainder instruction.
+// The quotient times the divisor always fits in the original u128.
+fn leftover(x: u128, y: u128) -> u128
+    requires { 0 < y }
+    ensures { result ≡ x % y }
+{
+    if x <= 18446744073709551615 && y <= 18446744073709551615 {
+        let a = x as u64;
+        let b = y as u64;
+        return (a - (a / b) * b) as u128;
+    }
+    x - (x / y) * y
+}
+
+fn replay_prefix(a: u128, b: u128, fuel: u32) -> u128
+    ensures { result ≡ specs.prefix fuel a b }
+{
+    if a == 1 && fuel >= 3 { return 1; }
+    let mut x = a;
+    let mut y = b;
+    let mut k = fuel;
+    while k > 0 {
+        if y == 0 { return x; }
+        let z = leftover(x, y);
+        x = y;
+        y = z;
+        k -= 1;
+    }
+    if y == 0 { x } else { y }
+}
+
+fn replay_probe(values: &[u128], start: u128) -> u128
+    ensures { result ≡ specs.fold values.now start 32 (length values.now) }
+{
+    let mut g = start;
+    let mut i = 0usize;
+    while i < values.len() {
+        if g == 1 { return 1; }
+        g = replay_prefix(g, values[i], 32);
+        i += 1;
+    }
+    g
+}
+
+// Multiply the independent upper bounds. A product overflowing u128
+// cannot be within the 65-bit limit, even at the largest pivot.
+pub fn review_probe_scale(seed: &[u128], row: &[u128], column: &[u128], negative: u32, claim: u32) -> bool
+    requires { length seed.now ≡ 1 }
+    ensures { result ≡ true ↔ claim ≡ specs.tested (get_or seed.now 0 0) row.now column.now negative }
+{
+    let x = seed[0];
+    if x == 0 { return claim == 0; }
+    let c = replay_probe(column, x);
+    let r = replay_probe(row, x);
+    if c == 0 || r == 0 { return claim == 0; }
+    let Some(product) = r.checked_mul(c) else { return claim == 0; };
+    let bound = if negative == 0 { x } else { x - 1 };
+    claim == if product <= bound / 9223372036854775808 { 1 } else { 0 }
+}
+
+fn merge(g: u128, v: u128) -> u128
+    ensures { result ≡ specs.merge g v }
+{
+    if g == 1 { return 1; }
+    if v == 0 { return g; }
+    if g == 0 { return v; }
+    replay_prefix(v, g, 4096)
+}
+
+fn audit(values: &[u128]) -> u128
+    ensures { result ≡ specs.audit values.now (length values.now) }
+{
+    let mut g = 0u128;
+    let mut i = 0usize;
+    while i < values.len() {
+        if g == 1 { return 1; }
+        g = merge(g, values[i]);
+        i += 1;
+    }
+    g
+}
+
+pub fn review_common_scale(values: &[u128], lo: u64, hi: u64) -> bool
+    ensures { result ≡ true ↔ specs.joined lo hi ≡ specs.content values.now }
+{
+    let g = audit(values);
+    let expected = if g == 0 { 1 } else { g };
+    (lo as u128) + (hi as u128) * 18446744073709551616 == expected
+}
+
+// Preserve the raw producer ABI: zero denotes an all-zero line and
+// is decoded as the unit only after the entire batch has been verified.
+pub fn review_common_batch(values: &[u128], spans: &[(u32,u32)], out: &[u128]) -> bool
+    ensures { result ≡ true → specs.Reviewed values.now spans.now out.now (length spans.now) }
+{
+    if spans.len() != out.len() { return false; }
+    let mut i = 0usize;
+    while i < spans.len() {
+        let p = spans[i];
+        let lo = p.0 as usize;
+        let hi = p.1 as usize;
+        if hi > values.len() || lo > hi { return false; }
+        let g = audit(&values[lo..hi]);
+        if g != out[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn mark(x: u64) -> u32
+    ensures { result ≡ specs.mark x }
+{
+    if x == 1 { 0 } else if x < 9223372036854775808 { 1 } else { 128 }
+}
+
+// Convert capped original magnitudes into the existing restoration ABI.
+// The RHS participates in the width gate but never increments the score.
+pub fn restore_tags(values: &[u64], rhs: u64, tags: &mut [u32]) -> u32
+    requires { length values.now ≡ length tags.old }
+    ensures { result ≡ specs.mark rhs }
+    ensures tagged { specs.Tagged values.now tags.new (length values.now) }
+{
+    let mut i = 0usize;
+    while i < values.len() {
+        tags[i] = mark(values[i]);
+        i += 1;
+    }
+    mark(rhs)
+}
+
+fn test_tag(code: u32, value: u64, tag: u32) -> u32
+    ensures { result ≡ specs.test_tag code value tag }
+{
+    if code == 0 || value < 2 { return 0; }
+    if value <= 9223372036854775807 {
+        if tag == 1 { code } else { 0 }
+    } else if tag == 128 { 1 } else { 0 }
+}
+
+fn choice(n: usize, rhs: u64, code: u32) -> u32
+    ensures { result ≡ specs.choice n rhs code }
+{
+    if n == 0 && rhs == 1 { return 0; }
+    if code == 2 && n <= 127 && rhs <= 9223372036854775807 { 2 } else { 1 }
+}
+
+// Re-read the raw magnitudes, including wide values that saturated at
+// u64::MAX. No forged tag can silently switch or preserve a plan.
+pub fn review_restore_plan(values: &[u64], rhs: u64, tags: &[u32], rhs_tag: u32, claim: u32) -> bool
+    ensures { result ≡ true ↔ specs.Approved values.now rhs tags.now rhs_tag claim }
+{
+    if values.len() != tags.len() || values.len() > 384 || rhs == 0 { return false; }
+    let expected = if rhs > 9223372036854775807 { 128u32 } else if rhs == 1 { 0 } else { 1 };
+    if rhs_tag != expected { return false; }
+    let mut code = 2u32;
+    let mut i = 0usize;
+    while i < values.len() {
+        code = test_tag(code, values[i], tags[i]);
+        i += 1;
+    }
+    code != 0 && claim == choice(values.len(), rhs, code)
+}
+
+// Cell = (unsigned magnitude, positive denominator, negative flag).
+// A sign bit makes exactly -2^63 representable, but not +2^63.
+fn width_step(c: u64, code: u32, row: (u64,u64,u64)) -> u32
+    ensures { result ≡ specs.advance c code row }
+{
+    let x = row.0;
+    let d = row.1;
+    if d == 0 || d > c || row.2 > 1 { return 0; }
+    if code != 1 { return code; }
+    let b = 9223372036854775808u64;
+    if row.2 == 0 {
+        if x >= b || (x as u128) * (c as u128) >= (d as u128) * (b as u128) { return 2; }
+    } else {
+        if x > b || (x as u128) * (c as u128) > (d as u128) * (b as u128) { return 2; }
+    }
+    1
+}
+
+// 0 rejects the frame. 1 preserves the narrow route, 2 requests wide
+// scaling. All denominators are checked, even after a wide entry.
+pub fn source_width(rows: &[(u64,u64,u64)], common: u64) -> u32
+    ensures { result ≡ specs.source_width rows.now common }
+{
+    if common == 0 || rows.len() == 0 || rows.len() > 513 { return 0; }
+    let mut code:u32 = if common < 9223372036854775808 { 1 } else { 2 };
+    let mut i = 0usize;
+    while i < rows.len() {
+        code = width_step(common,code,rows[i]);
+        i += 1;
+    }
+    code
+}
+
+// Independently form *exclusive* bounds for both coordinates. For a
+// negative entry the extra unit admits -2^63, including at a non-integral
+// clearing factor. Each product is exact in u128 even at saturated u64.
+fn review_width_step(c: u64, code: u32, row: (u64,u64,u64)) -> u32
+    ensures { result ≡ specs.advance c code row }
+{
+    let (x, d, sign) = row;
+    if sign > 1 || d > c || d == 0 { return 0; }
+    if code != 1 { return code; }
+    let limit = 9223372036854775808u128;
+    let endpoint = limit + sign as u128;
+    let scaled = d as u128 * limit + sign as u128;
+    if (x as u128) < endpoint && (x as u128) * (c as u128) < scaled { 1 } else { 2 }
+}
+
+pub fn review_source_width(rows: &[(u64,u64,u64)], common: u64, claim: u32) -> bool
+    ensures { result ≡ true ↔ claim ≡ specs.source_width rows.now common }
+{
+    if rows.len() > 513 || rows.len() == 0 || common == 0 { return claim == 0; }
+    let mut code = if common >= 9223372036854775808 { 2u32 } else { 1u32 };
+    let mut i = 0usize;
+    while i < rows.len() {
+        code = review_width_step(common, code, rows[i]);
+        i += 1;
+    }
+    claim == code
+}
+
+fn main() -> u8 {
+    if source_width(&[(4611686018427387904,1,1)],2) != 1 { return 7; }
+    if source_width(&[(4611686018427387904,1,0)],2) != 2 { return 8; }
+    if source_width(&[(0,1,0)],18446744073709551615) != 2 { return 9; }
+    if source_width(&[(0,1,0),(1,2,0)],1) != 0 { return 10; }
+    if !review_source_width(&[(4611686018427387904,1,1)], 2, 1) { return 11; }
+    if review_source_width(&[(4611686018427387904,1,0)], 2, 1) { return 12; }
+    if probe_scale(&[12009623025519335424],&[144115188075855875],&[9,1],0) != 1 { return 1; }
+    if probe_scale(&[9223372036854775808],&[1],&[1],1) != 0 { return 2; }
+    if common_scale(&[12,18,0]).0 != 6 { return 3; }
+    if restore_plan(&[0,1],1) != 2 || restore_plan(&[128],0) != 1 { return 4; }
+    let mut out = [0u128; 2];
+    if !common_batch(&[15,10,12,18],&[(0,2),(2,4)],&mut out) { return 5; }
+    if out[0] != 5 || out[1] != 6 { return 6; }
+    if !review_probe_scale(&[9223372036854775808], &[1], &[1], 0, 1) { return 13; }
+    if review_probe_scale(&[9223372036854775808], &[1], &[1], 1, 1) { return 14; }
+    if !review_probe_scale(&[u128::MAX], &[], &[], 0, 0) { return 15; }
+    if !review_common_scale(&[0,12,18,0], 6, 0) || review_common_scale(&[12,18], 3, 0) { return 16; }
+    if !review_common_batch(&[15,10,12,18], &[(0,2),(2,4)], &out) { return 17; }
+    out[1] = 3;
+    if review_common_batch(&[15,10,12,18], &[(0,2),(2,4)], &out) { return 18; }
+    let mut tags = [0u32; 2];
+    let rhs = restore_tags(&[7,u64::MAX], 1, &mut tags);
+    if rhs != 0 || tags[0] != 1 || tags[1] != 128 { return 19; }
+    let plan = restore_plan(&tags, rhs);
+    if !review_restore_plan(&[7,u64::MAX], 1, &tags, rhs, plan) { return 20; }
+    if review_restore_plan(&[7,8], 1, &tags, rhs, plan) { return 21; }
+    if !wide::scale_unit(&[2,3,1]) || wide::review_scale_unit(&[2,3],1) { return 22; }
+    if wide::scale_pair(1,2,3,8) != 5 || !wide::review_scale_pair(1,2,3,9,1) { return 23; }
+    if wide::scale_resolve(1,0,0) != 1 || wide::review_scale_resolve(3,4,255,2) { return 24; }
+    if wide::scale_product(1,1,254,2) != 2 || !wide::review_scale_product(1,2,254,2,3) { return 25; }
+    let q = wide::scale_bound(&[0,1],1,5);
+    if q.0 != u64::MAX || q.1 != 1 || q.2 != 0 || q.3 != 0 { return 26; }
+    if !wide::review_scale_bound(&[0,1],1,5,&[36893488147419103231,0]) { return 27; }
+    if wide::review_scale_bound(&[0,1],1,5,&[36893488147419103232,0]) { return 28; }
+    if wide::scale_gate(&[1,0,2,0],0) != 1 || !wide::review_scale_gate(&[1,0,2,0],1,3) { return 29; }
+    0
+}

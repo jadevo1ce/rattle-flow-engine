@@ -1,0 +1,527 @@
+-- prepareSparseBasis and sparseWide. There are two separate checks.
+-- A genuine solve admits the same bounded elimination as the host.
+-- A proposed tuple is also checked without trusting that elimination.
+use SparseWideSpec as ABI
+use SparseWideSpec.Forward as E
+use SparseWideSpec.Back as R
+use SparseWideSpec.Cell as C
+from SparseWideSpec.Scale use slice, Positive
+use Flow.SparsePlan as P
+use Flow.SparseSchedule as T
+use Flow.SparseForward as F
+use Flow.SparseBack as B
+use Flow.SparseWords as W
+use Flow.SparseDivision as D
+use Flow.SparseScaling as A
+use Flow.SparsePeel as H
+use Flow.SparseRank as X
+use Flow.MultiDivision as M
+use Flow.LimbGcd as G
+use Flow.BasisEntries as K
+use Flow.SparseAudit as J
+use Flow.ResidualColumns as Y
+use Flow.RadixVerification as V
+use Flow.BareissSolve as L
+use Flow.BareissSystem as U
+use Flow.CertificateDivide as Q
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, 𝟘, of_nat, neg, nat_abs, ◌*◌ as ◌*ᶻ◌, ◌<◌ as ◌<ᶻ◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from native.List use length, take
+from native.Decide use dec_lt, dec_le
+from native.Bool use ltb, leb, ltb-eq-true_iff, ltb-eq-false_iff, leb-eq-true_iff, leb-eq-false_iff
+from std.Bool use Bool, false, true, cond, decide, decide_iff, ◌&&◌
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none, none-ne-some
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr, ite, if_pos, if_neg
+from std.Path use ◌≡◌, sym, ap, ap₂, fun_ext, subst, refl, ◌∙◌
+
+-- Only the active little-endian prefix affects readMagnitude. The
+-- sign is not part of that prefix. The zero case reads no payload.
+abbrev pub read : C.Vec → ℤ
+read cell =
+    let a = of_nat (M.value (take (C.size cell) cell)) in
+    cond (C.negative cell) (neg a) a
+
+pub magnitude : (cell : C.Vec) → C.Valid cell → read cell ≡ W.value cell
+magnitude cell h =
+    let f = λ (n : ℕ). cond (C.negative cell) (neg (of_nat n)) (of_nat n) in
+    ap f (sym (W.prefix cell h)) ∙ sym (W.polarity (C.negative cell) (C.mag cell))
+
+-- Header validation in decode checks the width *before* computing
+-- the location of the highest active word. In particular tag 64
+-- and the unwritten sentinel 0xffffffff are both rejected.
+abbrev pub Header : C.Vec → Type 0
+Header cell =
+    let tag = C.tag cell in
+    let width = ite (dec_lt 64 tag) (tag - 64) tag in
+    (length cell ≡ 41) × (width ≤ 40) × (0 < tag → 0 < C.at cell (width - 1))
+
+pub header : (cell : C.Vec) → Header cell ↔ C.Valid cell
+header cell = elim (dec_lt 64 (C.tag cell)) [
+    yes big ↦
+        let eq = if_pos (dec_lt 64 (C.tag cell)) big (C.tag cell - 64) (C.tag cell) in
+        rw eq ((λ h. (h.0,inr (big,omega only h.1),λ k. rw (size-neg _ big h.1) (h.2 omega))),
+               λ h. let cap : C.tag cell - 64 ≤ 40 = grind_qf only (big,h.1) in
+                (h.0,cap,λ k. rw (← size-neg _ big cap) (h.2 (omega only (big,cap)))))
+  | no small ↦
+        let eq = if_neg (dec_lt 64 (C.tag cell)) small (C.tag cell - 64) (C.tag cell) in
+        rw eq ((λ h. (h.0,inl h.1,rw (size-pos _ h.1) (h.2))),
+               λ h. let cap : C.tag cell ≤ 40 = grind_qf only (small,h.1) in
+                 (h.0,cap,rw (size-pos _ cap) at h.2)) ]
+  where
+    size-neg : (x : C.Vec) → 64 < C.tag x → C.tag x - 64 ≤ 40 → C.size x ≡ C.tag x - 64
+    size-neg x big cap = omega only (big,cap)
+    size-pos : (x : C.Vec) → C.tag x ≤ 40 → C.size x ≡ C.tag x
+    size-pos x cap = omega only cap
+
+-- At stage i there are i leading zero coefficients, a nonzero
+-- pivot, and at most n-i positions to its right including the RHS.
+support : (i k : ℕ) (r : T.Vec) → i < k → r i ≢ 𝟘 →
+    ((j : ℕ) → j < i → r j ≡ 𝟘) →
+    (0 < P.size k r) × (P.size k r ≤ k - i)
+support i zero r small nz empty = absurd (omega only small)
+support i (suc k) r small nz empty = elim (dec_lt i k) [
+    yes more ↦
+        let old = support i k r more nz empty in
+        let flag = decide (Z.ℤ_discrete (r k) 𝟘) in
+        let f : cond flag 0 1 ≤ 1 = grind_qf in
+        (omega only old.0,omega only (f,old.1,more))
+  | no last ↦
+        let eq : k ≡ i = omega only (small,last) in
+        let miss : decide (Z.ℤ_discrete (r i) 𝟘) ≡ false = grind_qf only (nz,decide_iff (Z.ℤ_discrete (r i) 𝟘)) in
+        rw (eq,F.zero-width i r empty,miss) (omega,omega) ]
+
+abbrev pub Decode : C.Vec → C.Vec → C.Vec → C.Vec → Type 0
+Decode u o w out =
+    let n = length o in
+    ((i : ℕ) → i < n → C.at o i < n) ×
+    ((i k : ℕ) → i < n → k < n → C.at o i ≡ C.at o k → i ≡ k) ×
+    ((i : ℕ) → i < n →
+      let pivot = slice u (C.at o i * (n + 1) + i) in
+      (0 < C.at w i) × (C.at w i ≤ n + 1 - i) ×
+      Header pivot × (0 < C.tag pivot) × Header (slice out i)) ×
+    Header (slice out n) × Positive (slice out n)
+
+pub decode : (u o w out : C.Vec) → F.Aligned (length o) u o w →
+    T.Triangle (length o) (F.matrix (length o) u o) → R.Good out 0 (length o) →
+    Decode u o w out
+decode u o w out aligned triangle good =
+    let n = length o in
+    (aligned.perm.1,aligned.perm.2,
+     λ i hi. let p = slice u (C.at o i * (n + 1) + i) in
+        let row = F.matrix n u o i in
+        let diag = triangle i hi in
+        let how = support i (suc n) row (omega only hi) diag.0 diag.1 in
+        let count = aligned.counts i hi in
+        let eq = F.slot u n (C.at o i) i (omega only hi) in
+        let valid : C.Valid p = rw eq at (aligned.slots i hi i (omega only hi)) in
+        let nz : W.value p ≢ 𝟘 = λ z. diag.0 (F.inside n u o i i hi (omega only hi)
+                                       ∙ ap W.value eq ∙ z) in
+        let tag : C.tag p ≢ 0 = λ z. nz ((W.zero-tag p valid).0 z) in
+        (omega only (count,how.0),omega only (count,how.1),(header p).1 valid,
+         omega only tag,(header _).1 (good.1 i omega (omega only hi))),
+     (header _).1 (good.1 n omega omega),good.2)
+
+-- Output arrays are observable only through the first n entries and
+-- denominator. Internal bitmaps and the zero extension are not returned.
+abbrev pub Tuple : Type 0
+Tuple = List ℤ × ℤ
+
+abbrev pub tuple : ℕ → T.State → Tuple
+tuple n s = (map s.x (H.range n),s.d)
+
+abbrev pub unpack : ℕ → C.Vec → Tuple
+unpack n out = (map (λ j. read (slice out j)) (H.range n),read (slice out n))
+
+mapped : (n k : ℕ) (a b : T.Vec) → k ≤ n → ((j : ℕ) → j < n → a j ≡ b j) →
+    map a (H.range k) ≡ map b (H.range k)
+mapped n k a b small eq =
+    go (H.range k) (λ j hj. omega only ((H.cover k j).0 hj,small))
+  where
+    go : (js : List ℕ) → ((j : ℕ) → H.Has j js → j < n) → map a js ≡ map b js
+    go [] hits = refl
+    go (j ∷ js) hits = ap₂ ◌∷◌ (eq j (hits j (inl refl))) (go js (λ i hi. hits i (inr hi)))
+
+pub same : (n : ℕ) (x y : T.State) → B.Same n x y → tuple n x ≡ tuple n y
+same n x y h = ap₂ (λ us d. (us,d)) (mapped n n x.x y.x omega h.1) h.0
+
+pub parsed : (u o w out : C.Vec) → Decode u o w out →
+    unpack (length o) out ≡ tuple (length o) (B.output (length o) out)
+parsed u o w out valid =
+    let n = length o in let s = B.output n out in
+    ap₂ (λ us d. (us,d))
+       (mapped n n (λ j. read (slice out j)) s.x omega λ j hj.
+          magnitude _ ((header _).0 (valid.2 j hj).4)
+              ∙ sym ((B.decoded n out).1 j omega hj))
+       (magnitude _ ((header _).0 valid.3))
+
+-- SparseWideSpec.Shape is checked on the input slices. The four
+-- lengths are invariant across the in-place call.
+pub shape : (t o w out o' w' out' : C.Vec) →
+    ABI.Shape t o w out → length o' ≡ length o → length w' ≡ length w →
+    length out' ≡ length out → ABI.Shape t o' w' out'
+shape t o w out o' w' out' h ho hw hx = rw (ho,hw,hx) h
+
+-- Link the two postconditions to the complete old forward and back
+-- computations. Replay records the 4096-inspection bound at every
+-- active gcd. Audited includes both products before any cancellation.
+abbrev pub Trace : ℕ → P.Matrix → P.Matrix → Type 0
+Trace n a final =
+    (jobs : List T.Job) × T.Audited (2 ^ 16384) n 0 a jobs ×
+    F.Replay n 0 a jobs × (F.positions jobs ≡ F.pivots n 0 a n) ×
+    (final ≡ F.run n 0 a n)
+
+abbrev pub host : D.Call → B.Modes → ℕ → P.Matrix → Option Tuple
+host c m n a = extract n (B.back c m (2 ^ 16384) n (F.run n 0 a n) n T.empty T.blank)
+  where
+    extract : ℕ → Option (T.State × T.Storage) → Option Tuple
+    extract k none = none
+    extract k (some s) = some (tuple k (T.published s.1))
+
+pub finished : (c : D.Call) (m : B.Modes) (n : ℕ) (a final : P.Matrix) (s : T.State) →
+    final ≡ F.run n 0 a n → B.Success c m (2 ^ 16384) n final s →
+    host c m n a ≡ some (tuple n s)
+finished c m n a final s eq run =
+    rw (← eq,run.2) (ap some (same n (T.published run.1) s run.4))
+
+abbrev pub Success : D.Call → B.Modes → C.Vec → C.Vec → C.Vec → C.Vec → C.Vec → Type 0
+Success c m t u o w out =
+    let n = length o in let a = F.original n t in let z = B.output n out in
+    Decode u o w out × Trace n a (F.matrix n u o) × B.Result n a z ×
+    (X.content z.d z.x n ≡ 1) × (unpack n out ≡ tuple n z) ×
+    (host c m n a ≡ some (tuple n z))
+
+pub genuine : (c : D.Call) (m : B.Modes) (t u o w out : C.Vec) →
+    D.Valid c → ABI.Shape t o w out → E.Words t → E.Eliminated t u o w →
+    E.Words out → R.Solved u o out → Success c m t u o w out
+genuine c m t u o w out valid dims input eliminated output solved =
+    let n = length o in let z = B.output n out in
+    let forward = F.verified t u o w input eliminated in
+    let aligned = decode u o w out forward.5 forward.6 solved.1 in
+    let both = B.complete c m t u o w out valid (omega only dims.1) input eliminated output solved in
+    (aligned,(forward.0,forward.1,forward.2,forward.3,forward.4),both.0,
+     X.normal n z both.0.0.0 both.0.0.1,parsed u o w out aligned,
+     finished c m n (F.original n t) (F.matrix n u o) z forward.4 both.1)
+
+-- The host checks the original CSR, not the matrix overwritten by
+-- sparse_solve. Counters and ranks also use this unchanged support.
+abbrev pub Replay : ℕ → A.Mat → A.Vec → T.State → Type 0
+Replay n a b x = J.Receipt (K.ends n a) (A.index n a) (A.values n a) b x.x x.d
+
+abbrev pub Rank : ℕ → A.Mat → Type 0
+Rank n a = X.accept (K.ends n a) (A.index n a) (A.values n a) ≢ 𝟘
+
+abbrev pub Pass : ℕ → A.Mat → A.Vec → T.State → Type 0
+Pass n a b x = (X.content x.d x.x n ≡ 1) × Replay n a b x × Rank n a
+
+pub equations : (n : ℕ) (a : A.Mat) (b : A.Vec) (x : T.State) →
+    0 < n → n ≤ 96 → Replay n a b x ↔ A.Equations n a b x.x x.d
+equations n a b x pos cap = J.bridge n (K.ends n a) (A.index n a) (A.values n a) a b x.x x.d
+    (K.packed n a pos cap) (K.size n a) (K.equations n a b x.x x.d pos cap)
+
+pub input : (n : ℕ) (a : A.Mat) (b : A.Vec) (t : C.Vec) →
+    K.Pack n a b t → (x : T.State) →
+    T.IntegerRows n (F.original n t) x ↔ A.Equations n a b x.x x.d
+input n a b t packed x =
+    let r = F.original n t in
+    let lhs : (i : ℕ) → i < n → A.dot n (a i) x.x ≡ T.int-dot n (r i) x.x =
+          λ i hi. B.dot n (r i) (a i) x.x λ j hj.
+            F.original-cell n t i j hi (omega only hj) ∙ K.word n a b t packed i j hi hj in
+    let rhs : (i : ℕ) → i < n → r i n *ᶻ x.d ≡ x.d *ᶻ b i =
+          λ i hi. Z.mul_comm _ _ ∙ ap (x.d *ᶻ◌) (F.original-cell n t i n hi omega
+            ∙ K.rhs n a b t packed i hi) in
+    ((λ rows i hi. lhs i hi ∙ rows i hi ∙ rhs i hi),
+     (λ rows i hi. sym (lhs i hi) ∙ rows i hi ∙ sym (rhs i hi)))
+
+pub original : (c : D.Call) (m : B.Modes) (a : A.Mat) (b : A.Vec) (t u o w out : C.Vec) →
+    let n = length o in let x = B.output n out in
+    K.Pack n a b t → Success c m t u o w out →
+    A.Equations n a b x.x x.d × (Pass n a b x ↔ Rank n a)
+original c m a b t u o w out packed ok =
+    let n = length o in let x = B.output n out in
+    let eq = (input n a b t packed x).0 ok.2.0.2 in
+    (eq,((λ p. p.2),λ rank. (ok.3,(equations n a b x packed.0 packed.1).1 eq,rank)))
+
+-- Independent validation does not read a proof of the returned
+-- triangular form. In particular, order and width checks alone do
+-- not warrant the old solver's intermediate magnitude bounds.
+pub positive : (u o w out : C.Vec) → Decode u o w out → 𝟘 <ᶻ (B.output (length o) out).d
+positive u o w out decoded =
+    let den = slice out (length o) in
+    let v = (header den).0 decoded.3 in
+    let nz : W.value den ≢ 𝟘 = λ e. absurd (omega only (decoded.4.0,(W.zero-tag den v).1 e)) in
+    let eq = W.positive den decoded.4.1 in
+    omega (Z.linear,nz,eq)
+
+abbrev pub Answer : ℕ → A.Mat → A.Vec → T.State → Type 0
+Answer n a b x = (𝟘 <ᶻ x.d) × B.Primitive n x × A.Equations n a b x.x x.d
+
+pub independent : (a : A.Mat) (b : A.Vec) (u o w out : C.Vec) →
+    let n = length o in let x = B.output n out in
+    0 < n → n ≤ 96 → Decode u o w out → Pass n a b x →
+    Answer n a b x × ((y : T.State) → Answer n a b y → unpack n out ≡ tuple n y)
+independent a b u o w out hn upper decoded pass =
+    let n = length o in let x = B.output n out in
+    let pos = positive u o w out decoded in
+    let rank = X.checked (K.ends n a) (A.index n a) (A.values n a) (K.packed n a hn upper) pass.2 in
+    let eq = (equations n a b x hn upper).0 pass.1 in
+    let csr = K.equations n a b x.x x.d hn upper in
+    let checked : X.Independent (K.csr n a) (H.range n) (H.range n) = rw (K.size n a) at rank in
+    ((pos,X.primitive n x pass.0,eq),
+     λ y h. parsed u o w out decoded ∙ same n x y
+       (X.primitive-unique n (K.csr n a) b x y checked pos h.0 pass.0 h.1
+          (csr.1 eq) ((K.equations n a b y.x y.d hn upper).1 h.2)))
+
+-- Real TypedArray cells bound the cost of replaying every dense
+-- row. The final application of J.reuse reserves n*n independently
+-- of the fixed solve fee, or resumes the original verifier unchanged.
+pub width : (a : A.Mat) (b : A.Vec) (t u o w out : C.Vec) →
+    let n = length o in let x = B.output n out in
+    K.Pack n a b t → E.Words out → Decode u o w out → J.Width n a b x.x x.d
+width a b t u o w out packed words decoded =
+    let n = length o in
+    let slot : (xs : C.Vec) → M.Words xs → (j : ℕ) → C.Valid (slice xs j) →
+          nat_abs (B.word xs j) < 2 ^ 1280 =
+        λ xs ws j valid. W.width (slice xs j) (valid,(G.cut _ 41 (G.cut xs (j * 41) ws).1).0) in
+    let bound = slot t packed.3 in
+    let read-out = slot out (F.words out words) in
+    let cells = (K.layout n a b t packed).2 in
+    ((λ i j hi hj. rw (K.word n a b t packed i j hi hj) at
+       (bound _ (cells i j hi (omega only hj)))),
+     (λ i hi. rw (K.rhs n a b t packed i hi) at (bound _ (cells i n hi omega))),
+     (λ j hj. rw ((B.decoded n out).1 j omega hj)
+         (read-out j ((header _).0 (decoded.2 j hj).4))),
+     read-out n ((header _).0 decoded.3))
+
+
+-- Zero-extension is immaterial beyond the physical n by (n+1)
+-- matrix. Inside that rectangle the fallback reads the host CSR
+-- and RHS copy even if the entire in-place table is overwritten.
+abbrev pub source : ℕ → A.Mat → A.Vec → P.Matrix
+source n a b i j = cond (ltb i n && leb j n) (K.retry n a b i j) 𝟘
+
+pub identity : (n : ℕ) (a : A.Mat) (b : A.Vec) (t : C.Vec) → K.Pack n a b t →
+    F.original n t ≡ source n a b
+identity n a b t p = fun_ext λ i. fun_ext λ j. elim (dec_lt i n) [
+    no outside ↦ rw ((ltb-eq-false_iff _ _).1 (omega only outside)) refl
+  | yes row ↦ elim (dec_le j n) [
+      no pad ↦ rw ((ltb-eq-true_iff _ _).1 row,(leb-eq-false_iff _ _).1 (omega only pad)) refl
+    | yes col ↦ (K.agreement n a b t p i j row col).0 ∙
+         sym (rw ((ltb-eq-true_iff _ _).1 row,(leb-eq-true_iff _ _).1 col) refl) ] ]
+
+-- Fixed-fee mixed LP branch after the narrow solver has declined.
+-- The failure bit is set when the budget is short or both solvers
+-- decline. There is no second elimination charge on retry.
+abbrev pub Outcome : Type 0
+Outcome = ℕ × Bool × Option Tuple
+
+abbrev pub choose : Option Tuple → Option Tuple → Option Tuple
+choose none old = old
+choose (some v) old = some v
+
+abbrev close : ℕ → Option Tuple → Outcome
+close used none = (used,true,none)
+close used (some v) = (used,false,some v)
+
+abbrev pub charge : ℕ → ℕ → ℕ → Option Tuple → Option Tuple → Outcome
+charge n used cap offer old =
+    let total = used + Q.fee n in
+    ite (dec_le total cap) (close total (choose offer old)) (total,true,none)
+
+pub invoice : (n used : ℕ) →
+    used + Q.fee n ≡ used + U.front n 0 (n - 1) + L.cost n (n - 1)
+invoice n used = ap (used +◌) (sym (L.fee n)) ∙ sym (N.add_assoc _ _ _)
+
+pub exhausted : (n used cap : ℕ) (offer old : Option Tuple) → cap < used + Q.fee n →
+    charge n used cap offer old ≡ (used + Q.fee n,true,none)
+exhausted n used cap offer old h = if_neg (dec_le _ _) (λ ok. omega only (ok,h)) _ _
+
+pub retry : (n used cap : ℕ) (old : Option Tuple) → used + Q.fee n ≤ cap →
+    charge n used cap none old ≡ close (used + Q.fee n) old
+retry n used cap old room = if_pos (dec_le _ _) room _ _
+
+pub commit : (n used cap : ℕ) (offer : Option Tuple) (v : Tuple) →
+    used + Q.fee n ≤ cap → (offer ≡ some v ⊎ offer ≡ none) →
+    (charge n used cap offer (some v) ≡ (used + Q.fee n,false,some v)) ×
+    (charge n used cap offer (some v) ≡ charge n used cap none (some v))
+commit n used cap offer v room which =
+    let h : choose offer (some v) ≡ some v =
+        elim which [ inl issued ↦ rw issued refl | inr missed ↦ rw missed refl ] in
+    let step = if_pos (dec_le (used + Q.fee n) cap) room
+          (close (used + Q.fee n) (choose offer (some v))) (used + Q.fee n,true,none)
+          ∙ ap (close (used + Q.fee n)) h in
+    (step,step ∙ sym (retry n used cap (some v) room))
+
+-- No kernel postcondition in this theorem. Even if the status,
+-- triangular workspace and output were invented, an accepted reply
+-- cannot change the old solver's *available* primitive result.
+pub protected : (c : D.Call) (m : B.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (final : P.Matrix) (s : T.State) (storage : T.Storage) (used cap : ℕ) →
+    let n = length o in let x = B.output n out in let proposal = unpack n out in
+    let old = tuple n (T.published storage) in
+    D.Valid c → K.Pack n a b t → Decode u o w out → Pass n a b x →
+    F.Elimination n (source n a b) final →
+    B.back c m (2 ^ 16384) n final n T.empty T.blank ≡ some (s,storage) →
+    (proposal ≡ old) × (charge n used cap (some proposal) (some old) ≡
+                          charge n used cap none (some old))
+protected c m a b t u o w out final s storage used cap valid packed decoded pass eliminated back =
+    let n = length o in let old = T.published storage in
+    let sol = B.publish c m (2 ^ 16384) n (F.original n t) final s storage valid omega
+                  (rw (identity n a b t packed) eliminated) back in
+    let eq = (independent a b u o w out packed.0 packed.1 decoded pass).1 old
+          (sol.0,sol.1,(input n a b t packed old).0 sol.2) in
+    (eq,rw eq refl)
+
+-- These are post-call slices, with the caller's original table
+-- unpacked only from its private initial snapshot.
+abbrev pub Candidate : A.Mat → A.Vec → C.Vec → C.Vec → C.Vec → C.Vec → Option Tuple → Type 0
+Candidate a b u o w out none = Unit
+Candidate a b u o w out (some v) =
+    Decode u o w out × Pass (length o) a b (B.output (length o) out) × (v ≡ unpack (length o) out)
+
+words : (t : C.Vec) → M.Words t → E.Words t
+words [] h i hit = absurd (omega only hit)
+words (x ∷ xs) h zero hit = h.0
+words (x ∷ xs) h (suc i) hit = words xs h.1 i (omega only hit)
+
+pub compatible : (a : A.Mat) (b : A.Vec) (u o w out : C.Vec) (offer : Option Tuple) →
+    Candidate a b u o w out offer → (offer ≡ some (unpack (length o) out)) ⊎ (offer ≡ none)
+compatible a b u o w out none ok = inr refl
+compatible a b u o w out (some v) ok = inl (ap some ok.2)
+
+-- The independent row audit is charge-equivalent even when a
+-- subsequent n*n reservation fails and the slow verifier resumes.
+pub audit : (a : A.Mat) (b : A.Vec) (t u o w out : C.Vec) (cap used : ℕ) →
+    let n = length o in let x = B.output n out in
+    K.Pack n a b t → E.Words out → Decode u o w out → Pass n a b x →
+    J.audit n a b x.x x.d cap used ≡ Y.verify cap J.bound used (V.source n a b x.x x.d)
+audit a b t u o w out cap used packed bytes decoded pass =
+    let n = length o in let x = B.output n out in
+    J.reuse n a b x.x x.d cap used packed.0 packed.1
+       (width a b t u o w out packed bytes decoded) ((equations n a b x packed.0 packed.1).0 pass.1)
+
+
+-- A single receipt from the original host values to the LP result.
+-- No rank success is assumed. The modular test is incomplete and may
+-- decline a genuine nonsingular system, in which case the same tuple
+-- is recovered by the charged host solve.
+pub receipt : (c : D.Call) (m : B.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (offer : Option Tuple) (used cap : ℕ) →
+    let n = length o in let x = B.output n out in
+    let before = source n a b in let after = F.matrix n u o in
+    let old = host c m n before in let total = used + Q.fee n in
+    D.Valid c → K.Pack n a b t → ABI.Shape t o w out →
+    E.Eliminated t u o w → E.Words out → R.Solved u o out →
+    Candidate a b u o w out offer → total ≤ cap →
+    Trace n before after × Decode u o w out × B.Answer n before x ×
+    Answer n a b x × (Pass n a b x ↔ Rank n a) ×
+    (old ≡ some (unpack n out)) ×
+    (charge n used cap offer old ≡ charge n used cap none old) ×
+    (charge n used cap offer old ≡ (total,false,some (tuple n x))) ×
+    (J.audit n a b x.x x.d cap total ≡ Y.verify cap J.bound total (V.source n a b x.x x.d)) ×
+    (total + n * n ≤ cap → J.audit n a b x.x x.d cap total ≡ (total + n * n,some true)) ×
+    (cap < total + n * n → J.audit n a b x.x x.d cap total ≡ (suc cap,none))
+receipt c m a b t u o w out offer used cap valid packed dims eliminated bytes solved reply room =
+    let n = length o in let x = B.output n out in let alt = unpack n out in
+    let first = genuine c m t u o w out valid dims (words t packed.3) eliminated bytes solved in
+    let eq = original c m a b t u o w out packed first in
+    let run = ap (host c m n) (sym (identity n a b t packed)) ∙ first.5 ∙ ap some (sym first.4) in
+    let paid = commit n used cap offer alt room (compatible a b u o w out offer reply) in
+    let total = used + Q.fee n in
+    let fit = width a b t u o w out packed bytes first.0 in
+    let check = J.reuse n a b x.x x.d cap total packed.0 packed.1 fit eq.0 in
+    (rw (identity n a b t packed) at first.1,first.0,subst (λ z. B.Answer n z x) (identity n a b t packed) first.2.0,(first.2.0.0,first.2.0.1,eq.0),eq.1,run,
+     rw run paid.1,rw run (paid.0 ∙ ap (λ q. (total,false,some q)) first.4),
+     check,λ extra. check ∙ J.paid n a b x.x x.d cap total packed.0 packed.1 fit eq.0 extra,
+     J.exhausted n a b x.x x.d cap total packed.0 packed.1 fit eq.0 room)
+
+-- Model the original snapshot and the post-call guard separately.
+-- A refusal, including an incomplete modular test, is not singularity.
+abbrev pub Guard : A.Mat → A.Vec → C.Vec → C.Vec → C.Vec → C.Vec → Bool → ℕ → Type 0
+Guard a b u o w out current code =
+    (current ≡ true) × (code ≡ 1) × Decode u o w out × Pass (length o) a b (B.output (length o) out)
+
+abbrev pub Reply : A.Mat → A.Vec → C.Vec → C.Vec → C.Vec → C.Vec → Bool → ℕ →
+    Option Tuple → Type 0
+Reply a b u o w out current code none = ¬ Guard a b u o w out current code
+Reply a b u o w out current code (some v) =
+    Guard a b u o w out current code × (v ≡ unpack (length o) out)
+
+pub observe : (a : A.Mat) (b : A.Vec) (u o w out : C.Vec) (current : Bool) (code : ℕ)
+    (offer : Option Tuple) → Reply a b u o w out current code offer → Candidate a b u o w out offer
+observe a b u o w out current code none h = tt
+observe a b u o w out current code (some v) h = (h.0.2,h.0.3,h.1)
+
+pub declined : (a : A.Mat) (b : A.Vec) (u o w out : C.Vec) (current : Bool) (code : ℕ)
+    (offer old : Option Tuple) (used cap : ℕ) →
+    Reply a b u o w out current code offer → ¬ Guard a b u o w out current code →
+    (offer ≡ none) × (choose offer old ≡ old) ×
+    (charge (length o) used cap offer old ≡ charge (length o) used cap none old)
+declined a b u o w out current code none old used cap h no-go = (refl,refl,refl)
+declined a b u o w out current code (some v) old used cap h no-go = absurd (no-go h.0)
+
+-- No assumptions here on input widths, divisibility, heuristics,
+-- rank, or budget sufficiency. The old result can itself be absent.
+pub bypass : (a : A.Mat) (b : A.Vec) (u o w out : C.Vec) (current : Bool) (code : ℕ)
+    (offer old : Option Tuple) (used cap : ℕ) →
+    Reply a b u o w out current code offer →
+    ((current ≢ true) ⊎ (code ≢ 1) ⊎ (¬ Decode u o w out) ⊎ (¬ Rank (length o) a)) →
+    charge (length o) used cap offer old ≡ charge (length o) used cap none old
+bypass a b u o w out current code offer old used cap h why =
+    (declined a b u o w out current code offer old used cap h λ ok. elim why [
+        inl stale ↦ stale ok.0
+      | inr more ↦ elim more [
+          inl wrong ↦ wrong ok.1
+        | inr bad ↦ elim bad [
+            inl malformed ↦ malformed ok.2
+          | inr no-rank ↦ no-rank ok.3.2 ] ] ]).2
+
+-- A bogus reply cannot change a completed scalar solve. Nor can a
+-- kernel call manufacture room in the precharged operation account.
+pub unchanged : (c : D.Call) (m : B.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (final : P.Matrix) (s : T.State) (storage : T.Storage)
+    (used cap : ℕ) (offer : Option Tuple) →
+    let n = length o in let old = some (tuple n (T.published storage)) in
+    D.Valid c → K.Pack n a b t → Candidate a b u o w out offer →
+    F.Elimination n (source n a b) final →
+    B.back c m (2 ^ 16384) n final n T.empty T.blank ≡ some (s,storage) →
+    charge n used cap offer old ≡ charge n used cap none old
+unchanged c m a b t u o w out final s storage used cap none valid pack accepted steps back = refl
+unchanged c m a b t u o w out final s storage used cap (some v) valid pack accepted steps back =
+    rw accepted.2 (protected c m a b t u o w out final s storage used cap
+          valid pack accepted.0 accepted.1 steps back).1
+
+
+-- A complete honest reply needs exactly the host rank check in
+-- addition to the source shape and the genuine postconditions.
+pub recognized : (c : D.Call) (m : B.Modes) (a : A.Mat) (b : A.Vec) (t u o w out : C.Vec)
+    (offer : Option Tuple) →
+    let n = length o in
+    K.Pack n a b t → Success c m t u o w out → Reply a b u o w out true 1 offer →
+    (offer ≡ some (unpack n out) ↔ Rank n a)
+recognized c m a b t u o w out none packed ok response =
+    let pass = (original c m a b t u o w out packed ok).1 in
+    ((λ e. absurd (none-ne-some _ e)),λ r. absurd (response (refl,refl,ok.0,pass.1 r)))
+recognized c m a b t u o w out (some v) packed ok response =
+    ((λ _. response.0.3.2),λ _. ap some response.1)
+
+-- The checked tuple can also bypass an arbitrary sequence of old
+-- verification attempts. This applies even to an untrusted proposal.
+pub recheck : (a : A.Mat) (b : A.Vec) (t u o w out : C.Vec) (cap used : ℕ) (steps : List V.Decision) →
+    let n = length o in let x = B.output n out in
+    let next = used + Q.fee n in let jobs = V.source n a b x.x x.d in
+    K.Pack n a b t → E.Words out → Decode u o w out → Pass n a b x →
+    next ≤ cap →
+    (J.audit n a b x.x x.d cap next ≡ J.dispatch n cap next jobs steps) ×
+    (next + n * n ≤ cap → J.dispatch n cap next jobs steps ≡ (next + n * n,some true)) ×
+    (cap < next + n * n → J.dispatch n cap next jobs steps ≡ (suc cap,none))
+recheck a b t u o w out cap used steps packed bytes decoded pass fits =
+    let n = length o in let x = B.output n out in let next = used + Q.fee n in
+    let room = width a b t u o w out packed bytes decoded in
+    let rows = (equations n a b x packed.0 packed.1).0 pass.1 in
+    let old = J.chain n a b x.x x.d cap next steps packed.0 packed.1 room rows in
+    let eq = audit a b t u o w out cap next packed bytes decoded pass ∙ sym old in
+    (eq,λ h. old ∙ J.paid n a b x.x x.d cap next packed.0 packed.1 room rows h,
+         λ h. sym eq ∙ J.exhausted n a b x.x x.d cap next packed.0 packed.1 room rows fits h)

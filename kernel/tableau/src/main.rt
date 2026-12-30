@@ -1,0 +1,823 @@
+#![targets("x86_64-linux")]
+#![total]
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+mod finish;
+mod first;
+
+// Matrix rows hold all tableau entries followed by the RHS. The same
+// address calculation is also used for the rows of the basis history.
+fn offset(i: usize, width: usize, rows: usize) -> usize
+    requires { (i < rows) × (rows ≤ 16384) × (width ≤ 16384) }
+    ensures { (result ≡ i * width) × (result + width ≤ rows * width) }
+{
+    i * width
+}
+
+type Choice = (u32, Scalar, u32);
+
+fn wins(ratio: Scalar, previous: Choice, variable: u32, certified: bool) -> bool
+    ensures { result ≡ specs.wins ratio previous variable certified }
+{
+    let by_basis = (previous.0 == 0) | (variable < previous.2);
+    if certified {
+        (ratio < previous.1 - 1e-12) | (((ratio - previous.1).abs() < 1e-12) & by_basis)
+    } else {
+        (ratio < previous.1) | ((ratio == previous.1) & by_basis)
+    }
+}
+
+fn consider(previous: Choice, row: u32, coefficient: Scalar, rhs: Scalar, variable: u32,
+            certified: bool) -> Choice
+    ensures exact { result ≡ specs.consider previous row coefficient rhs variable certified }
+    ensures row_number { (result.0 ≡ previous.0) ⊎ (result.0 ≡ row) }
+{
+    let infinity = MaybeNan::new(f64::INFINITY);
+    if (coefficient > 1e-9) & (certified | (coefficient < infinity)) {
+        let ratio = rhs / coefficient;
+        if wins(ratio, previous, variable, certified) {
+            return (row, ratio, variable);
+        }
+    }
+    previous
+}
+
+// Return the one-based leaving row and whether the column proves a ray.
+// Even a tiny positive coefficient that fails the ratio test rules it out.
+fn leaving(table: &[Scalar], basis: &[u32], width: usize, j: usize, certified: bool) -> (u32, bool)
+    requires { (length basis.now ≤ 16384) × (width ≤ 16384) × (j + 1 < width) }
+    requires { length table.now ≡ length basis.now * width }
+    ensures exact { result ≡ specs.leave table.now basis.now width j certified (length basis.now) }
+    ensures range { result.0 ≤ length basis.now }
+{
+    let mut choice: Choice = (0, MaybeNan::new(f64::INFINITY), 0);
+    let mut ray = true;
+    let mut i = 0;
+    while i < basis.len() {
+        let base = offset(i, width, basis.len());
+        let coeff = table[base + j];
+        let rhs = table[base + (width - 1)];
+        choice = consider(choice, (i + 1) as u32, coeff, rhs, basis[i], certified);
+        ray = ray & (coeff <= 0.0);
+        i += 1;
+    }
+    (choice.0, ray)
+}
+
+// Preserve the exact order of the JS operations and round each elementary
+// operation to binary64. Cleanup and refinement use the magnitude.
+fn price(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize)
+    -> (Scalar, Scalar, bool)
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j < length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures { result ≡ specs.price table.now basis.now cost.now j (length basis.now) }
+{
+    let mut rc = cost[j];
+    let mut magnitude = rc.abs();
+    let mut basic = false;
+    let rows = basis.len();
+    let columns = cost.len();
+    let width = columns + 1;
+    let mut i = 0;
+    while i < rows {
+        let base = i * width;
+        let k = basis[i] as usize;
+        let factor: Scalar = if k < columns { cost[k] } else { 0.0 };
+        let term = factor * table[base + j];
+        rc = rc - term;
+        magnitude = magnitude + term.abs();
+        basic = basic | (k == j);
+        i += 1;
+    }
+    (rc, magnitude, basic)
+}
+
+// The divisor/factor is captured before changing any of the row.
+// RHS is the last column and is updated after every coefficient.
+// Specialize the two row passes. Normalization reads each value once,
+// and elimination no longer dispatches on a per-cell operation flag.
+fn normalize(table: &mut [Scalar], base: usize, width: usize, factor: Scalar)
+    requires { base + width ≤ length table.old }
+    ensures size { length table.new ≡ length table.old }
+    ensures exact { table.new ≡ specs.pass table.old base base factor true width }
+{
+    let mut j = 0;
+    while j < width {
+        let next = table[base + j] / factor;
+        table[base + j] = next;
+        j += 1;
+    }
+}
+
+fn row_pass(table: &mut [Scalar], base: usize, pivot: usize, width: usize, factor: Scalar)
+    requires { (base + width ≤ length table.old) × (pivot + width ≤ length table.old) }
+    ensures size { length table.new ≡ length table.old }
+    ensures exact { table.new ≡ specs.pass table.old base pivot factor false width }
+{
+    let mut j = 0;
+    while j < width {
+        let next = table[base + j] - factor * table[pivot + j];
+        table[base + j] = next;
+        j += 1;
+    }
+}
+
+fn active(factor: Scalar, certified: bool) -> bool
+    ensures { result ≡ specs.active factor certified }
+{
+    if certified { factor.abs() > 1e-12 } else { factor != 0.0 }
+}
+
+fn eliminate(table: &mut [Scalar], base: usize, pivot: usize, width: usize,
+             enter: usize, certified: bool)
+    requires { (base + width ≤ length table.old) × (pivot + width ≤ length table.old) × (enter < width) }
+    ensures size { length table.new ≡ length table.old }
+    ensures exact { table.new ≡ specs.eliminate table.old base pivot width enter certified }
+{
+    let factor = table[base + enter];
+    if (base != pivot) & active(factor, certified) {
+        row_pass(table, base, pivot, width, factor);
+    }
+}
+
+fn pivot(table: &mut [Scalar], rows: usize, width: usize,
+         enter: usize, leave: usize, certified: bool)
+    requires { (rows ≤ 16384) × (width ≤ 16384) × (enter < width) × (leave < rows) }
+    requires { length table.old ≡ rows * width }
+    ensures size { length table.new ≡ length table.old }
+    ensures exact { table.new ≡ specs.sweep table.old width enter (leave * width) certified rows }
+{
+    let selected = offset(leave, width, rows);
+    let divisor = table[selected + enter];
+    normalize(table, selected, width, divisor);
+    let mut i = 0;
+    while i < rows {
+        let base = offset(i, width, rows);
+        eliminate(table, base, selected, width, enter, certified);
+        i += 1;
+    }
+}
+
+fn skip(rc: Scalar, magnitude: Scalar, basic: bool, finish: bool, noise: Scalar) -> bool
+    ensures { result ≡ specs.skip (rc, magnitude, basic) finish noise }
+{
+    if finish { basic | (rc >= -(noise * magnitude)) } else { rc >= -1e-7 }
+}
+
+// The coarse screen needs just the signed reduced cost. Preserve every
+// binary64 multiply/subtract, including products with signed zero.
+fn reduced(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize) -> Scalar
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j < length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures { result ≡ (specs.price table.now basis.now cost.now j (length basis.now)).0 }
+{
+    let mut rc = cost[j];
+    let rows = basis.len();
+    let columns = cost.len();
+    let width = columns + 1;
+    let mut i = 0;
+    while i < rows {
+        let base = i * width;
+        let k = basis[i] as usize;
+        let factor: Scalar = if k < columns { cost[k] } else { 0.0 };
+        let term = factor * table[base + j];
+        rc = rc - term;
+        i += 1;
+    }
+    rc
+}
+
+// The four lanes share the factor read but keep independent IEEE recurrences.
+// Return the number of leading coarse skips. A NaN fails >=, just as it
+// does in bypass. No mutation or history query is performed by this probe.
+fn skip_four(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize,
+             certified: bool, noise: Scalar) -> usize
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j + 4 ≤ length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures range { result ≤ 4 }
+    ensures skips {
+        let test = specs.propose table.now basis.now cost.now certified false noise in
+        (result ≥ 1 → test j ≡ 0) × (result ≥ 2 → test (j + 1) ≡ 0) ×
+        (result ≥ 3 → test (j + 2) ≡ 0) × (result ≥ 4 → test (j + 3) ≡ 0)
+    }
+{
+    let mut a = cost[j];
+    let mut b = cost[j + 1];
+    let mut c = cost[j + 2];
+    let mut d = cost[j + 3];
+    let rows = basis.len();
+    let columns = cost.len();
+    let width = columns + 1;
+    let mut i = 0;
+    while i < rows {
+        let base = i * width;
+        let k = basis[i] as usize;
+        let factor: Scalar = if k < columns { cost[k] } else { 0.0 };
+        a = a - factor * table[base + j];
+        b = b - factor * table[base + (j + 1)];
+        c = c - factor * table[base + (j + 2)];
+        d = d - factor * table[base + (j + 3)];
+        i += 1;
+    }
+    if !(a >= -1e-7) { return 0; }
+    if !(b >= -1e-7) { return 1; }
+    if !(c >= -1e-7) { return 2; }
+    if !(d >= -1e-7) { return 3; }
+    4
+}
+
+// Fine Phase I skips at >=. Phase II only offers a strict <. These
+// differ for unordered operands, including overflow in a finite input.
+fn fine_bypass(rc: Scalar, magnitude: Scalar, basic: bool, noise: Scalar, refine: bool) -> bool
+    ensures { result ≡ specs.fineBypass (rc,magnitude,basic) noise refine }
+{
+    if refine { basic | !(rc < -(noise * magnitude)) }
+    else { basic | (rc >= -(noise * magnitude)) }
+}
+
+// Keep a complete price (including magnitude and membership) for each
+// column. Share only the basis and row loads. Each lane retains the
+// scalar multiply, subtract and magnitude-add order, even for zero cost.
+fn fine_four(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize,
+             certified: bool, noise: Scalar, refine: bool) -> usize
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j + 4 ≤ length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures range { result ≤ 4 }
+    ensures skips {
+        specs.Four (specs.screen table.now basis.now cost.now certified true noise refine) j result
+    }
+{
+    let mut a = cost[j];
+    let mut b = cost[j + 1];
+    let mut c = cost[j + 2];
+    let mut d = cost[j + 3];
+    let mut ma = a.abs();
+    let mut mb = b.abs();
+    let mut mc = c.abs();
+    let mut md = d.abs();
+    let mut ba = false;
+    let mut bb = false;
+    let mut bc = false;
+    let mut bd = false;
+    let rows = basis.len();
+    let columns = cost.len();
+    let width = columns + 1;
+    let mut i = 0;
+    while i < rows {
+        let base = i * width;
+        let k = basis[i] as usize;
+        let factor: Scalar = if k < columns { cost[k] } else { 0.0 };
+        let x = factor * table[base + j];
+        let y = factor * table[base + (j + 1)];
+        let z = factor * table[base + (j + 2)];
+        let w = factor * table[base + (j + 3)];
+        a = a - x;
+        b = b - y;
+        c = c - z;
+        d = d - w;
+        ma = ma + x.abs();
+        mb = mb + y.abs();
+        mc = mc + z.abs();
+        md = md + w.abs();
+        ba = ba | (k == j);
+        bb = bb | (k == j + 1);
+        bc = bc | (k == j + 2);
+        bd = bd | (k == j + 3);
+        i += 1;
+    }
+    if !fine_bypass(a, ma, ba, noise, refine) { return 0; }
+    if !fine_bypass(b, mb, bb, noise, refine) { return 1; }
+    if !fine_bypass(c, mc, bc, noise, refine) { return 2; }
+    if !fine_bypass(d, md, bd, noise, refine) { return 3; }
+    4
+}
+
+fn skip_group(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize,
+              certified: bool, finish: bool, noise: Scalar, refine: bool) -> usize
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j + 4 ≤ length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures range { result ≤ 4 }
+    ensures skips {
+        specs.Four (specs.screen table.now basis.now cost.now certified finish noise refine) j result
+    }
+{
+    if finish || refine { return fine_four(table, basis, cost, j, certified, noise, refine); }
+    skip_four(table, basis, cost, j, certified, noise)
+}
+
+// The first unproved column and the final incomplete group are always
+// left to the scalar selector. A skipped prefix spends no history credit.
+fn skip_prefix(table: &[Scalar], basis: &[u32], cost: &[Scalar], end: usize,
+               certified: bool, finish: bool, noise: Scalar, refine: bool) -> usize
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (end ≤ length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures range { result ≤ end }
+    ensures skips {
+        specs.Skipped (specs.screen table.now basis.now cost.now certified finish noise refine) result
+    }
+{
+    let mut j = 0;
+    while end - j >= 4 {
+        let n = skip_group(table, basis, cost, j, certified, finish, noise, refine);
+        j += n;
+        if n < 4 { return j; }
+    }
+    j
+}
+
+fn bypass(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize,
+          finish: bool, noise: Scalar) -> bool
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j < length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures { result ≡ specs.skip (specs.price table.now basis.now cost.now j (length basis.now)) finish noise }
+{
+    if finish {
+        let p = price(table, basis, cost, j);
+        skip(p.0, p.1, p.2, finish, noise)
+    } else {
+        reduced(table, basis, cost, j) >= -1e-7
+    }
+}
+
+// 0 = skip, 1 = unbounded, leave + 2 = pivot on the zero-based row.
+fn propose(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize,
+           certified: bool, finish: bool, noise: Scalar) -> u32
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j < length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures exact { result ≡ specs.propose table.now basis.now cost.now certified finish noise j }
+    ensures range { result ≤ length basis.now + 1 }
+{
+    if bypass(table, basis, cost, j, finish, noise) { return 0; }
+    let l = leaving(table, basis, cost.len() + 1, j, certified);
+    if l.0 != 0 { return l.0 + 1; }
+    if (!finish) & l.1 { 1 } else { 0 }
+}
+
+fn select(table: &[Scalar], basis: &[u32], cost: &[Scalar], end: usize,
+          certified: bool, finish: bool, noise: Scalar) -> (usize, u32)
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (end ≤ length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures first { specs.First (specs.propose table.now basis.now cost.now certified finish noise) end result.0 result.1 }
+    ensures range { result.1 ≤ length basis.now + 1 }
+    ensures valid { 0 < result.1 → result.0 < end }
+{
+    let mut j = skip_prefix(table, basis, cost, end, certified, finish, noise, false);
+    while j < end {
+        let code = propose(table, basis, cost, j, certified, finish, noise);
+        if code != 0 { return (j, code); }
+        j += 1;
+    }
+    (j, 0)
+}
+
+fn same(history: &[u32], base: usize, basis: &[u32]) -> bool
+    requires { base + length basis.now ≤ length history.now }
+    ensures { result ≡ specs.same history.now base basis.now (length basis.now) }
+{
+    let mut i = 0;
+    let mut equal = true;
+    while i < basis.len() {
+        if !equal { return false; }
+        equal = equal & (basis[i] == history[base + i]);
+        i += 1;
+    }
+    equal
+}
+
+// Check exact ordered basis snapshots. A repeat discards the whole trial,
+// letting the caller replay its visited-set rules from the original state.
+fn append_basis(history: &mut [u32], used: usize, budget: usize, basis: &[u32])
+    requires { (used < budget) × (budget ≤ 16384) × (length basis.now ≤ 16384) }
+    requires { length history.old ≡ budget * length basis.now }
+    ensures size { length history.new ≡ length history.old }
+    ensures stored { history.new ≡ specs.save history.old (used * length basis.now) basis.now (length basis.now) }
+{
+    let dest = offset(used, basis.len(), budget);
+    let mut i = 0;
+    while i < basis.len() {
+        history[dest + i] = basis[i];
+        i += 1;
+    }
+}
+
+fn remember(history: &mut [u32], used: usize, budget: usize, basis: &[u32]) -> bool
+    requires { (used < budget) × (budget ≤ 16384) × (length basis.now ≤ 16384) }
+    requires { length history.old ≡ budget * length basis.now }
+    ensures size { length history.new ≡ length history.old }
+    ensures fresh { result ≡ true → specs.Fresh history.old basis.now used }
+    ensures stored { result ≡ true → history.new ≡ specs.save history.old (used * length basis.now) basis.now (length basis.now) }
+    ensures repeated { result ≡ false → specs.Repeated history.old basis.now used }
+{
+    let mut k = 0;
+    while k < used {
+        let base = offset(k, basis.len(), budget);
+        if same(history, base, basis) { return false; }
+        k += 1;
+    }
+    append_basis(history, used, budget, basis);
+    true
+}
+
+// Each iteration consumes one basis slot, including the terminal scan.
+// Only statuses 1 (optimal) and 2 (unbounded) allow committing the buffers.
+// Zero requests a replay of the original algorithm, never a model verdict.
+pub fn run_tableau(table: &mut [Scalar], basis: &mut [u32], cost: &[Scalar],
+                   history: &mut [u32], end: usize, budget: usize,
+                   certified: bool, finish: bool, noise: Scalar) -> u32
+    ensures status { result ≤ 2 }
+    ensures trace {
+        0 < result → specs.Finished table.old basis.old history.old cost.now end certified finish noise
+          table.new basis.new result budget
+    }
+    ensures fallback {
+        result ≡ 0 → specs.Fits table.old basis.old history.old cost.now end budget →
+        specs.Stopped table.old basis.old history.old cost.now end certified finish noise budget
+    }
+{
+    let rows = basis.len();
+    if rows > 16384 || cost.len() >= 16384 || end > cost.len() || budget > 16384 { return 0; }
+    let width = cost.len() + 1;
+    if table.len() != rows * width || history.len() != budget * rows { return 0; }
+    let mut used = 0;
+    while used < budget {
+        if !remember(history, used, budget, basis) { return 0; }
+        let pick = select(table, basis, cost, end, certified, finish, noise);
+        if pick.1 < 2 { return pick.1 + 1; }
+        let leave = (pick.1 - 2) as usize;
+        pivot(table, rows, width, pick.0, leave, certified);
+        basis[leave] = pick.0 as u32;
+        used += 1;
+    }
+    0
+}
+
+// Used by the stepwise refactor path. The proposed basis differs from
+// the current basis only in the leaving position. Its entering column
+// must fit the model and occur in no other row of the proposal.
+fn valid_exchange(basis: &[u32], leave: usize, columns: u32) -> bool
+    requires { leave < length basis.now }
+    ensures { (result ≡ true) ↔ specs.Legal basis.now leave columns (length basis.now) }
+{
+    let entering = basis[leave];
+    let mut i = 0;
+    while i < basis.len() {
+        let variable = basis[i];
+        if variable >= columns { return false; }
+        if i != leave && variable == entering { return false; }
+        i += 1;
+    }
+    true
+}
+
+// A read-only query over packed ordered snapshots. Codes are 0 for an
+// unsupported exchange, 1 for fresh, and 2 for an exact prior occurrence.
+pub fn admit_basis(history: &[u32], basis: &[u32], used: usize, leave: usize, columns: u32) -> u32
+    ensures range { result ≤ 2 }
+    ensures domain { (0 < result) ↔ specs.Admissible history.now basis.now used leave columns }
+    ensures fresh { result ≡ 1 → specs.Fresh history.now basis.now used }
+    ensures repeat { result ≡ 2 → specs.Repeated history.now basis.now used }
+{
+    let width = basis.len();
+    if width > 16384 || used > 16384 || leave >= width { return 0; }
+    if history.len() != used * width { return 0; }
+    if !valid_exchange(basis, leave, columns) { return 0; }
+    let mut k = 0;
+    while k < used {
+        let base = offset(k, width, used);
+        if same(history, base, basis) { return 2; }
+        k += 1;
+    }
+    1
+}
+
+// [stop, spent, required ray answer, required fine answer].
+// No trial may end at an unspent leaving-row offer with no pivots left.
+pub fn stop_plan(code: u32, limit: u32) -> (u32,u32,u32,u32)
+    ensures { result ≡ specs.stopPlan code limit }
+    ensures bound { result.1 ≤ limit }
+{
+    if limit > 16 || code == 0 { return (0,0,0,0); }
+    if code == 1 { return (1,0,1,0); }
+    if code <= limit + 2 {
+        let spent = code - 2;
+        return (2,spent,0,if spent < limit { 1 } else { 0 });
+    }
+    if code > 19 && code < 19 + limit { return (3,code-19,0,3); }
+    if code >= 35 && code < 35 + limit { return (4,code-35,if code == 35 { 2 } else { 0 },2); }
+    (0,0,0,0)
+}
+
+pub fn confirm_stop(code: u32, limit: u32, stop: u32, spent: u32, ray: u32, fine: u32) -> bool
+    ensures { result ≡ true ↔ (stop,spent,ray,fine) ≡ specs.stopPlan code limit }
+{
+    let p = stop_plan(code,limit);
+    (stop == p.0) & (spent == p.1) & (ray == p.2) & (fine == p.3)
+}
+
+pub fn review_noise(rows: Scalar) -> Scalar
+    ensures { result ≡ specs.phaseNoise rows }
+{
+    phase_noise(rows)
+}
+
+fn main() -> u8 {
+    let snapshots = [1u32, 2, 2, 1];
+    if admit_basis(&snapshots, &[2, 1], 2, 0, 3) != 2 { return 9; }
+    if admit_basis(&snapshots, &[0, 1], 2, 0, 3) != 1 { return 10; }
+    if admit_basis(&snapshots, &[1, 1], 2, 1, 3) != 0 { return 11; }
+    if admit_basis(&snapshots, &[3, 1], 2, 0, 3) != 0 { return 12; }
+    if admit_basis(&snapshots, &[0, 1], 3, 0, 3) != 0 { return 13; }
+    let rhs: [Scalar; 2] = [3.0, 1e-6];
+    if first::phase_hint(&rhs, &[0, 1], 3, true) != 1 { return 58; }
+    if !first::review_hint(&rhs, &[0, 1], 3, true, 1) { return 59; }
+    if first::phase_hint(&rhs, &[1, 0], 3, true) != 3 { return 60; }
+    if first::review_hint(&rhs, &[1, 0], 3, false, 3) { return 61; }
+    if !first::review_hint(&rhs, &[1, 0], 3, false, 2) { return 62; }
+    if first::phase_hint(&rhs, &[0, 3], 3, false) != 0 { return 63; }
+    if !confirm_stop(35,1,4,0,2,2) || !confirm_stop(20,2,3,1,0,3) { return 55; }
+    if !confirm_stop(18,16,2,16,0,0) || stop_plan(19,16).0 != 0 { return 56; }
+    if review_noise(4.0) != phase_noise(4.0) { return 57; }
+    if review_limit(64, 1023) != 1024 || !(phase_noise(4.0) > 0.0) { return 51; }
+    if review_start(&[(0.0,0.0)],0.0,0.0) { return 52; }
+    let end_table: [Scalar;3] = [-1.0,1.0,1.0];
+    let prices: [Scalar;2] = [-1.0,0.0];
+    if review_ray(&end_table,&[1],&prices,2,true) != 1 { return 53; }
+    if finish::review_fine(&end_table,&[1],&prices,&[],2,0,true,0.0) != 2 { return 54; }
+    if scan_limit(64, 1023) != 1024 || scan_limit(256, 511) != 512 { return 30; }
+    if scan_limit(512, 2047) != 64 || scan_limit(128, 127) != 0 { return 31; }
+    let mut table: [Scalar; 10] = [2.0, 0.0, 1.0, 0.0, 10.0,
+                                  2.0, 1.0, 0.0, 1.0, 12.0];
+    let cost: [Scalar; 4] = [0.0, 0.0, 1.0, 1.0];
+    let mut basis = [2u32, 3u32];
+    let mut history = [0u32; 6];
+    if run_tableau(&mut table, &mut basis, &cost, &mut history, 4, 3, true, false, 0.0) != 1 { return 1; }
+    if basis[0] != 0 || basis[1] != 1 || table[4] != 5.0 || table[9] != 2.0 { return 2; }
+    if run_tableau(&mut table, &mut basis, &cost, &mut history, 5, 3, true, false, 0.0) != 0 { return 3; }
+    let mut small: [Scalar; 3] = [1e-8, 1.0, 1e-8];
+    let mut initial = [1u32];
+    let one: [Scalar; 2] = [0.0, 1.0];
+    if run_tableau(&mut small, &mut initial, &one, &mut history, 2, 6, true, false, 0.0) != 1 { return 4; }
+    if initial[0] != 1 { return 5; }
+    if run_tableau(&mut small, &mut initial, &one, &mut history, 2, 6, true, true, 7.105427357601002e-15) != 1 { return 6; }
+    if initial[0] != 0 || small[2] != 1.0 { return 7; }
+    let mut ray: [Scalar; 3] = [-1.0, 1.0, 1.0];
+    initial[0] = 1;
+    let negative: [Scalar; 2] = [-1.0, 0.0];
+    if run_tableau(&mut ray, &mut initial, &negative, &mut history, 1, 6, false, false, 0.0) != 2 { return 8; }
+    // Entering 0 would revisit [0]. The replay must try column 1 next.
+    let mut retry: [Scalar; 3] = [2.0, 1.0, 5.0];
+    let mut previous = [0u32];
+    let values: [Scalar; 2] = [1.0, 0.0];
+    if run_distinct(&mut retry, &mut previous, &values, &mut history, 2, 6, true, false, 0.0, 1) != 0 { return 13; }
+    if run_distinct(&mut retry, &mut previous, &values, &mut history, 2, 6, true, false, 0.0, 2) != 1 { return 14; }
+    if previous[0] != 1 || retry[2] != 5.0 { return 15; }
+    // The coarse threshold hides this improvement. The fine pass uses
+    // exactly one pivot and records both the starting and terminal basis.
+    let mut tiny: [Scalar; 3] = [2.0, 1.0, 6.0];
+    let tiny_cost: [Scalar; 2] = [-1e-8, 0.0];
+    if finish::run_phase_two(&mut tiny, &mut previous, &tiny_cost, &mut history, 1, 6, true, 0.0, 6, 1) != 3 { return 16; }
+    if tiny[2] != 3.0 || previous[0] != 0 || history[0] != 1 || history[1] != 0 { return 17; }
+    if finish::run_phase_two(&mut tiny, &mut previous, &tiny_cost, &mut history, 1, 6, true, 0.0, 6, 0) != 2 { return 18; }
+    previous[0] = 1;
+    if finish::run_phase_two(&mut ray, &mut previous, &tiny_cost, &mut history, 1, 6, true, 0.0, 6, 1) != 35 { return 19; }
+    if history[0] != 1 || previous[0] != 1 || ray[0] != -1.0 { return 26; }
+    if finish::run_phase_two(&mut ray, &mut previous, &negative, &mut history, 1, 6, true, 0.0, 6, 1) != 1 { return 20; }
+    // The next fine offer would return to [0]. Keep the first exchange
+    // and both live snapshots. A tighter allowance wins before the offer.
+    let tiny_equal: [Scalar; 2] = [1e-8, 1e-8];
+    let mut repeat: [Scalar; 3] = [3.0, 2.0, 12.0];
+    previous[0] = 0;
+    if finish::run_phase_two(&mut repeat, &mut previous, &tiny_equal, &mut history, 2, 6, true, 0.0, 6, 2) != 20 { return 21; }
+    if repeat[0] != 1.5 || repeat[1] != 1.0 || repeat[2] != 6.0 { return 22; }
+    if previous[0] != 1 || history[0] != 0 || history[1] != 1 { return 23; }
+    let mut limited: [Scalar; 3] = [3.0, 2.0, 12.0];
+    previous[0] = 0;
+    if finish::run_phase_two(&mut limited, &mut previous, &tiny_equal, &mut history, 2, 6, true, 0.0, 6, 1) != 3 { return 24; }
+    if previous[0] != 1 || history[0] != 0 || history[1] != 1 { return 25; }
+    // One legal exchange, then an improving column without a leaving row.
+    let mut partial: [Scalar; 4] = [2.0, -1.0, 1.0, 8.0];
+    let fine_cost: [Scalar; 3] = [-1e-8, -1e-8, 0.0];
+    previous[0] = 2;
+    if finish::run_phase_two(&mut partial, &mut previous, &fine_cost, &mut history, 2, 6, true, 0.0, 6, 2) != 36 { return 27; }
+    if previous[0] != 0 || history[0] != 2 || history[1] != 0 { return 28; }
+    if partial[0] != 1.0 || partial[1] != -0.5 || partial[2] != 0.5 || partial[3] != 4.0 { return 29; }
+    // A Phase I coarse ray still allows fine pricing. The tiny positive
+    // second column wins only there, after a fresh initial snapshot.
+    let mut both: [Scalar; 4] = [0.0, 1e-8, 1.0, 1e-8];
+    let prices: [Scalar; 3] = [-1.0, 0.0, 1.0];
+    let mut before = [9u32];
+    previous[0] = 2;
+    if first::run_phase_one(&mut both, &mut previous, &prices, &mut history, &mut before,
+                            6, 0.0, 1) != 2 { return 30; }
+    if before[0] != 2 || previous[0] != 1 || history[0] != 2 || history[1] != 1 { return 31; }
+    if both[3] != 1.0 { return 32; }
+    let mut out: [Scalar; 2] = [9.0, 9.0];
+    let probe: [Scalar; 8] = [1.0, -2.0, 3.0, 77.0, 0.0, 4.0, 5.0, 88.0];
+    if !first::phase_prices(&probe, &[1u32,0u32], &mut out) { return 33; }
+    if out[0] != -2.0 || out[1] != 3.0 { return 34; }
+    0
+}
+
+// A candidate differs in one position. Compare it without changing the
+// current basis or lending a partially updated tableau to the caller.
+fn proposed_entry(basis: &[u32], leave: usize, enter: u32, i: usize) -> u32
+    requires { (i < length basis.now) × (leave < length basis.now) }
+    ensures { result ≡ specs.after basis.now leave enter i }
+{
+    if i == leave { enter } else { basis[i] }
+}
+
+fn same_after(history: &[u32], base: usize, basis: &[u32], leave: usize, enter: u32) -> bool
+    requires { (base + length basis.now ≤ length history.now) × (leave < length basis.now) }
+    ensures { result ≡ specs.same history.now base (specs.swap basis.now leave enter) (length basis.now) }
+{
+    let mut i = 0;
+    let mut equal = true;
+    while i < basis.len() {
+        if !equal { return false; }
+        let item = proposed_entry(basis, leave, enter, i);
+        equal = equal & (item == history[base + i]);
+        i += 1;
+    }
+    equal
+}
+
+fn seen_after(history: &[u32], used: usize, budget: usize, basis: &[u32],
+              leave: usize, enter: u32) -> bool
+    requires { (used ≤ budget) × (budget ≤ 16384) × (length basis.now ≤ 16384) × (leave < length basis.now) }
+    requires { length history.now ≡ budget * length basis.now }
+    ensures repeated { result ≡ true → specs.Repeated history.now (specs.swap basis.now leave enter) used }
+    ensures fresh { result ≡ false → specs.Fresh history.now (specs.swap basis.now leave enter) used }
+{
+    let mut k = 0;
+    while k < used {
+        let base = offset(k, basis.len(), budget);
+        if same_after(history, base, basis, leave, enter) { return true; }
+        k += 1;
+    }
+    false
+}
+
+// A second, bounded pass is used only after the cheap pass declined.
+// A code of zero before end means the comparison allowance ran out.
+// Charge the full possible cost of a scan, even for an early mismatch.
+fn select_new(table: &[Scalar], basis: &[u32], cost: &[Scalar], end: usize,
+              certified: bool, finish: bool, noise: Scalar, history: &[u32],
+              used: usize, budget: usize, credit: usize) -> (usize, u32, usize)
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (end ≤ length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    requires { (used ≤ budget) × (budget ≤ 16384) × (length history.now ≡ budget * length basis.now) }
+    ensures range { (result.0 ≤ end) × (result.1 ≤ length basis.now + 1) × (result.2 ≤ credit) }
+    ensures found { 0 < result.1 → result.0 < end }
+    ensures first {
+        ((result.0 ≡ end) ⊎ (0 < result.1)) →
+        specs.Allowed (specs.propose table.now basis.now cost.now certified finish noise)
+            history.now basis.now used end result.0 result.1
+    }
+    ensures paid {
+        2 ≤ result.1 →
+        result.2 + specs.debits (specs.propose table.now basis.now cost.now certified finish noise)
+            (used * length basis.now) result.0 + used * length basis.now ≡ credit
+    }
+    ensures prefix {
+        result.1 < 2 → specs.debits (specs.propose table.now basis.now cost.now certified finish noise)
+            (used * length basis.now) result.0 ≤ credit
+    }
+    ensures stopped {
+        (result.0 < end) → result.1 ≡ 0 →
+        specs.Short (specs.propose table.now basis.now cost.now certified finish noise)
+          history.now basis.now used end credit
+    }
+{
+    let mut left = credit;
+    let mut j = skip_prefix(table, basis, cost, end, certified, finish, noise, false);
+    while j < end {
+        let code = propose(table, basis, cost, j, certified, finish, noise);
+        if code == 1 { return (j, code, left); }
+        if code >= 2 {
+            let charge = used * basis.len();
+            if left < charge { return (j, 0, left); }
+            left -= charge;
+            let leave = (code - 2) as usize;
+            if !seen_after(history, used, budget, basis, leave, j as u32) {
+                return (j, code, left);
+            }
+        }
+        j += 1;
+    }
+    (j, 0, left)
+}
+
+// Every chosen exchange is fresh relative to the saved prefix. Record
+// the current basis without searching for it a second time. Both work
+// limits are local to this numeric proposal.
+pub fn run_distinct(table: &mut [Scalar], basis: &mut [u32], cost: &[Scalar],
+                    history: &mut [u32], end: usize, budget: usize,
+                    certified: bool, finish: bool, noise: Scalar, credit: usize) -> u32
+    ensures status { result ≤ 2 }
+    ensures trace {
+        0 < result → specs.Completed table.old basis.old history.old cost.now end certified finish noise
+          table.new basis.new result budget credit
+    }
+    ensures receipt {
+        0 < result → specs.Receipt table.old basis.old history.old cost.now end certified finish noise
+          table.new basis.new history.new result budget credit
+    }
+    ensures fallback {
+        result ≡ 0 → specs.Fits table.old basis.old history.old cost.now end budget →
+        specs.Declined table.old basis.old history.old cost.now end certified finish noise budget credit
+    }
+{
+    let rows = basis.len();
+    if rows > 16384 || cost.len() >= 16384 || end > cost.len() || budget > 16384 { return 0; }
+    let width = cost.len() + 1;
+    if table.len() != rows * width || history.len() != budget * rows { return 0; }
+    let mut left = credit;
+    let mut used = 0;
+    while used < budget {
+        append_basis(history, used, budget, basis);
+        let pick = select_new(table, basis, cost, end, certified, finish, noise,
+                              history, used + 1, budget, left);
+        if pick.1 == 0 && pick.0 < end { return 0; }
+        if pick.1 < 2 { return pick.1 + 1; }
+        let leave = (pick.1 - 2) as usize;
+        pivot(table, rows, width, pick.0, leave, certified);
+        basis[leave] = pick.0 as u32;
+        left = pick.2;
+        used += 1;
+    }
+    0
+}
+
+// A complete scan reads every cell and can compare every older ordered
+// basis. Binary search brackets the exact joint limit without a floating
+// square root. One scan always fits an admitted tableau.
+pub fn scan_limit(rows: u32, cols: u32) -> u32
+    ensures { specs.ScanLimit rows cols result }
+{
+    if rows == 0 || rows > cols || cols >= 16384 { return 0; }
+    let cells = rows * (cols + 1);
+    if cells > 1048576 { return 0; }
+    let mut lo = 1u32;
+    let mut hi = 1025u32;
+    while lo + 1 < hi {
+        let k = (lo + hi) / 2;
+        if k * cells <= 67108864 && (k * k) as u64 * rows as u64 <= 67108864 {
+            lo = k;
+        } else {
+            hi = k;
+        }
+    }
+    lo
+}
+
+// This test is also used on a coarse pass without refinement. Scanning
+// only up to the first improvement could incorrectly rule out a ray.
+pub fn review_ray(table: &[Scalar], basis: &[u32], cost: &[Scalar], end: usize, certified: bool) -> u32
+    ensures found {
+        result ≡ 1 → specs.RayAt (specs.propose table.now basis.now cost.now certified false specs.zero64) end
+    }
+    ensures clear {
+        result ≡ 2 → specs.RayFree (specs.propose table.now basis.now cost.now certified false specs.zero64) end
+    }
+{
+    if basis.len() == 0 || basis.len() > 16384 || cost.len() >= 16384 || end > cost.len() ||
+        table.len() != basis.len() * (cost.len()+1) { return 0; }
+    let mut j = skip_prefix(table, basis, cost, end, certified, false, 0.0, false);
+    while j < end {
+        if propose(table,basis,cost,j,certified,false,0.0) == 1 { return 1; }
+        j += 1;
+    }
+    2
+}
+
+// The unmodified entering column is sufficient to replay the first
+// fine exchange when no coarse exchange preceded it.
+pub fn review_start(rows: &[(Scalar,Scalar)], value: Scalar, noise: Scalar) -> bool
+    ensures { result ≡ specs.fineOnly rows.now value noise }
+{
+    let mut rc = value;
+    let mut magnitude = value.abs();
+    let mut i = 0usize;
+    while i < rows.len() {
+        let term = rows[i].0 * rows[i].1;
+        rc = rc - term;
+        magnitude = magnitude + term.abs();
+        i += 1;
+    }
+    (rc >= -1e-7) & (rc < -(noise * magnitude))
+}
+
+pub fn phase_noise(rows: Scalar) -> Scalar
+    ensures { result ≡ specs.phaseNoise rows }
+{
+    (rows + 1.0) * 3.552713678800501e-15
+}
+
+pub fn review_limit(rows: u32, cols: u32) -> u32
+    ensures { specs.ScanLimit rows cols result }
+{
+    scan_limit(rows,cols)
+}

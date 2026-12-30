@@ -1,0 +1,275 @@
+#![total]
+
+mod feasible;
+mod fixed;
+ghost { from Rattle.amounts.specs.Digits use value as decimal_value, valid as valid_decimal };
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+// Filter order within a driver, or roundable ID order for the main objective.
+pub fn sum(values: &[Scalar]) -> Scalar
+    ensures { result ≡ specs.prefix values.now (length values.now) }
+{
+    let mut total: Scalar = 0.0;
+    let mut i = 0;
+    while i < values.len() {
+        total = total + values[i];
+        i += 1;
+    }
+    total
+}
+
+// JS Math.round chooses the larger integer on either half tie. Truncation
+// retains the sign of zero, including for -0.5. Adding 0.5 first is unsafe.
+fn nearest(value: Scalar) -> Scalar
+    ensures { result ≡ specs.rounded value }
+{
+    let whole = value.trunc();
+    let rem = value - whole;
+    if rem >= 0.5 { return value.ceil(); }
+    if rem < -0.5 { return value.floor(); }
+    whole
+}
+
+// Exactly one discrete count per driver. Recipes are fractional parts of
+// the driver, so only the final sum is rounded; keep that raw sum for L1.
+pub fn driver(values: &[Scalar], count: &mut [Scalar]) -> Scalar
+    requires { length count.old ≡ 1 }
+    ensures raw { result ≡ specs.prefix values.now (length values.now) }
+    ensures integer { specs.entry count.new 0 ≡ specs.driver_count values.now }
+{
+    let total = sum(values);
+    count[0] = nearest(total);
+    total
+}
+
+pub fn distance(actual: &[Scalar], reference: &[Scalar]) -> Scalar
+    requires { length actual.now ≡ length reference.now }
+    ensures { result ≡ specs.deviation actual.now reference.now (length actual.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut i = 0;
+    while i < actual.len() {
+        let difference = actual[i] - reference[i];
+        sum = sum + difference.abs();
+        i += 1;
+    }
+    sum
+}
+
+// The host passes finite actual values and finite positive targets only.
+fn ratio(actual: Scalar, target: Scalar) -> Scalar
+    ensures { result ≡ specs.ratio actual target }
+{
+    let value = actual / target;
+    if value <= 0.0 { return 0.0; }
+    if value >= 1.0 { return 1.0; }
+    value
+}
+
+fn minimum(value: Scalar, fair: Scalar) -> Scalar
+    ensures { result ≡ specs.minimum value fair }
+{
+    if value < fair { value } else { fair }
+}
+
+// Return the minimum ratio, and separately write their left-to-right sum.
+pub fn metric(actual: &[Scalar], targets: &[Scalar], output: &mut [Scalar]) -> Scalar
+    requires { length actual.now ≡ length targets.now × length output.old ≡ 1 }
+    ensures fair { result ≡ (specs.metric actual.now targets.now (length actual.now)).0 }
+    ensures total { specs.entry output.new 0 ≡ (specs.metric actual.now targets.now (length actual.now)).1 }
+{
+    let mut fair: Scalar = 1.0;
+    let mut total: Scalar = 0.0;
+    let mut i = 0;
+    while i < actual.len() {
+        let value = ratio(actual[i], targets[i]);
+        fair = minimum(value, fair);
+        total = total + value;
+        i += 1;
+    }
+    output[0] = total;
+    fair
+}
+
+// The tie breaker returns the difference at the first unequal count.
+pub fn compare(left: &[Scalar], right: &[Scalar]) -> Scalar
+    requires { length left.now ≡ length right.now }
+    ensures { specs.First left.now right.now result }
+{
+    let mut i = 0;
+    while i < left.len() {
+        let l = left[i];
+        let r = right[i];
+        if l != r { return l - r; }
+        i += 1;
+    }
+    0.0
+}
+
+fn same_rate(rates: &[Scalar], first: Scalar) -> bool
+    ensures { result ≡ true ↔ specs.uniform rates.now first }
+{
+    for &rate in rates {
+        if rate != first { return false; }
+    }
+    true
+}
+
+// first is the first rate, or zero for an empty recipe list. An exact
+// source rate blocks this certificate even if the display rate is zero.
+// 0 ignores the driver, 1 contributes, 2 disqualifies the whole material.
+pub fn fixed_row(rates: &[Scalar], first: Scalar, count: Scalar, pinned: bool, source: bool) -> u32
+    ensures skip {
+        result ≡ 0 ↔ (source ≡ false × specs.uniform rates.now first × specs.is_zero first ≡ true)
+    }
+    ensures use_count {
+        result ≡ 1 ↔ (source ≡ false × specs.uniform rates.now first × specs.is_zero first ≡ false
+            × pinned ≡ true × specs.negative count ≡ false)
+    }
+    ensures range { result ≤ 2 }
+{
+    if source || !same_rate(rates, first) { return 2; }
+    if first == 0.0 { return 0; }
+    if !pinned || count < 0.0 { return 2; }
+    1
+}
+
+fn products(terms: &[(u16, u16)]) -> u64
+    requires { length terms.now ≤ 32767 }
+    ensures { result ≡ specs.products terms.now × result ≤ 4294836225 * length terms.now }
+{
+    let mut sum = 0u64;
+    for &pair in terms {
+        let term = (pair.0 as u64) * (pair.1 as u64);
+        prove! { term ≤ 4294836225 };
+        sum += term;
+    }
+    sum
+}
+
+// Signed carry is encoded by adding 2^31. One call computes a base-65536
+// digit and the next biased carry. No floating product enters this check.
+pub fn fixed_column(plus: &[(u16, u16)], minus: &[(u16, u16)], carry: u32) -> u64
+    requires { length plus.now ≤ 32767 × length minus.now ≤ 32767 }
+    ensures exact {
+        result + specs.products minus.now + 2147483648 ≡
+            specs.products plus.now + carry + 65536 * 2147483648
+    }
+    ensures width { result < 281474976710656 }
+{
+    let pos = products(plus);
+    let neg = products(minus);
+    pos + 140735340871680 + (carry as u64) - neg
+}
+
+// The only negative return is the failure sentinel. Check both overflow
+// cases before performing value * 10 + digit, including the final digit 7.
+pub fn decimal_digits(digits: &[u16]) -> i64
+    ensures exact {
+        result ≡ pos (decimal_value digits.now) ↔ valid_decimal digits.now
+    }
+    ensures reject {
+        result ≡ pos 0 -ℤ pos 1 ↔ ¬ valid_decimal digits.now
+    }
+{
+    if digits.len() == 0 { return -1; }
+    let mut value = 0u64;
+    for &code in digits {
+        if code < 48 || code > 57 { return -1; }
+        let digit = (code - 48) as u64;
+        if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
+            return -1;
+        }
+        prove! { 10 * value + digit ≤ 9223372036854775807 };
+        value = 10 * value + digit;
+    }
+    value as i64
+}
+
+fn main() {
+    assert!(fixed::review_fixed_unit(0, 1, 1075, 1.0) == 1074);
+    assert!(fixed::fixed_unit(1074, 1075, 1075, 1.0) == 2148);
+    assert!(fixed::fixed_unit(0, 1, 1075, -0.0) == 2149);
+    assert!(fixed::fixed_unit(0, 0, 1, 1.0) == 2150);
+    assert!(fixed::review_fixed_shift(2046, 1, 1, 1024, 1024, 2) == 2046);
+    assert!(fixed::fixed_shift(2047, 1, 1, 1024, 1024, 2) == 2149);
+    assert!(fixed::review_fixed_pair(false, true));
+    assert!(!fixed::fixed_pair(true, true));
+    assert!(fixed::review_fixed_deficit(2147483647));
+    assert!(!fixed::fixed_deficit(2147483648));
+    assert!(review_sum(&[0.25,0.75]) == 1.0);
+    assert!(decimal_digits(&[48, 52, 50]) == 42);
+    assert!(decimal_digits(&[48]) == 0);
+    assert!(decimal_digits(&[]) == -1);
+    assert!(decimal_digits(&[49, 46, 50]) == -1);
+    assert!(feasible::review_point(&[-1e-9, 0.0, 1.0]));
+    assert!(!feasible::point(&[-1e-8]));
+    assert!(feasible::review_group(&[0.25, 0.75]));
+    assert!(!feasible::group(&[0.5]));
+    assert!(feasible::review_row(&[1.0, 2.0], &[0.5, 0.25], 1.0));
+    assert!(!feasible::row(&[2.0], &[1e308], 0.0));
+    assert!(review_fixed_row(&[1.0, 1.0], 1.0, 2.0, true, false) == 1);
+    assert!(fixed_row(&[1.0, 0.0], 1.0, 2.0, true, false) == 2);
+    assert!(fixed_row(&[0.0], 0.0, 0.0, false, true) == 2);
+    assert!(fixed_row(&[0.0], 0.0, 0.0, false, false) == 0);
+    assert!(fixed_column(&[(3, 4)], &[(7, 2)], 2147483648) == 140737488355326);
+    let mut out: [Scalar; 1] = [0.0];
+    let raw = review_driver(&[0.5, 0.5], &mut out);
+    assert!(raw == 1.0 && out[0] == 1.0);
+    assert!(review_distance(&[1.25, 2.0], &[1.0, 2.5]) == 0.75);
+    let fair = review_metric(&[-1.0, 1.0, 5.0], &[1.0, 2.0, 4.0], &mut out);
+    assert!(fair == 0.0 && out[0] == 1.5);
+    assert!(review_compare(&[1.0, 2.0, 5.0], &[1.0, 4.0, 0.0]) == -2.0);
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_sum(values: &[Scalar]) -> Scalar
+    ensures { result ≡ specs.prefix values.now (length values.now) }
+{
+    sum(values)
+}
+
+pub fn review_driver(values: &[Scalar], count: &mut [Scalar]) -> Scalar
+    requires { length count.old ≡ 1 }
+    ensures raw { result ≡ specs.prefix values.now (length values.now) }
+    ensures integer { specs.entry count.new 0 ≡ specs.driver_count values.now }
+{
+    driver(values,count)
+}
+
+pub fn review_metric(actual: &[Scalar], targets: &[Scalar], output: &mut [Scalar]) -> Scalar
+    requires { length actual.now ≡ length targets.now × length output.old ≡ 1 }
+    ensures fair { result ≡ (specs.metric actual.now targets.now (length actual.now)).0 }
+    ensures total { specs.entry output.new 0 ≡ (specs.metric actual.now targets.now (length actual.now)).1 }
+{
+    metric(actual,targets,output)
+}
+
+pub fn review_distance(actual: &[Scalar], reference: &[Scalar]) -> Scalar
+    requires { length actual.now ≡ length reference.now }
+    ensures { result ≡ specs.deviation actual.now reference.now (length actual.now) }
+{
+    distance(actual,reference)
+}
+
+pub fn review_compare(left: &[Scalar], right: &[Scalar]) -> Scalar
+    requires { length left.now ≡ length right.now }
+    ensures { specs.First left.now right.now result }
+{
+    compare(left,right)
+}
+
+pub fn review_fixed_row(rates: &[Scalar], first: Scalar, count: Scalar, pinned: bool, source: bool) -> u32
+    ensures skip {
+        result ≡ 0 ↔ (source ≡ false × specs.uniform rates.now first × specs.is_zero first ≡ true)
+    }
+    ensures use_count {
+        result ≡ 1 ↔ (source ≡ false × specs.uniform rates.now first × specs.is_zero first ≡ false
+            × pinned ≡ true × specs.negative count ≡ false)
+    }
+    ensures range { result ≤ 2 }
+{
+    fixed_row(rates,first,count,pinned,source)
+}

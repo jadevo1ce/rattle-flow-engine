@@ -1,0 +1,98 @@
+-- Two unsigned words per field, each carried over the signed i64 ABI.
+-- Both reviews bind the original arguments and the reduced pair, even
+-- if the claimed common factor came from a different computation.
+use SmallIntSpec as S
+use Flow.CertBatch as W
+use Flow.SmallFractionReceipt as F
+use Flow.SmallAudit as A
+use Flow.ReducedCompose as C
+use Flow.ShortDenominator as D
+use Flow.EuclidPlanChecked as E
+use Flow.StepGapChecked as X
+use Flow.RationalGcd as R
+use native.Nat as N
+from Prim.Native.Nat use ℕ, bit_or, ◌%◌, ◌/◌, ◌^◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Int use ℤ, nat_abs
+from std.Path use ap, ap₂, refl, sym, ◌≡◌, ◌∙◌
+from std.Option use some
+from native.Bits use mul-two-pow-bit_or
+from native.Gcd use gcd-dvd_right
+
+abbrev pub encode : ℕ → W.Pair
+encode x = (W.signed-low (S.split x).0,W.signed-low (S.split x).1)
+
+abbrev pub decode : W.Pair → ℕ
+decode raw = S.join (W.unsigned-low raw.0) (W.unsigned-low raw.1)
+
+pub words : (x : ℕ) → x < 2 ^ 128 → W.Narrow (encode x) × (decode (encode x) ≡ x)
+words x hx =
+    let a = W.low-value (x % 2 ^ 64) (N.mod-lt x omega) in
+    let b = W.low-value (x / 2 ^ 64) ((N.div-lt_iff_lt-mul omega).1 hx) in
+    ((a.0,b.0),ap₂ S.join a.1 b.1 ∙ omega only (N.div-add-mod x (2 ^ 64)))
+
+abbrev pub host : W.Pair → ℕ
+host raw = bit_or (W.unsigned-low raw.1 * 2 ^ 64) (W.unsigned-low raw.0)
+
+pub unpack : (raw : W.Pair) → W.Narrow raw → host raw ≡ decode raw
+unpack raw h =
+    mul-two-pow-bit_or 64 _ _ (W.low-word raw.0 h.0).0 ∙ omega
+
+-- The three fields returned by the producer fit without a discarded high bit.
+pub producer : (n d : ℕ) → n < 2 ^ 128 → d < 2 ^ 128 → 0 < d →
+    let t = S.double n d in
+    let r = S.reduce n d in
+    (decode (W.signed-low t.0,W.signed-low t.1) ≡ r.0) ×
+    (decode (W.signed-low t.2,W.signed-low t.3) ≡ r.1) ×
+    (decode (W.signed-low t.4,W.signed-low t.5) ≡ S.common n d)
+producer n d hn hd pos =
+    let k = F.smaller n d pos in
+    ((words _ (omega only (k.0,hn))).1,(words _ (omega only (k.1,hd))).1,
+      (words _ (omega only (hd,N.le_of_dvd pos (gcd-dvd_right n d)))).1)
+
+-- Reconstruct n*q = d*p without any machine-width cross product.
+pub primitive : (n d p q g : ℕ) → S.Primitive n d p q g → S.Canonical n d p q
+primitive n d p q g h =
+    let e = ap (◌* q) (sym h.0.3) ∙ N.mul_right_comm p g q
+          ∙ ap (◌* g) (N.mul_comm p q) ∙ N.mul_right_comm q p g ∙ ap (◌* p) h.0.4 in
+    (h.0.0,h.0.2,e,h.1)
+
+-- The reverse pass verifies maximality on the original input instead.
+pub maximum : (n d p q g : ℕ) → S.Maximum n d p q g → S.Canonical n d p q
+maximum n d p q g h =
+    let r = S.reduce n d in
+    let k = S.reduced n d h.0.0 in
+    let x = N.eq_of_mul-eq-mul_right g h.0.1 p r.0
+        (h.0.3 ∙ sym (ap (r.0 *◌) (sym h.1) ∙ k.2)) in
+    let y = N.eq_of_mul-eq-mul_right g h.0.1 q r.1
+        (h.0.4 ∙ sym (ap (r.1 *◌) (sym h.1) ∙ k.3)) in
+    (A.canonical n d p q h.0.0).1 (ap₂ (λ u v. (u,v)) x y)
+
+pub issued : (n d : ℕ) → 0 < d →
+    let r = S.reduce n d in
+    let g = S.common n d in
+    S.Primitive n d r.0 r.1 g × S.Maximum n d r.0 r.1 g
+issued n d hd =
+    let k = S.reduced n d hd in
+    let scaled : S.Scaled n d (S.reduce n d).0 (S.reduce n d).1 (S.common n d) =
+        (hd,S.positive n d hd,k.0,k.2,k.3) in
+    ((scaled,k.1),(scaled,refl))
+
+-- Either independent review alone identifies the signed canonical pair.
+-- The adapter still requires both positive replies before publishing it.
+pub accepted : (n : ℤ) (d : ℕ) (p q g : W.Pair) → W.Narrow p → W.Narrow q →
+    let answer = F.restore n (host p,host q) ≡ C.cancel (n,d) (C.divisor (n,d)) in
+    (S.Primitive (nat_abs n) d (decode p) (decode q) (decode g) → answer) ×
+    (S.Maximum (nat_abs n) d (decode p) (decode q) (decode g) → answer)
+accepted n d p q g hp hq =
+    let step = ap (F.restore n) (ap₂ (λ u v. (u,v)) (unpack p hp) (unpack q hq)) in
+    (λ h. step ∙ A.restore n d (decode p) (decode q) (primitive _ _ _ _ _ h),
+     λ h. step ∙ A.restore n d (decode p) (decode q) (maximum _ _ _ _ _ h))
+
+-- Count divisions in the original order, including a leading zero
+-- quotient. At most 256 divisions leave ample room for the terminal read.
+pub budget : (n d : ℕ) → d < 2 ^ 128 →
+    (k : ℕ) × (k ≤ 256) × E.Steps n d k (S.common n d) 0 ×
+    (X.euclid 4096 n d ≡ some (S.common n d))
+budget n d hd =
+    let t = D.divisions 128 n d hd in
+    (t.0,t.1,t.2,R.finished t.2 4096 (omega only t.1))

@@ -1,0 +1,1022 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Ratio = (u64, u64);
+
+// 0 = fall back, 1 = request another certified LP, 2 = publish incumbent.
+// Every pending box needs at least one visit. No unfinished search may publish.
+pub fn schedule(pending: u32, spent: u32, budget: u32, incumbent: bool) -> u32
+    ensures visit { result ≡ 1 ↔ (0 < pending × spent + pending ≤ budget) }
+    ensures publish { result ≡ 2 ↔ (pending ≡ 0 × spent ≤ budget × incumbent ≡ true) }
+    ensures code { result ≤ 2 }
+{
+    if spent > budget || pending > budget - spent { return 0; }
+    if pending != 0 { return 1; }
+    if incumbent { 2 } else { 0 }
+}
+
+// 'proof' from the host certificate checker: 1 = empty, 2 = exact LP optimum.
+// 'order' compares this lower bound with the incumbent. 0 means none exists,
+// 1 is strictly better, 2 a tie, 3 worse. Each ratio is one *group total*.
+// Stop on failed evidence, prune empty or dominated boxes, accept only an
+// integral optimum, otherwise partition the first fractional group.
+pub fn decide(proof: u32, order: u32, totals: &[Ratio]) -> usize
+    requires { length totals.now ≤ 4294967295 }
+    ensures { result ≡ specs.action proof order totals.now }
+{
+    if proof == 1 { return 1; }
+    if proof != 2 || order > 3 { return 0; }
+    if order >= 2 { return 1; }
+    let mut i = 0usize;
+    for &ratio in totals {
+        if ratio.1 == 0 { return 0; }
+        if ratio.0 % ratio.1 != 0 { return i + 3; }
+        i += 1;
+    }
+    2
+}
+
+// Both cuts apply to the sum of all continuous recipes of one driver.
+pub fn branch_floor(n: u64, d: u64) -> u64
+    requires { 0 < d }
+    ensures value { result ≡ n / d }
+    ensures exact { (k : ℕ) → (k ≤ result ↔ k * d ≤ n) }
+{
+    n / d
+}
+
+pub fn branch_ceil(n: u64, d: u64) -> u64
+    requires { 0 < d }
+    ensures exact { (k : ℕ) → (result ≤ k ↔ n ≤ k * d) }
+    ensures value { 0 < n → result ≡ (n - 1) / d + 1 }
+{
+    if n == 0 { return 0; }
+    (n - 1) / d + 1
+}
+
+fn initial_checks() {
+    assert!(distance_axis(2,1,3) == 2);
+    assert!(distance_axis(1,2,2) == 0);
+    let mut order = [8u32; 5];
+    group_order(&[0,1,1,0,1], &mut order);
+    assert!(order[0] == 3 && order[1] == 0 && order[2] == 1 && order[3] == 4 && order[4] == 2);
+    assert!(schedule(1, 0, 1, false) == 1);
+    assert!(schedule(2, 1, 2, true) == 0);
+    assert!(schedule(0, 3, 3, false) == 0);
+    assert!(schedule(0, 3, 3, true) == 2);
+    assert!(schedule(0, 4, 3, true) == 0);
+    let counts: [Ratio; 3] = [(6, 3), (5, 2), (7, 3)];
+    assert!(decide(2, 0, &counts) == 4);
+    assert!(decide(2, 1, &[(4, 2), (0, 1)]) == 2);
+    assert!(decide(2, 2, &counts) == 1);
+    assert!(decide(2, 3, &counts) == 1);
+    assert!(decide(1, 0, &[]) == 1);
+    assert!(decide(0, 0, &counts) == 0);
+    assert!(decide(2, 0, &[(1, 0)]) == 0);
+    assert!(branch_floor(5, 2) == 2 && branch_ceil(5, 2) == 3);
+    assert!(branch_ceil(18446744073709551615, 1) == 18446744073709551615);
+}
+
+// The implicit LIFO stack consists of the active path and exactly the
+// unvisited upper siblings of floor cuts. Its size is bounded by depth+1.
+type Frame = (u64, u64, u64, u64);
+
+fn valid_frames(fs: &[Frame]) -> bool
+    ensures { result ≡ true ↔ specs.Frames fs.now (length fs.now) }
+{
+    let mut i = fs.len();
+    while i > 0 {
+        i -= 1;
+        let f = fs[i];
+        if f.1 >= 9007199254740991 || f.2 != f.1 + 1 || f.3 > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn stronger(old: Frame, new: Frame) -> bool
+    ensures { result ≡ specs.stronger old new }
+{
+    if old.0 != new.0 || old.3 != new.3 { return false; }
+    if old.3 == 0 { new.1 <= old.1 } else { new.1 >= old.1 }
+}
+
+fn contains(old: Frame, path: &[Frame]) -> bool
+    ensures { result ≡ specs.contains old path.now (length path.now) }
+{
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        if stronger(old, path[i]) { return true; }
+    }
+    false
+}
+
+fn segment(known: &[Frame], path: &[Frame], base: usize, size: usize) -> bool
+    requires { base + size ≤ length known.now }
+    ensures { result ≡ specs.segment known.now path.now base size }
+{
+    let mut i = size;
+    while i > 0 {
+        i -= 1;
+        if !contains(known[base + i], path) { return false; }
+    }
+    true
+}
+
+// Keep the first match. Still check every trailing end before releasing
+// it, so a truncated or malformed history cannot yield a positive code.
+fn seek(ends: &[u32], known: &[Frame], path: &[Frame]) -> (bool, u32)
+    requires { length ends.now ≤ 128 }
+    ensures bounds {
+        result.0 ≡ true ↔ (specs.Chunks ends.now (length known.now) (length ends.now) ×
+            specs.start ends.now (length ends.now) ≡ length known.now)
+    }
+    ensures hit { result.0 ≡ true → result.1 ≡ specs.first ends.now known.now path.now (length ends.now) }
+{
+    let mut found = 0u32;
+    let mut base = 0usize;
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end <= base || end > known.len() || end - base > 80 {
+            ok = false;
+        } else if ok && found == 0 && segment(known, path, base, end - base) {
+            found = i as u32 + 1;
+        }
+        base = end;
+        i += 1;
+    }
+    (ok && base == known.len(), found)
+}
+
+// The host owns the infeasibility certificates and the LP prefix.
+// This independent test only decides path implication, never feasibility.
+pub fn covered(ends: &[u32], known: &[Frame], path: &[Frame]) -> u32
+    ensures shape { 0 < result → specs.Shape ends.now known.now path.now }
+    ensures hit {
+        specs.Shape ends.now known.now path.now →
+        result ≡ specs.first ends.now known.now path.now (length ends.now)
+    }
+{
+    if ends.len() == 0 || ends.len() > 128 || known.len() == 0 || known.len() > 1024 {
+        return 0;
+    }
+    if path.len() == 0 || path.len() > 80 || !valid_frames(known) || !valid_frames(path) {
+        return 0;
+    }
+    let (ok, found) = seek(ends, known, path);
+    if ok { found } else { 0 }
+}
+
+pub fn visit(path: &[Frame], active: bool, spent: u32, budget: u32, incumbent: bool) -> u32
+    requires { length path.now ≤ 80 }
+    ensures visit { result ≡ 1 ↔ (active ≡ true × spent + specs.pending path.now ≤ budget) }
+    ensures publish { result ≡ 2 ↔ (active ≡ false × spent ≤ budget × incumbent ≡ true) }
+    ensures code { result ≤ 2 }
+{
+    if !active { return schedule(0, spent, budget, incumbent); }
+    let mut waiting = 0u32;
+    for &f in path {
+        if f.3 == 0 { waiting += 1; }
+    }
+    schedule(waiting + 1, spent, budget, incumbent)
+}
+
+fn matching(path: &[Frame], prior: &[Frame], depth: usize) -> bool
+    requires { depth ≤ length path.now × depth ≤ length prior.now }
+    ensures { result ≡ true ↔ specs.prefix path.now prior.now depth }
+{
+    let mut i = depth;
+    while i > 0 {
+        i -= 1;
+        let a = path[i];
+        let b = prior[i];
+        if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 || a.3 != b.3 { return false; }
+    }
+    true
+}
+
+// An earlier empty child can suggest the order of a new search. Both
+// branches are still visited and must have their own evidence. No LP
+// bound, objective value or incumbent is copied across stages here.
+pub fn repeat_cut(path: &mut [Frame], depth: usize, prior: &[Frame], groups: u64, remaining: u32) -> usize
+    requires { length path.old ≤ 80 }
+    ensures failed { result ≡ 0 → path.new ≡ path.old }
+    ensures split {
+        0 < result →
+        (result ≡ depth + 2 × depth < length path.old × 3 ≤ remaining ×
+         length prior.now ≡ depth + 1 × specs.prefix path.old prior.now depth ×
+         (specs.frame prior.now depth).0 < groups × specs.valid (specs.frame prior.now depth) ×
+         path.new ≡ specs.push path.old depth (specs.frame prior.now depth).0
+                                            (specs.frame prior.now depth).1) }
+    ensures possible {
+        depth < length path.old → 3 ≤ remaining → length prior.now ≡ depth + 1 →
+        specs.prefix path.old prior.now depth → (specs.frame prior.now depth).0 < groups →
+        specs.valid (specs.frame prior.now depth) → result ≡ depth + 2 }
+{
+    if depth >= path.len() || remaining < 3 || prior.len() != depth + 1 { return 0; }
+    let f = prior[depth];
+    if f.0 >= groups || f.1 >= 9007199254740991 || f.2 != f.1 + 1 || f.3 > 1 { return 0; }
+    if !matching(path, prior, depth) { return 0; }
+    path[depth] = (f.0, f.1, f.2, 0);
+    depth + 2
+}
+
+// Store both cuts once and visit the floor half first. A rejected split
+// leaves the prior path untouched. The host LP requires exact JS integers.
+pub fn descend(path: &mut [Frame], depth: usize, group: u64, n: u64, d: u64) -> usize
+    requires { length path.old ≤ 80 }
+    ensures failed { result ≡ 0 → path.new ≡ path.old }
+    ensures possible {
+        depth < length path.old → 0 < d → 0 < n % d →
+        n / d < 9007199254740991 → result ≡ depth + 2
+    }
+    ensures coverage {
+        0 < result → (k : ℕ) →
+        ((k ≤ n / d ↔ k * d ≤ n) × (n / d + 1 ≤ k ↔ n ≤ k * d))
+    }
+    ensures split {
+        0 < result →
+        (result ≡ depth + 2 × depth < length path.old × 0 < d × 0 < n % d ×
+         n / d + 1 ≤ 9007199254740991 ×
+         path.new ≡ specs.push path.old depth group (n / d)) }
+{
+    if depth >= path.len() || d == 0 || n % d == 0 { return 0; }
+    let low = branch_floor(n, d);
+    if low >= 9007199254740991 { return 0; }
+    path[depth] = (group, low, low + 1, 0);
+    depth + 2
+}
+
+// Remove closed upper halves, then flip the most recent pending sibling.
+pub fn rewind(path: &mut [Frame]) -> usize
+    requires { length path.old ≤ 80 }
+    ensures { (path.new, result) ≡ specs.back path.old (length path.old) }
+{
+    let mut i = path.len();
+    while i > 0 {
+        let k = i - 1;
+        let f = path[k];
+        if f.3 == 0 {
+            path[k] = (f.0, f.1, f.2, 1);
+            return k + 2;
+        }
+        i = k;
+    }
+    0
+}
+
+fn mark(out: &mut [u8], columns: &[u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { out.new ≡ specs.marks n columns.now out.old }
+{
+    for &j in columns {
+        if (j as usize) < n { out[j as usize] = 1; }
+    }
+}
+
+pub fn branch_row(out: &mut [u8], columns: &[u32], n: usize,
+                  path: &[Frame], i: usize, repair: bool) -> u64
+    requires { i < length path.now }
+    requires { n + length path.now + cond repair 1 0 ≡ length out.old }
+    ensures vector { out.new ≡ specs.row n columns.now out.old path.now i repair }
+    ensures rhs { result ≡ specs.bound (specs.frame path.now i) }
+{
+    mark(out, columns, n);
+    let f = path[i];
+    let first = f.3 == 0;
+    out[n + i] = if first { 1 } else { 255 };
+    if repair && i + 1 == path.len() {
+        let last = out.len() - 1;
+        out[last] = if first { 255 } else { 1 };
+    }
+    if first { f.1 } else { f.2 }
+}
+
+pub fn repair_goal(out: &mut [u8])
+    requires { 0 < length out.old }
+    ensures { out.new ≡ specs.goal out.old }
+{
+    let last = out.len() - 1;
+    out[last] = 1;
+}
+
+type Span = (u32, u32);
+
+fn selected_span(ranges: &[Span], size: usize, group: u64) -> (usize, usize)
+    ensures { result ≡ specs.span ranges.now size group }
+    ensures { result.0 ≤ result.1 × result.1 ≤ size }
+{
+    let g = group as usize;
+    if g >= ranges.len() { return (0,0); }
+    let (lo, hi) = ranges[g];
+    if lo >= hi || hi as usize > size { return (0,0); }
+    (lo as usize, hi as usize)
+}
+
+// One packed path per invocation. The caller supplies a zeroed table
+// with exactly one row per frame and a disjoint RHS vector. A false
+// return rejects the entire table, even when only its last span is bad.
+pub fn branch_rows(out: &mut [u8], rhs: &mut [u64], ranges: &[Span], cols: &[u32],
+                   path: &[Frame], n: usize, repair: bool) -> bool
+    requires shape { length path.now ≤ 80 × n ≤ 100000 × length rhs.old ≡ length path.now }
+    requires layout { length out.old ≡ length path.now * specs.width n path.now repair }
+    ensures valid { result ≡ specs.validSpans ranges.now (length cols.now) path.now (length path.now) }
+    ensures equations { out.new ≡ specs.table out.old ranges.now cols.now path.now n repair (length path.now) }
+    ensures limits { rhs.new ≡ specs.bounds rhs.old path.now (length path.now) }
+{
+    let width = n + path.len() + if repair { 1 } else { 0 };
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < path.len() {
+        let (lo, hi) = selected_span(ranges, cols.len(), path[i].0);
+        if lo == hi { ok = false; }
+        let start = i * width;
+        let end = start + width;
+        rhs[i] = branch_row(&mut out[start..end], &cols[lo..hi], n, path, i, repair);
+        i += 1;
+    }
+    ok
+}
+
+pub fn empty_proof(depth: u32, certified: bool, positive: bool) -> bool
+    ensures { result ≡ true ↔ (0 < depth × certified ≡ true × positive ≡ true) }
+{
+    depth > 0 && certified && positive
+}
+
+// The path arena limits branch depth independently of the LP row count.
+// Widen before adding input dimensions, then bound m before multiplication.
+pub fn capacity(rows: u32, cols: u32, depth: u32, repair: bool) -> bool
+    ensures { result ≡ true ↔ specs.Fits rows cols depth repair }
+{
+    let m = (rows as u64) + (depth as u64);
+    if depth > 80 || m > 192 { return false; }
+    let extra = if repair { 1u64 } else { 0u64 };
+    let width = m + (cols as u64) + (depth as u64) + 1 + extra;
+    m * width <= 100000
+}
+
+// Only a numeric canvas proposal may end the search at an exact root
+// lower bound. Eligibility still requires the caller's fixed-count check.
+pub fn stop_at_bound(canvas: bool, hit: bool) -> bool
+    ensures exact { result ≡ true ↔ (canvas ≡ true × hit ≡ true) }
+    ensures policy { result ≡ specs.stop canvas hit }
+{
+    canvas && hit
+}
+
+// Canvas proposals may stop on the certified root bound. Strict queries
+// must reserve a visit for each pending sibling before solving a node.
+// 0 rejects the search, 1 spends one node, 2 publishes a completed search.
+pub fn dispatch(path: &[Frame], active: bool, spent: u32, budget: u32,
+                incumbent: bool, canvas: bool, rows: u32, cols: u32) -> u32
+    requires { length path.now ≤ 80 }
+    ensures request {
+        result ≡ 1 ↔ (active ≡ true × specs.Fits rows cols (length path.now) false ×
+            spent + cond canvas 1 (specs.pending path.now) ≤ budget)
+    }
+    ensures publish { result ≡ 2 ↔ (active ≡ false × spent ≤ budget × incumbent ≡ true) }
+    ensures code { result ≤ 2 }
+{
+    if !active { return schedule(0, spent, budget, incumbent); }
+    if !capacity(rows, cols, path.len() as u32, false) { return 0; }
+    if canvas { schedule(1, spent, budget, incumbent) }
+    else { visit(path, true, spent, budget, incumbent) }
+}
+
+// LP status: 1 optimal, 2 infeasible, anything else unknown.
+// 1 requests a certificate check, 2 a separate proof of infeasibility.
+// Neither a rejected primal nor a numerical status may prune a node.
+pub fn inspect(depth: u32, rows: u32, cols: u32, status: u32, rejected: bool, primal: bool) -> u32
+    ensures check { result ≡ 1 ↔ (status ≡ 1 × ((rejected ≡ false) ⊎ (primal ≡ false))) }
+    ensures probe {
+        result ≡ 2 ↔ (((status ≡ 2) ⊎ (status ≡ 1 × rejected ≡ true × primal ≡ true)) ×
+                     0 < depth × specs.Fits rows cols depth true)
+    }
+    ensures code { result ≤ 2 }
+{
+    if status == 2 || (status == 1 && rejected && primal) {
+        if depth == 0 || !capacity(rows, cols, depth, true) { return 0; }
+        return 2;
+    }
+    if status == 1 { 1 } else { 0 }
+}
+
+// Called only after inspect requests an empty-node proof. 1 and 3
+// still require decide(1, 0, []). Only 1 permits a new history record.
+// 2 requests the ordinary auxiliary LP. 0 declines the entire trial.
+pub fn proof_route(status: u32, canvas: bool, native: bool, complete: bool,
+                   available: bool, inherited: bool) -> u32
+    ensures { result ≡ specs.proofRoute status canvas native complete available inherited }
+    ensures direct {
+        ((result ≡ 1) ⊎ (result ≡ 3)) ↔
+        (status ≡ 2 × canvas ≡ true × native ≡ true × complete ≡ true × available ≡ true)
+    }
+    ensures fresh { result ≡ 1 → inherited ≡ false }
+    ensures repair { result ≡ 2 → inherited ≡ false }
+{
+    if status == 2 && canvas && native && complete && available {
+        return if inherited { 3 } else { 1 };
+    }
+    if inherited || (status != 1 && status != 2) { return 0; }
+    2
+}
+
+// 1 closes the node only on a strictly positive certified minimum.
+// 2 retries the very same auxiliary LP with a different row order.
+// A retry never adds a branch or spends another search node.
+pub fn repair(depth: u32, certified: bool, positive: bool, native: bool,
+              negative: bool, retried: bool) -> u32
+    ensures close { result ≡ 1 ↔ (0 < depth × certified ≡ true × positive ≡ true) }
+    ensures retry {
+        result ≡ 2 ↔ (0 < depth × certified ≡ false × native ≡ true ×
+            negative ≡ true × retried ≡ false)
+    }
+    ensures code { result ≤ 2 }
+{
+    if empty_proof(depth, certified, positive) { return 1; }
+    if depth > 0 && !certified && native && negative && !retried { return 2; }
+    0
+}
+
+// Retry the same auxiliary equations once, moving each RHS with its row.
+// A negative reduced cost keeps the last-row-first order (2). A rejected
+// primal alone requests reverse order (3). Neither outcome closes the node.
+pub fn repair_order(depth: u32, certified: bool, positive: bool, native: bool,
+                    negative: bool, primal: bool, retried: bool) -> u32
+    ensures close { result ≡ 1 ↔ (0 < depth × certified ≡ true × positive ≡ true) }
+    ensures rotate {
+        result ≡ 2 ↔ (0 < depth × certified ≡ false × native ≡ true ×
+            negative ≡ true × retried ≡ false)
+    }
+    ensures reverse {
+        result ≡ 3 ↔ (0 < depth × certified ≡ false × native ≡ true ×
+            negative ≡ false × primal ≡ true × retried ≡ false)
+    }
+    ensures once { retried ≡ true → result ≤ 1 }
+    ensures code { result ≤ 3 }
+{
+    let action = repair(depth, certified, positive, native, negative || primal, retried);
+    if action == 2 && primal && !negative { 3 } else { action }
+}
+
+// The host reports exact objective order and public count-vector ambiguity.
+// Reject inconsistent comparisons and defer competing canvas optima to the
+// full objective sequence. Only the verified LP witness can reach decide.
+pub fn classify(canvas: bool, incumbent: bool, competing: bool, order: u32, totals: &[Ratio]) -> usize
+    requires { length totals.now ≤ 4294967295 }
+    ensures exact { result ≡ specs.classify canvas incumbent competing order totals.now }
+    ensures ambiguous { canvas ≡ true → incumbent ≡ true → competing ≡ true → result ≡ 0 }
+    ensures missing { incumbent ≡ false → 0 < order → result ≡ 0 }
+    ensures unordered { incumbent ≡ true → order ≡ 0 → result ≡ 0 }
+    ensures choice {
+        ((incumbent ≡ false × order ≡ 0) ⊎
+         (incumbent ≡ true × 0 < order × ((canvas ≡ false) ⊎ (competing ≡ false)))) →
+        result ≡ specs.action 2 order totals.now
+    }
+{
+    if canvas && incumbent && competing { return 0; }
+    if incumbent != (order != 0) { return 0; }
+    decide(2, order, totals)
+}
+
+// Independently check the classification against the staged u64 ratios.
+// A wide cut already carries its checked integer-equivalent ratio. Never
+// require a second arbitrary-width division to find the first split.
+pub fn review_classify(canvas: bool, incumbent: bool, competing: bool, order: u32, totals: &[Ratio]) -> usize
+    requires { length totals.now ≤ 4294967295 }
+    ensures { result ≡ specs.classify canvas incumbent competing order totals.now }
+{
+    if incumbent {
+        if order == 0 || order > 3 || (canvas && competing) { return 0; }
+        if order != 1 { return 1; }
+    } else if order != 0 { return 0; }
+
+    let mut i = 0usize;
+    for &ratio in totals {
+        if ratio.1 == 0 { return 0; }
+        if ratio.0 % ratio.1 == 0 { i += 1; }
+        else { return 3 + i; }
+    }
+    2
+}
+
+// Called only after a certified prune or an accepted projection. The
+// latter can discharge the entire canvas frontier at the exact root bound.
+// In all other cases the most recent pending sibling is visited next.
+pub fn resume(path: &mut [Frame], canvas: bool, accepted: bool, hit: bool) -> usize
+    requires { length path.old ≤ 80 }
+    ensures exact { (path.new, result) ≡ specs.resume path.old canvas accepted hit }
+    ensures stop {
+        canvas ≡ true → accepted ≡ true → hit ≡ true →
+        (result ≡ 0 × path.new ≡ path.old)
+    }
+    ensures next {
+        ((canvas ≡ false) ⊎ (accepted ≡ false) ⊎ (hit ≡ false)) →
+        (path.new, result) ≡ specs.back path.old (length path.old)
+    }
+{
+    if accepted && stop_at_bound(canvas, hit) { return 0; }
+    rewind(path)
+}
+
+fn schedule_checks() {
+    assert!(proof_route(2, true, true, true, true, false) == 1);
+    assert!(proof_route(2, true, true, true, true, true) == 3);
+    assert!(proof_route(2, true, true, true, false, false) == 2);
+    assert!(proof_route(2, true, false, true, true, false) == 2);
+    assert!(proof_route(1, true, true, true, true, true) == 0);
+    let mut path: [Frame; 1] = [(1, 0, 1, 0)];
+    assert!(dispatch(&path, true, 1, 2, true, false, 1, 2) == 0);
+    assert!(dispatch(&path, true, 1, 2, true, true, 1, 2) == 1);
+    assert!(inspect(0, 1, 1, 2, false, false) == 0);
+    assert!(inspect(1, 1, 1, 1, true, true) == 2);
+    assert!(repair(1, false, false, true, true, false) == 2);
+    assert!(repair(1, false, false, true, true, true) == 0);
+    assert!(repair(1, true, true, true, false, true) == 1);
+    assert!(repair_order(1, false, false, true, false, true, false) == 3);
+    assert!(repair_order(1, false, false, true, true, true, false) == 2);
+    assert!(repair_order(1, false, false, true, true, false, false) == 2);
+    assert!(repair_order(1, false, false, true, false, true, true) == 0);
+    assert!(repair_order(1, false, false, true, true, true, true) == 0);
+    assert!(repair_order(1, false, false, false, false, true, false) == 0);
+    assert!(repair_order(0, false, false, true, false, true, false) == 0);
+    assert!(repair_order(1, true, false, true, false, true, false) == 0);
+    assert!(repair_order(1, true, true, true, false, true, true) == 1);
+    assert!(classify(true, true, true, 2, &[(3, 1)]) == 0);
+    assert!(review_classify(true, true, true, 2, &[(3, 1)]) == 0);
+    assert!(review_classify(false, true, false, 1, &[(6, 2), (7, 2)]) == 4);
+    assert!(review_classify(false, false, false, 0, &[(6, 2)]) == 2);
+    assert!(review_classify(false, false, false, 0, &[(6, 0)]) == 0);
+    assert!(classify(false, true, true, 2, &[(3, 1)]) == 1);
+    assert!(resume(&mut path, true, true, true) == 0);
+    assert!(resume(&mut path, true, false, true) == 2);
+}
+
+fn coverage_checks() {
+    let mut trial: [Frame; 2] = [(2, 0, 1, 1), (0, 0, 0, 0)];
+    let prior: [Frame; 2] = [(2, 0, 1, 1), (3, 7, 8, 1)];
+    assert!(repeat_cut(&mut trial, 1, &prior, 4, 3) == 3);
+    assert!(trial[1].0 == 3 && trial[1].1 == 7 && trial[1].2 == 8 && trial[1].3 == 0);
+    assert!(repeat_cut(&mut trial, 1, &prior, 4, 2) == 0);
+    assert!(repeat_cut(&mut trial, 1, &prior, 3, 3) == 0);
+    trial[0] = (2, 0, 1, 0);
+    assert!(repeat_cut(&mut trial, 1, &prior, 4, 3) == 0);
+    let old: [Frame; 4] = [(2, 2, 3, 0), (2, 5, 6, 0), (4, 1, 2, 1), (2, 4, 5, 0)];
+    let path: [Frame; 2] = [(4, 3, 4, 1), (2, 4, 5, 0)];
+    // The second certificate matches by two strict, reordered cuts.
+    // The third is an exact match, but it must not displace the second.
+    assert!(covered(&[1, 3, 4], &old, &path) == 2);
+    assert!(covered(&[3, 4], &old, &path) == 2);
+    assert!(covered(&[4], &old, &path) == 0);
+    assert!(covered(&[1, 3, 4], &old, &[(2, 0, 1, 0)]) == 1);
+    assert!(covered(&[1, 3, 4], &old, &[(2, 5, 6, 0), (4, 0, 1, 1)]) == 0);
+    assert!(covered(&[2], &[(2, 5, 6, 0), (2, 4, 5, 0)], &path) == 1);
+    assert!(covered(&[1], &[(2, 4, 5, 1)], &path) == 0);
+    assert!(covered(&[1], &[(5, 4, 5, 0)], &path) == 0);
+    assert!(covered(&[2], &path, &path) == 1);
+    assert!(covered(&[2], &path, &[]) == 0);
+    assert!(covered(&[], &[], &path) == 0);
+    // A prior match cannot authorize an invalid trailing segment or cut.
+    assert!(covered(&[2, 2], &path, &path) == 0);
+    assert!(covered(&[0, 2], &path, &path) == 0);
+    assert!(covered(&[1], &path, &path) == 0);
+    assert!(covered(&[1, 4294967295], &path, &path) == 0);
+    assert!(covered(&[1, 2], &[(2, 4, 5, 0), (1, 9, 9, 1)], &path) == 0);
+    assert!(covered(&[1], &[(2, 4, 5, 0)], &[(2, 4, 5, 0), (1, 9, 10, 2)]) == 0);
+    let high: [Frame; 1] = [(u64::MAX, 9007199254740990, 9007199254740991, 1)];
+    assert!(covered(&[1], &high, &high) == 1);
+    assert!(covered(&[1], &high, &[(u64::MAX, 9007199254740991, 9007199254740992, 1)]) == 0);
+    assert!(covered(&[1], &high, &[(u64::MAX, u64::MAX, 0, 1)]) == 0);
+}
+
+// Admit two single-column prices only at the same strictly positive,
+// finite coordinate. Both signs of zero are harmless. Return 1+j or 0.
+pub fn reprice(costs: &[Ratio]) -> usize
+    requires { length costs.now ≤ 4294967295 }
+    ensures { result ≡ specs.reprice costs.now 0 0 }
+{
+    let mut i = 0usize;
+    let mut hit = 0usize;
+    for &pair in costs {
+        if (pair.0 == 0 || pair.0 == 9223372036854775808) && (pair.1 == 0 || pair.1 == 9223372036854775808) {
+            i += 1;
+        } else if hit == 0 && pair.0 > 0 && pair.0 < 9218868437227405312 && pair.1 > 0 && pair.1 < 9218868437227405312 {
+            i += 1;
+            hit = i;
+        } else {
+            return 0;
+        }
+    }
+    hit
+}
+
+fn reprice_checks() {
+    assert!(reprice(&[]) == 0);
+    assert!(reprice(&[(0, 9223372036854775808), (1, 9218868437227405311), (9223372036854775808, 0)]) == 2);
+    assert!(reprice(&[(1, 2), (1, 2)]) == 0);
+    assert!(reprice(&[(1, 0), (0, 2)]) == 0);
+    assert!(reprice(&[(1, 9218868437227405312)]) == 0);
+    assert!(reprice(&[(1, 9223372036854775809)]) == 0);
+}
+
+// Reserve exactly one node before asking for an LP or replaying any
+// historical cut. Repetition leaves budget for both children.
+pub fn open_node(canvas: bool, history: bool, shifting: bool, rows: u32, cols: u32, depth: u32,
+                 spent: u32, budget: u32) -> (u32,u32)
+    ensures { result ≡ specs.opening canvas history shifting rows cols depth spent budget }
+    ensures { result.0 ≢ 0 → result.1 ≡ spent + 1 × result.1 ≤ budget }
+    ensures { result.0 ≡ 2 → result.1 + 2 ≤ budget × depth < 80 }
+{
+    if spent >= budget { return (0,spent); }
+    if canvas && history && !shifting && rows as u64 * cols as u64 >= 4096 &&
+        depth < 80 && budget - spent >= 3 { return (2,spent+1); }
+    (1,spent+1)
+}
+
+// 1 inherited contradiction, 2 shifted zero-price witness, 3 zero origin,
+// 4 use the verified witness, 5 cold LP. Each witness gets at most one turn.
+pub fn quote_node(phase: u32, inherited: bool, shift: bool, origin: bool,
+                  depth: u32, spent: u32, proved: bool) -> u32
+    ensures { result ≡ specs.quote phase inherited shift origin depth spent proved }
+    ensures { result ≡ 3 → depth ≡ 0 × spent ≡ 1 × phase < 2 }
+    ensures { result ≡ 2 → phase ≡ 0 × inherited ≡ false }
+    ensures { result ≡ 4 → proved ≡ true }
+{
+    if phase > 2 || spent == 0 { return 0; }
+    if inherited {
+        if phase != 0 || depth == 0 || proved { return 0; }
+        return 1;
+    }
+    if proved { if phase == 0 { return 0; } return 4; }
+    if phase == 0 && shift { return 2; }
+    if phase < 2 && depth == 0 && spent == 1 && origin { return 3; }
+    5
+}
+
+fn review_checks() {
+    let mut child = [(0u64, 0u64, 0u64, 0u64)];
+    assert!(review_descend(&mut child, 0, 1, 5, 2) == 2);
+    let mut path = [(1u64, 2u64, 3u64, 0u64)];
+    assert!(review_dispatch(&path, true, 1, 3, false, false, 1, 2) == 1);
+    assert!(review_resume(&mut path, false, false, false) == 2);
+    assert!(path[0].3 == 1);
+    assert!(review_resume(&mut path, false, true, false) == 0);
+    assert!(review_open_node(true,true,false,64,64,79,2,5) == (2,3));
+    assert!(review_quote_node(2,false,true,true,0,1,true) == 4);
+    assert!(review_inspect(2,1,2,2,false,false) == 2);
+    assert!(review_proof_route(2,true,true,true,true,false) == 1);
+    assert!(review_repair_order(1,false,false,true,false,true,false) == 3);
+    let mut row = [0u8;4];
+    assert!(review_branch_row(&mut row, &[1], 2, &[(1,2,3,1)], 0, true) == 3);
+    assert!(row[1] == 1 && row[2] == 255 && row[3] == 1);
+    let mut goal = [0u8;4];
+    review_repair_goal(&mut goal);
+    assert!(goal[3] == 1);
+    assert!(review_distance_axis(3,1,2) == 2);
+    let mut order = [0u32;3];
+    review_group_order(&[0,1,0], &mut order);
+    assert!(order[0] == 1 && order[1] == 0 && order[2] == 2);
+}
+
+fn main() -> u8 {
+    review_checks();
+    let mut table = [0u8; 12];
+    let mut bounds = [0u64; 2];
+    let ranges = [(0u32, 2u32), (2u32, 3u32)];
+    let trail = [(1u64, 4u64, 5u64, 1u64), (0u64, 0u64, 1u64, 0u64)];
+    if !branch_rows(&mut table, &mut bounds, &ranges, &[2,0,1], &trail, 3, true) { return 23; }
+    if bounds[0] != 5 || bounds[1] != 0 || table[1] != 1 || table[3] != 255 ||
+        table[6] != 1 || table[8] != 1 || table[10] != 1 || table[11] != 255 { return 24; }
+    let mut copy = [0u8; 12];
+    if !review_branch_rows(&mut copy, &mut bounds, &ranges, &[2,0,1], &trail, 3, true) { return 25; }
+    if bounds[0] != 5 || bounds[1] != 0 || copy[3] != 255 || copy[11] != 255 { return 26; }
+    if branch_rows(&mut table, &mut bounds, &[(1,0),(0,1)], &[0], &trail, 3, true) { return 27; }
+    if review_branch_rows(&mut copy, &mut bounds, &ranges, &[0], &trail, 3, true) { return 28; }
+    assert!(open_node(true,true,false,64,64,79,2,5).0 == 2);
+    assert!(open_node(true,true,false,64,64,80,2,5).0 == 1);
+    assert!(quote_node(0,true,true,true,1,2,false) == 1);
+    assert!(quote_node(0,false,true,true,0,1,false) == 2);
+    assert!(quote_node(1,false,true,true,0,1,false) == 3);
+    assert!(quote_node(2,false,true,true,0,1,true) == 4);
+    assert!(quote_node(2,false,true,true,0,1,false) == 5);
+    reprice_checks();
+    coverage_checks();
+    schedule_checks();
+    initial_checks();
+    let mut path: [Frame; 1] = [(0, 0, 0, 0)];
+    if descend(&mut path, 0, 3, 5, 2) != 2 { return 1; }
+    if visit(&path, true, 1, 2, false) != 0 { return 2; }
+    if visit(&path, true, 1, 3, false) != 1 { return 3; }
+    let mut row = [0u8; 5];
+    if branch_row(&mut row, &[0, 2], 3, &path, 0, true) != 2 { return 4; }
+    if row[0] != 1 || row[1] != 0 || row[2] != 1 || row[3] != 1 || row[4] != 255 { return 5; }
+    if rewind(&mut path) != 2 { return 6; }
+    if branch_row(&mut row, &[0, 2], 3, &path, 0, true) != 3 { return 7; }
+    if row[3] != 255 || row[4] != 1 { return 8; }
+    if rewind(&mut path) != 0 { return 9; }
+    let mut cost = [0u8; 5];
+    repair_goal(&mut cost);
+    if cost[4] != 1 || cost[3] != 0 { return 10; }
+    if empty_proof(0, true, true) || empty_proof(1, false, true) { return 11; }
+    if !empty_proof(1, true, true) || empty_proof(1, true, false) { return 12; }
+    if descend(&mut path, 0, 0, 2, 0) != 0 { return 13; }
+    if descend(&mut path, 0, 0, 2, 2) != 0 { return 14; }
+    if !capacity(192, 1, 0, false) || capacity(193, 1, 0, false) { return 15; }
+    if !capacity(112, 1, 80, false) || capacity(1, 1, 81, false) { return 16; }
+    if !capacity(99, 898, 1, false) || capacity(99, 898, 1, true) { return 17; }
+    if capacity(4294967295, 1, 1, false) || capacity(1, 4294967295, 0, false) { return 18; }
+    if stop_at_bound(false, true) || stop_at_bound(true, false) || !stop_at_bound(true, true) { return 19; }
+    // A one-unit remainder always branches, even when f64 rounds to one.
+    if decide(2, 0, &[(4294967297, 4294967296)]) != 3 { return 20; }
+    if decide(2, 1, &[(0, 1), (4294967295, 4294967296)]) != 4 { return 21; }
+    if decide(2, 0, &[(18446744073709551614, 18446744073709551615)]) != 3 { return 22; }
+    0
+}
+
+// A three-term distance row: one free +1 column, a paid +1
+// and a paid -1. This hint never fixes a count or removes a group.
+fn paired(a: u32, b: u32) -> bool
+    ensures { result ≡ specs.paired a b }
+{
+    (a == 2 && b == 3) || (a == 3 && b == 2)
+}
+
+pub fn distance_axis(a: u32, b: u32, c: u32) -> u32
+    ensures { result ≡ specs.axis a b c }
+{
+    if a == 1 && paired(b,c) { return 1; }
+    if b == 1 && paired(a,c) { return 2; }
+    if c == 1 && paired(a,b) { return 3; }
+    0
+}
+
+// Old driver index -> new position. Stable within each class.
+// Recipe columns are not reordered; only whole integer groups move.
+pub fn group_order(flags: &[u8], out: &mut [u32])
+    requires { length flags.now ≡ length out.old × length flags.now ≤ 2147483647 }
+    ensures { out.new ≡ specs.slots flags.now out.old (length flags.now) }
+{
+    let mut i = 0usize;
+    let mut total = 0usize;
+    while i < flags.len() {
+        total += if flags[i] == 1 { 1 } else { 0 };
+        i += 1;
+    }
+    let mut j = 0usize;
+    let mut prior = 0usize;
+    while j < flags.len() {
+        let hit = flags[j] == 1;
+        let pos = if hit { prior } else { total + (j - prior) };
+        out[j] = pos as u32;
+        prior += if hit { 1 } else { 0 };
+        j += 1;
+    }
+}
+
+// These entry points check commands from the original input. No verifier
+// consumes a proposed action as evidence that the action was permitted.
+// A disagreement prevents the next callback or incumbent publication.
+fn review_back(path: &mut [Frame]) -> usize
+    requires { length path.old ≤ 80 }
+    ensures { (path.new, result) ≡ specs.back path.old (length path.old) }
+{
+    let mut i = path.len();
+    while i > 0 {
+        i -= 1;
+        let f = path[i];
+        if f.3 == 0 {
+            path[i] = (f.0, f.1, f.2, 1);
+            return i + 2;
+        }
+    }
+    0
+}
+
+pub fn review_resume(path: &mut [Frame], canvas: bool, accepted: bool, hit: bool) -> usize
+    requires { length path.old ≤ 80 }
+    ensures exact { (path.new, result) ≡ specs.resume path.old canvas accepted hit }
+{
+    if !canvas || !accepted || !hit { return review_back(path); }
+    0
+}
+
+fn demand(path: &[Frame]) -> u32
+    requires { length path.now ≤ 80 }
+    ensures { result ≡ specs.pending path.now }
+{
+    let mut waiting = 0u32;
+    for &f in path {
+        waiting += if f.3 == 0 { 1 } else { 0 };
+    }
+    waiting + 1
+}
+
+pub fn review_dispatch(path: &[Frame], active: bool, spent: u32, budget: u32,
+                incumbent: bool, canvas: bool, rows: u32, cols: u32) -> u32
+    requires { length path.now ≤ 80 }
+    ensures request {
+        result ≡ 1 ↔ (active ≡ true × specs.Fits rows cols (length path.now) false ×
+            spent + cond canvas 1 (specs.pending path.now) ≤ budget)
+    }
+    ensures publish { result ≡ 2 ↔ (active ≡ false × spent ≤ budget × incumbent ≡ true) }
+    ensures code { result ≤ 2 }
+{
+    if spent > budget { return 0; }
+    if !active { return if incumbent { 2 } else { 0 }; }
+    let needed = if canvas { 1u32 } else { demand(path) };
+    if needed > budget - spent { return 0; }
+    if capacity(rows, cols, path.len() as u32, false) { 1 } else { 0 }
+}
+
+pub fn review_open_node(canvas: bool, history: bool, shifting: bool, rows: u32, cols: u32, depth: u32,
+                 spent: u32, budget: u32) -> (u32,u32)
+    ensures { result ≡ specs.opening canvas history shifting rows cols depth spent budget }
+{
+    if spent < budget {
+        let next = spent + 1;
+        if !canvas || !history || shifting || depth >= 80 { return (1,next); }
+        if budget - next < 2 || (rows as u64) * (cols as u64) < 4096 { return (1,next); }
+        return (2,next);
+    }
+    (0,spent)
+}
+
+pub fn review_quote_node(phase: u32, inherited: bool, shift: bool, origin: bool,
+                  depth: u32, spent: u32, proved: bool) -> u32
+    ensures { result ≡ specs.quote phase inherited shift origin depth spent proved }
+{
+    if spent == 0 || phase > 2 { return 0; }
+    if inherited {
+        if !proved && depth > 0 && phase == 0 { return 1; }
+        return 0;
+    }
+    if proved { return if phase != 0 { 4 } else { 0 }; }
+    if shift && phase == 0 { return 2; }
+    if origin && spent == 1 && depth == 0 && phase < 2 { return 3; }
+    5
+}
+
+pub fn review_inspect(depth: u32, rows: u32, cols: u32, status: u32, rejected: bool, primal: bool) -> u32
+    ensures check { result ≡ 1 ↔ (status ≡ 1 × ((rejected ≡ false) ⊎ (primal ≡ false))) }
+    ensures probe {
+        result ≡ 2 ↔ (((status ≡ 2) ⊎ (status ≡ 1 × rejected ≡ true × primal ≡ true)) ×
+                     0 < depth × specs.Fits rows cols depth true)
+    }
+    ensures code { result ≤ 2 }
+{
+    if status == 1 && (!primal || !rejected) { return 1; }
+    if (status != 1 && status != 2) || depth == 0 { return 0; }
+    if capacity(rows, cols, depth, true) { 2 } else { 0 }
+}
+
+pub fn review_proof_route(status: u32, canvas: bool, native: bool, complete: bool,
+                   available: bool, inherited: bool) -> u32
+    ensures { result ≡ specs.proofRoute status canvas native complete available inherited }
+{
+    if status != 1 && status != 2 { return 0; }
+    if status == 1 || !available || !complete || !native || !canvas {
+        return if inherited { 0 } else { 2 };
+    }
+    if inherited { 3 } else { 1 }
+}
+
+pub fn review_repair_order(depth: u32, certified: bool, positive: bool, native: bool,
+                    negative: bool, primal: bool, retried: bool) -> u32
+    ensures close { result ≡ 1 ↔ (0 < depth × certified ≡ true × positive ≡ true) }
+    ensures rotate {
+        result ≡ 2 ↔ (0 < depth × certified ≡ false × native ≡ true ×
+            negative ≡ true × retried ≡ false)
+    }
+    ensures reverse {
+        result ≡ 3 ↔ (0 < depth × certified ≡ false × native ≡ true ×
+            negative ≡ false × primal ≡ true × retried ≡ false)
+    }
+    ensures once { retried ≡ true → result ≤ 1 }
+    ensures code { result ≤ 3 }
+{
+    if depth == 0 { return 0; }
+    if certified { return if positive { 1 } else { 0 }; }
+    if !native || retried { return 0; }
+    if negative { return 2; }
+    if primal { 3 } else { 0 }
+}
+
+pub fn review_descend(path: &mut [Frame], depth: usize, group: u64, n: u64, d: u64) -> usize
+    requires { length path.old ≤ 80 }
+    ensures failed { result ≡ 0 → path.new ≡ path.old }
+    ensures possible {
+        depth < length path.old → 0 < d → 0 < n % d →
+        n / d < 9007199254740991 → result ≡ depth + 2
+    }
+    ensures coverage {
+        0 < result → (k : ℕ) →
+        ((k ≤ n / d ↔ k * d ≤ n) × (n / d + 1 ≤ k ↔ n ≤ k * d))
+    }
+    ensures split {
+        0 < result →
+        (result ≡ depth + 2 × depth < length path.old × 0 < d × 0 < n % d ×
+         n / d + 1 ≤ 9007199254740991 ×
+         path.new ≡ specs.push path.old depth group (n / d)) }
+{
+    if d == 0 || depth >= path.len() { return 0; }
+    let low = n / d;
+    if low >= 9007199254740991 || n % d == 0 { return 0; }
+    path[depth] = (group, low, low + 1, 0);
+    depth + 2
+}
+
+pub fn review_branch_row(out: &mut [u8], columns: &[u32], n: usize,
+                  path: &[Frame], i: usize, repair: bool) -> u64
+    requires { i < length path.now }
+    requires { n + length path.now + cond repair 1 0 ≡ length out.old }
+    ensures vector { out.new ≡ specs.row n columns.now out.old path.now i repair }
+    ensures rhs { result ≡ specs.bound (specs.frame path.now i) }
+{
+    let f = path[i];
+    mark(out, columns, n);
+    out[n + i] = if f.3 != 0 { 255 } else { 1 };
+    if i + 1 == path.len() && repair {
+        out[out.len() - 1] = if f.3 != 0 { 1 } else { 255 };
+    }
+    if f.3 != 0 { f.2 } else { f.1 }
+}
+
+pub fn review_repair_goal(out: &mut [u8])
+    requires { 0 < length out.old }
+    ensures { out.new ≡ specs.goal out.old }
+{
+    out[out.len() - 1] = 1;
+}
+
+fn review_span(ranges: &[Span], size: usize, group: u64) -> (usize, usize)
+    ensures { result ≡ specs.span ranges.now size group }
+    ensures { result.0 ≤ result.1 × result.1 ≤ size }
+{
+    if group < ranges.len() as u64 {
+        let p = ranges[group as usize];
+        if p.1 as usize <= size && p.0 < p.1 {
+            return (p.0 as usize, p.1 as usize);
+        }
+    }
+    (0,0)
+}
+
+pub fn review_branch_rows(out: &mut [u8], rhs: &mut [u64], ranges: &[Span], cols: &[u32],
+                          path: &[Frame], n: usize, repair: bool) -> bool
+    requires shape { length path.now ≤ 80 × n ≤ 100000 × length rhs.old ≡ length path.now }
+    requires layout { length out.old ≡ length path.now * specs.width n path.now repair }
+    ensures valid { result ≡ specs.validSpans ranges.now (length cols.now) path.now (length path.now) }
+    ensures equations { out.new ≡ specs.table out.old ranges.now cols.now path.now n repair (length path.now) }
+    ensures limits { rhs.new ≡ specs.bounds rhs.old path.now (length path.now) }
+{
+    let width = path.len() + n + if repair { 1 } else { 0 };
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < path.len() {
+        let p = review_span(ranges, cols.len(), path[i].0);
+        ok = ok && p.0 < p.1;
+        let begin = i * width;
+        let dest = &mut out[begin..begin + width];
+        let support = &cols[p.0..p.1];
+        rhs[i] = review_branch_row(dest, support, n, path, i, repair);
+        i += 1;
+    }
+    ok
+}
+
+pub fn review_distance_axis(a: u32, b: u32, c: u32) -> u32
+    ensures { result ≡ specs.axis a b c }
+{
+    if paired(b,c) && a == 1 { return 1; }
+    if paired(a,b) && c == 1 { return 3; }
+    if paired(a,c) && b == 1 { return 2; }
+    0
+}
+
+pub fn review_group_order(flags: &[u8], out: &mut [u32])
+    requires { length flags.now ≡ length out.old × length flags.now ≤ 2147483647 }
+    ensures { out.new ≡ specs.slots flags.now out.old (length flags.now) }
+{
+    let mut i = 0usize;
+    let mut total = 0usize;
+    while i < flags.len() {
+        if flags[i] == 1 { total += 1; }
+        i += 1;
+    }
+    let mut j = 0usize;
+    let mut prior = 0usize;
+    while j < flags.len() {
+        if flags[j] == 1 {
+            out[j] = prior as u32;
+            prior += 1;
+        } else {
+            out[j] = (total + (j - prior)) as u32;
+        }
+        j += 1;
+    }
+}

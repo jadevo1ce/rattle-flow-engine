@@ -1,0 +1,150 @@
+-- The scheduling decision reads only the packed final RHS and the fine
+-- basis. Relate its fold to a witness in the dense, augmented tableau.
+-- In particular the witness describes a reason to inspect an LP, never
+-- an infeasibility certificate.
+use TableauSpec as T
+use Flow.TableauScanBudget as B
+use LpControlSpec as L
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌, ◌≤◌
+from native.List use get_or, length
+from native.Bool use eqb
+from native.Nat use mul-le-mul_right
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, neg
+from std.Bool use Bool, true, false, false≢true
+from std.List use List
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, sym, ap, ◌∙◌
+
+abbrev pub Packed : List Float → List Float → ℕ → ℕ → Type 0
+Packed rhs table c n = (i : ℕ) → i < n → T.entry rhs i ≡ T.entry table (i * (c + 1) + c)
+
+abbrev pub Reason : List Float → List ℕ → ℕ → ℕ → Type 0
+Reason table basis c i =
+    let x = T.entry table (i * (c + 1) + c) in
+    (lt x (neg T.hintTolerance) ≡ true) ⊎
+      ((c - length basis ≤ get_or basis i 0) × (lt T.hintTolerance x ≡ true))
+
+abbrev pub Witness : List Float → List ℕ → ℕ → ℕ → Type 0
+Witness table basis c n = (i : ℕ) × (i < n) × Reason table basis c i
+
+-- Both equalities at the tolerance are admitted. The upper test is
+-- restricted to the artificial columns. The lower test covers every row.
+pub row : (rhs table : List Float) (basis : List ℕ) (c i : ℕ) →
+    T.entry rhs i ≡ T.entry table (i * (c + 1) + c) →
+    T.inspectRow (T.entry rhs i) (get_or basis i 0) (c - length basis) ≡ true
+      ↔ Reason table basis c i
+row rhs table basis c i same = (λ h. grind, λ h. grind)
+
+mod _ (rhs table : List Float) (basis : List ℕ) (c : ℕ) where
+
+  pub witness : (n : ℕ) → Packed rhs table c n →
+      T.mayPrepare rhs basis (c - length basis) n ≡ false ↔ Witness table basis c n
+  witness zero pack = (λ h. absurd (false≢true (sym h)), λ w. absurd (omega only w.1))
+  witness (suc i) pack =
+      let prev = witness i (λ j h. pack j (omega only h)) in
+      let step = row rhs table basis c i (pack i (omega)) in
+      let old = T.mayPrepare rhs basis (c - length basis) i in
+      let test = T.inspectRow (T.entry rhs i) (get_or basis i 0) (c - length basis) in
+      ((λ h. let split : (old ≡ false) ⊎ (test ≡ true) = grind only h in
+         elim split [
+           | inl prior ↦ let w = prev.0 prior in (w.0,omega only w.1,w.2)
+           | inr last ↦ (i,omega,step.0 last) ]),
+       λ w. let split : (w.0 < i) ⊎ (w.0 ≡ i) = omega only w.1 in
+         elim split [
+           | inl prior ↦ grind only (prev.1 (w.0,prior,w.2))
+           | inr last ↦ grind only (step.1 (rw last at w.2)) ])
+
+  pub prepare : (request : Bool) → Packed rhs table c (length basis) →
+      T.hintCode rhs basis c request ≡ 1 ↔ ¬ Witness table basis c (length basis)
+  prepare request pack =
+      let w = witness (length basis) pack in
+      ((λ ok bad. grind only (ok,w.1 bad)),
+       λ clear. let p : ¬ (T.mayPrepare rhs basis (c - length basis) (length basis) ≡ false) =
+                     λ bad. clear (w.0 bad) in grind only p)
+
+  pub prices : (request : Bool) → Packed rhs table c (length basis) →
+      T.hintCode rhs basis c request ≡ 3 ↔
+        (request ≡ true) × (length basis ≤ 192) × Witness table basis c (length basis)
+  prices request pack =
+      let w = witness (length basis) pack in
+      ((λ ok. (grind,grind,w.0 (grind only ok))),
+       λ h. grind only (h.0,h.1,w.1 h.2))
+
+  pub oversized : (request : Bool) → Packed rhs table c (length basis) →
+      T.hintCode rhs basis c request ≡ 4 ↔
+        (request ≡ true) × (192 < length basis) × Witness table basis c (length basis)
+  oversized request pack =
+      let w = witness (length basis) pack in
+      ((λ ok. (grind,grind,w.0 (grind only ok))),
+       λ h. grind only (h.0,h.1,w.1 h.2))
+
+  pub inspect : (request : Bool) → Packed rhs table c (length basis) →
+      T.hintCode rhs basis c request ≡ 2 ↔
+        (request ≡ false) × Witness table basis c (length basis)
+  inspect request pack =
+      let w = witness (length basis) pack in
+      ((λ ok. (grind,w.0 (grind only ok))),
+       λ h. grind only (h.0,w.1 h.1))
+
+  pub admissible : T.ScanShape (length basis) c →
+      length table ≡ length basis * (c + 1) → T.Finite table (length table) →
+      T.Ids basis c (length basis) → length rhs ≡ length basis →
+      Packed rhs table c (length basis) → T.HintDomain rhs basis c
+  admissible shape size finite ids count pack =
+      (shape,count,
+       (λ i bound.
+          let address : i * (c + 1) + c < length table =
+              omega only (size,mul-le-mul_right (c + 1) bound) in
+          ap T.finite (pack i bound) ∙ finite _ address),ids)
+
+  -- Connect the checked hint to the next Rattle dispatcher. A paired
+  -- scan can reach inspection only when a row actually witnesses it.
+  pub recovery : (request : Bool) → Packed rhs table c (length basis) →
+      L.route (length basis) c true (eqb (T.hintCode rhs basis c request) 1) 0 false ≡ 2 ↔
+        (length basis ≤ 192) × (c ≤ 512) × Witness table basis c (length basis)
+  recovery request pack =
+      let w = witness (length basis) pack in
+      ((λ inspect. (grind,grind,w.0 (grind only inspect))),
+       λ h. grind only (h.0,h.1,w.1 h.2))
+
+-- A successful crossover supplies a finite final tableau with exactly
+-- the original shape. The check of fine ids is still required.
+pub crossover : (init : List Float) (start original : List ℕ) (cost : List Float) (noise : Float)
+    (table : List Float) (basis history before : List ℕ) (status scans credit : ℕ) (rhs : List Float) →
+    T.Crossover init start original cost noise table basis history before status scans credit →
+    length init ≤ 1048576 → T.Ids basis (length cost) (length basis) →
+    length rhs ≡ length basis → Packed rhs table (length cost) (length basis) →
+    T.HintDomain rhs basis (length cost)
+crossover init start original cost noise table basis history before status scans credit rhs p cap ids count pack =
+    let f = p.0.0 in
+    let size : length table ≡ length basis * (length cost + 1) =
+        rw p.8 (p.7 ∙ f.0.4) in
+    let shape : T.ScanShape (length basis) (length cost) =
+        (omega only (p.8,f.1),omega only (p.8,f.2),f.0.1,omega only (size,p.7,cap)) in
+    admissible rhs table basis (length cost) shape size p.6 ids count pack
+
+-- The production request can never open the oversized route. Every
+-- attempted price has room for the projected input and dot products.
+pub budget : (rhs : List Float) (basis : List ℕ) (n rows cells remaining : ℕ) →
+    let m = length basis in
+    let code = T.hintCode rhs basis (n + m) (L.prices m n rows cells remaining) in
+    (code ≤ 3) × (code ≡ 3 →
+      (m ≤ 192) × (m * (n + 2) ≤ cells) × (m * (2 * n + 5) ≤ remaining))
+budget rhs basis n rows cells remaining = (grind, λ ok. (grind,grind,grind))
+
+-- Reuse may restore only the prepare bit. A new request for prices must
+-- read this execution's artificial columns even if that bit is unchanged.
+pub cached : (rhs : List Float) (basis : List ℕ) (c : ℕ) (q : Bool) →
+    T.hintCode rhs basis c false ≡ 1 ↔ T.hintCode rhs basis c q ≡ 1
+cached rhs basis c q = (λ h. grind, λ h. grind)
+
+-- Keep the first history row for comparing the coarse basis. The next
+-- two rows are aligned for the RHS and may later be reused for prices.
+pub workspace : (m c k : ℕ) → T.ScanShape m c → T.ScanLimit m c k →
+    let history = 8 * (m * (c + 1) + c) + 4 * m in
+    let start = history + 4 * m in
+    (start % 8 ≡ 0) × (start + 8 * m ≤ history + 4 * (k * m))
+workspace m c k shape limit =
+    let room = mul-le-mul_right m (B.range m c k shape limit).0 in
+    (omega,omega only room)

@@ -1,0 +1,459 @@
+-- The first batch grows the basis from zero. During later reductions
+-- a compressed receipt counts firings but each firing pays the full
+-- physical row length. The counter is retained across projections.
+use FacePlanSpec as S
+use FaceBasisSpec as B
+use SparseWideSpec.Face as P
+from SparseWideSpec.Cell use Vec
+use Flow.FaceRun as R
+use Flow.FaceBasisResult as F
+use Flow.WideFaceReplay as W
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌
+from native.Bool use eqb-eq-true_iff, leb-eq-true_iff, leb-eq-false_iff, eqb, ltb, leb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-false_iff
+from native.Decide use dec_lt, dec_le, ℕ_discrete
+from native.Int use ℤ
+from native.List use length, get_or-set-ne, set
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, not, ◌||◌
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌, ◌↔◌
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+-- Each charged column must have had a pivot in the basis on entry.
+-- A skipped coordinate does not count, even with a nonempty pivot slot.
+pub sweep : (xs : B.Vec) (cols : B.Ids) (base n work j : ℕ) (ys : B.Vec) (paid : ℕ) →
+    B.Sweep xs cols base n work j ys paid →
+    (k : ℕ) × (k ≤ B.Count cols j) × (paid ≡ work + k * n)
+sweep xs cols base n work zero ys paid h =
+    (0,omega,omega only (h.1,N.zero-mul n))
+sweep xs cols base n work (suc j) ys paid h =
+    let prev = sweep xs cols base n work j h.0 h.1 h.2 in
+    elim h.3 [
+      inl skip ↦ (prev.0,grind only prev.1,skip.2 ∙ prev.2)
+    | inr hit ↦
+        let yes = (eqb-eq-false_iff (B.id cols j) 0).1 (λ bad. omega only (hit.1,bad)) in
+        (suc prev.0,rw yes (omega only prev.1),
+          omega only (hit.2,prev.2,N.suc-mul prev.0 n)) ]
+
+-- Installing one leading coefficient changes at most one column tag.
+tally : (cols : B.Ids) (j v k : ℕ) →
+    B.Count (set cols j v) k ≤ B.Count cols k + cond (ltb j k) 1 0
+tally cols j v zero = omega
+tally cols j v (suc k) =
+    let prior = tally cols j v k in
+    elim (ℕ_discrete j k) [
+      yes at ↦ grind only (prior,at)
+    | no ne ↦ rw (get_or-set-ne cols j k v 0 ne) (grind only (prior,ne)) ]
+
+pub advance : (xs : B.Vec) (cols mask : B.Ids) (query : Bool) (i work : ℕ)
+    (ys : B.Vec) (out : B.Ids) (paid : ℕ) →
+    B.Step xs cols mask query i work ys out paid →
+    B.Count cols (length mask) ≤ i →
+    (B.Count out (length mask) ≤ suc i) ×
+    ((k : ℕ) × (k ≤ i) × (paid ≡ work + k * length mask))
+advance xs cols mask query i work ys out paid pass room =
+    let n = length mask in
+    let h = pass.2 in
+    let cost = sweep h.0 cols (i * n) n work n h.2 paid h.3 in
+    let ok : B.Count out n ≤ suc i = elim pass.3 [
+        inl same ↦ rw same.2 (omega only room)
+      | inr add ↦ elim add.1 [
+          inl ze ↦ rw ze.1 (omega only room)
+        | inr new ↦ rw new.6 (grind only (room,tally cols new.0 (i + 1) n)) ] ] in
+    (ok,(cost.0,omega only (cost.1,room),cost.2))
+
+abbrev pub twice : ℕ → ℕ
+twice rows = rows * (rows - 1)
+
+pub increment : (k : ℕ) → twice (suc k) ≡ twice k + 2 * k
+increment zero = refl
+increment (suc k) =
+    let h = suc k in
+    let min : 1 ≤ h = omega in
+    let square : h ≤ h * h = omega only (N.mul-one h,N.mul-le-mul_left h min) in
+    let eq : suc h - 1 ≡ h = omega in
+    omega only (square,N.suc-mul h h,N.mul-sub h h 1,N.mul-one h,ap (suc h *◌) eq)
+
+-- Bound the actual count of eliminations across any successful prefix.
+-- The estimate includes dependent rows, which may fire without a new tag.
+pub triangle : (xs : B.Vec) (cols mask : B.Ids) (k : ℕ) (ys : B.Vec) (out : B.Ids)
+    (paid : ℕ) → B.Count cols (length mask) ≡ 0 →
+    B.Trace xs cols mask 0 false 0 k ys out paid →
+    (B.Count out (length mask) ≤ k) ×
+    ((steps : ℕ) × (2 * steps ≤ twice k) × (paid ≡ steps * length mask))
+triangle xs cols mask zero ys out paid empty h =
+    (rw h.1 (omega only empty),(0,omega,omega only (h.2,N.zero-mul (length mask))))
+triangle xs cols mask (suc k) ys out paid empty h =
+    let old = triangle xs cols mask k h.0 h.1 h.2 empty h.3 in
+    let next = advance h.0 h.1 mask false (0 + k) h.2 ys out paid h.4 (omega only old.0) in
+    let a = old.1.0 in let b = next.1.0 in let n = length mask in
+    (omega only next.0,(a + b,
+     omega only (old.1.1,next.1.1,increment k),
+     omega only (old.1.2,next.1.2,N.add-mul a b n)))
+
+-- The host used to test row i before reading it. Compare that test
+-- with the new length, even if the count guard disabled the batch.
+pub prefix : (n live rows : ℕ) (required : Bool) (r i : ℕ) → S.Batch n live rows required r →
+    (i < r) ↔ ((S.ready n live rows required ≡ true) ×
+        (i < min live rows) × (n * i * (i + 1) ≤ 10000000))
+prefix n live rows required r i cert =
+    ((λ inside.
+       let enabled : S.ready n live rows required ≡ true = grind only (inside,cert.0) in
+       let fit = cert.1 enabled in
+       let one : i ≤ r - 1 = omega only inside in
+       let two : i + 1 ≤ r = omega only inside in
+       (enabled,omega only (inside,fit.1),
+        omega only (fit.2,N.mul-le-mul (N.mul-le-mul_left n one) two))),
+     λ outside. elim (dec_lt i r) [
+        yes good ↦ good
+      | no bad ↦
+          let at : r ≤ i = omega only bad in
+          let after : r + 1 ≤ i + 1 = omega only at in
+          let more = (cert.1 outside.0).3 (omega only (at,outside.1)) in
+          absurd (omega only (more,outside.2,N.mul-le-mul (N.mul-le-mul_left n at) after)) ])
+
+pub maximal : (n live rows : ℕ) (required : Bool) (r s : ℕ) →
+    S.Batch n live rows required r → S.Batch n live rows required s → r ≡ s
+maximal n live rows required r s a b =
+    let tr = prefix n live rows required r in
+    let ts = prefix n live rows required s in
+    let lo : ¬ (r < s) = λ h. absurd (omega only ((tr r a).1 ((ts r b).0 h))) in
+    let hi : ¬ (s < r) = λ h. absurd (omega only ((ts s b).1 ((tr s a).0 h))) in
+    omega only (lo,hi)
+
+pub reserved : (n live rows : ℕ) (required : Bool) (r steps : ℕ) →
+    S.Batch n live rows required r → 2 * steps ≤ twice r → steps * n ≤ 5000000
+reserved n live rows required zero steps cert spent =
+    let empty : steps ≡ 0 = omega only spent in
+    rw (empty,N.zero-mul) omega
+reserved n live rows required (suc r) steps cert spent =
+    let enabled = (prefix n live rows required (suc r) r cert).0 omega in
+    let bound = (cert.1 enabled.0).2 in
+    let same : n * (suc r - 1) * suc r ≡ twice (suc r) * n =
+        N.mul_assoc _ _ _ ∙ ap (n *◌) (N.mul_comm _ _) ∙ N.mul_comm _ _ in
+    omega only (N.mul-le-mul_right n spent,N.mul_assoc 2 steps n,same,bound)
+
+-- The kernel can stop early when every live column has a pivot. The
+-- first batch has at most live rows, and one row installs at most one
+-- pivot, so that early stop cannot change its length.
+filled : (cols mask : B.Ids) (k : ℕ) →
+    B.Full cols mask k → F.live mask k ≤ B.Count cols k
+filled cols mask zero h = omega
+filled cols mask (suc k) h =
+    let old = filled cols mask k h.0 in
+    grind only (old,h.1)
+
+pub initial : (xs : B.Vec) (cols mask : B.Ids) (ys : B.Vec) (out : B.Ids)
+    (code rows r : ℕ) (required : Bool) →
+    let n = length mask in let live = F.live mask n in
+    S.Batch n live rows required r →
+    (receipt : B.Accepted xs cols mask 0 false 0 ys out code) → receipt.0 ≡ r →
+    (receipt.6 ≡ r) × (s : ℕ) × (2 * s ≤ twice r) ×
+      (receipt.7 ≡ s * n) × (code ≡ s * n + 1) × (s * n ≤ 5000000)
+initial xs cols mask ys out code rows r required bound receipt height =
+    let n = length mask in
+    let live = F.live mask n in
+    let k = receipt.6 in
+    let fired = triangle xs cols mask k ys out receipt.7 receipt.3 receipt.11 in
+    let pre : k ≡ r = elim receipt.12 [
+        inl all ↦ omega only (all,height)
+      | inr full ↦
+          let rank = filled out mask n full.1 in
+          let lim : r ≤ live = grind only (bound.0,bound.1,N.min-le_left live rows) in
+          omega only (rank,lim,fired.0,receipt.10,height) ] in
+    let steps = fired.1.0 in
+    let cost : 2 * steps ≤ twice r = rw (sym pre) fired.1.1 in
+    (pre,steps,cost,fired.1.2,omega only (receipt.8,fired.1.2),
+        reserved n live rows required r steps bound cost)
+
+abbrev pub Sequential : ℕ → ℕ → ℕ → ℕ × ℕ
+Sequential n work zero = (1,work)
+Sequential n work (suc k) =
+    let next = work + n in
+    cond (ltb 5000000 next) (2,next) (Sequential n next k)
+
+abbrev pub follow : ℕ → ℕ × ℕ → ℕ → ℕ × ℕ
+follow n r k = cond (eqb r.0 1) (Sequential n r.1 k) r
+
+pub split : (n before k t : ℕ) →
+    Sequential n before (k + t) ≡ follow n (Sequential n before k) t
+split n before zero t = rw (N.zero-add t) refl
+split n before (suc k) t =
+    rw (N.suc-add k t)
+       (elim (dec_lt 5000000 (before + n)) [
+          yes stop ↦ rw ((ltb-eq-true_iff _ _).1 stop) refl
+        | no next ↦ rw ((ltb-eq-false_iff _ _).1 (omega only next)) (split n (before + n) k t) ])
+
+pub pass : (n before k : ℕ) → before + k * n ≤ 5000000 →
+    Sequential n before k ≡ (1,before + k * n)
+pass n before zero room = rw (N.zero-mul n,N.add-zero) refl
+pass n before (suc k) room =
+    let fits : before + n ≤ 5000000 = omega only (room,N.suc-mul k n) in
+    rw ((ltb-eq-false_iff 5000000 _).1 fits)
+        (pass n (before + n) k (omega only (room,N.suc-mul k n))
+        ∙ ap (λ a. (1,a)) (omega only (N.suc-mul k n)))
+
+abbrev pub credit : ℕ → ℕ → ℕ
+credit n before = (5000000 - before) / n
+
+-- A zero-pivot row is still usable after the first overrun. For
+-- positive work the allowance is the floor of the remaining credit.
+pub window : (n before k : ℕ) → 0 < n →
+    (k ≤ credit n before) ↔ ((k ≡ 0) ⊎ (before + k * n ≤ 5000000))
+window n before zero hn = ((λ _. inl refl),λ _. omega)
+window n before (suc k) hn =
+    let eq = N.le-div_iff_mul-le {x = suc k} {y = 5000000 - before} hn in
+    ((λ h. inr (omega only (eq.0 h,N.suc-mul k n,hn))),
+      λ h. eq.1 (grind only h))
+
+pub refusal : (n before k : ℕ) → 0 < n → credit n before < k →
+    Sequential n before k ≡ (2,before + (credit n before + 1) * n)
+refusal n before k hn refused =
+    let q = credit n before in
+    let pre : Sequential n before q ≡ (1,before + q * n) = elim ((window n before q hn).0 omega) [
+        inl empty ↦ rw (empty,N.zero-mul n,N.add-zero) refl
+      | inr paid ↦ pass n before q paid ] in
+    let more = (window n before (q + 1) hn).1 in
+    let big : 5000000 < before + q * n + n =
+          elim (dec_le (before + (q + 1) * n) 5000000) [
+            yes ok ↦ absurd (omega only (more (inr ok)))
+          | no bad ↦ omega only (bad,N.add-mul q 1 n,N.one-mul n) ] in
+    let parts : k ≡ q + suc (k - q - 1) = omega only refused in
+    let end = N.add-mul q 1 n ∙ ap (q * n +◌) (N.one-mul n) in
+    ap (Sequential n before) parts ∙ split n before q (suc (k - q - 1)) ∙
+      ap (λ r. follow n r (suc (k - q - 1))) pre ∙
+        rw ((ltb-eq-true_iff _ _).1 big) (ap (λ v. (2,v)) (omega only end))
+
+pub within : (n before k : ℕ) → 0 < n → k ≤ credit n before →
+    Sequential n before k ≡ (1,W.Cost before n k)
+within n before k hn ok =
+    let h = (window n before k hn).0 ok in
+    elim h [
+        inl empty ↦ rw empty refl
+      | inr paid ↦ pass n before k paid ∙ ap (λ v. (1,v)) (sym (W.cost before n k)) ]
+
+abbrev pub Plan : Type 0
+Plan = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub Ready : ℕ → ℕ → ℕ → Type 0
+Ready n before width = (0 < n) × (before ≤ 9007199254740991) × (0 < width)
+
+-- Decode an actual number of compressed entries, including a zero-
+-- firing primitive normalization. The width is not a billing unit.
+abbrev pub charge : ℕ → ℕ → ℕ → Bool → Plan
+charge n before k required =
+    let q = credit n before in
+    cond (leb k q) (1,k,q,before + n * k)
+      (cond required (2,k,q,before + n * (q + 1)) (3,k,q,before))
+
+pub meter : (n before width units k : ℕ) (required : Bool) →
+    Ready n before width → units ≡ k * width →
+    S.meter n before width units required ≡ charge n before k required
+meter n before width units k required ok eq =
+    let rem : units % width ≡ 0 = ap (◌% width) eq ∙ N.mul-mod_left k width in
+    let steps : units / width ≡ k = ap (◌/ width) eq ∙ N.mul-div_cancel k ok.2 in
+    let bad : eqb n 0 || eqb width 0 || ltb 9007199254740991 before ||
+             not (eqb (units % width) 0) ≡ false = grind only (ok.0,ok.1,ok.2,rem) in
+    rw (bad,steps) refl
+
+pub invalid : (n before width units : ℕ) (required : Bool) →
+    (¬ Ready n before width) ⊎ (units % width ≢ 0) →
+    S.meter n before width units required ≡ (0,0,0,0)
+invalid n before width units required h =
+    let bad : eqb n 0 || eqb width 0 || ltb 9007199254740991 before ||
+             not (eqb (units % width) 0) ≡ true = grind in
+    rw bad refl
+
+-- Convert a full operation to the old loop's status and meter. Optional
+-- refusal does not consume a single pivot of the compatible retry.
+abbrev pub result : Plan → ℕ × ℕ
+result p = (p.0,p.3)
+
+pub required : (n before width units k : ℕ) →
+    Ready n before width → units ≡ k * width →
+    result (S.meter n before width units true) ≡ Sequential n before k
+required n before width units k ok eq =
+    let m = meter n before width units k true ok eq in
+    let q = credit n before in
+    rw m (elim (dec_le k q) [
+        yes fits ↦
+            rw ((leb-eq-true_iff k q).1 fits)
+                (ap (λ v. (1,v)) (omega only (W.cost before n k,N.mul_comm k n))
+                  ∙ sym (within n before k ok.0 fits))
+      | no over ↦
+          let stop : q < k = omega only over in
+          rw ((leb-eq-false_iff k q).1 stop)
+              (ap (λ v. (2,v)) (ap (before +◌) (N.mul_comm n (q + 1)))
+                ∙ sym (refusal n before k ok.0 stop)) ])
+
+pub optional : (n before width units k : ℕ) →
+    Ready n before width → units ≡ k * width →
+    let p = S.meter n before width units false in
+    ((k ≤ credit n before) × (result p ≡ Sequential n before k)) ⊎
+    ((credit n before < k) × (p.0 ≡ 3) × (p.3 ≡ before) ×
+     (Sequential n p.3 k ≡ Sequential n before k))
+optional n before width units k ok eq =
+    let q = credit n before in
+    let m = meter n before width units k false ok eq in
+    let exact = required n before width units k ok eq in
+    let strict = meter n before width units k true ok eq in
+    rw m (elim (dec_le k q) [
+        yes fits ↦
+          let same : charge n before k false ≡ charge n before k true =
+              rw ((leb-eq-true_iff k q).1 fits) refl in
+          inl (fits,ap result (same ∙ sym strict) ∙ exact)
+      | no over ↦
+          let stop : q < k = omega only over in
+          rw ((leb-eq-false_iff k q).1 stop) (inr (stop,refl,refl,refl)) ])
+
+pub refused : (n before width units k : ℕ) →
+    Ready n before width → units ≡ k * width → credit n before < k →
+    let r = S.meter n before width units true in
+    (r.0 ≡ 2) × (r.1 ≡ k) × (r.2 ≡ credit n before) ×
+    (r.3 ≡ W.Cost before n (r.2 + 1)) × (5000000 < r.3) ×
+    ((j : ℕ) → 0 < j → j < r.2 + 1 → W.Cost before n j ≤ 5000000)
+refused n before width units k ok eq over =
+    let q = credit n before in
+    let more = (window n before (q + 1) ok.0).1 in
+    let high : 5000000 < before + (q + 1) * n =
+        elim (dec_le (before + (q + 1) * n) 5000000) [
+          yes good ↦ absurd (omega only (more (inr good)))
+        | no bad ↦ omega only bad ] in
+    let prefix : (j : ℕ) → 0 < j → j < q + 1 → W.Cost before n j ≤ 5000000 =
+        λ j pos short. elim ((window n before j ok.0).0 (omega only short)) [
+          inl empty ↦ absurd (omega only (empty,pos))
+        | inr paid ↦ rw (W.cost before n j) paid ] in
+    let bill = N.mul_comm n (q + 1) in
+    rw (meter n before width units k true ok eq,(leb-eq-false_iff k q).1 over)
+        (refl,refl,refl,omega only (W.cost before n (q + 1),bill),omega only (high,bill),prefix)
+
+-- Recover a dense iteration count from the actual compressed kernel.
+-- A replay may visit different primitive-normalization paths. The
+-- checked match suffices for the row and its full-width invoice.
+pub wide : (xs basis ends cols : Vec) (code : ℕ) (ys : Vec)
+    (w candidate : R.Row) (a : ℤ) (k before n : ℕ) →
+    let m = length ends in let ps = R.schedule basis ends cols in
+    P.Success xs basis ends cols 0 code ys →
+    W.Replay m ps false (R.row xs) w k → W.Match m candidate w a →
+    Ready n before m →
+    (code - 1 ≡ k * m) × R.Same m (R.row ys) candidate ×
+    (S.meter n before m (code - 1) true ≡ S.meter n before 1 k true) ×
+    (result (S.meter n before m (code - 1) true) ≡ Sequential n before k)
+wide xs basis ends cols code ys w candidate a k before n good replay match ok =
+    let m = length ends in
+    let invoice = R.billed xs basis ends cols code ys good in
+    let aligned = R.independent xs basis ends cols code ys w candidate a k before n good replay match in
+    let exact : code - 1 ≡ k * m = omega only (invoice.0,ap (◌* m) aligned.0) in
+    (exact,aligned.1,
+     meter n before m (code - 1) k true ok exact ∙
+         sym (meter n before 1 k k true (ok.0,ok.1,omega) (sym (N.mul-one k))),
+     required n before m (code - 1) k ok exact)
+
+-- The first eligible GCD requests a one-step quote. Later successful
+-- firings take the same quota, and the first declined firing is billed.
+pub limb : (n before k : ℕ) → Ready n before 1 →
+    let grant = S.meter n before 1 1 true in
+    let bill = S.meter n before 1 k true in
+    k ≤ grant.2 + 1 →
+    (bill.3 ≡ W.Cost before n k) × ((k ≤ grant.2) ↔ (bill.0 ≡ 1)) ×
+    ((grant.2 < k) ↔ (bill.0 ≡ 2))
+limb n before k ok bound =
+    let q = credit n before in
+    let grant = S.meter n before 1 1 true in
+    let first : grant.2 ≡ q = rw (meter n before 1 1 1 true ok refl) grind in
+    let price : before + n * k ≡ W.Cost before n k =
+        omega only (W.cost before n k,N.mul_comm n k) in
+    rw (meter n before 1 k k true ok (sym (N.mul-one k)),first)
+      (elim (dec_le k q) [
+        yes fits ↦ rw ((leb-eq-true_iff _ _).1 fits) (price,grind only fits,grind only fits)
+      | no over ↦
+          let next : q + 1 ≡ k = omega only (first,bound,over) in
+          rw ((leb-eq-false_iff k q).1 (omega only over))
+            (ap (λ j. before + n * j) next ∙ price,grind only over,grind only over) ])
+
+pub exhausted : (n before width : ℕ) (needed : Bool) → Ready n before width →
+    5000000 ≤ before →
+    (S.meter n before width 0 needed ≡ (1,0,0,before)) ×
+    (S.meter n before width width true ≡ (2,1,0,before + n))
+exhausted n before width needed ok spent =
+    let q : credit n before ≡ 0 = ap (◌/ n) (omega only spent) ∙ N.zero-div n in
+    let free = meter n before width 0 0 needed ok (sym (N.zero-mul width)) in
+    let stop = meter n before width width 1 true ok (sym (N.one-mul width)) in
+    rw (free,stop,q,N.mul-zero n,N.mul-one n,N.add-zero before) (refl,refl)
+
+-- Explicitly model the multiplication and bracketing tests made when
+-- reading back the four output words, before committing a Number.
+abbrev pub Verified : ℕ → ℕ → ℕ → ℕ → Bool → Plan → Type 0
+Verified n before width units needed p =
+    (p.1 * width ≡ units) × (n * p.2 ≤ 5000000 - before) ×
+    (5000000 - before < n * (p.2 + 1)) ×
+    (((p.0 ≡ 1) × (p.1 ≤ p.2) × (p.3 ≡ before + n * p.1)) ⊎
+     ((p.0 ≡ 2) × (needed ≡ true) × (p.2 < p.1) × (p.3 ≡ before + n * (p.2 + 1))) ⊎
+     ((p.0 ≡ 3) × (needed ≡ false) × (p.2 < p.1) × (p.3 ≡ before))) ×
+    (p.3 ≤ 9007199254740991)
+
+pub audit : (n before width units : ℕ) (needed : Bool) (p : Plan) →
+    Ready n before width → Verified n before width units needed p →
+    S.meter n before width units needed ≡ p
+audit n before width units needed (action,k,q,total) ready h =
+    let exact : credit n before ≡ q = N.div-eq_of_lt-le n
+        (omega only (h.1,N.mul_comm n q))
+        (omega only (h.2,N.mul_comm n (q + 1),N.add-mul q 1 n,N.one-mul n)) in
+    rw (meter n before width units k needed ready (sym h.0),exact) (grind only h.3)
+
+-- Subdivide the same firing stream in any way. A refusal terminates
+-- the scan, and an empty block leaves the carried meter unchanged.
+abbrev pub count : List ℕ → ℕ
+count [] = 0
+count (k ∷ ks) = k + count ks
+
+abbrev pub grouped : ℕ → ℕ → List ℕ → ℕ × ℕ
+grouped n before [] = (1,before)
+grouped n before (k ∷ ks) =
+    let p = result (S.meter n before 1 k true) in
+    cond (eqb p.0 1) (grouped n p.1 ks) p
+
+carry : (n before k : ℕ) → 0 < n → before ≤ 9007199254740991 →
+    (Sequential n before k).0 ≡ 1 → (Sequential n before k).1 ≤ 9007199254740991
+carry n before k hn lim ok =
+    elim (dec_le k (credit n before)) [
+      yes fits ↦ rw (within n before k hn fits,W.cost before n k)
+        (elim ((window n before k hn).0 fits) [
+            inl free ↦ rw (free,N.zero-mul n,N.add-zero) lim
+          | inr done ↦ omega only done ])
+    | no bad ↦
+        let e = refusal n before k hn (omega only bad) in
+        absurd (omega only (ok,ap (λ r. r.0) e)) ]
+
+pub partition : (n before : ℕ) (ks : List ℕ) → 0 < n → before ≤ 9007199254740991 →
+    grouped n before ks ≡ Sequential n before (count ks)
+partition n before [] hn lim = refl
+partition n before (k ∷ ks) hn lim =
+    let p = Sequential n before k in
+    let current = required n before 1 k k (hn,lim,omega) (sym (N.mul-one k)) in
+    let go : ℕ × ℕ → ℕ × ℕ = λ q. cond (eqb q.0 1) (grouped n q.1 ks) q in
+    let next : go p ≡ follow n p (count ks) =
+        elim (ℕ_discrete p.0 1) [
+          yes good ↦ rw ((eqb-eq-true_iff _ _).1 good) (partition n p.1 ks hn (carry n before k hn lim good))
+        | no stop ↦ rw ((eqb-eq-false_iff _ _).1 stop) refl ] in
+    ap go current ∙ next ∙ sym (split n before k (count ks))
+
+-- Compose the first actual face_basis counter with any subdivision
+-- of the remaining full-width elimination stream.
+pub whole : (xs : B.Vec) (cols mask : B.Ids) (ys : B.Vec) (out : B.Ids)
+    (code rows r : ℕ) (needed : Bool) (ks : List ℕ) →
+    let n = length mask in let live = F.live mask n in
+    0 < n → S.Batch n live rows needed r →
+    (receipt : B.Accepted xs cols mask 0 false 0 ys out code) → receipt.0 ≡ r →
+    (k : ℕ) × (receipt.6 ≡ r) × (2 * k ≤ twice r) × (receipt.7 ≡ k * n) ×
+      (grouped n (code - 1) ks ≡ Sequential n 0 (k + count ks))
+whole xs cols mask ys out code rows r needed ks hn batch receipt size =
+    let n = length mask in
+    let initialRun = initial xs cols mask ys out code rows r needed batch receipt size in
+    let k = initialRun.1 in
+    let paid : code - 1 ≡ 0 + k * n = omega only (initialRun.4,N.zero-add (k * n)) in
+    let before = pass n 0 k (omega only (initialRun.5,N.zero-add (k * n))) in
+    let limit : code - 1 ≤ 9007199254740991 = omega only (initialRun.4,initialRun.5) in
+    (k,initialRun.0,initialRun.2,initialRun.3,
+      partition n (code - 1) ks hn limit ∙
+        rw (split n 0 k (count ks),before,paid) refl)

@@ -1,0 +1,322 @@
+-- Strict orderedGcd. The budget is 4096 checks in input order, not
+-- 4096 successful divisions. The zero-divisor check occupies one slot.
+use Flow.StepGapChecked as X
+use Flow.RationalGcd as R
+use Flow.ShortDenominator as D
+use Flow.EuclidPlanChecked as E
+use Flow.EuclidBlockMeter as M
+use Flow.LimbGcd as L
+use Flow.GcdReceipt as C
+use Flow.ExtendedReceipt as H
+use LimbGcdSpec as S
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, shift_right, shift_right-div,
+    ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌∣◌, ◌<◌, ◌≤◌
+from native.Bits use two-pow-pos
+from native.Decide use dec_lt, ℕ_discrete
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right
+from native.Int use ℤ, nat_abs, of_nat, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌, ite, if_neg, if_pos
+from std.Option use Option, none, some, none-ne-some, some_inj
+from std.Path use ap, subst, subst₂, sym, refl, ◌≡◌, ◌∙◌
+
+-- The adapter tests a right shift, not a division by the candidate.
+pub guard : (k b g : ℕ) →
+    (shift_right b k < g) ↔ ((0 < g) × (b / g < 2 ^ k))
+guard k b g =
+    let q = two-pow-pos k in
+    let s = shift_right-div b k in
+    ((λ h.
+        let pos : 0 < g = omega only h in
+        let bound = (N.div-lt_iff_lt-mul q).0 (subst (◌< g) s h) in
+        (pos,(N.div-lt_iff_lt-mul pos).1
+            (subst (b <◌) (N.mul_comm g (2 ^ k)) bound))),
+     λ h. subst (◌< g) (sym s) ((N.div-lt_iff_lt-mul q).1
+          (subst (b <◌) (N.mul_comm (2 ^ k) g) ((N.div-lt_iff_lt-mul h.0).0 h.1))))
+
+-- Scale a terminal trace, preserving its exact number of divisions.
+-- Any positive common divisor passing the guard gives this bound.
+pub twice : (k a b d : ℕ) → d ∣ a → d ∣ b → shift_right b k < d →
+    (i : ℕ) × (i ≤ 2 * k) × E.Steps a b i (gcd a b) 0
+twice k a b d da db bound =
+    let r = (guard k b d).0 bound in
+    let h = D.divisions k (a / d) (b / d) r.1 in
+    let v = d * gcd (a / d) (b / d) in
+    let scaled = M.scale d r.0 h.2 in
+    let t : E.Steps a b h.0 v 0 =
+        subst₂ (λ x y. E.Steps x y h.0 v 0) (N.mul-div_cancel' d da) (N.mul-div_cancel' d db)
+          (subst (E.Steps _ _ h.0 v) (N.mul-zero d) scaled) in
+    let eq = sym (L.stop v) ∙ E.invariant t in
+    (h.0,h.1,subst (λ g. E.Steps a b h.0 g 0) eq t)
+
+pub shifted : (left a b g : ℕ) → g ≡ gcd a b → shift_right b (left / 2) < g →
+    X.euclid (suc left) a b ≡ some g
+shifted left a b g eq test =
+    let h = twice (left / 2) a b (gcd a b) (gcd-dvd_left a b) (gcd-dvd_right a b)
+        (subst (shift_right b (left / 2) <◌) eq test) in
+    R.finished h.2 (suc left) (omega only (h.1,N.mul-div-le left 2)) ∙ ap some (sym eq)
+
+pub last : (n a b : ℕ) → 0 < b → b ≡ gcd a b →
+    X.euclid (suc (suc n)) a b ≡ some b
+last n a b pos eq =
+    let div = subst (◌∣ a) (sym eq) (gcd-dvd_left a b) in
+    let t = subst (E.Steps a b 1 b) (N.mod-eq-zero_of_dvd b div) (E.scalar a b pos).0 in
+    R.finished t (suc (suc n)) omega
+
+-- If the smaller operand starts on the left the first quotient is zero.
+-- Its cost still fits: 1 + 2*2047 = 4095.
+pub small : (a b : ℕ) → (a < 2 ^ 2047) ⊎ (b < 2 ^ 2047) →
+    X.euclid 4096 a b ≡ some (gcd a b)
+small a b (inr hb) = (D.budget a b hb).6
+small a b (inl ha) = elim (dec_lt a b) [
+    yes lt ↦ let h = D.divisions 2047 b a ha in
+        R.unordered a b 4095 lt ∙ R.finished h.2 4095 (omega only h.1) ∙ ap some (S.swap b a)
+  | no ge ↦ (D.budget a b (omega only (ha,ge))).6 ]
+
+-- Index a paid move by its charge minus one. The fallback ignores any
+-- refused or ambiguous plan, and charges just the quotient it did check.
+-- A block must end on a strictly positive remainder. This distinction
+-- matters when its charge exceeds the remaining scalar budget.
+pub data Move (a b : ℕ) : ℕ → ℕ → ℕ → Type 0 where
+  single : (r : ℕ) → r ≡ a % b → Move a b 0 b r
+  batch : (k x y u v w z : ℕ) →
+      E.Count k (u + v) (w + z) → u + v < w + z →
+      of_nat u *ᶻ of_nat z -ᶻ of_nat v *ᶻ of_nat w ≡ E.sign (E.odd (suc k)) →
+      E.Times (E.Signed (E.odd (suc k)) u v w z) a b x y →
+      0 < y → y < x → x ≤ b → Move a b k x y
+
+pub division : (a b : ℕ) (r : H.Replies) (p : H.Pair) → 0 < b →
+    H.divide a b r ≡ some p → Move a b 0 b p.1
+division a b r p pos ok = single p.1 (H.quot-rem a b r p pos ok).1
+
+pub fused : (a b k x y u v w z : ℕ) (f h : H.Feed) →
+    E.Count k (u + v) (w + z) → u + v < w + z →
+    of_nat u *ᶻ of_nat z -ᶻ of_nat v *ᶻ of_nat w ≡ E.sign (E.odd (suc k)) →
+    let m = E.Signed (E.odd (suc k)) u v w z in
+    H.fused f m.0 (of_nat a) m.1 (of_nat b) ≡ some (of_nat x) →
+    H.fused h m.2 (of_nat a) m.3 (of_nat b) ≡ some (of_nat y) →
+    0 < y → y < x → x ≤ b → Move a b k x y
+fused a b k x y u v w z f h count order det px py pos lt le =
+    let m = E.Signed (E.odd (suc k)) u v w z in
+    batch k x y u v w z count order det
+      (sym (H.exact f m.0 (of_nat a) m.1 (of_nat b) (of_nat x) px),
+       sym (H.exact h m.2 (of_nat a) m.3 (of_nat b) (of_nat y) py)) pos lt le
+
+pub prefix : {a b k x y : ℕ} → 0 < b → Move a b k x y →
+    E.Steps a b (suc k) x y × (0 < k → 0 < y)
+prefix {a} {b} pos (single r eq) =
+    (subst (E.Steps a b 1 b) (sym eq) (E.scalar a b pos).0,λ h. absurd (omega only h))
+prefix {a} {b} pos (batch k x y u v w z count order det terms nz lt le) =
+    ((E.host k a b x y u v w z count order det terms nz lt).0,λ _. nz)
+
+-- At loop entry left=1+j. The host can go negative after a full
+-- batch. Truncating to zero in the model is sound only because such
+-- a batch cannot finish with a zero second operand.
+empty : (x y : ℕ) → 0 < y → X.euclid 1 x y ≡ none
+empty x zero pos = absurd (omega only pos)
+empty x (suc y) pos = refl
+
+pub debit : (a b j k x y : ℕ) → 0 < b → Move a b k x y →
+    X.euclid (suc (suc j)) a b ≡ X.euclid (suc (j - k)) x y
+debit a b j k x y nz m =
+    let p = prefix nz m in
+    elim (dec_lt j k) [
+      yes tooMuch ↦ R.overrun p.0 (suc (suc j)) (omega only tooMuch)
+         ∙ sym (empty x y (p.1 (omega only tooMuch)))
+         ∙ ap (λ n. X.euclid n x y) {x = 1} {y = suc (j - k)} (omega only tooMuch)
+    | no enough ↦ R.replay p.0 (suc (suc j))
+         ∙ ap (λ n. X.euclid n x y) {y = suc (j - k)} (omega only enough) ]
+
+-- Device receipts can vary between calls. A missing plan does not
+-- matter if the scalar fallback succeeded. No receipt at all is a
+-- different outcome from a certified rejection by the step limit.
+abbrev pub Packet : ℕ → ℕ → Type 0
+Packet a b = (k : ℕ) × (x : ℕ) × (y : ℕ) × Move a b k x y
+
+abbrev pub Device : Type 0
+Device = (a b : ℕ) → Option (Packet a b)
+
+abbrev pub Failure : Device → Type 0
+Failure f = (a : ℕ) × (b : ℕ) × (0 < b) × (f a b ≡ none)
+
+abbrev pub Reply : Type 0
+Reply = Option (Option ℕ)
+
+abbrev pub Verdict : Device → Reply → Option ℕ → Type 0
+Verdict f answer target = ((answer ≡ none) × Failure f) ⊎ (answer ≡ some target)
+
+abbrev use-packet : (a b : ℕ) → Option (Packet a b) → (ℕ → ℕ → ℕ → Reply) → Reply
+use-packet a b none next = none
+use-packet a b (some p) next = next p.0 p.1 p.2
+
+-- fuel is only a structural recursion bound. Each paid move consumes
+-- at least one scalar division, so left < fuel is preserved.
+abbrev pub walk : Device → ℕ → ℕ → ℕ → ℕ → ℕ → Reply
+walk f g zero left a b = none
+walk f g (suc fuel) left a zero = some (some g)
+walk f g (suc fuel) zero a (suc b) = some none
+walk f g (suc fuel) (suc j) a (suc b) =
+    ite (ℕ_discrete (suc b) g) (some (some g))
+      (ite (dec_lt (shift_right (suc b) (suc j / 2)) g) (some (some g))
+        (use-packet a (suc b) (f a (suc b))
+          (λ k x y. walk f g fuel (j - k) x y)))
+
+inspect : {A : Type 0} (r : Option A) → (r ≡ none) ⊎ ((p : A) × (r ≡ some p))
+inspect none = inl refl
+inspect (some p) = inr (p,refl)
+
+pub verified : (f : Device) (g fuel left a b : ℕ) → left < fuel → g ≡ gcd a b →
+    Verdict f (walk f g fuel left a b) (X.euclid (suc left) a b)
+verified f g zero left a b room eq = absurd (omega only room)
+verified f g (suc fuel) left a zero room eq = inr (ap some (ap some (eq ∙ L.stop a)))
+verified f g (suc fuel) zero a (suc b) room eq = inr refl
+verified f g (suc fuel) (suc j) a (suc b) room eq =
+    let d = ℕ_discrete (suc b) g in
+    let bound = dec_lt (shift_right (suc b) (suc j / 2)) g in
+    elim d [
+      yes same ↦ rw (if_pos _ same)
+        (inr (ap some (ap some (sym same) ∙ sym (last j a (suc b) omega (same ∙ eq)))))
+    | no diff ↦ elim bound [
+        yes fits ↦ rw (if_neg _ diff,if_pos _ fits)
+          (inr (ap some (sym (shifted (suc j) a (suc b) g eq fits))))
+      | no large ↦ elim (inspect (f a (suc b))) [
+          inl missing ↦ rw (if_neg _ diff,if_neg _ large,missing)
+            (inl (refl,(a,suc b,omega,missing)))
+        | inr found ↦
+            let p = found.0 in
+            let curr = prefix omega p.3 in
+            let next = verified f g fuel (j - p.0) p.1 p.2 (omega only room)
+                (eq ∙ sym (E.invariant curr.0)) in
+            rw (if_neg _ diff,if_neg _ large,found.1,debit a (suc b) j p.0 p.1 p.2 omega p.3)
+              next ] ] ]
+
+abbrev pub ordered : Device → ℕ → ℕ → ℕ → Reply
+ordered f a b g =
+    ite (dec_lt a (2 ^ 2047)) (some (some g))
+      (ite (dec_lt b (2 ^ 2047)) (some (some g))
+        (ite (dec_lt a b) (walk f g 4096 4094 b a) (walk f g 4096 4095 a b)))
+
+pub exact : (f : Device) (a b g : ℕ) → g ≡ gcd a b →
+    Verdict f (ordered f a b g) (X.euclid 4096 a b)
+exact f a b g eq = elim (dec_lt a (2 ^ 2047)) [
+    yes short ↦ rw (if_pos _ short)
+      (inr (ap some (ap some eq ∙ sym (small a b (inl short)))))
+  | no big ↦ elim (dec_lt b (2 ^ 2047)) [
+      yes short ↦ rw (if_neg _ big,if_pos _ short)
+        (inr (ap some (ap some eq ∙ sym (small a b (inr short)))))
+    | no large ↦ elim (dec_lt a b) [
+        yes swap ↦ rw (if_neg _ big,if_neg _ large,if_pos _ swap,R.unordered a b 4095 swap)
+          (verified f g 4096 4094 b a omega (eq ∙ S.swap a b))
+      | no keep ↦ rw (if_neg _ big,if_neg _ large,if_neg _ keep)
+          (verified f g 4096 4095 a b omega eq) ] ] ]
+
+-- The outer option records availability of checked arithmetic. The
+-- inner option has the same meaning as the old scalar implementation.
+abbrev pub strict : Device → ℤ → ℤ → Option ℕ → Reply
+strict f x y none = none
+strict f x y (some g) = ordered f (nat_abs x) (nat_abs y) g
+
+pub receipt : (f : Device) (x y : ℤ) (g t : ℕ) →
+    C.Accept (nat_abs x) (nat_abs y) g t ⊎ C.Accept (nat_abs y) (nat_abs x) g t →
+    Verdict f (strict f x y (some g)) (R.old x y)
+receipt f x y g t h = exact f (nat_abs x) (nat_abs y) g (C.magnitudes x y g t h)
+
+pub present : (f : Device) (answer : Reply) (target : Option ℕ) →
+    Verdict f answer target → answer ≢ none → answer ≡ some target
+present f answer target (inl missed) ok = absurd (ok missed.0)
+present f answer target (inr h) ok = h
+
+pub faithful : (f : Device) (x y : ℤ) (g : ℕ) → g ≡ gcd (nat_abs x) (nat_abs y) →
+    strict f x y (some g) ≢ none → (result : Option ℕ) →
+    (strict f x y (some g) ≡ some result) ↔ (R.old x y ≡ result)
+faithful f x y g eq ok result =
+    let h = present f _ _ (exact f _ _ _ eq) ok in
+    ((λ r. some_inj.0 (sym h ∙ r)),λ e. h ∙ ap some e)
+
+-- A missing initial GCD receipt or a lost scalar fallback cannot
+-- masquerade as a budget result, including at the exact boundary.
+pub unavailable : (f : Device) (x y : ℤ) (r : Option ℕ) →
+    ((g : ℕ) → r ≡ some g → g ≡ gcd (nat_abs x) (nat_abs y)) →
+    strict f x y r ≡ none →
+    ((r ≡ none) ⊎ Failure f) × (strict f x y r ≢ some none)
+unavailable f x y none initial lost =
+    (inl refl,none-ne-some none)
+unavailable f x y (some g) initial lost =
+    let v = exact f (nat_abs x) (nat_abs y) g (initial g refl) in
+    elim v [
+      inl missing ↦ (inr missing.1,λ h. none-ne-some none (sym lost ∙ h))
+    | inr ok ↦ absurd (none-ne-some (R.old x y) (sym lost ∙ ok)) ]
+
+-- Totality of the scalar fallback suffices. No prediction that a
+-- compressed prefix will always be available is needed.
+pub complete : (f : Device) → ¬ Failure f → (a b g : ℕ) → g ≡ gcd a b →
+    ordered f a b g ≡ some (X.euclid 4096 a b)
+complete f available a b g eq = elim (exact f a b g eq) [
+    inl missed ↦ absurd (available missed.1)
+  | inr ok ↦ ok ]
+
+abbrev pub scalar : Device
+scalar a b = some (0,b,a % b,single (a % b) refl)
+
+pub baseline : (a b : ℕ) → ordered scalar a b (gcd a b) ≡ some (X.euclid 4096 a b)
+baseline a b = complete scalar (λ p. none-ne-some _ (sym p.3)) a b (gcd a b) refl
+
+-- A successful normalization entails a terminal prefix of length
+-- at most 4095. A defined refusal entails at least 4096 divisions.
+pub decisions : (f : Device) (x y : ℤ) (g : ℕ) → g ≡ gcd (nat_abs x) (nat_abs y) →
+    strict f x y (some g) ≢ none →
+    let a = nat_abs x in let b = nat_abs y in
+    ((strict f x y (some g) ≡ some (some g)) ↔ R.Reached 4096 a b g) ×
+    ((strict f x y (some g) ≡ some none) ↔ R.Spent 4096 a b)
+decisions f x y g eq ok =
+    let a = nat_abs x in let b = nat_abs y in
+    let good = faithful f x y g eq ok (some g) in
+    let limit = faithful f x y g eq ok none in
+    (((λ h. R.reached 4096 a b g (good.0 h)),
+      λ r. good.1 (R.finished r.2 4096 r.1)),
+     ((λ h. R.spent 4096 a b (limit.0 h)),
+      λ s. limit.1 (R.overrun s.2 4096 omega)))
+
+-- The same in-range pair is accepted one way and over budget the
+-- other way. Only the order changes, not the common divisor.
+pub reverse : (f : Device) → ¬ Failure f → (a b g : ℕ) → b < a →
+    E.Steps a b 4095 g 0 →
+    (ordered f a b g ≡ some (some g)) × (ordered f b a g ≡ some none)
+reverse f available a b g lt steps =
+    let eq = sym (L.stop g) ∙ E.invariant steps in
+    let edge = R.boundary steps in
+    (complete f available a b g eq ∙ ap some edge.1,
+     complete f available b a g (eq ∙ S.swap a b)
+        ∙ ap some (R.unordered b a 4095 lt ∙ edge.0))
+
+pub boundary : (f : Device) → ¬ Failure f →
+    (a : ℕ) × (b : ℕ) × (0 < b) × (b < a) × (a < 2 ^ 4096) ×
+    (ordered f a b 1 ≡ some (some 1)) × (ordered f b a 1 ≡ some none)
+boundary f available =
+    let h = R.last-ok in
+    let pair = reverse f available h.0 h.1 1 h.5 h.10 in
+    (h.0,h.1,h.4,h.5,h.6,pair.0,pair.1)
+
+-- Loss of the first arithmetic receipt can occur on a pair needing
+-- just two divisions. It must not be reported as exhausted.
+abbrev pub offline : Device
+offline a b = none
+
+pub outage : (b : ℕ) → 2 ^ 2047 ≤ b →
+    (ordered offline (b + 1) b 1 ≡ none) × (X.euclid 4096 (b + 1) b ≡ some 1)
+outage zero large = absurd (omega only large)
+outage (suc b) large =
+    let n = suc b in
+    let shift : ¬ (shift_right n 2047 < 1) = λ h.
+        omega only (large,(guard 2047 n 1).0 h,(N.div-one n)) in
+    let rem : (n + 1) % n ≡ 1 =
+        N.add-mod_left n 1 ∙ N.mod-eq_of_lt (omega only large) in
+    (rw (if_neg (dec_lt (n + 1) (2 ^ 2047)) (λ h. omega only (large,h)),
+         if_neg (dec_lt n (2 ^ 2047)) (λ h. omega only (large,h)),
+         if_neg (dec_lt (n + 1) n) (λ h. omega only h),
+         if_neg (ℕ_discrete n 1) (λ h. omega only (large,h)),
+         if_neg (dec_lt (shift_right n 2047) 1) shift) refl,
+     R.replay (E.scalar (n + 1) n omega).0 4096
+       ∙ ap (X.euclid 4095 n) rem
+       ∙ R.replay (E.scalar n 1 omega).0 4095
+       ∙ ap (X.euclid 4094 1) (N.mod-one n))

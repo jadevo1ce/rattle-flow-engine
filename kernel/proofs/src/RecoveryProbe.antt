@@ -1,0 +1,105 @@
+-- Recovery review follows the first debit and precedes the primary
+-- proposal. On a miss the primary reservation is consumed in full.
+use LpControlSpec as S
+use RecoverPlanSpec as G
+use Flow.RecoverPlan as R
+use Flow.TinyLeaf as T
+use Flow.PreparationFailure as F
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+from std.Logic use ◌≢◌, ◌↔◌, inr
+from std.Option use Option, some, none
+
+abbrev pub Plan : Type 0
+Plan = G.Plan
+
+pub malformed : (expected : ℕ) (raw : Option ℕ) →
+    raw ≢ some expected → F.checked expected raw ≡ none
+malformed expected raw bad = F.rejected expected raw (inr bad)
+
+-- Code 3 always retains the original face request. An ambiguous
+-- column can promote numeric recovery only when both guards hold.
+pub review : (face suspect ambiguous mixed supported : Bool) (raw : Option ℕ) (k : ℕ) →
+    F.checked (S.probe face suspect ambiguous mixed supported) raw ≡ some k →
+    (raw ≡ some k) × (1 ≤ k) × (k ≤ 3) ×
+    (eqb k 3 ≡ face && suspect) ×
+    (not (eqb k 1) ≡ face || (ambiguous && not suspect && not mixed && supported))
+review face suspect ambiguous mixed supported raw k h =
+    let ok = F.accepted (S.probe face suspect ambiguous mixed supported) k raw h in
+    (ok.0,grind only ok.1,grind only ok.1,grind only ok.1,grind only ok.1)
+
+abbrev request : Bool → Bool → Bool → Bool → Bool → Bool → R.Flags
+request enabled z scaled proved high blocks = record {
+    face = enabled; originalZero = z; supported = true; zeroRhs = scaled;
+    suspect = false; tiny = false; infeasible = proved; mixed = false;
+    peak = enabled && high; blocks = blocks; }
+
+-- Connect the accepted observation to the existing tiny-leaf grant.
+-- No new reservation or second proposal is introduced by promotion.
+pub promoted : (m n l u b : ℕ) (z scaled proved high blocks halt retry : Bool)
+    (raw : Option ℕ) (k : ℕ) → m ≤ 12 → n ≤ 20 → R.Range m n l →
+    F.checked (S.probe false false true false true) raw ≡ some k →
+    let before = request false z scaled proved high blocks in
+    let after = request (not (eqb k 1)) z scaled proved high blocks in
+    (R.Start m n l before halt u b ≡ R.Start m n l after halt u b) ×
+    (R.plan m n l before retry ≡ (3,l,0,0,0)) ×
+    (R.plan m n l after retry ≡ (cond (proved || G.large m n || high) 1 3,l,0,0,0))
+promoted m n l u b z scaled proved high blocks halt retry raw k hm hn valid h =
+    let enabled = (review false false true false true raw k h).4 in
+    (rw enabled (T.same-work m n l u b z scaled proved high blocks halt hm hn).0,
+     (T.route m n l z scaled proved high blocks retry valid).0,
+     rw enabled (T.route m n l z scaled proved high blocks retry valid).1)
+
+pub budget : (miss used cap fee : ℕ) (halt : Bool) (raw : Option ℕ) (k : ℕ) →
+    F.checked (S.fallback miss used cap fee halt) raw ≡ some k →
+    (raw ≡ some k) × (1 ≤ k) × (k ≤ 3) ×
+    ((k ≡ 2) ↔ ((miss ≡ 1) × (used + fee ≤ cap))) ×
+    ((k ≡ 3) ↔ ((miss ≡ 2) × (used + fee ≤ cap) × (halt ≡ false))) ×
+    (cap < used + fee → k ≡ 1)
+budget miss used cap fee halt raw k h =
+    let ok = (F.accepted (S.fallback miss used cap fee halt) k raw h) in
+    let eq = ok.1 in
+    (ok.0,grind only eq,grind only eq,
+     (λ v. (grind,grind),λ v. grind),(λ v. (grind,grind,grind),λ v. grind),λ v. grind)
+
+-- No free retry can issue a fresh auxiliary or rank request.
+pub replay : (m n l u b : ℕ) (s : R.Flags) (halt : Bool) → R.Range m n l →
+    let p = R.plan m n l s true in
+    (p.3 ≡ 0) × (S.fallback p.3 u b p.4 halt ≡ 1)
+replay m n l u b s halt valid =
+    let eq = R.replay m n l s valid in (rw eq refl,rw eq (grind))
+
+abbrev pub pay : Plan → R.Attempt → ℕ → R.Bill
+pay p t k =
+    cond (eqb k 2 && t.safe) (R.residual p (t.trial p.2))
+      (cond (eqb k 3 && t.rankEnabled) (R.basis p t.rankResult)
+        (p.1,0,0,R.stopped))
+
+-- Bind actual refusal codes to the original ledger. The rank
+-- callback is not enabled after exhaustion. The separate safe
+-- conversion check is still required before the auxiliary solve.
+pub declined : (p : Plan) (u b : ℕ) (t : R.Attempt) (raw : Option ℕ) (k : ℕ) →
+    t.propose p ≡ none → (t.rankEnabled ≡ true → t.exhausted ≡ false) →
+    F.checked (S.fallback p.3 u b p.4 t.exhausted) raw ≡ some k →
+    pay p t k ≡ R.run p u b t
+declined p u b t raw k miss ready h =
+    let ok = (F.accepted (S.fallback p.3 u b p.4 t.exhausted) k raw h).1 in
+    let aux : eqb k 2 && t.safe ≡ eqb p.3 1 && t.safe && leb (u + p.4) b = grind only ok in
+    let rank : eqb k 3 && t.rankEnabled ≡ eqb p.3 2 && t.rankEnabled && leb (u + p.4) b =
+        grind only (ok,ready) in
+    let same : pay p t k ≡ R.declined p u b t = rw (aux,rank) refl in
+    same ∙ sym (ap (R.settle p u b t) miss)
+
+pub charged : (p : Plan) (u b : ℕ) (t : R.Attempt) (raw : Option ℕ) (k : ℕ) →
+    u ≤ b → t.propose p ≡ none → (t.rankEnabled ≡ true → t.exhausted ≡ false) →
+    F.checked (S.fallback p.3 u b p.4 t.exhausted) raw ≡ some k →
+    let bill = pay p t k in
+    (p.1 ≤ bill.0) × (bill.0 ≤ p.1 + p.2) × (u + bill.1 ≤ b) ×
+    (bill.3 ≡ R.incomplete → (p.3 ≡ 2) × (bill.0 ≡ p.1)) ×
+    (bill.3 ≡ R.infeasible → (p.3 ≡ 1) × (t.safe ≡ true)) × (bill.3 ≢ R.unbounded)
+charged p u b t raw k room miss ready h =
+    let eq = declined p u b t raw k miss ready h in
+    let z = R.no-refund p u b t miss in
+    rw eq (z.0,z.1,(R.ledger p u b t room).1,z.2,z.3,z.4)

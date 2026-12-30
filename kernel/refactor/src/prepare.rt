@@ -1,0 +1,97 @@
+use crate::{Scalar, polish, roster, staging};
+use std::num::MaybeNan;
+
+ghost { from Rattle.refactor.specs.Prepare use Built, Completed, Skipped, eligible, ok };
+ghost { from Rattle.refactor.specs.Staging use Indices };
+
+fn usable(x: Scalar) -> bool
+    ensures { result ≡ ok x }
+{
+    (x.abs() < MaybeNan::new(f64::INFINITY)) & (x.abs() > 1e-9)
+}
+
+// Read columns in their original order, even though factorization places
+// basic columns first. The compressed prefix cannot enter a second time.
+fn hit(table: &[Scalar], position: &[u32], rows: usize, i: usize, j: usize) -> bool
+    requires {
+        (rows ≤ 192) × (i < rows) × (length position.now ≤ 512) ×
+        (j < length position.now) × (length table.now ≡ rows * 1032) ×
+        Indices position.now (length position.now)
+    }
+    ensures { result ≡ eligible table.now position.now rows i j }
+{
+    let col = position[j] as usize;
+    !(col < rows) & usable(table[i * 1032 + col])
+}
+
+fn first(table: &[Scalar], position: &[u32], rows: usize, i: usize) -> usize
+    requires {
+        (rows ≤ 192) × (i < rows) × (rows < length position.now) ×
+        (length position.now ≤ 512) × (length table.now ≡ rows * 1032) ×
+        Indices position.now (length position.now)
+    }
+    ensures range { result ≤ length position.now - rows }
+    ensures skipped { Skipped table.now position.now rows i result }
+    ensures found { result < length position.now - rows → eligible table.now position.now rows i result ≡ true }
+{
+    let end = position.len() - rows;
+    let mut j = 0usize;
+    while j < end {
+        if hit(table, position, rows, i, j) { return j; }
+        j += 1;
+    }
+    end
+}
+
+fn build(source: &[Scalar], rhs: &[Scalar], basis: &[u32],
+         order: &mut [u32], position: &mut [u32],
+         table: &mut [Scalar], matrix: &mut [Scalar], inverse: &mut [Scalar],
+         solution: &mut [Scalar], residual: &mut [Scalar], candidate: &mut [Scalar]) -> bool
+    requires { length basis.now ≡ length rhs.now }
+    ensures { result ≡ true → Built source.now rhs.now basis.now order.new position.new table.new solution.new }
+{
+    if roster::order_basis(basis, order, position) != 1 { return false; }
+    polish::polish(source, rhs, order, position, table, matrix, inverse,
+                   solution, residual, candidate, true) == 1
+}
+
+// Rebuild once, save the first solution for the host's Phase I gate, then
+// replace artificial columns in row order. Every accepted exchange uses
+// a fresh factorization. A zero status discards all writable buffers.
+pub fn run_prepare(source: &[Scalar], rhs: &[Scalar], basis: &mut [u32],
+                   order: &mut [u32], position: &mut [u32],
+                   table: &mut [Scalar], matrix: &mut [Scalar], inverse: &mut [Scalar],
+                   solution: &mut [Scalar], residual: &mut [Scalar], candidate: &mut [Scalar],
+                   initial: &mut [Scalar]) -> u32
+    ensures bound { result ≤ length rhs.now + 1 }
+    ensures status { result ≤ 193 }
+    ensures trace {
+        0 < result → Completed source.now rhs.now basis.old initial.new
+            basis.new order.new position.new table.new solution.new result
+    }
+{
+    let m = rhs.len();
+    let w = position.len();
+    if m == 0 || m > 192 || w <= m || w > 512 { return 0; }
+    if source.len() != m * w || basis.len() != m || order.len() != w { return 0; }
+    if table.len() != m * 1032 || matrix.len() != m * 1032 || inverse.len() != m * 1032 { return 0; }
+    if solution.len() != m || residual.len() != m || candidate.len() != m || initial.len() != m { return 0; }
+    if !staging::numeric(source, 0, source.len()) || !staging::numeric(rhs, 0, m) { return 0; }
+    if !build(source, rhs, basis, order, position, table, matrix, inverse,
+              solution, residual, candidate) { return 0; }
+    staging::block(solution, initial);
+    let n = w - m;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < m {
+        if (basis[i] as usize) < n { i += 1; continue; }
+        let j = first(table, position, m, i);
+        if j == n { i += 1; continue; }
+        basis[i] = j as u32;
+        if !build(source, rhs, basis, order, position, table, matrix, inverse,
+                  solution, residual, candidate) { return 0; }
+        count += 1;
+        i += 1;
+    }
+    (count + 1) as u32
+}

@@ -1,0 +1,169 @@
+ghost { from Rattle.frontier.specs.Finite use volume };
+// Signed coefficients are biased by 65535. The host admits only integral
+// inputs in [-65535,65535], including the objective and the right hand side.
+type Matrix = [u32; 8192];
+type Columns = [u32; 64];
+
+fn magnitude(value: u32) -> u32
+    ensures left { value ≤ 65535 → result + value ≡ 65535 }
+    ensures right { 65535 ≤ value → result + 65535 ≡ value }
+{
+    if value < 65535 { 65535 - value } else { value - 65535 }
+}
+
+// State 64 means no unknown, 65 means either multiple unknowns or a
+// non-unit coefficient. A smaller state names the sole unknown column.
+fn unit_step(old: usize, j: usize, known: u32, a: u32) -> usize
+    requires { j < 64 }
+    ensures keep { (0 < known ⊎ a ≡ 65535) → result ≡ old }
+    ensures take {
+        known ≡ 0 → a ≢ 65535 →
+        (result < 64 ↔ (old ≡ 64 × (a ≡ 65534 ⊎ a ≡ 65536)))
+    }
+    ensures index { known ≡ 0 → a ≢ 65535 → result < 64 → result ≡ j }
+{
+    if known != 0 || a == 65535 { return old; }
+    if old == 64 && (a == 65534 || a == 65536) { return j; }
+    65
+}
+
+fn infer(a: &Matrix, row: usize, n: usize, known: &mut Columns) -> bool
+    requires { row < 128 × n ≤ 64 }
+{
+    let mut last = 64usize;
+    for j in 0..n {
+        last = unit_step(last, j, known[j], a[row * 64 + j]);
+    }
+    if last >= 64 { return false; }
+    known[last] = 1;
+    true
+}
+
+// Only a same-sign equation can bound its terms separately.
+fn tighten(old: u32, a: u32, b: u32) -> u32
+    ensures ignore { a ≡ 0 → result ≡ old }
+    ensures shrink { result ≤ old }
+    ensures take { 0 < a → b / a < old → result ≡ b / a }
+    ensures keep { 0 < a → old ≤ b / a → result ≡ old }
+{
+    if a == 0 { return old; }
+    let cap = b / a;
+    if cap < old { cap } else { old }
+}
+
+fn extend_sign(positive: bool, negative: bool, value: u32) -> (bool, bool)
+    ensures plus { result.0 ≡ true ↔ (positive ≡ true × 65535 ≤ value) }
+    ensures minus { result.1 ≡ true ↔ (negative ≡ true × value ≤ 65535) }
+{
+    (positive & (value >= 65535), negative & (value <= 65535))
+}
+
+fn bound(a: &Matrix, row: usize, b: u32, n: usize, upper: &mut Columns)
+    requires { row < 128 × n ≤ 64 }
+{
+    let mut positive = b >= 65535;
+    let mut negative = b <= 65535;
+    for j in 0..n {
+        let v = a[row * 64 + j];
+        let next = extend_sign(positive, negative, v);
+        positive = next.0;
+        negative = next.1;
+    }
+    if positive || negative {
+        for k in 0..n {
+            let value = magnitude(a[row * 64 + k]);
+            upper[k] = tighten(upper[k], value, magnitude(b));
+        }
+    }
+}
+
+fn finite_product(spent: u32, cap: u32, budget: u64) -> u32
+    ensures allowed { result ≤ 4096 × result ≤ budget }
+    ensures exact { 0 < result → result ≡ spent * (cap + 1) }
+    ensures fits {
+        spent ≤ 4096 → cap < 4096 → spent * (cap + 1) ≤ 4096 →
+        spent * (cap + 1) ≤ budget → result ≡ spent * (cap + 1)
+    }
+{
+    if spent > 4096 || cap >= 4096 { return 0; }
+    let product = spent * (cap + 1);
+    if product > 4096 || (product as u64) > budget { return 0; }
+    product
+}
+
+// Each pair is (first column, group size). Only singleton groups confer
+// integrality. Each successful sweep marks at least one new column.
+// Unbounded columns retain 65535, whose radix always exceeds the budget.
+fn enumerate(a: &Matrix, rhs: &[u32; 128], groups: &[(u32, u32)],
+                     n: usize, m: usize, budget: u64, upper: &mut Columns, reverse: bool) -> u32
+    ensures allowed { result ≤ 4096 × result ≤ budget }
+    ensures domain { 0 < result → (0 < n × n ≤ 64 × 0 < m × m ≤ 128) }
+    ensures candidates { 0 < result → result ≡ volume upper.new n }
+{
+    if n == 0 || m == 0 || n > 64 || m > 128 || budget == 0 { return 0; }
+    let mut known = [0u32; 64];
+    for &group in groups {
+        if group.1 == 1 {
+            let index = group.0 as usize;
+            if index >= n { return 0; }
+            known[index] = 1;
+        }
+    }
+    for sweep in 0..n {
+        let mut changed = false;
+        for row in 0..m {
+            let point = if reverse { m-1-row } else { row };
+            if infer(a, point, n, &mut known) { changed = true; }
+        }
+        if !changed { break; }
+    }
+    for i in 0..n {
+        if known[i] == 0 { return 0; }
+        upper[i] = 65535;
+    }
+    for r in 0..m {
+        let point = if reverse { m-1-r } else { r };
+        bound(a, point, rhs[point], n, upper);
+    }
+    let mut spent = 1u32;
+    let mut j = 0;
+    while j < n {
+        spent = finite_product(spent, upper[j], budget);
+        if spent == 0 { return 0; }
+        j += 1;
+    }
+    spent
+}
+
+pub fn finite_policy(a: &Matrix, rhs: &[u32; 128], groups: &[(u32, u32)],
+                     n: usize, m: usize, budget: u64, upper: &mut Columns) -> u32
+    ensures allowed { result ≤ 4096 × result ≤ budget }
+    ensures domain { 0 < result → (0 < n × n ≤ 64 × 0 < m × m ≤ 128) }
+    ensures candidates { 0 < result → result ≡ volume upper.new n }
+{
+    enumerate(a,rhs,groups,n,m,budget,upper,false)
+}
+
+// A reversed equation sweep must infer the same box. It may require
+// more passes, but each productive pass removes at least one unknown.
+pub fn review_finite_policy(a: &Matrix, rhs: &[u32; 128], groups: &[(u32, u32)],
+                     n: usize, m: usize, budget: u64, upper: &mut Columns) -> u32
+    ensures allowed { result ≤ 4096 × result ≤ budget }
+    ensures domain { 0 < result → (0 < n × n ≤ 64 × 0 < m × m ≤ 128) }
+    ensures candidates { 0 < result → result ≡ volume upper.new n }
+{
+    enumerate(a,rhs,groups,n,m,budget,upper,true)
+}
+
+pub fn checks() -> bool {
+    let mut a = [65535u32; 8192];
+    let mut b = [65535u32; 128];
+    let mut upper = [0u32; 64];
+    a[0] = 65533;
+    a[1] = 65534;
+    b[0] = 65530;
+    if finite_policy(&a, &b, &[(0, 2)], 2, 1, 18, &mut upper) != 0 { return false; }
+    if finite_policy(&a, &b, &[(0, 1)], 2, 1, 17, &mut upper) != 0 { return false; }
+    if review_finite_policy(&a, &b, &[(0, 1)], 2, 1, 18, &mut upper) != 18 { return false; }
+    upper[0] == 2 && upper[1] == 5
+}

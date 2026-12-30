@@ -1,0 +1,190 @@
+-- A strict retry asks proposalDecision to select a native engine on a
+-- fresh table. Its limit is already the remaining quota. An unavailable
+-- engine raises at the legacySolve guard before touching the old tableau.
+use RecoverPlanSpec as P
+use Flow.RecoveryRefinement as R
+from Flow.RecoveryRefinement use Mode, narrow, wide, block, Reply, miss, raised, found, Calls, View, Events, count, debit
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+from std.Logic use ◌⊎◌, inl, inr
+
+abbrev pub hostReplay : Bool → Bool → Bool
+hostReplay retry strict = retry && not strict
+
+abbrev pub guarded : {A X : Type 0} → Calls A X → (ℕ → X → A) → Calls A X
+guarded f fail = record {
+    enabled = f.enabled;
+    engine = f.engine;
+    compatible = λ key _ s. (s,raised (fail key s));
+    prepare = f.prepare;
+    restore = f.restore;
+}
+
+abbrev pub engines : Events → ℕ
+engines es = count 1 es + count 2 es + count 3 es
+
+abbrev pub stopped : Events → ℕ
+stopped es = count 5 es + count 6 es
+
+abbrev Raised : {A : Type 0} → Reply A → Type 0
+Raised {A} reply = (e : A) × reply ≡ raised e
+
+-- Bound the sum over all engines, including any reduced block child.
+-- A second property excludes every hidden success without a native call.
+abbrev pub Trace : {A X : Type 0} → View A X → Type 0
+Trace v =
+    (engines v.2 ≤ 1) ×
+    (0 < stopped v.2 → Raised v.1) ×
+    (engines v.2 ≡ 0 → ((v.1 ≡ miss) ⊎ Raised v.1))
+
+mod _ {A X : Type 0} (f : Calls A X) (fail : ℕ → X → A) where
+  abbrev run : Calls A X
+  run = guarded f fail
+
+  empty : (s : X) → Trace {A = A} (s,miss,[])
+  empty s = (omega,λ h. absurd (omega only h),λ _. inl refl)
+
+  denied : (key q : ℕ) (s : X) → 5 ≤ key → Trace (R.compat run key q s)
+  denied key q s ge =
+      (grind only ge,λ _. (fail key s,refl),λ _. inr (fail key s,refl))
+
+  probe : (tag key q : ℕ) (s : X) → 1 ≤ tag → tag ≤ 3 → 5 ≤ key →
+      Trace (R.probe run tag key q s)
+  probe tag key q s lo hi ge = inspect (f.engine tag q s)
+    where
+      inspect : (p : X × Reply A × Bool) →
+          Trace (R.prepend tag q (R.after run key q p.0 p.1 p.2))
+      inspect (t,miss,false) =
+          (grind only (lo,hi,ge),λ _. (fail key t,refl),λ _. inr (fail key t,refl))
+      inspect (t,miss,true) =
+          (grind only (lo,hi),λ h. absurd (grind only (hi,h)),λ _. inl refl)
+      inspect (t,found k a,b) =
+          (grind only (lo,hi),λ h. absurd (grind only (hi,h)),λ h. absurd (grind only (lo,hi,h)))
+      inspect (t,raised e,b) =
+          (grind only (lo,hi),λ _. (e,refl),λ _. inr (e,refl))
+
+  blocks : (q : ℕ) (s : X) → Trace (R.blocks run 6 q s)
+  blocks q s =
+      elim (f.enabled s) as (λ enabled. Trace (cond enabled (R.probe run 3 6 q s) (R.compat run 6 q s))) [
+        true ↦ probe 3 6 q s omega omega omega
+      | false ↦ denied 6 q s omega ]
+
+  -- Committing the selected pair retains both failure and refusal.
+  -- A successful child is the only case where restoration can run.
+  held : (q : ℕ) (s : X) (reply : Reply A) → Raised reply →
+      Raised (R.finish run q s reply).1
+  held q s reply h = (h.0,ap (λ r. (R.finish run q s r).1) h.1)
+
+  committed : (q : ℕ) (v : View A X) → Trace v → Trace (R.commit run q v)
+  committed q v h =
+      (omega only h.0,λ stop. held q v.0 v.1 (h.1 (omega only stop)),
+       λ eq. elim (h.2 (omega only eq)) [
+         inl missed ↦ inl (ap (λ r. (R.finish run q v.0 r).1) missed)
+       | inr error ↦ inr (held q v.0 v.1 error) ])
+
+  resumed : (q : ℕ) (s : X) (ok : Option Bool) →
+      Trace (R.continue run q (R.blocks run 6 q) (R.blocks run 6) s ok)
+  resumed q s none = blocks q s
+  resumed q s (some false) = committed q (s,miss,[]) (empty s)
+  resumed q s (some true) = committed q (R.blocks run 6 (q - 1) s) (blocks (q - 1) s)
+
+  dispatched : (mode : Mode) (big ready small : Bool) (q : ℕ) (s : X) →
+      Trace (R.legacy run mode big false ready small q s)
+  dispatched narrow big false small q s = empty s
+  dispatched wide big false small q s = empty s
+  dispatched block big false small q s = empty s
+  dispatched narrow big true small q s = probe 1 5 q s omega omega omega
+  dispatched block big true small q s = blocks q s
+  dispatched wide big true true q s = probe 2 6 q s omega omega omega
+  dispatched wide false true false q s = blocks q s
+  dispatched wide true true false q s =
+      let p = R.attempt run q s in
+      let got = resumed q p.0 p.1 in
+      (omega only got.0,λ z. got.1 (omega only z),λ z. got.2 (omega only z))
+
+  abbrev pub execute : Mode → ℕ → ℕ → ℕ → Bool → Bool → Bool →
+      Option P.Proposal → Option P.Proposal → X → View A X
+  execute mode m n q retry supported small reply child s =
+      R.machine run mode m n q (hostReplay retry true) supported small reply child s
+
+  pub strict : (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) →
+      Trace (execute mode m n q retry supported small reply child s)
+  strict mode m n q retry supported small reply child s =
+      let direct = dispatched mode (P.large m n) (R.ready mode m n q supported) small q s in
+      let got = subst Trace (sym (R.equivalent run mode m n q false supported small reply child s)) direct in
+      elim retry as (λ r. Trace (execute mode m n q r supported small reply child s)) [
+        true ↦ got | false ↦ got ]
+
+  -- Only accepted native step counts need a bound. The strict guard
+  -- never enters a host tableau, even when the block preflight fails.
+  pub reserved : (mode : Mode) (m n q spent spare ceiling : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) →
+      ((key limit : ℕ) → (u : X) → debit limit (f.engine key limit u).1 ≤ limit) →
+      spent + q + spare ≤ ceiling →
+      spent + debit q (execute mode m n q retry supported small reply child s).1 + spare ≤ ceiling
+  reserved mode m n q spent spare ceiling retry supported small reply child s measured room =
+      R.budget run mode m n q spent spare ceiling (hostReplay retry true) supported small reply child s
+          (record { nativeLimit = measured; hostLimit = λ _ _ _. omega; }) room
+
+  pub found-native : (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) (k : ℕ) (a : A) →
+      let v = execute mode m n q retry supported small reply child s in
+      v.1 ≡ found k a → (engines v.2 ≡ 1) × (stopped v.2 ≡ 0)
+  found-native mode m n q retry supported small reply child s k a eq =
+      let v = execute mode m n q retry supported small reply child s in
+      let h = strict mode m n q retry supported small reply child s in
+      let active : ¬ (engines v.2 ≡ 0) = λ zero. elim (h.2 zero) [
+          inl missed ↦ absurd (grind only (eq,missed))
+        | inr error ↦ absurd (grind only (eq,error.1)) ] in
+      let free : ¬ (0 < stopped v.2) = λ stop. absurd (grind only (eq,(h.1 stop).1)) in
+      (omega only (active,h.0),omega only free)
+
+  -- Even a stale or malformed planning receipt yields the same sequence
+  -- as the verified Rattle proposal, including the folded block child.
+  pub planned : (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) →
+      execute mode m n q retry supported small reply child s ≡
+      R.execute run (P.proposal (R.code mode) m n q false supported small)
+        false child q s
+  planned mode m n q retry supported small reply child s =
+      let native = R.equivalent run mode m n q false supported small reply child s
+          ∙ sym (R.planned run mode m n q false supported small child s) in
+      elim retry as (λ r. execute mode m n q r supported small reply child s ≡
+          R.execute run (P.proposal (R.code mode) m n q false supported small) false child q s) [
+        true ↦ native | false ↦ native ]
+
+  pub consumed : (tag key q : ℕ) (s t : X) →
+      f.engine tag q s ≡ (t,miss,true) →
+      R.probe run tag key q s ≡ (t,miss,(tag,q) ∷ []) ×
+      debit q (R.probe run tag key q s).1 ≡ q
+  consumed tag key q s t declined =
+      let h = R.declined run tag key q s t declined in
+      (h,ap (λ v. debit q v.1) h)
+
+  pub unavailable : (tag key q : ℕ) (s t : X) →
+      f.engine tag q s ≡ (t,miss,false) →
+      R.probe run tag key q s ≡ (t,raised (fail key t),(tag,q) ∷ (key,q) ∷ [])
+  unavailable tag key q s t bad = R.fault run tag key q s t bad
+
+  -- An invalid basis can pass the structural checks and fail a later
+  -- primal/dual proof. Its reported steps have already been spent.
+  -- A different engine or shape can be chosen on retry; the unused
+  -- suffix alone pays for it, even on a full refusal.
+  pub two-attempts : (first second : Mode) (m n m' n' q spent spare ceiling : ℕ)
+      (supported small supported' small' : Bool)
+      (reply child reply' child' : Option P.Proposal) (s t : X) (k : ℕ) (a : A) →
+      ((key limit : ℕ) → (u : X) → debit limit (f.engine key limit u).1 ≤ limit) →
+      spent + q + spare ≤ ceiling →
+      (execute first m n q false supported small reply child s).1 ≡ found k a →
+      let v = execute second m' n' (q - k) true supported' small' reply' child' t in
+      spent + k + debit (q - k) v.1 + spare ≤ ceiling
+  two-attempts first second m n m' n' q spent spare ceiling supported small supported' small'
+      reply child reply' child' s t k a measured room hit =
+      let paid = reserved first m n q 0 0 q false supported small reply child s measured omega in
+      let bound : k ≤ q = omega only (paid,ap (debit q) hit) in
+      reserved second m' n' (q - k) (spent + k) spare ceiling true supported' small' reply' child' t
+          measured (omega only (room,bound))

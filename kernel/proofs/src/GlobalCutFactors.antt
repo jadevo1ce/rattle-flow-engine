@@ -1,0 +1,360 @@
+-- Relate the actual u16 cut_factors packet to GlobalAxes.parts.
+-- The original indices are shifted by one, so a zero tag still means
+-- the factor 1. No coefficient is inspected or discarded by this pass.
+use GlobalPlanSpec as S
+use Flow.GlobalAxes as G
+use Flow.FixedCoordinates as F
+from GlobalPlanSpec use Tags, at, scatter
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from native.Int use of_nat
+from native.List use length, set, get_or, length-set, get_or-set_same, get_or-set-ne, ext_get_or
+from native.Decide use ℕ_discrete
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, ◌||◌
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use ◌*◌ as ◌*ʳ◌, ◌+◌ as ◌+ʳ◌
+
+abbrev pub words : F.Poly → Tags
+words [] = []
+words (t ∷ p) = (t.1 + 256 * t.2) ∷ words p
+
+size : (p : F.Poly) → length (words p) ≡ length p
+size [] = refl
+size (t ∷ p) = ap suc (size p)
+
+abbrev pub Small : F.Poly → Type 0
+Small p = S.Small (G.pack p) (length (G.pack p))
+
+bounds : (t : F.Triple) (p : F.Poly) → Small (t ∷ p) →
+    (t.1 ≤ 64) × (t.2 ≤ 64) × Small p
+bounds t p h = (h 0 omega,h 1 omega,λ j lt. h (suc (suc j)) (omega only lt))
+
+pub bytes : (l r : ℕ) → l ≤ 64 → r ≤ 64 →
+    ((l + 256 * r) % 256 ≡ l) × ((l + 256 * r) / 256 ≡ r) × (l + 256 * r < 65536)
+bytes l r left right = (omega,omega,omega)
+
+-- Nothing in the suffix can overwrite either previously emitted side.
+-- During the iteration the two filled lengths are a and i-a.
+pub preserved : (x n i a : ℕ) (out ws : Tags) (j : ℕ) → a ≤ i →
+    i + length ws ≡ n → (j < a ⊎ n - (i - a) ≤ j) →
+    at (scatter x n i (a,out) ws).1 j ≡ at out j
+preserved x n i a out [] j le room prior = refl
+preserved x n i a out (w ∷ ws) j le room prior =
+    let l = w % 256 in let r = w / 256 in
+    let hit = eqb l x || eqb r x in
+    let split : (hit ≡ true) ⊎ (hit ≡ false) = grind_qf in
+    elim split [
+      inl active ↦
+        let v = i * 256 + cond (eqb l x) r l in
+        let ne : a ≢ j = grind_qf only (prior,le,room) in
+        let held : (j < a + 1) ⊎ (n - (i + 1 - (a + 1)) ≤ j) =
+            grind_qf only (prior,le,room) in
+        rw active (preserved x n (i + 1) (a + 1) (set out a v) ws j omega omega held ∙
+          get_or-set-ne out a j v 0 ne)
+    | inr other ↦
+        let k = n - 1 - (i - a) in
+        let ne : k ≢ j = grind_qf only (prior,le,room) in
+        let held : (j < a) ⊎ (n - (i + 1 - a) ≤ j) =
+            grind_qf only (prior,le,room) in
+        rw other (preserved x n (i + 1) a (set out k i) ws j omega omega held ∙
+          get_or-set-ne out k j i 0 ne) ]
+
+-- Decode just the cells the adapter reads. A uses the upper byte as
+-- the source index. C uses the whole word and walks from the back.
+abbrev pub Source : Type 0
+Source = ℕ → F.Triple
+
+abbrev pub source : F.Poly → Source
+source p i = get_or p i (of_nat 0,0,0)
+
+abbrev pub coeff : Source → Tags → ℕ → ℕ → F.Poly
+coeff src out a zero = []
+coeff src out a (suc k) =
+    let w = at out a in ((src (w / 256)).0,w % 256,0) ∷ coeff src out (a + 1) k
+
+abbrev pub rest : Source → Tags → ℕ → ℕ → F.Poly
+rest src out b zero = []
+rest src out b (suc k) = src (at out (b - 1)) ∷ rest src out (b - 1) k
+
+abbrev Reads : Source → ℕ → F.Poly → Type 0
+Reads src i [] = Unit
+Reads src i (t ∷ p) = (src i ≡ t) × Reads src (i + 1) p
+
+reads : (src : Source) (i : ℕ) (p : F.Poly) →
+    ((k : ℕ) → src (i + k) ≡ source p k) → Reads src i p
+reads src i [] offset = tt
+reads src i (t ∷ p) offset =
+    let same : i ≡ i + 0 = omega in
+    (ap src same ∙ offset 0,
+      reads src (i + 1) p (λ k. let step : i + 1 + k ≡ i + suc k = omega in ap src step ∙ offset (suc k)))
+
+-- The decoder also rejects an out-of-range source reference. Prove
+-- bounds on the physical slots separately from the polynomial identity
+-- so even an accidental read of the default zero term would be detected.
+abbrev pub Slots : ℕ → ℕ → ℕ → S.Factors → Type 0
+Slots n a b s =
+    (length s.1 ≡ n) ×
+    ((j : ℕ) → a ≤ j → j < s.0 → (at s.1 j / 256 < n) × (at s.1 j % 256 ≤ 64)) ×
+    ((j : ℕ) → s.0 ≤ j → j < b → at s.1 j < n)
+
+abbrev Correct : Source → ℕ → ℕ → ℕ → ℕ → F.Poly → S.Factors → Type 0
+Correct src x n i a p s =
+    let b = n - (i - a) in
+    (a ≤ s.0) × (s.0 ≤ b) ×
+    (coeff src s.1 a (s.0 - a) ≡ (G.parts p x).0) ×
+    (rest src s.1 b (b - s.0) ≡ (G.parts p x).1) ×
+    Slots n a b s
+
+prepend-a : (src : Source) (x n i a r : ℕ) (t : F.Triple) (p : F.Poly) (s : S.Factors) →
+    i < n → src i ≡ t → r ≤ 64 → at s.1 a ≡ i * 256 + r →
+    (G.parts (t ∷ p) x ≡ ((t.0,r,0) ∷ (G.parts p x).0,(G.parts p x).1)) →
+    Correct src x n (i + 1) (a + 1) p s → Correct src x n i a (t ∷ p) s
+prepend-a src x n i a r t p s room same small head parts ih =
+    let advance : s.0 - a ≡ suc (s.0 - (a + 1)) = omega only ih.0 in
+    let stay : n - (i - a) ≡ n - (i + 1 - (a + 1)) = omega in
+    let index : (i * 256 + r) / 256 ≡ i = omega only small in
+    let factor : (i * 256 + r) % 256 ≡ r = omega only small in
+    (omega only ih.0,omega only ih.1,
+      rw (advance,head,index,factor,same,parts) (ap ((t.0,r,0) ∷◌) ih.2),
+      rw (stay,parts) ih.3,
+      (ih.4.0,
+       λ j lo hi. elim (ℕ_discrete a j) [
+          yes eq ↦ rw (← eq,head,index,factor) (room,small)
+        | no ne ↦ ih.4.1 j (omega only (lo,ne)) hi ],
+       λ j lo hi. ih.4.2 j lo (omega only (hi,stay))))
+
+prepend-c : (src : Source) (x n i a : ℕ) (t : F.Triple) (p : F.Poly) (s : S.Factors) →
+    a ≤ i → i < n → src i ≡ t → at s.1 (n - 1 - (i - a)) ≡ i →
+    (G.parts (t ∷ p) x ≡ ((G.parts p x).0,t ∷ (G.parts p x).1)) →
+    Correct src x n (i + 1) a p s → Correct src x n i a (t ∷ p) s
+prepend-c src x n i a t p s le room same head parts ih =
+    let b = n - (i - a) in
+    let advance : b - s.0 ≡ suc (n - (i + 1 - a) - s.0) = omega only (le,room,ih.1) in
+    let slot : b - 1 ≡ n - 1 - (i - a) = omega in
+    let next : n - 1 - (i - a) ≡ n - (i + 1 - a) = omega only le in
+    (ih.0,omega only ih.1,rw parts ih.2,
+      rw (advance,slot,head,same,parts,next) (ap (t ∷◌) ih.3),
+      (ih.4.0,ih.4.1,
+       λ j lo hi. elim (ℕ_discrete (n - 1 - (i - a)) j) [
+          yes eq ↦ rw (← eq,head) room
+        | no ne ↦ ih.4.2 j lo (omega only (le,room,hi,ne)) ]))
+
+scan : (src : Source) (x n i a : ℕ) (out : Tags) (p : F.Poly) →
+    Reads src i p → a ≤ i → i + length p ≡ n → length out ≡ n → Small p →
+    Correct src x n i a p (scatter x n i (a,out) (words p))
+scan src x n i a out [] input le room len small =
+    let nil : a - a ≡ 0 = omega in
+    let here : n - (i - a) ≡ a = omega in
+    (omega,omega,rw nil refl,rw (here,nil) refl,
+      (len,λ j lo hi. absurd (omega only (lo,hi)),λ j lo hi. absurd (omega only (lo,hi,here))))
+scan src x n i a out (t ∷ p) input le room len small =
+    let good = bounds t p small in
+    let digits = bytes t.1 t.2 good.0 good.1 in
+    let hit = eqb t.1 x || eqb t.2 x in
+    let cases : (hit ≡ true) ⊎ (hit ≡ false) = grind_qf in
+    let space : i + 1 + length (words p) ≡ n = omega only (room,size p) in
+    elim cases [
+      inl active ↦
+        let r = cond (eqb t.1 x) t.2 t.1 in
+        let w = i * 256 + r in
+        let dst = set out a w in
+        let s = scatter x n (i + 1) (a + 1,dst) (words p) in
+        let entry = get_or-set_same out a w 0 (omega only (len,le,room)) in
+        let held = preserved x n (i + 1) (a + 1) dst (words p) a omega space (inl omega) in
+        let ih = scan src x n (i + 1) (a + 1) dst p input.1 omega omega
+            (length-set out a w ∙ len) good.2 in
+        let row : G.parts (t ∷ p) x ≡ ((t.0,r,0) ∷ (G.parts p x).0,(G.parts p x).1) =
+            grind_qf only active in
+        rw (digits.0,digits.1,active)
+          (prepend-a src x n i a r t p s omega input.0 (grind_qf only (good.0,good.1))
+              (held ∙ entry) row ih)
+    | inr other ↦
+        let k = n - 1 - (i - a) in
+        let dst = set out k i in
+        let s = scatter x n (i + 1) (a,dst) (words p) in
+        let entry = get_or-set_same out k i 0 (omega only (len,le,room)) in
+        let held = preserved x n (i + 1) a dst (words p) k omega space (inr omega) in
+        let ih = scan src x n (i + 1) a dst p input.1 omega omega
+            (length-set out k i ∙ len) good.2 in
+        let row : G.parts (t ∷ p) x ≡ ((G.parts p x).0,t ∷ (G.parts p x).1) =
+            grind_qf only other in
+        rw (digits.0,digits.1,other)
+          (prepend-c src x n i a t p s le omega input.0 (held ∙ entry) row ih) ]
+
+-- The theorem ranges over every initial output buffer, including the
+-- deliberately different sentinels used for the replay.
+abbrev pub decode : F.Poly → S.Factors → F.Poly × F.Poly
+decode p s = (coeff (source p) s.1 0 s.0,rest (source p) s.1 (length p) (length p - s.0))
+
+pub ordered : (p : F.Poly) (x : ℕ) (out : Tags) → Small p → length out ≡ length p →
+    decode p (S.factors x (words p) out) ≡ G.parts p x
+ordered p x out small len =
+    let same : (j : ℕ) → source p (0 + j) ≡ source p j = λ j. ap (source p) omega in
+    let h = scan (source p) x (length (words p)) 0 0 out p
+        (reads (source p) 0 p same) omega (omega only (size p)) (len ∙ sym (size p)) small in
+    let s = S.factors x (words p) out in
+    let a : s.0 ≡ s.0 - 0 = omega in
+    let b : length p ≡ length (words p) - (0 - 0) = omega only (size p) in
+    ap₂ (λ u v. (u,v)) (rw a h.2) (rw b h.3)
+
+slots : (p : F.Poly) (x : ℕ) (out : Tags) → Small p → length out ≡ length p →
+    Slots (length p) 0 (length p) (S.factors x (words p) out)
+slots p x out small len =
+    let same : (j : ℕ) → source p (0 + j) ≡ source p j = λ j. ap (source p) omega in
+    let h = scan (source p) x (length (words p)) 0 0 out p
+        (reads (source p) 0 p same) omega (omega only (size p)) (len ∙ sym (size p)) small in
+    (h.4.0 ∙ size p,
+      λ j lo hi. let z = h.4.1 j lo hi in (omega only (z.0,size p),z.1),
+      λ j lo hi. let z = h.4.2 j lo (omega only (hi,size p)) in omega only (z,size p))
+
+-- The input check rejects a square even if its coefficient happens
+-- to be zero. The prior cut_axis receipt supplies precisely this fact
+-- by showing that the coefficient polynomial omits x.
+eligible : (p : F.Poly) (x : ℕ) → Small p → G.omits (G.parts p x).0 x →
+    S.factor_valid x (words p) ≡ true
+eligible [] x _ _ = refl
+eligible (t ∷ p) x small omitted =
+    let good = bounds t p small in
+    let w = bytes t.1 t.2 good.0 good.1 in
+    elim (ℕ_discrete t.1 x) [
+      yes eq ↦
+        let a = rw ((eqb-eq-true_iff t.1 x).1 eq) at omitted in
+        let tail = eligible p x good.2 a.2 in
+        rw (w.0,w.1) (grind_qf only (good.0,good.1,tail,a.0))
+    | no ne ↦
+        let a = rw ((eqb-eq-false_iff t.1 x).1 ne) at omitted in
+        let valid : G.omits (G.parts p x).0 x = elim (ℕ_discrete t.2 x) [
+          yes eq ↦ (rw ((eqb-eq-true_iff t.2 x).1 eq) at a).2
+        | no nf ↦ rw ((eqb-eq-false_iff t.2 x).1 nf) at a ] in
+        let tail = eligible p x good.2 valid in
+        rw (w.0,w.1) (grind_qf only (good.0,good.1,tail,ne)) ]
+
+count : (src : Source) (out : Tags) (a k : ℕ) → length (coeff src out a k) ≡ k
+count src out a zero = refl
+count src out a (suc k) = ap suc (count src out (a + 1) k)
+
+arity : (p : F.Poly) (x : ℕ) →
+    length (G.parts p x).0 + length (G.parts p x).1 ≡ length p
+arity [] x = refl
+arity (t ∷ p) x = grind_qf only (arity p x)
+
+no-head : (t : F.Triple) (p : F.Poly) (x : ℕ) → length (G.parts (t ∷ p) x).0 ≡ 0 →
+    (t.1 ≢ x) × (t.2 ≢ x) × (length (G.parts p x).0 ≡ 0)
+no-head t p x empty = grind_qf
+
+absent : (p : F.Poly) (x : ℕ) → length (G.parts p x).0 ≡ 0 →
+    (i : ℕ) → i < length (G.pack p) → at (G.pack p) i ≢ x
+absent [] x empty i lt = absurd (omega only lt)
+absent (t ∷ p) x empty zero lt = (no-head t p x empty).0
+absent (t ∷ p) x empty (suc zero) lt = (no-head t p x empty).1
+absent (t ∷ p) x empty (suc (suc i)) lt =
+    absent p x (no-head t p x empty).2 i (omega only lt)
+
+-- Both sides preserve input order and their lengths sum to the row
+-- length. The count agrees with the mathematical partition even for
+-- repeated terms, equal coefficients and either orientation of x.
+pub counts : (p : F.Poly) (x : ℕ) (out : Tags) → Small p → length out ≡ length p →
+    let a = (S.factors x (words p) out).0 in
+    (a ≡ length (G.parts p x).0) × (length p - a ≡ length (G.parts p x).1) × (a ≤ length p)
+counts p x out small len =
+    let s = S.factors x (words p) out in
+    let eq = ordered p x out small len in
+    let left = sym (count (source p) s.1 0 s.0) ∙ ap (λ (r : F.Poly × F.Poly). length r.0) eq in
+    (left,omega only (left,arity p x),omega only (left,arity p x))
+
+-- Initializing the second pass with a different sentinel cannot lead
+-- to a spurious mismatch. All n words have been overwritten at exit.
+abbrev Written : ℕ → ℕ → ℕ → Tags → Tags → Type 0
+Written n i a out copy = (j : ℕ) → j < n → (j < a ⊎ n - (i - a) ≤ j) →
+    at out j ≡ at copy j
+
+paint : (out copy : Tags) (k v j : ℕ) → k < length out → k < length copy →
+    (k ≢ j → at out j ≡ at copy j) → at (set out k v) j ≡ at (set copy k v) j
+paint out copy k v j lo hi old = elim (ℕ_discrete k j) [
+    yes same ↦ rw (← same) (get_or-set_same out k v 0 lo ∙ sym (get_or-set_same copy k v 0 hi))
+  | no ne ↦ get_or-set-ne out k j v 0 ne ∙ old ne ∙ sym (get_or-set-ne copy k j v 0 ne) ]
+
+filled : (x n i a : ℕ) (out copy ws : Tags) → a ≤ i → i + length ws ≡ n →
+    length out ≡ n → length copy ≡ n → Written n i a out copy →
+    scatter x n i (a,out) ws ≡ scatter x n i (a,copy) ws
+filled x n i a out copy [] le room first second old =
+    ap (λ v. (a,v)) (ext_get_or 0 out copy (first ∙ sym second)
+      (λ j lt. old j (omega only (lt,first)) (grind_qf only (le,room))))
+filled x n i a out copy (w ∷ ws) le room first second old =
+    let l = w % 256 in let r = w / 256 in
+    let hit = eqb l x || eqb r x in
+    let split : (hit ≡ true) ⊎ (hit ≡ false) = grind_qf in
+    elim split [
+      inl active ↦
+        let v = i * 256 + cond (eqb l x) r l in
+        let next : Written n (i + 1) (a + 1) (set out a v) (set copy a v) =
+            λ j lt prior. paint out copy a v j omega omega
+              (λ ne. old j lt (grind_qf only (le,room,prior,ne))) in
+        rw active (filled x n (i + 1) (a + 1) (set out a v) (set copy a v) ws omega omega
+            (length-set out a v ∙ first) (length-set copy a v ∙ second) next)
+    | inr other ↦
+        let k = n - 1 - (i - a) in
+        let next : Written n (i + 1) a (set out k i) (set copy k i) =
+            λ j lt prior. paint out copy k i j omega omega
+              (λ ne. old j lt (grind_qf only (le,room,prior,ne))) in
+        rw other (filled x n (i + 1) a (set out k i) (set copy k i) ws omega omega
+            (length-set out k i ∙ first) (length-set copy k i ∙ second) next) ]
+
+pub replay : (x : ℕ) (ws out copy : Tags) → length out ≡ length ws → length copy ≡ length ws →
+    (S.factors x ws out ≡ S.factors x ws copy) ×
+    (S.factor_count x ws out ≡ S.factor_count x ws copy)
+replay x ws out copy first second =
+    let eq = filled x (length ws) 0 0 out copy ws omega omega first second
+        (λ j lt prior. absurd (grind_qf only (lt,prior))) in
+    (eq,rw (eq,first,second) refl)
+
+-- No extra feasibility or nonzero-coefficient premise is introduced.
+-- A live cut from cut_order and cut_axis always receives a nonempty
+-- coefficient row, even if every coefficient is zero.
+pub active : (p : F.Poly) (ms order0 final order out : Tags) (i x : ℕ) (fixed : Bool) →
+    S.Ordered (length p) (G.pack p) ms order0 final order →
+    i < length (G.pack p) → 0 < x → at order i ≡ x →
+    S.cut_axis (at final x) fixed ≡ 3 → length out ≡ length p →
+    let k = S.factor_count x (words p) out in
+    (0 < k) × (k ≤ length p) × (k ≡ length (G.parts p x).0)
+active p ms order0 final order out i x fixed ok lt pos found cmd len =
+    let good = ok.0.5 in
+    let live = (G.first (length p) (G.pack p) ms order0 final order ok x i pos lt).0 found in
+    let ranges = G.decompose p ms order0 final order i x fixed ok lt pos found cmd in
+    let valid = eligible p x good ranges.1 in
+    let matches = counts p x out good len in
+    let real : S.factor_count x (words p) out ≡ (S.factors x (words p) out).0 =
+        grind_qf only (ok.0.0,pos,good i lt,live.0,len,size p,valid) in
+    let nonzero : length (G.parts p x).0 ≢ 0 = λ h. absent p x h i lt live.0 in
+    (omega only (real,matches.0,nonzero),omega only (real,matches.2),real ∙ matches.0)
+
+-- These are the two exact and layout clauses of the Rattle function.
+-- They suffice to transfer the real polynomial identity and the two
+-- independence certificates to the actual decoded reply, at every box.
+pub decompose : (p : F.Poly) (ms order0 final order out : Tags) (i x : ℕ) (fixed : Bool)
+    (k : ℕ) (reply : Tags) →
+    S.Ordered (length p) (G.pack p) ms order0 final order →
+    i < length (G.pack p) → 0 < x → at order i ≡ x →
+    S.cut_axis (at final x) fixed ≡ 3 → length out ≡ length p →
+    k ≡ S.factor_count x (words p) out → (0 < k → (k,reply) ≡ S.factors x (words p) out) →
+    let rows = decode p (k,reply) in
+    (0 < k) × (k ≤ length p) × Slots (length p) 0 (length p) (k,reply) ×
+    (fixed ≡ false) × (rows ≡ G.parts p x) ×
+    G.omits rows.0 x × G.omits rows.1 x ×
+    ((xs : List ℝ) → F.eval p xs ≡ F.eval rows.0 xs *ʳ F.read xs x +ʳ F.eval rows.1 xs)
+decompose p ms order0 final order out i x fixed k reply ok lt pos found cmd len exact layout =
+    let positive = active p ms order0 final order out i x fixed ok lt pos found cmd len in
+    let issued : 0 < k = omega only (positive.0,exact) in
+    let eq = ap (decode p) (layout issued) ∙ ordered p x out ok.0.5 len in
+    let ranges = G.decompose p ms order0 final order i x fixed ok lt pos found cmd in
+    (issued,omega only (positive.1,exact),
+      subst (Slots (length p) 0 (length p)) (sym (layout issued)) (slots p x out ok.0.5 len),
+      ranges.0,eq,
+      subst (λ rows. G.omits rows.0 x) (sym eq) ranges.1,
+      subst (λ rows. G.omits rows.1 x) (sym eq) ranges.2,
+      subst (λ rows. (xs : List ℝ) →
+          F.eval p xs ≡ F.eval rows.0 xs *ʳ F.read xs x +ʳ F.eval rows.1 xs) (sym eq) ranges.3)

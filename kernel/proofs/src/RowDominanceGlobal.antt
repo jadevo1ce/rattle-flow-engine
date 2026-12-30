@@ -1,0 +1,877 @@
+-- removeDominated addresses rows by their original zero-based positions.
+-- Only the bitmap changes during the sweep. Keeping the occurrence number
+-- is essential when two rows have identical terms and relation.
+use Flow.FixedCoordinates as F
+use Flow.RowDominanceChecked as X
+use Flow.RowDominanceValue as V
+use Flow.CadPivot as C
+from Flow.CadPivot use eq, ge, le
+use Flow.CadSpecialization as S
+use Flow.CadBox as B
+use Flow.CadBudget as K
+use Flow.CadReplay as R
+use Flow.AlgebraicCompiled as A
+use Flow.AlgebraicAnswer as E
+from Flow.CadObjectiveBounds use rev
+from Flow.CompactBase use ExcludedMiddle
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, leb, leb-eq-true_iff, leb-eq-false_iff, eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length, get_or
+use native.Int as Z
+from reals.Dedekind use ℝ
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, not
+from std.Option use Option, none, some
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌
+from std.Path use ◌≡◌, ap, ap₂, refl, sym, subst, ◌∙◌
+
+abbrev pub Row : Type 0
+Row = C.Relation × F.Poly
+
+abbrev pub row : F.Constraints → ℕ → Row
+row rs i = get_or rs i (ge,[])
+
+abbrev pub Holds : Row → List ℝ → Type 0
+Holds r xs = C.holds r.0 (F.eval r.1 xs)
+
+abbrev pub Live : Type 0
+Live = ℕ → Bool
+
+abbrev pub full : Live
+full i = true
+
+abbrev pub erase : Live → ℕ → Live
+erase live j i = cond (eqb i j) false (live i)
+
+pub gone : (live : Live) (j : ℕ) → erase live j j ≡ false
+gone live j = rw ((eqb-eq-true_iff j j).1 refl) refl
+
+pub untouched : (live : Live) (j i : ℕ) → i ≢ j → erase live j i ≡ live i
+untouched live j i ne = rw ((eqb-eq-false_iff i j).1 ne) refl
+
+pub surviving : (live : Live) (j i : ℕ) → erase live j i ≡ true →
+    (i ≢ j) × (live i ≡ true)
+surviving live j i h = grind_qf
+
+abbrev pub select : ℕ → F.Constraints → Live → F.Constraints
+select base [] live = []
+select base (r ∷ rs) live =
+    let tail = select (suc base) rs live in
+    cond (live base) (r ∷ tail) tail
+
+abbrev pub kept : F.Constraints → Live → F.Constraints
+kept rs live = select 0 rs live
+
+pub identity : (base : ℕ) (rs : F.Constraints) → select base rs full ≡ rs
+identity base [] = refl
+identity base (r ∷ rs) = ap (r ∷◌) (identity (suc base) rs)
+
+pub data Subsequence : F.Constraints → F.Constraints → Type 0 where
+  nil : Subsequence [] []
+  retain : {a : Row} {rs ts : F.Constraints} → Subsequence rs ts → Subsequence (a ∷ rs) (a ∷ ts)
+  discard : {a : Row} {rs ts : F.Constraints} → Subsequence rs ts → Subsequence (a ∷ rs) ts
+
+pub order : (base : ℕ) (rs : F.Constraints) (live : Live) →
+    Subsequence rs (select base rs live)
+order base [] live = nil
+order base (r ∷ rs) live =
+    let h : (live base ≡ true) ⊎ (live base ≡ false) = grind_qf in
+    let tail = order (suc base) rs live in
+    elim h [ inl on ↦ rw on (retain tail) | inr off ↦ rw off (discard tail) ]
+
+abbrev pub Active : ℕ → F.Constraints → Live → List ℝ → Type 0
+Active base rs live xs = (i : ℕ) → i < length rs → live (base + i) ≡ true → Holds (row rs i) xs
+
+split : (base : ℕ) (r : Row) (rs : F.Constraints) (live : Live) (xs : List ℝ) →
+    Active base (r ∷ rs) live xs ↔
+    ((live base ≡ true → Holds r xs) × Active (suc base) rs live xs)
+split base r rs live xs = ((λ h. (head h,tail h)),uncurry)
+  where
+    head : Active base (r ∷ rs) live xs → live base ≡ true → Holds r xs
+    head h on = h 0 omega (ap live {x = base + 0} {y = base} omega ∙ on)
+
+    tail : Active base (r ∷ rs) live xs → Active (suc base) rs live xs
+    tail h i lt on = h (suc i) omega (ap live {x = base + suc i} {y = suc base + i} omega ∙ on)
+
+    uncurry : ((live base ≡ true → Holds r xs) × Active (suc base) rs live xs) →
+        Active base (r ∷ rs) live xs
+    uncurry h zero lt on = h.0 (ap live {x = base} {y = base + 0} omega ∙ on)
+    uncurry h (suc i) lt on =
+        h.1 i omega (ap live {x = suc base + i} {y = base + suc i} omega ∙ on)
+
+pub conversion : (vs : F.Vars) (xs : List ℝ) → F.Domain vs xs → (p : F.Poly) →
+    S.value (F.sparse (length vs) p) (rev xs) ≡ F.eval p xs
+conversion vs xs dom p =
+    ap (λ n. S.value (F.sparse n p) (rev xs)) (F.dimension vs xs dom) ∙ F.sparse-value xs p
+
+pub selected : (vs : F.Vars) (xs : List ℝ) → F.Domain vs xs →
+    (base : ℕ) (rs : F.Constraints) (live : Live) →
+    C.feasible (F.rows vs (select base rs live)) (rev xs) ↔ Active base rs live xs
+selected vs xs dom base [] live = ((λ _. λ i lt on. absurd omega),λ _. tt)
+selected vs xs dom base (r ∷ rs) live =
+    let ih = selected vs xs dom (suc base) rs live in
+    let pair = split base r rs live xs in
+    let e = conversion vs xs dom r.1 in
+    let h : (live base ≡ true) ⊎ (live base ≡ false) = grind_qf in
+    elim h [
+      inl on ↦ rw on
+          ((λ t. pair.1 ((λ _. subst (C.holds r.0) e t.0),ih.0 t.1)),
+           λ t. let a = pair.0 t in (subst (C.holds r.0) (sym e) (a.0 on),ih.1 a.1))
+    | inr off ↦ rw off
+          ((λ t. pair.1 ((λ on. absurd (grind_qf only (on,off))),ih.0 t)),
+           λ t. ih.1 (pair.0 t).1) ]
+
+abbrev pub Satisfies : F.Constraints → Live → List ℝ → Type 0
+Satisfies rs live xs = (i : ℕ) → i < length rs → live i ≡ true → Holds (row rs i) xs
+
+pub factor : (vs : F.Vars) (rs : F.Constraints) (live : Live) (xs : List ℝ) →
+    F.Feasible vs (kept rs live) xs ↔ (F.Domain vs xs × Satisfies rs live xs)
+factor vs rs live xs =
+    let base = F.factor vs (kept rs live) xs in
+    let act = λ (dom : F.Domain vs xs). selected vs xs dom 0 rs live in
+    ((λ h. let d = base.0 h in
+       (d.0,λ i lt on. (act d.0).0 d.1 i lt (ap live {x = 0 + i} {y = i} omega ∙ on))),
+     λ p. base.1 (p.0,(act p.0).1 (λ i lt on. p.1 i lt (ap live {x = i} {y = 0 + i} omega ∙ on))))
+
+
+-- Each event is (target, witness), in execution order. An implication
+-- is local to one pair on the box, not a premise about the final model.
+abbrev pub Event : Type 0
+Event = ℕ × ℕ
+
+abbrev pub apply : Live → List Event → Live
+apply live [] = live
+apply live (e ∷ es) = apply (erase live e.0) es
+
+abbrev pub Implies : F.Vars → Row → Row → Type 1
+Implies vs a b = (xs : List ℝ) → F.Domain vs xs → Holds a xs → Holds b xs
+
+abbrev pub Ready : F.Vars → F.Constraints → Live → Event → Type 1
+Ready vs rs live e =
+    (e.0 < length rs) × (e.1 < length rs) × (live e.0 ≡ true) × (live e.1 ≡ true) ×
+    (e.1 ≢ e.0) × ((row rs e.0).0 ≢ eq) × Implies vs (row rs e.1) (row rs e.0)
+
+-- Targets are scanned from the end, so a target removed later can
+-- itself have justified an earlier removal. A removed source cannot
+-- justify a new removal even when the corresponding rows are equal.
+abbrev pub Log : F.Vars → F.Constraints → Live → ℕ → List Event → Type 1
+Log vs rs live high [] = Unit
+Log vs rs live high (e ∷ es) =
+    (e.0 < high) × Ready vs rs live e × Log vs rs (erase live e.0) e.0 es
+
+abbrev pub Valid : F.Vars → F.Constraints → List Event → Type 1
+Valid vs rs es = Log vs rs full (length rs) es
+
+abbrev pub reduced : F.Constraints → List Event → F.Constraints
+reduced rs es = kept rs (apply full es)
+
+pub step : (vs : F.Vars) (rs : F.Constraints) (live : Live) (e : Event) →
+    Ready vs rs live e → (xs : List ℝ) → F.Domain vs xs →
+    Satisfies rs live xs ↔ Satisfies rs (erase live e.0) xs
+step vs rs live e ok xs dom =
+    ((λ h i hi on. h i hi (surviving live e.0 i on).1),
+     λ h i hi on. elim (ℕ_discrete i e.0) [
+       yes target ↦
+          let source = h e.1 ok.1 (untouched live e.0 e.1 ok.4 ∙ ok.3) in
+          subst (λ j. Holds (row rs j) xs) (sym target) (ok.6 xs dom source)
+     | no ne ↦ h i hi (untouched live e.0 i ne ∙ on) ])
+
+pub chain : (vs : F.Vars) (rs : F.Constraints) (live : Live) (high : ℕ) (es : List Event) →
+    Log vs rs live high es → (xs : List ℝ) → F.Domain vs xs →
+    Satisfies rs live xs ↔ Satisfies rs (apply live es) xs
+chain vs rs live high [] log xs dom = ((λ x. x),λ x. x)
+chain vs rs live high (e ∷ es) log xs dom =
+    let head = step vs rs live e log.1 xs dom in
+    let tail = chain vs rs (erase live e.0) e.0 es log.2 xs dom in
+    ((λ h. tail.0 (head.0 h)),λ h. head.1 (tail.1 h))
+
+pub prefix : (vs : F.Vars) (rs : F.Constraints) (live : Live) (high : ℕ)
+    (es later : List Event) → Log vs rs live high (es ++ later) → Log vs rs live high es
+prefix vs rs live high [] later h = tt
+prefix vs rs live high (e ∷ es) later h =
+    (h.0,h.1,prefix vs rs (erase live e.0) e.0 es later h.2)
+
+pub bounded : (vs : F.Vars) (rs : F.Constraints) (live : Live) (high : ℕ) (es : List Event) →
+    Log vs rs live high es → length es ≤ high
+bounded vs rs live high [] log = omega
+bounded vs rs live high (e ∷ es) log =
+    omega only (log.0,bounded vs rs (erase live e.0) e.0 es log.2)
+
+pub equations : (vs : F.Vars) (rs : F.Constraints) (live : Live) (high : ℕ) (es : List Event) →
+    Log vs rs live high es → (i : ℕ) → (row rs i).0 ≡ eq → apply live es i ≡ live i
+equations vs rs live high [] log i equal = refl
+equations vs rs live high (e ∷ es) log i equal =
+    equations vs rs (erase live e.0) e.0 es log.2 i equal
+      ∙ untouched live e.0 i (λ h. log.1.5 (sym (ap (λ j. (row rs j).0) h) ∙ equal))
+
+pub witness : (vs : F.Vars) (rs : F.Constraints) (live : Live) (high : ℕ) (es : List Event) →
+    Log vs rs live high es → (i : ℕ) → i < length rs → live i ≡ true →
+    (j : ℕ) × (j < length rs) × (apply live es j ≡ true) × Implies vs (row rs j) (row rs i)
+witness vs rs live high [] log i hi on = (i,hi,on,λ xs dom holds. holds)
+witness vs rs live high (e ∷ es) log i hi on = elim (ℕ_discrete i e.0) [
+    no ne ↦ witness vs rs (erase live e.0) e.0 es log.2 i hi (untouched live e.0 i ne ∙ on)
+  | yes target ↦
+      let a = log.1 in
+      let h = witness vs rs (erase live e.0) e.0 es log.2 e.1 a.1
+                  (untouched live e.0 e.1 a.4 ∙ a.3) in
+      (h.0,h.1,h.2,λ xs dom holds.
+           subst (λ j. Holds (row rs j) xs) (sym target) (a.6 xs dom (h.3 xs dom holds))) ]
+
+pub equivalent : (vs : F.Vars) (rs : F.Constraints) (es : List Event) →
+    Valid vs rs es → (xs : List ℝ) → F.Feasible vs rs xs ↔ F.Feasible vs (reduced rs es) xs
+equivalent vs rs es valid xs =
+    let original = factor vs rs full xs in
+    let small = factor vs rs (apply full es) xs in
+    let all = λ (dom : F.Domain vs xs). chain vs rs full (length rs) es valid xs dom in
+    let cast = λ (ts : F.Constraints). F.Feasible vs ts xs in
+    ((λ h. let a = original.0 (subst cast (sym (identity 0 rs)) h) in
+       small.1 (a.0,(all a.0).0 a.1)),
+     λ h. let a = small.0 h in
+       subst cast (identity 0 rs) (original.1 (a.0,(all a.0).1 a.1)))
+
+
+-- Costs, lexicographic ties and any optional coordinate tie-break are
+-- functions of the same point before and after reduction.
+abbrev pub Best : F.Vars → F.Constraints → (List ℝ → List ℝ) → List ℝ → Type 1
+Best vs rs scores xs = F.Feasible vs rs xs ×
+    ((ys : List ℝ) → F.Feasible vs rs ys → B.Lex (scores xs) (scores ys))
+
+mod _ (vs : F.Vars) (rs : F.Constraints) (es : List Event) (log : Valid vs rs es) where
+
+  pub exists : F.Solution vs rs ↔ F.Solution vs (reduced rs es)
+  exists = ((λ a. (a.0,(equivalent vs rs es log a.0).0 a.1)),
+            λ b. (b.0,(equivalent vs rs es log b.0).1 b.1))
+
+  pub impossible : ¬ F.Solution vs (reduced rs es) → ¬ F.Solution vs rs
+  impossible fail h = fail (exists.0 h)
+
+  pub best : (scores : List ℝ → List ℝ) (xs : List ℝ) →
+      Best vs rs scores xs ↔ Best vs (reduced rs es) scores xs
+  best scores xs =
+      (((λ h. ((equivalent vs rs es log xs).0 h.0,
+             λ ys ok. h.1 ys ((equivalent vs rs es log ys).1 ok)))),
+       λ h. ((equivalent vs rs es log xs).1 h.0,
+             λ ys ok. h.1 ys ((equivalent vs rs es log ys).0 ok)))
+
+  pub tied : (ps : F.Goals) (xs : List ℝ) →
+      let tie = λ (ys : List ℝ). F.Values vs ps ys ++ ys in
+      Best vs rs tie xs ↔ Best vs (reduced rs es) tie xs
+  tied ps xs = best (λ ys. F.Values vs ps ys ++ ys) xs
+
+  pub optimal : (ps : F.Goals) → F.Optimum vs rs ps ↔ F.Optimum vs (reduced rs es) ps
+  optimal ps =
+      ((λ w. let h = (best (F.Values vs ps) w.0).0 (w.1,w.2) in (w.0,h.0,h.1)),
+       λ w. let h = (best (F.Values vs ps) w.0).1 (w.1,w.2) in (w.0,h.0,h.1))
+
+  pub restore : (ps : F.Goals) → A.Answer vs (reduced rs es) ps → A.Answer vs rs ps
+  unfolding optimal
+  restore ps w = ((optimal ps).1 w.0,w.1)
+
+  pub unchanged : (ps : F.Goals) (w : A.Answer vs (reduced rs es) ps) →
+      ((restore ps w).0.0 ≡ w.0.0) × (F.Values vs ps (restore ps w).0.0 ≡ F.Values vs ps w.0.0)
+  unfolding restore optimal
+  unchanged ps w = (refl,refl)
+
+abbrev pub formulas : F.Constraints → F.Goals
+formulas [] = []
+formulas (r ∷ rs) = r.1 ∷ formulas rs
+
+abbrev pub eval : F.Goals → List ℝ → List ℝ
+eval [] xs = []
+eval (p ∷ ps) xs = F.eval p xs ∷ eval ps xs
+
+pub values : (vs : F.Vars) (ps : F.Goals) (xs : List ℝ) → F.Domain vs xs →
+    F.Values vs ps xs ≡ eval ps xs
+values vs [] xs dom = refl
+values vs (p ∷ ps) xs dom = ap₂ ◌∷◌ (conversion vs xs dom p) (values vs ps xs dom)
+
+pub both : (ps qs : F.Goals) (xs : List ℝ) → eval (ps ++ qs) xs ≡ eval ps xs ++ eval qs xs
+both [] qs xs = refl
+both (p ∷ ps) qs xs = ap (F.eval p xs ∷◌) (both ps qs xs)
+
+-- A replay includes every original row in original order, including
+-- discarded duplicates, the objective vector and the exact coordinates.
+abbrev pub Record : F.Vars → F.Constraints → F.Goals → Type 1
+Record vs rs ps = (w : A.Answer vs rs ps) ×
+    (let xs = w.0.0 in
+      F.Domain vs xs × Satisfies rs full xs × (F.Values vs ps xs ≡ eval ps xs) ×
+      E.Exact ((eval (formulas rs) xs ++ eval ps xs) ++ xs))
+
+pub record-original : (em : ExcludedMiddle) (vs : F.Vars) (rs : F.Constraints) (ps : F.Goals)
+    (w : A.Answer vs rs ps) → Record vs rs ps
+record-original em vs rs ps w =
+    let xs = w.0.0 in
+    let a = (factor vs rs full xs).0
+        (subst (λ ts. F.Feasible vs ts xs) (sym (identity 0 rs)) w.0.1) in
+    let all = formulas rs ++ ps in
+    let span = E.drop w.1.0 (F.Values vs ps xs) xs w.1.2 in
+    let exact = E.publish em w.1.0 w.1.1 xs span (F.prices vs all) in
+    let eq = values vs all xs a.0 ∙ both (formulas rs) ps xs in
+    (w,(a.0,a.1,values vs ps xs a.0,subst (λ zs. E.Exact (zs ++ xs)) eq exact))
+
+
+mod _ (em : ExcludedMiddle) (vs : F.Vars) (bound : length vs ≤ 64)
+    (rs : F.Constraints) (ps : F.Goals) (es : List Event) (log : Valid vs rs es) where
+
+  pub recover : A.Answer vs (reduced rs es) ps → Record vs rs ps
+  recover answer = record-original em vs rs ps (restore vs rs es log ps answer)
+
+  abbrev pub attempt : (fuel : ℕ) →
+      R.Result (A.Answer vs (reduced rs es) ps) (¬ F.Solution vs (reduced rs es)) fuel
+  attempt = A.solve em vs bound (reduced rs es) ps
+
+  abbrev pub solve : (fuel : ℕ) → R.Result (Record vs rs ps) (¬ F.Solution vs rs) fuel
+  solve fuel = R.map recover (impossible vs rs es log) (attempt fuel)
+
+  pub ledger : (fuel : ℕ) →
+      (R.status (solve fuel) ≡ R.status (attempt fuel)) ×
+      (R.used (solve fuel) ≡ R.used (attempt fuel)) ×
+      (R.used (solve fuel) + R.remaining (solve fuel) ≡ fuel)
+  ledger fuel =
+      (R.map-status recover (impossible vs rs es log) (attempt fuel),
+       R.map-cost recover (impossible vs rs es log) (attempt fuel),
+       (R.accounting (solve fuel)).0)
+
+  -- If an earlier solver consumed nodes, only its remaining nodes can be
+  -- dispatched here. A failed attempt at reduction never proves emptiness.
+  pub retry : (fuel spent : ℕ) → spent ≤ fuel →
+      let ans = solve (fuel - spent) in
+      (spent + R.used ans + R.remaining ans ≡ fuel) × (spent + R.used ans ≤ fuel)
+  retry fuel spent ok =
+      let h = (ledger (fuel - spent)).2 in
+      (omega only (ok,h),omega only (ok,h))
+
+  abbrev pub sufficient : ℕ
+  sufficient = A.size em vs bound (reduced rs es) ps
+
+  pub finished : (fuel : ℕ) → sufficient ≤ fuel → K.Finished sufficient (solve fuel)
+  finished fuel enough =
+      K.mapped recover (impossible vs rs es log) sufficient (attempt fuel)
+        (A.sufficient em vs bound (reduced rs es) ps fuel enough)
+
+  pub complete : (fuel : ℕ) → sufficient ≤ fuel → Record vs rs ps ⊎ ¬ F.Solution vs rs
+  complete fuel enough = K.extract sufficient (solve fuel) (finished fuel enough)
+
+
+-- Flatten the descending target loop and ascending source loop. A
+-- second orientation is considered only for an equation. The live mask
+-- skips the rest of a target as soon as its first successful pair fires.
+abbrev pub Request : Type 0
+Request = ℕ × ℕ × Bool
+
+abbrev pub event : Request → Event
+event q = (q.0,q.1)
+
+abbrev pub sources : ℕ → ℕ → ℕ → List Request
+sources j i zero = []
+sources j i (suc n) = (j,i,false) ∷ (j,i,true) ∷ sources j (suc i) n
+
+abbrev pub schedule : ℕ → ℕ → List Request
+schedule n zero = []
+schedule n (suc j) = sources j 0 n ++ schedule n j
+
+abbrev pub Down : ℕ → List Request → Type 0
+Down high [] = Unit
+Down high (q ∷ qs) = (q.0 ≤ high) × Down q.0 qs
+
+loosen : (u v : ℕ) (qs : List Request) → u ≤ v → Down u qs → Down v qs
+loosen u v [] ord h = tt
+loosen u v (q ∷ qs) ord h = (omega only (ord,h.0),h.1)
+
+source-order : (j i n : ℕ) (qs : List Request) → Down j qs → Down j (sources j i n ++ qs)
+source-order j i zero qs h = h
+source-order j i (suc n) qs h = (omega,(omega,source-order j (suc i) n qs h))
+
+pub descending : (n m : ℕ) → Down m (schedule n m)
+descending n zero = tt
+descending n (suc j) =
+    loosen j (suc j) _ omega (source-order j 0 n (schedule n j) (descending n j))
+
+pub data Action : Type 0 where
+  stop : ℕ → ℕ → Action
+  miss : ℕ → ℕ → Action
+  hit : ℕ → ℕ → Action
+
+abbrev pub Judge : Type 0
+Judge = Live → Request → ℕ → ℕ → Action
+
+-- The first budget counts directions, the second counts the cost of
+-- all multiplier trials. A union longer than 256 consumes one direction
+-- and no arithmetic work. Failure to reserve the work ends the sweep.
+abbrev pub offer : Bool → ℕ → ℕ → Bool → ℕ → ℕ → Action
+offer false m cost ok pairs work = miss pairs work
+offer true m cost ok zero work = stop 0 work
+offer true m cost ok (suc p) work =
+    cond (leb m 256)
+      (cond (leb cost work) (cond ok (hit p (work - cost)) (miss p (work - cost))) (stop p work))
+      (miss p work)
+
+abbrev pub Allowed : F.Vars → F.Constraints → Live → Request → ℕ → ℕ → Action → Type 1
+Allowed vs rs live q pairs work (stop p w) = (p ≤ pairs) × (w ≤ work) × Unit
+Allowed vs rs live q pairs work (miss p w) = (p ≤ pairs) × (w ≤ work) × Unit
+Allowed vs rs live q pairs work (hit p w) = (p < pairs) × (w ≤ work) × Ready vs rs live (event q)
+
+pub reservation : (vs : F.Vars) (rs : F.Constraints) (live : Live) (q : Request)
+    (enabled : Bool) (m cost : ℕ) (ok : Bool) (pairs work : ℕ) →
+    (enabled ≡ true → ok ≡ true → Ready vs rs live (event q)) →
+    Allowed vs rs live q pairs work (offer enabled m cost ok pairs work)
+reservation vs rs live q false m cost ok pairs work ready = (omega,omega,tt)
+reservation vs rs live q true m cost ok zero work ready = (omega,omega,tt)
+reservation vs rs live q true m cost ok (suc p) work ready = elim (dec_lt 256 m) [
+    yes big ↦ rw ((leb-eq-false_iff m 256).1 big) (omega,omega,tt)
+  | no small ↦ rw ((leb-eq-true_iff m 256).1 (omega only small)) (elim (dec_lt work cost) [
+      yes short ↦ rw ((leb-eq-false_iff cost work).1 short) (omega,omega,tt)
+    | no enough ↦
+      let b : (ok ≡ true) ⊎ (ok ≡ false) = grind_qf in
+      rw ((leb-eq-true_iff cost work).1 (omega only enough)) (elim b [
+         inl success ↦ rw success (omega,omega,ready refl success)
+       | inr failed ↦ rw failed (omega,omega,tt) ]) ]) ]
+
+abbrev pub Scan : Type 0
+Scan = List Event × ℕ × ℕ
+
+abbrev pub resume : Request → (Live → ℕ → ℕ → Scan) → Live → Action → Scan
+resume q tail live (stop p w) = ([],p,w)
+resume q tail live (miss p w) = tail live p w
+resume q tail live (hit p w) =
+    let next = tail (erase live q.0) p w in (event q ∷ next.0,next.1,next.2)
+
+abbrev pub walk : Judge → List Request → Live → ℕ → ℕ → Scan
+walk judge [] live pairs work = ([],pairs,work)
+walk judge (q ∷ qs) live pairs work =
+    resume q (walk judge qs) live (judge live q pairs work)
+
+abbrev pub Safe : F.Vars → F.Constraints → Judge → Type 1
+Safe vs rs judge = (live : Live) (q : Request) (pairs work : ℕ) →
+    Allowed vs rs live q pairs work (judge live q pairs work)
+
+abbrev pub Verified : F.Vars → F.Constraints → Live → ℕ → ℕ → ℕ → Scan → Type 1
+Verified vs rs live high pairs work z =
+    Log vs rs live high z.0 × (length z.0 + z.1 ≤ pairs) × (z.2 ≤ work)
+
+abbrev pub Upper : F.Constraints → Live → ℕ → Type 0
+Upper rs live high = (high ≡ length rs) ⊎ (live high ≡ false)
+
+
+pub verified : (vs : F.Vars) (rs : F.Constraints) (judge : Judge) → Safe vs rs judge →
+    (qs : List Request) (live : Live) (high pairs work : ℕ) →
+    Down high qs → Upper rs live high →
+    Verified vs rs live high pairs work (walk judge qs live pairs work)
+verified vs rs judge safe [] live high pairs work down top = (tt,omega,omega)
+verified vs rs judge safe (q ∷ qs) live high pairs work down top =
+    advance (verified vs rs judge safe qs) (judge live q pairs work) (safe live q pairs work)
+  where
+    advance : ((other : Live) (cap p w : ℕ) → Down cap qs → Upper rs other cap →
+                  Verified vs rs other cap p w (walk judge qs other p w)) →
+        (a : Action) → Allowed vs rs live q pairs work a →
+        Verified vs rs live high pairs work (resume q (walk judge qs) live a)
+    advance ih (stop p w) ok = (tt,omega only ok.0,ok.1)
+    advance ih (miss p w) ok =
+        let next = ih live high p w
+                (loosen q.0 high qs down.0 down.1) top in
+        (next.0,omega only (next.1,ok.0),omega only (next.2,ok.1))
+    advance ih (hit p w) ok =
+        let next = ih (erase live q.0) q.0 p w
+                down.1 (inr (gone live q.0)) in
+        let smaller : q.0 < high = elim top [
+            inl bound ↦ omega only (bound,ok.2.0)
+          | inr off ↦
+              let ne : q.0 ≢ high = λ e. absurd (grind_qf only (e,off,ok.2.2)) in
+              omega only (ne,down.0) ] in
+        ((smaller,ok.2,next.0),omega only (next.1,ok.0),omega only (next.2,ok.1))
+
+abbrev pub scan : F.Constraints → Judge → Scan
+scan rs judge = walk judge (schedule (length rs) (length rs)) full 32768 1000000
+
+pub planned : (vs : F.Vars) (rs : F.Constraints) (judge : Judge) → Safe vs rs judge →
+    let z = scan rs judge in
+    Valid vs rs z.0 × (length z.0 + z.1 ≤ 32768) × (z.2 ≤ 1000000) ×
+    (length z.0 ≤ length rs) × Subsequence rs (reduced rs z.0)
+planned vs rs judge safe =
+    let n = length rs in
+    let h = verified vs rs judge safe (schedule n n) full n 32768 1000000
+                (descending n n) (inl refl) in
+    let es = (scan rs judge).0 in
+    (h.0,h.1,h.2,bounded vs rs full n es h.0,order 0 rs (apply full es))
+
+-- Deletion preserves every equal row still needed as a witness. In
+-- particular a cycle cannot erase the last representative of a group.
+pub no-cycle : (vs : F.Vars) (rs : F.Constraints) (es : List Event) → Valid vs rs es →
+    0 < length rs → (j : ℕ) × (j < length rs) × (apply full es j ≡ true)
+no-cycle vs rs es log nonempty =
+    let h = witness vs rs full (length rs) es log 0 nonempty refl in
+    (h.0,h.1,h.2)
+
+
+abbrev pub equation : C.Relation → Bool
+equation eq = true
+equation le = false
+equation ge = false
+
+pub inequality : (op : C.Relation) → equation op ≡ false → op ≢ eq
+inequality op off on = absurd (grind_qf only (off,ap equation on))
+
+abbrev pub available : F.Constraints → Live → Request → Bool
+available rs live q =
+    let j = q.0 in let i = q.1 in
+    let a = row rs i in let b = row rs j in
+    ltb j (length rs) && ltb i (length rs) && live j && live i && not (eqb i j)
+     && not (equation b.0) && (not q.2 || equation a.0)
+     && leb (length (V.collect a.1)) 256 && leb (length (V.collect b.1)) 256
+
+pub eligible : (rs : F.Constraints) (live : Live) (q : Request) →
+    available rs live q ≡ true →
+    (q.0 < length rs) × (q.1 < length rs) × (live q.0 ≡ true) × (live q.1 ≡ true) ×
+      (q.1 ≢ q.0) × ((row rs q.0).0 ≢ eq) ×
+      (q.2 ≡ true → equation (row rs q.1).0 ≡ true) ×
+      (length (V.collect (row rs q.1).1) ≤ 256) × (length (V.collect (row rs q.0).1) ≤ 256)
+eligible rs live q ok =
+    let side : equation (row rs q.0).0 ≡ false = grind_qf in
+    (grind_qf,grind_qf,grind_qf,grind_qf,grind_qf,inequality _ side,grind_qf,grind_qf,grind_qf)
+
+-- Codes include the disabled, fault and out-of-range cases. They may
+-- depend on the active set, counters and requested orientation.
+abbrev pub Propose : Type 0
+Propose = Live → Request → ℕ → ℕ → ℕ
+
+abbrev pub judge : F.Vars → F.Constraints → Propose → Judge
+judge vs rs ask live q pairs work =
+    let a = row rs q.1 in let b = row rs q.0 in
+    offer (available rs live q) (length (V.pair a b q.2)) (X.price vs a b q.2)
+        (X.hit vs a b q.2 (ask live q pairs work)) pairs work
+
+pub independent : (vs : F.Vars) (rs : F.Constraints) (ask other : Propose)
+    (live : Live) (q : Request) (pairs work : ℕ) →
+    judge vs rs ask live q pairs work ≡ judge vs rs other live q pairs work
+independent vs rs ask other live q pairs work =
+    let a = row rs q.1 in let b = row rs q.0 in
+    ap (λ ok. offer (available rs live q) (length (V.pair a b q.2)) (X.price vs a b q.2)
+                  ok pairs work)
+        (X.stable vs a b q.2 (ask live q pairs work) (other live q pairs work))
+
+pub safe : (vs : F.Vars) (rs : F.Constraints) (ask : Propose) →
+    Safe vs rs (judge vs rs ask)
+safe vs rs ask live q pairs work =
+    let a = row rs q.1 in let b = row rs q.0 in
+    let code = ask live q pairs work in
+    reservation vs rs live q (available rs live q) (length (V.pair a b q.2))
+       (X.price vs a b q.2) (X.hit vs a b q.2 code) pairs work
+       (λ on passed. let g = eligible rs live q on in
+          let cert = X.certified vs a b q.2 code g.5 passed in
+          (g.0,g.1,g.2,g.3,g.4,g.5,V.implies vs a b cert))
+
+
+abbrev pub execute : F.Vars → F.Constraints → Propose → Scan
+execute vs rs ask = scan rs (judge vs rs ask)
+
+pub congruent : (a b : Judge) →
+    ((live : Live) (q : Request) (p w : ℕ) → a live q p w ≡ b live q p w) →
+    (qs : List Request) (live : Live) (pairs work : ℕ) →
+    walk a qs live pairs work ≡ walk b qs live pairs work
+congruent a b same [] live pairs work = refl
+congruent a b same (q ∷ qs) live pairs work =
+    ap (resume q (walk a qs) live) (same live q pairs work)
+      ∙ next (congruent a b same qs) (b live q pairs work)
+  where
+    next : ((old : Live) (p w : ℕ) → walk a qs old p w ≡ walk b qs old p w) →
+        (choice : Action) → resume q (walk a qs) live choice ≡ resume q (walk b qs) live choice
+    next ih (stop p w) = refl
+    next ih (miss p w) = ih live p w
+    next ih (hit p w) = ap (λ t. (event q ∷ t.0,t.1,t.2)) (ih (erase live q.0) p w)
+
+pub stable : (vs : F.Vars) (rs : F.Constraints) (ask other : Propose) →
+    execute vs rs ask ≡ execute vs rs other
+stable vs rs ask other =
+    congruent (judge vs rs ask) (judge vs rs other) (independent vs rs ask other)
+        (schedule (length rs) (length rs)) full 32768 1000000
+
+-- Count original occurrences rather than distinct polynomials.
+after : (base : ℕ) (rs : F.Constraints) (live : Live) (j : ℕ) → j < base →
+    select base rs (erase live j) ≡ select base rs live
+after base [] live j lt = refl
+after base (r ∷ rs) live j lt =
+    let same = untouched live j base (λ e. omega only (e,lt)) in
+    let next = after (suc base) rs live j (omega only lt) in
+    ap₂ (λ b tail. cond b (r ∷ tail) tail) same next
+
+pub shorter : (base : ℕ) (rs : F.Constraints) (live : Live) (j : ℕ) →
+    base ≤ j → j < base + length rs → live j ≡ true →
+    suc (length (select base rs (erase live j))) ≡ length (select base rs live)
+shorter base [] live j start end on = absurd omega
+shorter base (r ∷ rs) live j start end on = elim (ℕ_discrete base j) [
+    yes e ↦
+      let off = ap (erase live j) e ∙ gone live j in
+      let head = ap live e ∙ on in
+      let same = after (suc base) rs live j (omega only e) in
+      rw (off,head) (ap suc (ap length same))
+  | no ne ↦
+      let smaller = shorter (suc base) rs live j (omega only (ne,start)) (omega only end) on in
+      let same = untouched live j base ne in
+      let b : (live base ≡ true) ⊎ (live base ≡ false) = grind_qf in
+      rw same (elim b [
+        inl keep ↦ rw keep (ap suc smaller)
+      | inr drop ↦ rw drop smaller ]) ]
+
+pub count : (vs : F.Vars) (rs : F.Constraints) (live : Live) (high : ℕ)
+    (es : List Event) → Log vs rs live high es →
+    length (kept rs (apply live es)) + length es ≡ length (kept rs live)
+count vs rs live high [] log = omega
+count vs rs live high (e ∷ es) log =
+    let a = shorter 0 rs live e.0 omega (omega only log.1.0) log.1.2 in
+    let b = count vs rs (erase live e.0) e.0 es log.2 in
+    omega only (a,b)
+
+pub strict : (vs : F.Vars) (rs : F.Constraints) (es : List Event) → Valid vs rs es →
+    (length (reduced rs es) + length es ≡ length rs) ×
+    ((length (reduced rs es) < length rs) ↔ (0 < length es))
+strict vs rs es log =
+    let h = count vs rs full (length rs) es log ∙ ap length (identity 0 rs) in
+    (h,((λ lt. omega only (lt,h)),λ gt. omega only (gt,h)))
+
+
+-- Undefined means that no row was removed. The validated model retains
+-- its original variables, row order, objective list and coordinate order.
+abbrev pub changed : F.Constraints → List Event → Option F.Constraints
+changed rs [] = none
+changed rs (e ∷ es) = some (reduced rs (e ∷ es))
+
+abbrev pub remove : F.Vars → F.Constraints → Propose → Option F.Constraints
+remove vs rs ask = changed rs (execute vs rs ask).0
+
+pub no-change : (vs : F.Vars) (rs : F.Constraints) (es : List Event) → Valid vs rs es →
+    ((length rs < 2) ⊎ ((i : ℕ) → i < length rs → (row rs i).0 ≡ eq)) →
+    changed rs es ≡ none
+no-change vs rs [] log guard = refl
+no-change vs rs (e ∷ es) log guard = elim guard [
+    inl small ↦ absurd (omega only (small,log.1.0,log.1.1,log.1.4))
+  | inr all ↦ absurd (log.1.5 (all e.0 log.1.0)) ]
+
+pub some-change : (vs : F.Vars) (rs : F.Constraints) (es : List Event) →
+    Valid vs rs es →
+    ((changed rs es ≡ none) × (reduced rs es ≡ rs))
+    ⊎ ((changed rs es ≡ some (reduced rs es)) × (length (reduced rs es) < length rs))
+some-change vs rs [] log = inl (refl,identity 0 rs)
+some-change vs rs (e ∷ es) log = inr (refl,(strict vs rs (e ∷ es) log).1.1 omega)
+
+pub fallback : (vs : F.Vars) (rs : F.Constraints) (ask : Propose) →
+    remove vs rs ask ≡ remove vs rs (λ _ _ _ _. 0)
+fallback vs rs ask = ap (λ z. changed rs z.0) (stable vs rs ask (λ _ _ _ _. 0))
+
+-- A genuine equality must still be present even if one or both of its
+-- one-sided relaxations would be implied by weaker retained rows.
+pub preserved : (vs : F.Vars) (rs : F.Constraints) (es : List Event) →
+    Valid vs rs es → (i : ℕ) → (row rs i).0 ≡ eq → apply full es i ≡ true
+preserved vs rs es log = equations vs rs full (length rs) es log
+
+
+-- Independently add up the directions and arithmetic reservations,
+-- including a final over-budget pair and any over-wide unions.
+abbrev pub Debit : Type 0
+Debit = ℕ × ℕ
+
+abbrev pub charge : Bool → ℕ → ℕ → ℕ → ℕ → Debit
+charge false m fee pairs work = (0,0)
+charge true m fee zero work = (0,0)
+charge true m fee (suc p) work =
+    (1,cond (leb m 256 && leb fee work) fee 0)
+
+abbrev pub left : Action → Debit
+left (hit p w) = (p,w)
+left (miss p w) = (p,w)
+left (stop p w) = (p,w)
+
+abbrev pub Balanced : ℕ → ℕ → Debit → Debit → Type 0
+Balanced p w used rest =
+    (used.0 + rest.0 ≡ p) × (used.1 + rest.1 ≡ w)
+
+pub charged : (enabled : Bool) (m fee : ℕ) (ok : Bool) (pairs work : ℕ) →
+    Balanced pairs work (charge enabled m fee pairs work) (left (offer enabled m fee ok pairs work))
+charged false m fee ok pairs work = (omega,omega)
+charged true m fee ok zero work = (omega,omega)
+charged true m fee ok (suc p) work = elim (dec_lt 256 m) [
+    yes big ↦ rw ((leb-eq-false_iff m 256).1 big) (omega,omega)
+  | no small ↦ rw ((leb-eq-true_iff m 256).1 (omega only small)) (elim (dec_lt work fee) [
+      yes short ↦ rw ((leb-eq-false_iff fee work).1 short) (omega,omega)
+    | no enough ↦
+      let b : (ok ≡ true) ⊎ (ok ≡ false) = grind_qf in
+      rw ((leb-eq-true_iff fee work).1 (omega only enough)) (elim b [
+         inl success ↦ rw success (omega,omega only enough)
+       | inr failed ↦ rw failed (omega,omega only enough) ]) ]) ]
+
+abbrev pub add-bill : Debit → Debit → Debit
+add-bill u v = (u.0 + v.0,u.1 + v.1)
+
+abbrev pub later : Request → (Live → ℕ → ℕ → Debit) → Live → Action → Debit
+later q tail live (stop p w) = (0,0)
+later q tail live (miss p w) = tail live p w
+later q tail live (hit p w) = tail (erase live q.0) p w
+
+mod _ (vs : F.Vars) (rs : F.Constraints) (ask : Propose) where
+  abbrev pub due : Live → Request → ℕ → ℕ → Debit
+  due live q pairs work =
+      let a = row rs q.1 in let b = row rs q.0 in
+      charge (available rs live q) (length (V.pair a b q.2)) (X.price vs a b q.2) pairs work
+
+  abbrev pub bill : List Request → Live → ℕ → ℕ → Debit
+  bill [] live pairs work = (0,0)
+  bill (q ∷ qs) live pairs work =
+      add-bill (due live q pairs work) (later q (bill qs) live (judge vs rs ask live q pairs work))
+
+  pub balanced : (qs : List Request) (live : Live) (pairs work : ℕ) →
+      let z = walk (judge vs rs ask) qs live pairs work in
+      Balanced pairs work (bill qs live pairs work) (z.1,z.2)
+  balanced [] live pairs work = (omega,omega)
+  balanced (q ∷ qs) live pairs work =
+      let a = row rs q.1 in let b = row rs q.0 in
+      let rate = X.price vs a b q.2 in
+      let ok = X.hit vs a b q.2 (ask live q pairs work) in
+      combine (balanced qs) (judge vs rs ask live q pairs work)
+         (charged (available rs live q) (length (V.pair a b q.2)) rate ok pairs work)
+    where
+      combine : ((u : Live) (p w : ℕ) →
+             let z = walk (judge vs rs ask) qs u p w in Balanced p w (bill qs u p w) (z.1,z.2)) →
+          (a : Action) → Balanced pairs work (due live q pairs work) (left a) →
+          let z = resume q (walk (judge vs rs ask) qs) live a in
+          Balanced pairs work (add-bill (due live q pairs work) (later q (bill qs) live a)) (z.1,z.2)
+      combine ih (stop p w) h = (omega only h.0,omega only h.1)
+      combine ih (miss p w) h =
+          let a = ih live p w in (omega only (a.0,h.0),omega only (a.1,h.1))
+      combine ih (hit p w) h =
+          let a = ih (erase live q.0) p w in (omega only (a.0,h.0),omega only (a.1,h.1))
+
+  pub limits :
+      let z = execute vs rs ask in
+      let total = bill (schedule (length rs) (length rs)) full 32768 1000000 in
+      (total.0 + z.1 ≡ 32768) × (total.1 + z.2 ≡ 1000000)
+         × (total.0 ≤ 32768) × (total.1 ≤ 1000000)
+  limits =
+      let a = balanced (schedule (length rs) (length rs)) full 32768 1000000 in
+      (a.0,a.1,omega only a.0,omega only a.1)
+
+
+-- The optimized endpoint rejection is allowed to turn on after an
+-- arbitrary number of failed multiplier trials. The mask may depend on
+-- both remaining counters. It has no effect on the log or either total.
+abbrev pub Mask : Type 0
+Mask = Live → Request → ℕ → ℕ → ℕ → Bool
+
+abbrev pub optimized : F.Vars → F.Constraints → Propose → Mask → Judge
+optimized vs rs ask mask live q pairs work =
+    let ts = V.pair (row rs q.1) (row rs q.0) q.2 in
+    offer (available rs live q) (length ts) (X.price vs (row rs q.1) (row rs q.0) q.2)
+        (X.implied (F.boxes vs) ts (ask live q pairs work) (mask live q pairs work)) pairs work
+
+pub matching : (vs : F.Vars) (rs : F.Constraints) (ask : Propose) (mask : Mask) →
+    scan rs (optimized vs rs ask mask) ≡ execute vs rs ask
+matching vs rs ask mask =
+    let a = optimized vs rs ask mask in
+    let b = judge vs rs ask in
+    let same : (live : Live) (q : Request) (p w : ℕ) → a live q p w ≡ b live q p w =
+        λ live q p w. let ts = V.pair (row rs q.1) (row rs q.0) q.2 in
+          let price = X.price vs (row rs q.1) (row rs q.0) q.2 in
+          ap (λ ok. offer (available rs live q) (length ts) price ok p w)
+             (X.optimized (F.boxes vs) ts (ask live q p w) (mask live q p w)) in
+    congruent a b same (schedule (length rs) (length rs)) full 32768 1000000
+
+pub identical : (vs : F.Vars) (rs : F.Constraints) (ask other : Propose) (m n : Mask) →
+    scan rs (optimized vs rs ask m) ≡ scan rs (optimized vs rs other n)
+identical vs rs ask other m n =
+    matching vs rs ask m ∙ stable vs rs ask other ∙ sym (matching vs rs other n)
+
+
+-- Public consequences of the concrete scan. Neither the closure nor
+-- the optimality transport assumes a dominance oracle.
+mod _ (vs : F.Vars) (rs : F.Constraints) (ask : Propose) (mask : Mask) where
+  abbrev pub result : Scan
+  result = scan rs (optimized vs rs ask mask)
+
+  abbrev pub rows : F.Constraints
+  rows = reduced rs result.0
+
+  pub verified-log : Valid vs rs result.0
+  verified-log = subst (λ t. Valid vs rs t.0) (sym (matching vs rs ask mask))
+      (planned vs rs (judge vs rs ask) (safe vs rs ask)).0
+
+  pub audit :
+      Subsequence rs rows × (length rows + length result.0 ≡ length rs)
+        × ((i : ℕ) → (row rs i).0 ≡ eq → apply full result.0 i ≡ true)
+        × ((i : ℕ) → i < length rs →
+             (j : ℕ) × (j < length rs) × (apply full result.0 j ≡ true)
+               × Implies vs (row rs j) (row rs i))
+  audit =
+      (order 0 rs (apply full result.0),(strict vs rs result.0 verified-log).0,
+       preserved vs rs result.0 verified-log,
+       λ i hi. witness vs rs full (length rs) result.0 verified-log i hi refl)
+
+  pub domain : (xs : List ℝ) → F.Feasible vs rs xs ↔ F.Feasible vs rows xs
+  domain = equivalent vs rs result.0 verified-log
+
+  pub objectives : (ps : F.Goals) → F.Optimum vs rs ps ↔ F.Optimum vs rows ps
+  objectives = optimal vs rs result.0 verified-log
+
+  pub retry-limit :
+      let total = bill vs rs ask (schedule (length rs) (length rs)) full 32768 1000000 in
+      (total.0 + result.1 ≡ 32768) × (total.1 + result.2 ≡ 1000000)
+          × (length result.0 ≤ total.0)
+  retry-limit =
+      let h = limits vs rs ask in
+      let log = planned vs rs (judge vs rs ask) (safe vs rs ask) in
+      rw (matching vs rs ask mask) (h.0,h.1,omega only (h.0,log.1))
+
+  mod _ (em : ExcludedMiddle) (bound : length vs ≤ 64) (ps : F.Goals) where
+    abbrev pub dispatch : (fuel spent : ℕ) → R.Result (Record vs rs ps) (¬ F.Solution vs rs) (fuel - spent)
+    dispatch fuel spent = solve em vs bound rs ps result.0 verified-log (fuel - spent)
+
+    pub budgeted : (fuel spent : ℕ) → spent ≤ fuel →
+        let r = dispatch fuel spent in
+        let candidate = A.solve em vs bound rows ps (fuel - spent) in
+        (R.status r ≡ R.status candidate) × (R.used r ≡ R.used candidate)
+          × (spent + R.used r + R.remaining r ≡ fuel)
+    budgeted fuel spent leq =
+        let h = ledger em vs bound rs ps result.0 verified-log (fuel - spent) in
+        (h.0,h.1,omega only (h.2,leq))
+
+    pub global : (fuel spent : ℕ) → spent ≤ fuel → A.size em vs bound rows ps ≤ fuel - spent →
+        Record vs rs ps ⊎ ¬ F.Solution vs rs
+    global fuel spent leq enough =
+        complete em vs bound rs ps result.0 verified-log (fuel - spent) enough
+
+
+-- Test the case in which the first witness is deleted later. In
+-- x+1 >= 0, x >= 0, x+1 >= 0, target 2 is first removed using row 0.
+-- The reverse implication 0 -> 1 fails, then row 1 removes row 0.
+abbrev example-box : F.Vars
+example-box = [ ((Z.neg (Z.of_nat 2),Z.of_nat 2),false) ]
+
+abbrev weak : Row
+weak = (ge,[ (Z.𝟙,0,1),(Z.𝟙,0,0) ])
+
+abbrev strong : Row
+strong = (ge,[ (Z.𝟙,0,1) ])
+
+abbrev triple : F.Constraints
+triple = [ weak,strong,weak ]
+
+abbrev offline : Propose
+offline live q pairs work = 0
+
+pub chain-example : (ask : Propose) (mask : Mask) →
+    result example-box triple ask mask ≡ ([ (2,0),(0,1) ],32765,999979)
+unfolding Z.computes
+chain-example ask mask =
+    matching example-box triple ask mask ∙ stable example-box triple ask offline ∙ refl
+
+pub replay-example : (ask : Propose) (mask : Mask) →
+    rows example-box triple ask mask ≡ [ strong ]
+replay-example ask mask = rw (chain-example ask mask) refl
+
+pub early-example : walk (judge example-box triple offline)
+    (schedule 3 3) full 32768 13 ≡ ([ (2,0) ],32766,6)
+unfolding Z.computes
+early-example = refl
+
+pub duplicate-example : (ask : Propose) →
+    execute example-box [ weak,weak ] ask ≡ ([ (1,0) ],32767,999993)
+unfolding Z.computes
+duplicate-example ask = stable example-box [ weak,weak ] ask offline ∙ refl

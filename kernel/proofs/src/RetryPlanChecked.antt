@@ -1,0 +1,864 @@
+-- Exact bounded retry at the callback boundary. Each Call summarizes
+-- the one invocation at its assigned quota. Fields of a branch that
+-- was never taken are arbitrary, including its node count.
+use RetryPlanSpec as P
+from Prim.Native.Nat use ℕ, suc, ◌≤◌, ◌<◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, Bool-discrete
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+-- Status 0 is an exclusion, 1 a winner, 2 unresolved, 3 invalid.
+-- capacity records a projection or algebraic capacity stop. agrees
+-- requires a restored feasible point and the complete same score.
+-- admissible records a non-worse comparison with the first values.
+pub record Call : Type 0 where
+  pub status : ℕ
+  pub nodes : ℕ
+  pub capacity : Bool
+  pub point : Bool
+  pub values : Bool
+  pub agrees : Bool
+  pub admissible : Bool
+
+-- Source 0 preserves the original result, 1 uses the pilot, 2 the
+-- retry, 3 preserves the first pending record with the new charge,
+-- and 4 is a pilot overrun. The full payload stays with the caller.
+pub record Out : Type 0 where
+  pub status : ℕ
+  pub nodes : ℕ
+  pub source : ℕ
+  pub pilot : Bool
+  pub again : Bool
+
+abbrev pub paid : Call → Bool → ℕ
+paid c ran = cond ran c.nodes 0
+
+abbrev pub quota : Call → ℕ → Bool → ℕ
+quota trial f pilot = f - paid trial pilot
+
+abbrev pub second : Call → Call → ℕ → Bool → ℕ
+second trial first f pilot = quota trial f pilot - first.nodes
+
+abbrev pub finish : ℕ → ℕ → ℕ → Bool → Bool → Out
+finish s n q pilot again =
+    record { status = s; nodes = n; source = q; pilot = pilot; again = again }
+
+abbrev pub via : Call → Call → Call → Bool → ℕ → ℕ → Out
+via trial first retry pilot s source =
+    finish s (paid trial pilot + first.nodes + retry.nodes) source pilot true
+
+abbrev pub held : Call → Call → Call → Bool → Out
+held trial first retry pilot = via trial first retry pilot 2 3
+
+abbrev pub trusted : Call → Call → Bool → Out
+trusted trial first pilot = finish first.status (paid trial pilot + first.nodes) 0 pilot false
+
+abbrev pub Within : Call → Call → Call → ℕ → Out → Type 0
+Within trial first retry f out =
+    (out.pilot ≡ true → trial.nodes ≤ f / 2) ×
+    (out.source ≢ 1 → out.source ≢ 4 → first.nodes ≤ quota trial f out.pilot) ×
+    (out.again ≡ true → retry.nodes ≤ second trial first f out.pilot)
+
+abbrev pub replay : Call → Call → Bool
+replay first retry = retry.agrees && (not first.values || retry.admissible)
+
+abbrev pub last : Call → Call → Call → ℕ → Bool → Out
+last trial first retry f pilot =
+    let rest = second trial first f pilot in
+    let pending = held trial first retry pilot in
+    cond (ltb rest retry.nodes) pending
+      (cond (eqb retry.status 0 && not first.point)
+        (via trial first retry pilot 0 2)
+        (cond (eqb retry.status 1 && replay first retry)
+             (via trial first retry pilot 1 2) pending))
+
+abbrev pub reason : Call → ℕ → Bool
+reason first available = eqb first.status 2 && first.capacity && ltb first.nodes available
+
+abbrev pub original : Call → Call → Call → ℕ → Bool → Bool → Out
+original trial first retry f pilot changed =
+    cond (reason first (quota trial f pilot) && changed)
+       (last trial first retry f pilot) (trusted trial first pilot)
+
+abbrev pub policy : Call → Call → Call → ℕ → Bool → Bool → Out
+policy trial first retry f pilot changed =
+    let start = original trial first retry f pilot changed in
+    cond pilot
+      (cond (ltb (f / 2) trial.nodes) (finish 2 trial.nodes 4 true false)
+        (cond (eqb trial.status 0 || (eqb trial.status 1 && trial.agrees))
+            (finish trial.status trial.nodes 1 true false) start)) start
+
+-- The pilot and row-change witnesses record successful transformations.
+-- Activation below derives both from the commands and feature replies.
+abbrev pub Execution : Call → Call → Call → ℕ → Out → Type 0
+Execution trial first retry f out =
+    (pilot changed : Bool) × (out ≡ policy trial first retry f pilot changed)
+
+abbrev pub Winner : Call → Call → Call → Out → Type 0
+Winner trial first retry out =
+    ((out.source ≡ 0) × (first.status ≡ 1)) ⊎
+    ((out.source ≡ 1) × (trial.status ≡ 1) × (trial.agrees ≡ true)) ⊎
+    ((out.source ≡ 2) × (retry.status ≡ 1) × (retry.agrees ≡ true) ×
+       (first.values ≡ true → retry.admissible ≡ true))
+
+abbrev pub Empty : Call → Call → Call → Out → Type 0
+Empty trial first retry out =
+    ((out.source ≡ 0) × (first.status ≡ 0)) ⊎
+    ((out.source ≡ 1) × (trial.status ≡ 0)) ⊎
+    ((out.source ≡ 2) × (retry.status ≡ 0) × (first.point ≡ false))
+
+abbrev pub Release : Call → Call → Call → Out → Type 0
+Release trial first retry out =
+    (out.status ≡ 1 → Winner trial first retry out) ×
+    (out.status ≡ 0 → Empty trial first retry out) ×
+    (out.status ≡ 3 → (out.source ≡ 0) × (first.status ≡ 3))
+
+pub local-release : (trial first retry : Call) (f : ℕ) (pilot changed : Bool) →
+    Release trial first retry (original trial first retry f pilot changed)
+local-release trial first retry f pilot changed = grind only
+
+pub release : (trial first retry : Call) (f : ℕ) (out : Out) →
+    Execution trial first retry f out → Release trial first retry out
+release trial first retry f out run =
+    let pilot = run.0 in let changed = run.1 in
+    let ordinary = local-release trial first retry f pilot changed in
+    let test = ltb (f / 2) trial.nodes in
+    let stop = eqb trial.status 0 || (eqb trial.status 1 && trial.agrees) in
+    rw run.2 (elim (Bool-discrete pilot true) [
+        no no-fold ↦ let e : pilot ≡ false = grind in rw e (rw e at ordinary)
+      | yes folded ↦
+          let base = rw folded at ordinary in
+          rw folded (elim (Bool-discrete test true) [
+              yes over ↦ rw over grind
+            | no fit ↦
+               let ok : test ≡ false = grind in
+               rw ok (elim (Bool-discrete stop true) [
+                   yes accepted ↦ rw accepted grind
+                 | no skip ↦ let e : stop ≡ false = grind in rw e base ]) ]) ])
+
+pub budget : (trial first retry : Call) (f : ℕ) (out : Out) →
+    Execution trial first retry f out → Within trial first retry f out → out.nodes ≤ f
+budget trial first retry f out run = rw run.2 grind
+
+abbrev pub original-used : Out → Bool
+original-used out = not (eqb out.source 1 || eqb out.source 4)
+
+-- Count every invoked solver once, never charge a replay, and never
+-- charge a solver whose command was skipped. This also applies when
+-- a callback reports a cost above its quota.
+pub ledger : (trial first retry : Call) (f : ℕ) (out : Out) →
+    Execution trial first retry f out →
+    out.nodes ≡ paid trial out.pilot + paid first (original-used out) + paid retry out.again
+ledger trial first retry f out run = rw run.2 grind
+
+pub overrun : (trial first retry : Call) (f : ℕ) (out : Out) →
+    Execution trial first retry f out →
+    (out.source ≢ 1 → out.source ≢ 4 → first.nodes ≤ quota trial f out.pilot) →
+    f < out.nodes → (out.status ≡ 2) × ((out.source ≡ 3) ⊎ (out.source ≡ 4))
+overrun trial first retry f out run =
+    let a = run.0 in let b = run.1 in
+    rw run.2 (elim (Bool-discrete a true) [
+       no absent ↦ let skip : a ≡ false = grind in rw skip grind
+     | yes submitted ↦ rw submitted (elim (Bool-discrete (ltb (f / 2) trial.nodes) true) [
+          yes over ↦ rw over grind
+        | no normal ↦
+             let ok : ltb (f / 2) trial.nodes ≡ false = grind in
+             rw ok grind ]) ])
+
+pub reserved : (trial first retry : Call) (f : ℕ) (out : Out) →
+    Execution trial first retry f out → original-used out ≡ true →
+    let n = paid trial out.pilot in let avail = quota trial f out.pilot in
+    (n ≤ f / 2) × (n + avail ≡ f) × (f ≤ 2 * avail) × (0 < f → 0 < avail)
+reserved trial first retry f out run = rw run.2 grind
+
+pub retried : (trial first retry : Call) (f : ℕ) (out : Out) →
+    Execution trial first retry f out → out.again ≡ true →
+    let n = second trial first f out.pilot in
+    (original-used out ≡ true) × (first.status ≡ 2) × (first.capacity ≡ true) ×
+    (0 < n) × (paid trial out.pilot + first.nodes + n ≡ f) ×
+    (out.nodes ≡ paid trial out.pilot + first.nodes + retry.nodes) ×
+    (n < retry.nodes → (out.source ≡ 3) × (out.status ≡ 2))
+retried trial first retry f out run = rw run.2 grind
+
+pub preserved : (trial first retry : Call) (f : ℕ) (out : Out) →
+    Execution trial first retry f out → out.again ≡ true →
+    (out.source ≡ 3 ↔
+      ((second trial first f out.pilot < retry.nodes) ⊎
+        (((retry.status ≢ 0) ⊎ (first.point ≡ true)) ×
+         ((retry.status ≢ 1) ⊎ (retry.agrees ≡ false) ⊎
+             ((first.values ≡ true) × (retry.admissible ≡ false))))))
+preserved trial first retry f out run = rw run.2 grind
+
+-- Host tuples pass through a full equality check, including quota and
+-- already consumed nodes. Refusing a tuple recomputes this decision
+-- alone. The callback replies and their prior charges do not change.
+abbrev pub Request : Type 0
+Request = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub kernel : Request → P.Decision
+kernel x = P.plan x.0 x.1 x.2 x.3 x.4 x.5 x.6 x.7 x.8
+
+abbrev pub Fits : Request → Type 0
+Fits x = (x.0 ≤ 7) × (x.1 ≤ 65536) × (x.2 ≤ 536870911) × (x.3 ≤ 536870911) ×
+    (x.4 ≤ 536870911) × (x.5 ≤ 3) × (x.6 ≤ 15)
+
+abbrev pub local-plan : Request → P.Decision
+local-plan x =
+    let i = x.0 in let f = x.1 in let used = x.2 + x.3 in
+    cond (ltb i 2)
+      (cond (eqb i 0 && eqb x.6 5 && leb 256 f && leb 8 x.7 && leb x.8 40)
+        (1,0,0) (cond (eqb i 1 && eqb x.6 1) (3,f / 2,0) (2,f,0)))
+      (cond (ltb i 4)
+         (let act = cond (ltb (f / 2) x.2) 4
+               (cond (eqb i 3) (cond (eqb x.6 1) 7 2)
+                  (cond (eqb x.5 2) 5 (cond (eqb x.5 1) 6 2))) in
+            (act,cond (eqb act 2) (f - x.2) 0,x.2))
+         (cond (ltb i 6)
+            (cond (cond (eqb i 4) (eqb x.5 3) (eqb x.6 1) && ltb used f)
+              (cond (eqb i 4) 8 10,f - used,used) (9,0,used))
+            (let total = used + x.4 in
+               (cond (ltb f total) 11
+                 (cond (eqb i 7) (cond (eqb x.6 3) 7 11)
+                    (cond (eqb x.5 2 && eqb x.6 0) 12 (cond (eqb x.5 1) 13 11))),0,total))))
+
+pub admission : (x : Request) → (P.valid x.0 x.1 x.2 x.3 x.4 x.5 x.6 ≡ true) ↔ Fits x
+admission x = grind
+
+pub refusal : (x : Request) → ¬ Fits x → kernel x ≡ (0,0,0)
+refusal x bad =
+    let missing : P.valid x.0 x.1 x.2 x.3 x.4 x.5 x.6 ≢ true = λ h. bad ((admission x).0 h) in
+    let off : P.valid x.0 x.1 x.2 x.3 x.4 x.5 x.6 ≡ false = grind in
+    rw off refl
+
+pub host : (x : Request) → Fits x → kernel x ≡ local-plan x
+host x fits =
+    let cases : (x.0 ≡ 0) ⊎ (x.0 ≡ 1) ⊎ (x.0 ≡ 2) ⊎ (x.0 ≡ 3) ⊎
+              (x.0 ≡ 4) ⊎ (x.0 ≡ 5) ⊎ (x.0 ≡ 6) ⊎ (x.0 ≡ 7) = omega only fits.0 in
+    rw ((admission x).1 fits) (elim cases [
+       inl p ↦ rw p grind
+     | inr rest ↦ elim rest [
+       inl p ↦ rw p grind
+     | inr rest ↦ elim rest [
+       inl p ↦ rw p grind
+     | inr rest ↦ elim rest [
+       inl p ↦ rw p grind
+     | inr rest ↦ elim rest [
+       inl p ↦ rw p grind
+     | inr rest ↦ elim rest [
+       inl p ↦ rw p grind
+     | inr rest ↦ elim rest [
+       inl p ↦ rw p grind
+     | inr p ↦ rw p grind ] ] ] ] ] ] ])
+
+pub receipt : (x : Request) → Fits x →
+    (1 ≤ (kernel x).0) × ((kernel x).0 ≤ 13) × ((kernel x).1 ≤ x.1) × ((kernel x).2 < 2147483648)
+receipt x h = rw (host x h) grind
+
+abbrev pub response : Request → P.Decision → P.Decision
+response x raw =
+    let h = local-plan x in
+    cond (eqb raw.0 h.0 && eqb raw.1 h.1 && eqb raw.2 h.2) raw h
+
+pub fallback : (x : Request) (raw : P.Decision) → response x raw ≡ local-plan x
+fallback x raw = checked raw (local-plan x)
+  where
+    checked : (a b : P.Decision) →
+       cond (eqb a.0 b.0 && eqb a.1 b.1 && eqb a.2 b.2) a b ≡ b
+    checked a b = grind
+
+-- Each feature represents a boolean observation at a callback boundary.
+-- Before model inspection only array length, options and a possible
+-- witness are needed. A moving integer preempts the nonlinear scan.
+pub record Features : Type 0 where
+  pub axes : ℕ
+  pub depth : ℕ
+  pub witness : Bool
+  pub valid : Bool
+  pub active : Bool
+  pub nonlinear : Bool
+  pub folded : Bool
+  pub changed : Bool
+
+abbrev pub inspect : Features → ℕ → Bool
+inspect s f = leb 8 s.axes && not s.witness && leb 256 f && leb f 65536 && leb s.depth 40
+
+abbrev pub bits : Features → ℕ → ℕ
+bits s f =
+    cond s.witness 8 (cond (inspect s f && s.valid)
+      (cond s.active 3 (cond s.nonlinear 5 1)) 0)
+
+abbrev pub eligible : Features → ℕ → Bool
+eligible s f = inspect s f && s.valid && not s.active && s.nonlinear
+
+abbrev pub launched : Features → ℕ → Bool
+launched s f = eligible s f && s.folded
+
+abbrev pub status : Call → ℕ
+status x = cond (eqb x.status 1) 1 (cond (eqb x.status 0) 2 0)
+
+abbrev pub report : Call → ℕ → ℕ
+report x limit = cond (ltb limit x.nodes) 0 (status x)
+
+abbrev pub capacity : Call → Bool
+capacity x = eqb x.status 2 && x.capacity
+
+abbrev bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev pub flag : Call → Call → ℕ
+flag first retry = cond retry.agrees
+    (cond (eqb first.status 2 && first.values && not retry.admissible) 1 3) 0
+
+pub validate : (s : Features) (f : ℕ) →
+    ((bits s f ≡ 5) ↔ (eligible s f ≡ true)) ×
+    ((launched s f ≡ true) ↔
+     ((8 ≤ s.axes) × (s.witness ≡ false) × (256 ≤ f) × (f ≤ 65536) × (s.depth ≤ 40) ×
+      (s.valid ≡ true) × (s.active ≡ false) × (s.nonlinear ≡ true) × (s.folded ≡ true)))
+validate s f = grind
+
+-- The requests at the eight continuation points, with unused words
+-- zeroed. Later phases are only inspected on the corresponding path.
+abbrev pub Requests : Type 0
+Requests = Request × Request × Request × Request × Request × Request × Request × Request
+
+abbrev pub queries : Features → Call → Call → Call → ℕ → Requests
+queries s trial first retry f =
+    let pilot = launched s f in
+    let t = paid trial pilot in
+    let next = report retry (second trial first f pilot) in
+    let known = eqb next 2 && eqb first.status 2 && first.point in
+    ((0,f,0,0,0,0,bits s f,s.axes,s.depth),
+     (1,f,0,0,0,0,bit s.folded,0,0),
+     (2,f,trial.nodes,0,0,report trial (f / 2),0,0,0),
+     (3,f,trial.nodes,0,0,0,bit trial.agrees,0,0),
+     (4,f,t,first.nodes,0,cond (capacity first) 3 (status first),0,0,0),
+     (5,f,t,first.nodes,0,0,bit s.changed,0,0),
+     (6,f,t,first.nodes,retry.nodes,next,bit known,0,0),
+     (7,f,t,first.nodes,retry.nodes,0,flag first retry,0,0))
+
+abbrev pub Decisions : Type 0
+Decisions = P.Decision × P.Decision × P.Decision × P.Decision ×
+            P.Decision × P.Decision × P.Decision × P.Decision
+
+abbrev pub replies : (Request → P.Decision) → Requests → Decisions
+replies ask q = (ask q.0,ask q.1,ask q.2,ask q.3,ask q.4,ask q.5,ask q.6,ask q.7)
+
+abbrev pub admitted : Requests → Type 0
+admitted q = Fits q.0 × Fits q.1 × Fits q.2 × Fits q.3 × Fits q.4 × Fits q.5 × Fits q.6 × Fits q.7
+
+pub typed : (s : Features) (trial first retry : Call) (f : ℕ) →
+    f ≤ 65536 → trial.nodes ≤ 536870911 → first.nodes ≤ 536870911 → retry.nodes ≤ 536870911 →
+    admitted (queries s trial first retry f)
+typed s trial first retry f hf ht ha hb =
+    let bound : paid trial (launched s f) ≤ 536870911 = grind in
+    (grind,grind,grind,grind,grind,grind,grind,grind)
+
+pub verified : (q : Requests) → admitted q → replies kernel q ≡ replies local-plan q
+verified q h =
+    rw (host q.0 h.0,host q.1 h.1,host q.2 h.2,host q.3 h.3,host q.4 h.4,host q.5 h.5,
+        host q.6 h.6,host q.7 h.7) refl
+
+pub isolated : (q : Requests) (raw : Request → P.Decision) →
+    replies (λ x. response x (raw x)) q ≡ replies local-plan q
+isolated q raw =
+    rw (fallback q.0 (raw q.0),fallback q.1 (raw q.1),fallback q.2 (raw q.2),fallback q.3 (raw q.3),
+        fallback q.4 (raw q.4),fallback q.5 (raw q.5),fallback q.6 (raw q.6),fallback q.7 (raw q.7)) refl
+
+-- An independent specification of each command. The structural phase
+-- never consumes budget. The two candidate replays never launch a
+-- search. Only a capacity receipt with credit left enables reduction.
+abbrev pub begin : Features → ℕ → P.Decision
+begin s f = cond (eligible s f) (1,0,0) (2,f,0)
+
+abbrev pub fold : Features → ℕ → P.Decision
+fold s f = cond s.folded (3,f / 2,0) (2,f,0)
+
+abbrev pub examine : Call → ℕ → P.Decision
+examine trial f =
+    let n = trial.nodes in
+    cond (ltb (f / 2) n) (4,0,n)
+      (cond (eqb trial.status 0) (5,0,n)
+        (cond (eqb trial.status 1) (6,0,n) (2,f - n,n)))
+
+abbrev pub lift : Call → ℕ → P.Decision
+lift trial f =
+    let n = trial.nodes in
+    cond (ltb (f / 2) n) (4,0,n)
+      (cond trial.agrees (7,0,n) (2,f - n,n))
+
+abbrev pub reduce : Call → Call → ℕ → Bool → P.Decision
+reduce trial first f pilot =
+    let used = paid trial pilot + first.nodes in
+    cond (reason first (quota trial f pilot)) (8,second trial first f pilot,used) (9,0,used)
+
+abbrev pub retrying : Call → Call → ℕ → Bool → Bool → P.Decision
+retrying trial first f pilot changed =
+    let used = paid trial pilot + first.nodes in
+    let left = second trial first f pilot in
+    cond (changed && ltb 0 left) (10,left,used) (9,0,used)
+
+abbrev pub check : Call → Call → Call → ℕ → Bool → P.Decision
+check trial first retry f pilot =
+    let used = paid trial pilot + first.nodes + retry.nodes in
+    let known = eqb first.status 2 && first.point in
+    cond (ltb f used) (11,0,used)
+      (cond (eqb retry.status 0 && not known) (12,0,used)
+        (cond (eqb retry.status 1) (13,0,used) (11,0,used)))
+
+abbrev pub restore : Call → Call → Call → ℕ → Bool → P.Decision
+restore trial first retry f pilot =
+    let used = paid trial pilot + first.nodes + retry.nodes in
+    let incumbent = eqb first.status 2 && first.values in
+    cond (leb used f && retry.agrees && (not incumbent || retry.admissible)) (7,0,used) (11,0,used)
+
+abbrev pub expected : Features → Call → Call → Call → ℕ → Decisions
+expected s trial first retry f =
+    let pilot = launched s f in
+    (begin s f, fold s f, examine trial f, lift trial f,
+     reduce trial first f pilot, retrying trial first f pilot s.changed,
+     check trial first retry f pilot, restore trial first retry f pilot)
+
+pub start-law : (s : Features) (f : ℕ) →
+    local-plan (0,f,0,0,0,0,bits s f,s.axes,s.depth) ≡ begin s f
+start-law s f = grind
+
+pub phase-laws : (s : Features) (trial first retry : Call) (f : ℕ) →
+    replies local-plan (queries s trial first retry f) ≡ expected s trial first retry f
+phase-laws s trial first retry f =
+    let q = queries s trial first retry f in
+    let pilot = launched s f in
+    let a : local-plan q.1 ≡ fold s f = grind in
+    let b : local-plan q.2 ≡ examine trial f = grind in
+    let c : local-plan q.3 ≡ lift trial f = grind in
+    let d : local-plan q.4 ≡ reduce trial first f pilot = grind in
+    let e : local-plan q.5 ≡ retrying trial first f pilot s.changed = grind in
+    let g : local-plan q.6 ≡ check trial first retry f pilot = grind in
+    let h : local-plan q.7 ≡ restore trial first retry f pilot = grind in
+    rw (start-law s f,a,b,c,d,e,g,h) refl
+
+-- A trace contains only the phases actually reached. Each indexed
+-- command carries its own quota and cumulative cost in Decisions.
+abbrev pub Script : Type 0
+Script = List ℕ × Out
+
+abbrev pub visit : ℕ → Script → Script
+visit i s = (i ∷ s.0,s.1)
+
+abbrev pub end : ℕ → Out → Script
+end i answer = (i ∷ [],answer)
+
+abbrev pub resume7 : P.Decision → Bool → Script
+resume7 a pilot = end 7
+    (cond (eqb a.0 7) (finish 1 a.2 2 pilot true) (finish 2 a.2 3 pilot true))
+
+abbrev pub resume6 : P.Decision → P.Decision → Bool → Script
+resume6 a b pilot =
+    cond (eqb a.0 12) (end 6 (finish 0 a.2 2 pilot true))
+      (cond (eqb a.0 13) (visit 6 (resume7 b pilot)) (end 6 (finish 2 a.2 3 pilot true)))
+
+abbrev pub unchanged : Call → Bool → ℕ → Out
+unchanged first pilot amount = finish first.status (cond pilot amount first.nodes) 0 pilot false
+
+abbrev pub resume5 : P.Decision → P.Decision → P.Decision → Call → Bool → Script
+resume5 a b c first pilot =
+    cond (eqb a.0 9) (end 5 (unchanged first pilot a.2))
+      (visit 5 (resume6 b c pilot))
+
+abbrev pub resume4 : Decisions → Call → Bool → Script
+resume4 d first pilot =
+    cond (eqb d.4.0 9) (end 4 (unchanged first pilot d.4.2))
+        (visit 4 (resume5 d.5 d.6 d.7 first pilot))
+
+abbrev pub resume3 : Decisions → Call → Script
+resume3 d first =
+    cond (eqb d.3.0 7) (end 3 (finish 1 d.3.2 1 true false))
+      (visit 3 (resume4 d first true))
+
+abbrev pub resume2 : Decisions → Call → Call → Script
+resume2 d trial first =
+    cond (eqb d.2.0 4) (end 2 (finish 2 d.2.2 4 true false))
+      (cond (eqb d.2.0 5) (end 2 (finish trial.status trial.nodes 1 true false))
+        (cond (eqb d.2.0 6) (visit 2 (resume3 d first))
+          (visit 2 (resume4 d first true))))
+
+abbrev pub resume1 : Decisions → Call → Call → Script
+resume1 d trial first =
+    cond (eqb d.1.0 3) (visit 1 (resume2 d trial first))
+      (visit 1 (resume4 d first false))
+
+abbrev pub execute : Decisions → Call → Call → Script
+execute d trial first =
+    cond (eqb d.0.0 1) (visit 0 (resume1 d trial first))
+      (visit 0 (resume4 d first false))
+
+-- Decoding a requested retry. The controller has already established
+-- that the original call stopped for capacity and left positive fuel.
+pub conclusion : (trial first retry : Call) (f : ℕ) (pilot : Bool) →
+    first.status ≡ 2 → paid trial pilot + first.nodes < f →
+    (resume6 (check trial first retry f pilot) (restore trial first retry f pilot) pilot).1 ≡
+        last trial first retry f pilot
+conclusion trial first retry f pilot blocked fuel = grind
+
+pub normal : (s : Features) (trial first retry : Call) (f : ℕ) →
+    let pilot = launched s f in
+    (resume4 (expected s trial first retry f) first pilot).1 ≡
+       original trial first retry f pilot s.changed
+normal s trial first retry f =
+    let pilot = launched s f in
+    let active = reason first (quota trial f pilot) in
+    elim (Bool-discrete active true) [
+       no skip ↦ let e : active ≡ false = grind in rw e grind
+     | yes yes-cap ↦
+        let miss : first.status ≡ 2 = grind in
+        let fuel : paid trial pilot + first.nodes < f = grind in
+        let credit : ltb 0 (second trial first f pilot) ≡ true = grind in
+        let final = conclusion trial first retry f pilot miss fuel in
+        rw (yes-cap,credit) (elim (Bool-discrete s.changed true) [
+           yes run ↦ rw run final
+         | no no-change ↦ let e : s.changed ≡ false = grind in rw e grind ]) ]
+
+pub trial-value : (d : Decisions) (trial first retry : Call) (f : ℕ) (changed : Bool) →
+    d.2 ≡ examine trial f → d.3 ≡ lift trial f →
+    (resume4 d first true).1 ≡ original trial first retry f true changed →
+    (resume2 d trial first).1 ≡ policy trial first retry f true changed
+trial-value d trial first retry f changed initial played next =
+    rw (initial,played) (elim (Bool-discrete (ltb (f / 2) trial.nodes) true) [
+       yes over ↦ rw over refl
+     | no ok ↦
+         let within : ltb (f / 2) trial.nodes ≡ false = grind only ok in
+         rw within (elim (Bool-discrete (eqb trial.status 0) true) [
+            yes empty ↦ rw empty refl
+          | no present ↦
+             let nonempty : eqb trial.status 0 ≡ false = grind only present in
+             rw nonempty (elim (Bool-discrete (eqb trial.status 1) true) [
+                 no miss ↦ let other : eqb trial.status 1 ≡ false = grind only miss in rw other next
+               | yes best ↦
+                  let same : trial.status ≡ 1 = grind only best in
+                  rw best (elim (Bool-discrete trial.agrees true) [
+                      yes accepted ↦ rw (accepted,same) refl
+                    | no fail ↦ let declined : trial.agrees ≡ false = grind only fail in
+                                 rw declined next ]) ]) ]) ])
+
+pub actions : (s : Features) (trial first retry : Call) (f : ℕ) →
+    (execute (expected s trial first retry f) trial first).1 ≡
+      policy trial first retry f (launched s f) s.changed
+actions s trial first retry f =
+    let d = expected s trial first retry f in
+    let jump = normal s trial first retry f in
+    elim (Bool-discrete (eligible s f) true) [
+       no skip ↦
+          let off : eligible s f ≡ false = grind only skip in
+          let none : launched s f ≡ false = rw off refl in
+          let direct : d.0 ≡ (2,f,0) = rw off refl in
+          rw (none,direct) (rw none at jump)
+     | yes enter ↦
+          let request : d.0 ≡ (1,0,0) = rw enter refl in
+          rw request (elim (Bool-discrete s.folded true) [
+             no fail ↦
+                let decline : s.folded ≡ false = grind only fail in
+                let none : launched s f ≡ false = rw (enter,decline) refl in
+                let direct : d.1 ≡ (2,f,0) = rw decline refl in
+                rw (none,direct) (rw none at jump)
+           | yes hit ↦
+                let trial-on : launched s f ≡ true = rw (enter,hit) refl in
+                let begin-trial : d.1 ≡ (3,f / 2,0) = rw hit refl in
+                let eq = trial-value d trial first retry f s.changed refl refl
+                    (subst (λ b. (resume4 d first b).1 ≡ original trial first retry f b s.changed)
+                           trial-on jump) in
+                rw (trial-on,begin-trial) (rw trial-on at eq) ]) ]
+
+pub direct : (s : Features) (trial first retry : Call) (f : ℕ) →
+    let q = queries s trial first retry f in
+    admitted q → Execution trial first retry f (execute (replies kernel q) trial first).1
+direct s trial first retry f h =
+    let q = queries s trial first retry f in
+    (launched s f,s.changed,ap (λ d. (execute d trial first).1)
+        (verified q h ∙ phase-laws s trial first retry f) ∙ actions s trial first retry f)
+
+pub checked : (s : Features) (trial first retry : Call) (f : ℕ) (raw : Request → P.Decision) →
+    let q = queries s trial first retry f in
+    Execution trial first retry f (execute (replies (λ x. response x (raw x)) q) trial first).1
+checked s trial first retry f raw =
+    let q = queries s trial first retry f in
+    (launched s f,s.changed,ap (λ d. (execute d trial first).1)
+        (isolated q raw ∙ phase-laws s trial first retry f) ∙ actions s trial first retry f)
+
+-- Trap, unavailable module and invalid receipt may all be modeled by
+-- an arbitrary observed tuple. Even a plausible but wrong one cannot
+-- add visits or force a branch to spend its quota again.
+pub recover : (s : Features) (trial first retry : Call) (f : ℕ) (raw : Request → P.Decision) →
+    let q = queries s trial first retry f in
+    execute (replies (λ x. response x (raw x)) q) trial first ≡
+      execute (expected s trial first retry f) trial first
+recover s trial first retry f raw =
+    ap (λ d. execute d trial first)
+        (isolated (queries s trial first retry f) raw ∙ phase-laws s trial first retry f)
+
+-- Independently mark which replies the host needs. In particular, a
+-- replay has to follow its own optimal candidate and a retry requires
+-- both a capacity stop and an actual model change.
+abbrev pub include : ℕ → Bool → List ℕ → List ℕ
+include i wanted tail = cond wanted (i ∷ tail) tail
+
+abbrev pub main-visits : Call → Call → ℕ → Bool → Bool → List ℕ
+main-visits first retry available changed enabled =
+    let reduce-now = enabled && reason first available in
+    let retry-now = reduce-now && changed in
+    let replay-now = retry-now && leb retry.nodes (available - first.nodes) && eqb retry.status 1 in
+    include 4 enabled (include 5 reduce-now (include 6 retry-now (include 7 replay-now [])))
+
+abbrev pub continue : Call → ℕ → Bool → Bool
+continue trial f pilot =
+    not pilot || (leb trial.nodes (f / 2) && not (eqb trial.status 0) &&
+       not (eqb trial.status 1 && trial.agrees))
+
+abbrev pub visits : Features → Call → Call → Call → ℕ → List ℕ
+visits s trial first retry f =
+    let pilot = launched s f in
+    let replay-now = pilot && leb trial.nodes (f / 2) && eqb trial.status 1 in
+    0 ∷ include 1 (eligible s f)
+        (include 2 pilot (include 3 replay-now
+          (main-visits first retry (quota trial f pilot) s.changed (continue trial f pilot))))
+
+pub none-left : (first retry : Call) (avail : ℕ) (changed : Bool) →
+    main-visits first retry avail changed false ≡ []
+none-left first retry avail changed = refl
+
+pub tail-visits : (d : Decisions) (first : Call) (pilot : Bool) →
+    let go = not (eqb d.4.0 9) in
+    let solve = go && not (eqb d.5.0 9) in
+    let show = solve && eqb d.6.0 13 in
+    (resume4 d first pilot).0 ≡ 4 ∷ include 5 go (include 6 solve (include 7 show []))
+tail-visits d first pilot = grind
+
+pub original-visits : (s : Features) (trial first retry : Call) (f : ℕ) (used : Bool) →
+    let pilot = launched s f in
+    (resume4 (expected s trial first retry f) first used).0 ≡
+      main-visits first retry (quota trial f pilot) s.changed true
+original-visits s trial first retry f used =
+    let d = expected s trial first retry f in
+    let p = launched s f in
+    let start = reason first (quota trial f p) in
+    let second-call = start && s.changed in
+    let go = not (eqb d.4.0 9) in
+    let solve = go && not (eqb d.5.0 9) in
+    let step1 : go ≡ start = grind in
+    let step2 : solve ≡ second-call = grind in
+    let step3 : solve && eqb d.6.0 13 ≡
+            second-call && leb retry.nodes (second trial first f p) && eqb retry.status 1 = grind in
+    tail-visits d first used ∙ rw (step3,step2,step1) refl
+
+abbrev starts : Decisions → Bool
+starts d = eqb d.0.0 1
+
+abbrev probe : Decisions → Bool
+probe d = starts d && eqb d.1.0 3
+
+abbrev lifted : Decisions → Bool
+lifted d = probe d && eqb d.2.0 6
+
+abbrev ordinary : Decisions → Bool
+ordinary d =
+    not (probe d) ||
+       (not (eqb d.2.0 4) && not (eqb d.2.0 5) && not (eqb d.2.0 6 && eqb d.3.0 7))
+
+pub head-visits : (d : Decisions) (trial first : Call) (rest : List ℕ) →
+    (resume4 d first false).0 ≡ rest → (resume4 d first true).0 ≡ rest →
+    (execute d trial first).0 ≡
+       0 ∷ include 1 (starts d) (include 2 (probe d) (include 3 (lifted d)
+          (cond (ordinary d) rest [])))
+head-visits d trial first rest skip after = grind
+
+pub path : (s : Features) (trial first retry : Call) (f : ℕ) →
+    (execute (expected s trial first retry f) trial first).0 ≡ visits s trial first retry f
+path s trial first retry f =
+    let d = expected s trial first retry f in let pilot = launched s f in
+    let avail = quota trial f pilot in
+    let rest = main-visits first retry avail s.changed true in
+    let a : starts d ≡ eligible s f = grind in
+    let b : probe d ≡ pilot = grind in
+    let c : lifted d ≡ pilot && leb trial.nodes (f / 2) && eqb trial.status 1 = rw b grind in
+    let e : ordinary d ≡ continue trial f pilot = rw b grind in
+    let g : cond (continue trial f pilot) rest [] ≡
+           main-visits first retry avail s.changed (continue trial f pilot) =
+            elim (Bool-discrete (continue trial f pilot) true) [
+                yes go ↦ rw go refl
+              | no stop ↦ let off : continue trial f pilot ≡ false = grind only stop in rw off refl ] in
+    head-visits d trial first rest (original-visits s trial first retry f false)
+        (original-visits s trial first retry f true) ∙ rw (e,c,b,a,g) refl
+
+pub trace : (s : Features) (trial first retry : Call) (f : ℕ) (raw : Request → P.Decision) →
+    let q = queries s trial first retry f in
+    execute (replies (λ x. response x (raw x)) q) trial first ≡
+       (visits s trial first retry f,policy trial first retry f (launched s f) s.changed)
+trace s trial first retry f raw =
+    recover s trial first retry f raw ∙
+      together _ _ (path s trial first retry f) (actions s trial first retry f)
+  where
+    together : (x y : Script) → x.0 ≡ y.0 → x.1 ≡ y.1 → x ≡ y
+    together (p,a) (q,b) p-eq a-eq = rw (p-eq,a-eq) refl
+
+abbrev pub Ordered : ℕ → List ℕ → Type 0
+Ordered n [] = Unit
+Ordered n (i ∷ is) = (n ≤ i) × (i < 8) × Ordered (suc i) is
+
+pub later : (i : ℕ) (is : List ℕ) → Ordered (suc i) is → Ordered i is
+later i [] ok = tt
+later i (j ∷ js) ok = (omega only ok.0,ok.1,ok.2)
+
+pub extend : (i : ℕ) (take : Bool) (is : List ℕ) → i < 8 → Ordered (suc i) is →
+    Ordered i (include i take is)
+extend i true is bound ok = (omega,bound,ok)
+extend i false is bound ok = later i is ok
+
+pub ordered : (s : Features) (trial first retry : Call) (f : ℕ) →
+    Ordered 0 (visits s trial first retry f)
+ordered s trial first retry f =
+    let pilot = launched s f in
+    let play = pilot && leb trial.nodes (f / 2) && eqb trial.status 1 in
+    let main = continue trial f pilot in
+    let adjust = main && reason first (quota trial f pilot) in
+    let again = adjust && s.changed in
+    let score = again && leb retry.nodes (second trial first f pilot) && eqb retry.status 1 in
+    let tail = include 7 score [] in
+    let solved = include 6 again tail in
+    let bound = include 5 adjust solved in
+    let direct = include 4 main bound in
+    let checked = include 3 play direct in
+    let folded = include 2 pilot checked in
+    (omega,omega,extend 1 (eligible s f) folded omega
+       (extend 2 pilot checked omega (extend 3 play direct omega
+       (extend 4 main bound omega (extend 5 adjust solved omega
+       (extend 6 again tail omega (extend 7 score [] omega tt)))))))
+
+abbrev pub count : ℕ → List ℕ → ℕ
+count k [] = 0
+count k (i ∷ is) = bit (eqb i k) + count k is
+
+pub no-repeat : (n k : ℕ) (is : List ℕ) → Ordered n is →
+    (count k is ≤ 1) × (k < n → count k is ≡ 0)
+no-repeat n k [] h = (omega,λ _. refl)
+no-repeat n k (i ∷ is) h =
+    let next = no-repeat (suc i) k is h.2 in
+    (grind,λ small. grind)
+
+pub once : (s : Features) (trial first retry : Call) (f : ℕ) (raw : Request → P.Decision) →
+    let q = queries s trial first retry f in
+    let stages = (execute (replies (λ x. response x (raw x)) q) trial first).0 in
+    Ordered 0 stages × ((k : ℕ) → count k stages ≤ 1)
+once s trial first retry f raw =
+    let chronology = ordered s trial first retry f in
+    rw (trace s trial first retry f raw) (chronology,λ k. (no-repeat 0 k (visits s trial first retry f) chronology).0)
+
+pub activation : (trial first retry : Call) (f : ℕ) (pilot changed : Bool) →
+    let out = policy trial first retry f pilot changed in
+    (out.pilot ≡ pilot) × (original-used out ≡ continue trial f pilot) ×
+    (out.again ≡ continue trial f pilot && reason first (quota trial f pilot) && changed)
+activation trial first retry f pilot changed = (grind,grind,grind)
+
+-- The only commands that transfer credit are pilot (3), ordinary
+-- solve (2), and the reduction/retry pair (8 and 10). Repeating the
+-- remainder on 8 and 10 is a quotation, never a second charge.
+pub quotas : (x : Request) → Fits x →
+    let d = kernel x in
+    (d.0 ≡ 3 → (d.1 ≡ x.1 / 2) × (d.2 ≡ 0)) ×
+    (((d.0 ≡ 2) ⊎ (d.0 ≡ 8) ⊎ (d.0 ≡ 10)) → d.2 + d.1 ≡ x.1) ×
+    (((d.0 ≡ 8) ⊎ (d.0 ≡ 10)) → 0 < d.1) ×
+    (d.0 ≢ 3 → d.0 ≢ 2 → d.0 ≢ 8 → d.0 ≢ 10 → d.1 ≡ 0)
+quotas x ok = rw (host x ok) (grind,grind,grind,grind)
+
+-- Record a debit exactly where the solver returns (2, 4, or 6).
+-- A rejected candidate or a failed replay keeps the debit on the bill.
+abbrev pub debit : Call → Call → Call → ℕ → ℕ
+debit trial first retry i = cond (eqb i 2) trial.nodes
+    (cond (eqb i 4) first.nodes (cond (eqb i 6) retry.nodes 0))
+
+abbrev pub bill : Call → Call → Call → List ℕ → ℕ
+bill trial first retry [] = 0
+bill trial first retry (i ∷ is) = debit trial first retry i + bill trial first retry is
+
+pub item : (trial first retry : Call) (i : ℕ) (take : Bool) (is : List ℕ) →
+    bill trial first retry (include i take is) ≡
+    cond take (debit trial first retry i) 0 + bill trial first retry is
+item trial first retry i true is = refl
+item trial first retry i false is = omega
+
+pub cost : (s : Features) (trial first retry : Call) (f : ℕ) →
+    let pilot = launched s f in
+    let main = continue trial f pilot in
+    let again = main && reason first (quota trial f pilot) && s.changed in
+    bill trial first retry (visits s trial first retry f) ≡
+        paid trial pilot + paid first main + paid retry again
+cost s trial first retry f =
+    let pilot = launched s f in
+    let main = continue trial f pilot in
+    let adjust = main && reason first (quota trial f pilot) in
+    let again = adjust && s.changed in
+    let score = again && leb retry.nodes (second trial first f pilot) && eqb retry.status 1 in
+    let play = pilot && leb trial.nodes (f / 2) && eqb trial.status 1 in
+    let entry = item trial first retry in
+    rw (entry 1 (eligible s f) _,entry 2 pilot _,entry 3 play _,entry 4 main _,
+        entry 5 adjust _,entry 6 again _,entry 7 score []) grind
+
+pub exact-charge : (s : Features) (trial first retry : Call) (f : ℕ) (raw : Request → P.Decision) →
+    let q = queries s trial first retry f in
+    let script = execute (replies (λ x. response x (raw x)) q) trial first in
+    script.1.nodes ≡ bill trial first retry script.0
+exact-charge s trial first retry f raw =
+    let pilot = launched s f in
+    let out = policy trial first retry f pilot s.changed in
+    let spent = ledger trial first retry f out (pilot,s.changed,refl) in
+    let active = activation trial first retry f pilot s.changed in
+    rw (trace s trial first retry f raw) (spent ∙
+        rw (active.2,active.1,active.0) (sym (cost s trial first retry f)))
+
+-- Concrete ABI traces exercise all 13 actions. The contradictory
+-- exclusion below deliberately tests rejection with a known point.
+abbrev command : Decisions → ℕ → ℕ
+command d i =
+    cond (eqb i 0) d.0.0 (cond (eqb i 1) d.1.0 (cond (eqb i 2) d.2.0
+      (cond (eqb i 3) d.3.0 (cond (eqb i 4) d.4.0 (cond (eqb i 5) d.5.0
+        (cond (eqb i 6) d.6.0 d.7.0))))))
+
+abbrev commands : Decisions → List ℕ → List ℕ
+commands d [] = []
+commands d (i ∷ is) = command d i ∷ commands d is
+
+abbrev pub observe : Features → Call → Call → Call → ℕ → Script
+observe s trial first retry f =
+    let d = replies kernel (queries s trial first retry f) in
+    let run = execute d trial first in
+    (commands d run.0,run.1)
+
+abbrev sample : Bool → Bool → Features
+sample witness changed =
+    record { axes = 8; depth = 40; witness = witness; valid = true; active = false;
+             nonlinear = true; folded = true; changed = changed }
+
+abbrev callback : ℕ → ℕ → Bool → Bool → Call
+callback label paid point agrees =
+    record { status = label; nodes = paid; capacity = eqb label 2; point = point;
+             values = point; agrees = agrees; admissible = true }
+
+pub reachable :
+    let small = sample false true in
+    let reduced = sample true true in
+    let trial = callback 1 4 true false in
+    let first = callback 2 2 false false in
+    let next = callback 1 3 true true in
+    let contradiction = callback 0 3 false false in
+    (observe small trial first next 256 ≡
+       ([ 1,3,6,2,8,10,13,7 ],finish 1 9 2 true true)) ×
+    (observe small (callback 2 129 false false) first next 256 ≡
+       ([ 1,3,4 ],finish 2 129 4 true false)) ×
+    (observe small contradiction first next 256 ≡
+       ([ 1,3,5 ],finish 0 3 1 true false)) ×
+    (observe (sample true false) trial first next 256 ≡
+       ([ 2,8,9 ],finish 2 2 0 false false)) ×
+    (observe reduced trial (callback 2 2 true false) contradiction 256 ≡
+       ([ 2,8,10,11 ],finish 2 5 3 false true)) ×
+    (observe reduced trial first contradiction 256 ≡
+       ([ 2,8,10,12 ],finish 0 5 2 false true))
+reachable = (refl,refl,refl,refl,refl,refl)

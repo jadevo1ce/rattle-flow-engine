@@ -1,0 +1,700 @@
+-- Pricing, recovery and Phase 2 refinement of lpMinReduced.
+-- Floating-point observations are inputs to the control logic.
+-- In particular, a passing stability test is not an exact pivot certificate.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌, ◌≤◌, ◌<◌
+from native.Nat use mul-le-mul_left, mul-one
+from native.Bool use leb, eqb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length, length-append, set, get_or, length-set, get_or-set_same, get_or-set-ne,
+    set-get_or, set_of_length-le
+from native.Rat use ℚ, 𝟘, 𝟙, ℚ_discrete, ◌≤◌ as ◌≤ᵣ◌, computes
+from std.Bool use Bool, false, true, cond, decide, decide_iff, true≢false, not, ◌&&◌, ◌||◌
+from std.List use List, Mem, List-discrete, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌, inl, inr, ◌⊎◌
+from std.Logic.Dec use and, not as deny
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from Flow.Certificates use On, check_on, check_le, check_nonnegative, apply_rows, transpose_rows, dot
+from Flow.Visits use rank, rank_grows, rank_bound
+from Flow.Simplex use Equalities, Reduced, Best, Distinct, Valid, replay, replay-optimal, phase-two-cert
+
+-- Flags mean that the corresponding repair queue is nonempty.
+-- Codes: 0 stop, 1 first primal repair, 2 first reduced-cost repair,
+-- 3 shared pivot cap, 4 exhausted exact-operation budget.
+unfoldable pub repair_step : Bool → Bool → Bool → ℕ → ℕ → ℕ
+repair_step primal reduced exhausted used limit =
+    cond (primal || reduced)
+      (cond (leb limit used) 3 (cond exhausted 4 (cond primal 1 2))) 0
+
+pub repair_priority : (p r e : Bool) (u n : ℕ) →
+    (repair_step p r e u n ≡ 1 ↔ (p ≡ true × e ≡ false × u < n)) ×
+    (repair_step p r e u n ≡ 2 ↔ (p ≡ false × r ≡ true × e ≡ false × u < n))
+unfolding repair_step
+repair_priority p r e u n =
+    ((λ h. (grind, grind, grind), λ h. grind (h.0, h.1, h.2)),
+     (λ h. (grind, grind, grind, grind), λ h. grind (h.0, h.1, h.2, h.3)))
+
+pub repair_stop : (p r e : Bool) (u n : ℕ) →
+    (repair_step p r e u n ≡ 0 ↔ (p ≡ false × r ≡ false)) ×
+    (repair_step p r e u n ≡ 3 ↔ ((p || r) ≡ true × n ≤ u)) ×
+    (repair_step p r e u n ≡ 4 ↔ ((p || r) ≡ true × u < n × e ≡ true))
+unfolding repair_step
+repair_stop p r e u n =
+    ((λ h. (grind, grind), λ h. grind (h.0, h.1)),
+     (λ h. (grind, grind), λ h. grind (h.0, h.1)),
+     (λ h. (grind, grind, grind), λ h. grind (h.0, h.1, h.2)))
+
+-- stable means Number.isFinite(entry) && entry < -TOL. A missing
+-- ordinary leaving row permits a ray report only after the whole column
+-- was tested nonpositive. An exact repair supplies its own leaving row.
+-- Codes: 0 blocked, 1 ray, 2 candidate for the history test.
+unfoldable pub refine_step : ℕ → ℕ → Bool → Bool → Bool → Bool → ℕ
+refine_step used limit exact hasLeave nonpositive stable =
+    cond (leb limit used) 0
+      (cond hasLeave (cond (exact && not stable) 0 2)
+        (cond (not exact && nonpositive) 1 0))
+
+pub ray_guard : (u n : ℕ) (x l z s : Bool) →
+    refine_step u n x l z s ≡ 1 ↔ (u < n × x ≡ false × l ≡ false × z ≡ true)
+unfolding refine_step
+ray_guard u n x l z s =
+    (λ h. (grind, grind, grind, grind), λ h. grind (h.0, h.1, h.2, h.3))
+
+pub candidate_guard : (u n : ℕ) (x l z s : Bool) →
+    refine_step u n x l z s ≡ 2 ↔
+      (u < n × l ≡ true × (x ≡ true → s ≡ true))
+unfolding refine_step
+candidate_guard u n x l z s =
+    (λ h. (grind, grind, λ t. grind), λ h. grind (h.0, h.1, h.2))
+
+-- Only a candidate reaches commit_step. Counters use mathematical naturals.
+-- The actual 16-pivot cap also keeps every successful increment in u32.
+unfoldable pub commit_step : ℕ → ℕ → Bool → ℕ
+commit_step used limit fresh = cond (fresh && ltb used limit) (suc used) used
+
+pub commit_budget : (u n : ℕ) (f : Bool) →
+    (commit_step u n f ≡ suc u ↔ (u < n × f ≡ true)) ×
+    (commit_step u n f ≡ u ↔ (n ≤ u ⊎ f ≡ false)) ×
+    (u ≤ n → commit_step u n f ≤ n)
+unfolding commit_step
+commit_budget u n f =
+    ((λ h. (grind, grind), λ h. grind (h.0, h.1)),
+     (λ h. elim f as (λ b. commit_step u n b ≡ u → n ≤ u ⊎ b ≡ false)
+        [ false ↦ λ _. inr refl | true ↦ λ e. inl grind ] h,
+      λ w. elim w [ inl e ↦ grind | inr e ↦ grind ]), λ h. grind)
+
+pub data Mode : Type 0 where
+  numerical : Mode
+  primal : Mode
+  reduced : Mode
+
+pub data Continuation : Type 0 where
+  scan : Continuation
+  recheck : Continuation
+  retain_failure : Continuation
+  numeric_ray : Continuation
+
+-- The argument is the result after the history check. Direct certificate
+-- proposals do not publish a ray when a repair fails to pivot.
+unfoldable pub resume : Mode → ℕ → Continuation
+resume numerical code = cond (eqb code 2) scan (cond (eqb code 1) numeric_ray recheck)
+resume primal code = cond (eqb code 2) recheck retain_failure
+resume reduced code = cond (eqb code 2) scan retain_failure
+
+pub retry_rule : (k : ℕ) →
+    (resume primal k ≡ recheck ↔ k ≡ 2) ×
+    (resume reduced k ≡ scan ↔ k ≡ 2) ×
+    (k ≢ 2 → resume primal k ≡ retain_failure × resume reduced k ≡ retain_failure) ×
+    (resume numerical k ≡ numeric_ray ↔ k ≡ 1)
+unfolding resume
+retry_rule k =
+    ((λ h. grind, λ h. grind), (λ h. grind, λ h. grind),
+     (λ h. (grind, grind)), (λ h. grind, λ h. grind))
+
+-- Each request records the row/column proposed by the pricing routines.
+-- Basis equality is equality of ordered bases, not equality of bucket sums.
+pub record Request (R C : Type 0) : Type 0 where
+  pub mode : Mode
+  pub queues : Bool × Bool
+  pub exhausted : Bool
+  pub hasLeave : Bool
+  pub nonpositive : Bool
+  pub stable : Bool
+  pub exchange : R × C
+
+abbrev pub exactLeave : Mode → Bool
+exactLeave numerical = false
+exactLeave primal = true
+exactLeave reduced = false
+
+abbrev pub eligible : Mode → ℕ → Bool
+eligible numerical code = true
+eligible primal code = eqb code 1
+eligible reduced code = eqb code 2
+
+mod _ {R C : Type 0} where
+  abbrev pub repair : Request R C → ℕ → ℕ → ℕ
+  repair a u n = repair_step a.queues.0 a.queues.1 a.exhausted u n
+
+  abbrev pub proposal : Request R C → ℕ → ℕ → ℕ
+  proposal a u n = cond (eligible a.mode (repair a u n))
+      (refine_step u n (exactLeave a.mode) a.hasLeave a.nonpositive a.stable) 0
+
+  pub proposal_safe : (a : Request R C) (u n : ℕ) → proposal a u n ≡ 2 →
+      u < n × a.hasLeave ≡ true × (a.mode ≡ primal → a.stable ≡ true) ×
+      (a.mode ≡ primal → repair a u n ≡ 1) × (a.mode ≡ reduced → repair a u n ≡ 2)
+  proposal_safe a u n h =
+      let ok : eligible a.mode (repair a u n) ≡ true = grind in
+      let guard = (candidate_guard u n (exactLeave a.mode) a.hasLeave a.nonpositive a.stable).0 (rw ok at h) in
+      (guard.0, guard.1, (λ e. guard.2 (rw e refl)), (λ e. grind (rw e at ok)), λ e. grind (rw e at ok))
+
+  abbrev pub pivots : List (Request R C) → List (R × C)
+  pivots [] = []
+  pivots (a ∷ rest) = a.exchange ∷ pivots rest
+
+  -- A numerical scan may finish without another exchange. The next
+  -- committed exchange can therefore come from either repair queue.
+  -- After a direct primal repair, however, pricing must wait for a check.
+  abbrev pub permits : Continuation → Mode → Type 0
+  permits scan m = Unit
+  permits recheck m = m ≢ numerical
+  permits retain_failure m = ⊥
+  permits numeric_ray m = ⊥
+
+  abbrev pub Ordered : Continuation → List (Request R C) → Type 0
+  Ordered state [] = Unit
+  Ordered state (a ∷ rest) = permits state a.mode × Ordered (resume a.mode 2) rest
+
+  pub primal_recheck : (prefix : List (Request R C)) (state : Continuation)
+      (a b : Request R C) (tail : List (Request R C)) →
+      Ordered state (prefix ++ (a ∷ b ∷ tail)) → a.mode ≡ primal → b.mode ≢ numerical
+  primal_recheck [] state a b tail order p =
+      let next = (retry_rule 2).0.1 refl in
+      rw next at (rw p at order.1.0)
+  primal_recheck (head ∷ prefix) state a b tail order p =
+      primal_recheck prefix (resume head.mode 2) a b tail order.1 p
+
+  -- Every additional certificate call follows a successful direct repair.
+  -- A reduced-cost repair may be followed by any number of numerical
+  -- pivots, but these do not generate extra certificate calls themselves.
+  abbrev pub countCheck : Mode → ℕ → ℕ
+  countCheck numerical k = k
+  countCheck primal k = suc k
+  countCheck reduced k = suc k
+
+  abbrev pub retries : List (Request R C) → ℕ
+  retries [] = 0
+  retries (a ∷ rest) = countCheck a.mode (retries rest)
+
+  pub retry_count : (xs : List (Request R C)) → retries xs ≤ length (pivots xs)
+  retry_count [] = omega
+  retry_count (a ∷ rest) = atMost a.mode (retry_count rest)
+    where
+      atMost : (m : Mode) → retries rest ≤ length (pivots rest) →
+          countCheck m (retries rest) ≤ suc (length (pivots rest))
+      atMost numerical h = omega
+      atMost primal h = omega
+      atMost reduced h = omega
+
+-- Only code 2 is eligible for a history lookup. A repeat becomes blocked.
+-- Freshness uses the entire basis, so two different histories of exchanges
+-- leading to the same basis cannot hide a cycle within one epoch.
+mod _ {B : Type 0} (eq : Discrete B) where
+  abbrev pub Fresh : List B → B → Type 0
+  Fresh seen b = On seen (λ old. old ≢ b)
+
+  unfoldable pub fresh : List B → B → Bool
+  fresh seen b = decide (check_on seen (λ old. old ≢ b) (λ old. deny (eq old b)))
+
+  pub fresh_iff : (seen : List B) (b : B) → fresh seen b ≡ true ↔ Fresh seen b
+  unfolding fresh
+  fresh_iff seen b = decide_iff (check_on seen (λ old. old ≢ b) (λ old. deny (eq old b)))
+
+  abbrev pub visit : List B → B → ℕ → ℕ
+  visit seen b k = cond (eqb k 2) (cond (fresh seen b) 2 0) k
+
+  pub visit_iff : (seen : List B) (b : B) (k : ℕ) →
+      visit seen b k ≡ 2 ↔ (k ≡ 2 × Fresh seen b)
+  visit_iff seen b k =
+      (λ h. (grind, (fresh_iff seen b).0 grind), λ h. grind (h.0, (fresh_iff seen b).1 h.1))
+
+  pub cycle_blocked : (seen : List B) (b : B) → ¬ Fresh seen b → visit seen b 2 ≡ 0
+  cycle_blocked seen b repeat =
+      let bad : fresh seen b ≢ true = λ h. repeat ((fresh_iff seen b).0 h) in grind
+
+  pub cycle_free : (seen : List B) (b : B) (u n : ℕ) → ¬ Fresh seen b →
+      visit seen b 2 ≡ 0 × commit_step u n (fresh seen b) ≡ u
+  cycle_free seen b u n bad =
+      let f : fresh seen b ≢ true = λ h. bad ((fresh_iff seen b).0 h) in
+      (cycle_blocked seen b bad, (commit_budget u n (fresh seen b)).1.1 (inr grind))
+
+  -- Committed exchanges only. A blocked proposal has no transition, never
+  -- debits a pivot and leaves the current tableau available for rechecking.
+  mod _ {R C : Type 0} (swap : B → R × C → B) (limit : ℕ) where
+    abbrev pub paid : B → List B → ℕ → Request R C → ℕ
+    paid b seen u a = commit_step u limit (fresh seen (swap b a.exchange))
+
+    pub debit : (b : B) (seen : List B) (u : ℕ) (a : Request R C) →
+        visit seen (swap b a.exchange) (proposal a u limit) ≡ 2 →
+        paid b seen u a ≡ suc u × paid b seen u a ≤ limit × Fresh seen (swap b a.exchange)
+    debit b seen u a ok =
+        let v = (visit_iff seen (swap b a.exchange) (proposal a u limit)).0 ok in
+        let room = (proposal_safe a u limit v.0).0 in
+        let fee = commit_budget u limit (fresh seen (swap b a.exchange)) in
+        (fee.0.1 (room, (fresh_iff seen (swap b a.exchange)).1 v.1), fee.2 omega, v.1)
+
+    abbrev pub PathOK : B → List B → ℕ → List (Request R C) → Type 0
+    PathOK b seen u [] = Unit
+    PathOK b seen u (a ∷ rest) =
+        visit seen (swap b a.exchange) (proposal a u limit) ≡ 2 ×
+        PathOK (swap b a.exchange) (swap b a.exchange ∷ seen) (paid b seen u a) rest
+
+    abbrev pub finish : B → List B → List (Request R C) → B × List B
+    finish b seen [] = (b, seen)
+    finish b seen (a ∷ rest) = finish (swap b a.exchange) (swap b a.exchange ∷ seen) rest
+
+    pub epoch : (b : B) (seen : List B) (u : ℕ) (xs : List (Request R C)) →
+        Distinct seen → u ≤ limit → PathOK b seen u xs →
+        Distinct (finish b seen xs).1 × u + length (pivots xs) ≤ limit
+    epoch b seen u [] unique room ok = (unique, omega)
+    epoch b seen u (a ∷ rest) unique room ok =
+        let fee = debit b seen u a ok.0 in
+        let ih = epoch (swap b a.exchange) (swap b a.exchange ∷ seen) (paid b seen u a) rest
+                   (fee.2, unique) fee.1 ok.1 in
+        (ih.0, omega (ih.1, fee.0))
+
+    -- The one optional reset occurs between floating refinement and the
+    -- first mixed exact check. It forgets the old bases except the current
+    -- one. Every later repair and numerical tail shares this second epoch.
+    abbrev pub handoff : Bool → B → List (Request R C) → List B
+    handoff mixed start xs =
+        cond (mixed && ltb 0 (length (pivots xs))) [ (finish start [ start ] xs).0 ] (finish start [ start ] xs).1
+
+    pub schedule : (mixed : Bool) (b : B) (xs ys : List (Request R C)) →
+        PathOK b [ b ] 0 xs →
+        PathOK (finish b [ b ] xs).0 (handoff mixed b xs) (length (pivots xs)) ys →
+        Distinct (finish b [ b ] xs).1 ×
+        Distinct (finish (finish b [ b ] xs).0 (handoff mixed b xs) ys).1 ×
+        length (pivots xs ++ pivots ys) ≤ limit
+    schedule mixed b xs ys initial repairs =
+        let p = epoch b [ b ] 0 xs (tt, tt) omega initial in
+        let history = restart (mixed && ltb 0 (length (pivots xs))) (finish b [ b ] xs) p.0 in
+        let q = epoch (finish b [ b ] xs).0 (handoff mixed b xs) (length (pivots xs)) ys
+                  history (omega p.1) repairs in
+        (p.0, q.0, omega (q.1, length-append (pivots xs) (pivots ys)))
+      where
+        restart : (reset : Bool) (state : B × List B) → Distinct state.1 →
+            Distinct (cond reset [ state.0 ] state.1)
+        restart false state d = d
+        restart true state d = (tt, tt)
+
+    -- At most one initial certificate and one per successful direct repair.
+    -- The first history is numeric-only, so those pivots consume room that
+    -- cannot be used a second time for a certificate-guided exchange.
+    pub shared_checks : (mixed : Bool) (b : B) (xs ys : List (Request R C)) →
+        PathOK b [ b ] 0 xs →
+        PathOK (finish b [ b ] xs).0 (handoff mixed b xs) (length (pivots xs)) ys →
+        length (pivots xs) + suc (retries ys) ≤ suc limit
+    shared_checks mixed b xs ys p q =
+        omega ((schedule mixed b xs ys p q).2, length-append (pivots xs) (pivots ys), retry_count ys)
+
+    -- Even a reset must retain the current basis as its first member.
+    pub reset_cycle : (b : B) (xs : List (Request R C)) →
+        length (pivots xs) ≢ 0 →
+        visit (handoff true b xs) (finish b [ b ] xs).0 2 ≡ 0
+    reset_cycle b xs changed =
+        let positive : (true && ltb 0 (length (pivots xs))) ≡ true = grind in
+        let end = (finish b [ b ] xs).0 in
+        rw positive (cycle_blocked [ end ] end (λ p. p.0 refl))
+
+-- Concrete ordered basis vectors. Slot i is replaced by the entering
+-- column j. Equality of the entire vector detects even a return to a
+-- non-adjacent basis. A no-op cannot leave the history test successfully.
+abbrev pub basisEq : Discrete (List ℕ)
+basisEq = List-discrete ℕ_discrete
+
+abbrev pub exchange : List ℕ → ℕ × ℕ → List ℕ
+exchange basis ij = set basis ij.0 ij.1
+
+pub admitted_swap : (basis : List ℕ) (more : List (List ℕ)) (i j code : ℕ) →
+    visit basisEq (basis ∷ more) (exchange basis (i, j)) code ≡ 2 →
+    i < length basis × get_or basis i 0 ≢ j ×
+    length (exchange basis (i, j)) ≡ length basis ×
+    get_or (exchange basis (i, j)) i 0 ≡ j ×
+    ((k : ℕ) → i ≢ k → get_or (exchange basis (i, j)) k 0 ≡ get_or basis k 0)
+admitted_swap basis more i j code success =
+    let changed = (visit_iff basisEq (basis ∷ more) (exchange basis (i, j)) code).0 success in
+    let different = changed.1.0 in
+    let inside : i < length basis = elim (dec_lt i (length basis)) [
+          yes h ↦ h
+        | no bad ↦ absurd (different (sym (set_of_length-le basis i j omega))) ] in
+    (inside, (λ e. different (sym (rw e at (set-get_or basis i 0)))),
+     length-set basis i j, get_or-set_same basis i j 0 inside,
+     λ k h. get_or-set-ne basis i k j 0 h)
+
+pub fixed_cap : (mixed : Bool) (basis : List ℕ) (xs ys : List (Request ℕ ℕ)) →
+    PathOK basisEq exchange 16 basis [ basis ] 0 xs →
+    PathOK basisEq exchange 16 (finish basisEq exchange 16 basis [ basis ] xs).0
+      (handoff basisEq exchange 16 mixed basis xs) (length (pivots xs)) ys →
+    length (pivots xs ++ pivots ys) ≤ 16 ×
+    length (pivots xs) + suc (retries ys) ≤ 17
+fixed_cap mixed basis xs ys p q =
+    ((schedule basisEq exchange 16 mixed basis xs ys p q).2,
+     shared_checks basisEq exchange 16 mixed basis xs ys p q)
+
+-- Independent exact check on the ORIGINAL equality system. Free row
+-- multipliers may have either sign. Neither a pricing stop nor a history
+-- rejection substitutes for the three obligations below.
+mod _ {R C : Type 0} (rows : List R) (cols : List C)
+    (A : R → C → ℚ) (b : R → ℚ) (c : C → ℚ) where
+  abbrev pub Witness : (C → ℚ) → (R → ℚ) → Type 0
+  Witness x y = Equalities rows cols A b x ×
+      (Reduced rows cols A b c y × dot cols x c ≡ dot rows y b)
+
+  unfoldable pub check : (x : C → ℚ) (y : R → ℚ) → Dec (Witness x y)
+  check x y =
+      and (and (check_nonnegative cols x)
+             (check_on rows (λ i. apply_rows cols A x i ≡ b i)
+                (λ i. ℚ_discrete (apply_rows cols A x i) (b i))))
+          (and (check_on cols (λ j. transpose_rows rows A y j ≤ᵣ c j)
+                (λ j. check_le (transpose_rows rows A y j) (c j)))
+             (ℚ_discrete (dot cols x c) (dot rows y b)))
+
+  abbrev pub accepts : (C → ℚ) → (R → ℚ) → Bool
+  accepts x y = decide (check x y)
+
+  pub accepted : (x : C → ℚ) (y : R → ℚ) → accepts x y ≡ true → Best rows cols A b c x
+  accepted x y good =
+      let w = (decide_iff (check x y)).0 good in
+      phase-two-cert rows cols A b c x y w.0 w.1.0 w.1.1
+
+  -- Failure disproves this particular witness, never the whole domain.
+  pub rejected : (x : C → ℚ) (y : R → ℚ) → accepts x y ≡ false ↔ ¬ Witness x y
+  unfolding decide
+  rejected x y = go (check x y)
+    where
+      go : (d : Dec (Witness x y)) → decide d ≡ false ↔ ¬ Witness x y
+      go (yes w) = (λ h. absurd (true≢false h), λ bad. absurd (bad w))
+      go (no bad) = (λ _. bad, λ _. refl)
+
+  pub rejection_cause : (x : C → ℚ) (y : R → ℚ) → accepts x y ≡ false →
+      (¬ Equalities rows cols A b x) ⊎
+      ((¬ Reduced rows cols A b c y) ⊎ (dot cols x c ≢ dot rows y b))
+  rejection_cause x y fail =
+      let bad = (rejected x y).0 fail in
+      let primalCheck = and (check_nonnegative cols x)
+            (check_on rows (λ i. apply_rows cols A x i ≡ b i)
+              (λ i. ℚ_discrete (apply_rows cols A x i) (b i))) in
+      let dualCheck = check_on cols (λ j. transpose_rows rows A y j ≤ᵣ c j)
+            (λ j. check_le (transpose_rows rows A y j) (c j)) in
+      elim primalCheck [
+        no hx ↦ inl hx
+      | yes hx ↦ elim dualCheck [
+          no hy ↦ inr (inl hy)
+        | yes hy ↦ inr (inr (λ gap. bad (hx, (hy, gap)))) ] ]
+
+  -- When all replayed pivots are valid, the checked optimum also holds
+  -- after every committed exchange in the two concatenated histories.
+  -- A guard on the floating entry alone does not establish Valid.
+  mod _ {B : Type 0} (eq : Discrete B) (swap : B → R × C → B)
+      (rowEq : Discrete R) (mixed : Bool) (start : B) (xs ys : List (Request R C)) where
+    abbrev pub actions : List (R × C)
+    actions = pivots xs ++ pivots ys
+
+    pub scheduled_answer :
+        PathOK eq swap 16 start [ start ] 0 xs →
+        PathOK eq swap 16 (finish eq swap 16 start [ start ] xs).0
+          (handoff eq swap 16 mixed start xs) (length (pivots xs)) ys →
+        Valid rowEq rows cols actions A b →
+        (x : C → ℚ) (y : R → ℚ) → accepts x y ≡ true →
+        length actions ≤ 16 × suc (retries ys) ≤ 17 × Best rows cols A b c x ×
+        Best rows cols (replay rowEq actions A b).0 (replay rowEq actions A b).1 c x
+    scheduled_answer initial repairs valid x y checked =
+        let budget = (schedule eq swap 16 mixed start xs ys initial repairs).2 in
+        let best = accepted x y checked in
+        let calls = shared_checks eq swap 16 mixed start xs ys initial repairs in
+        (budget, omega calls, best, (replay-optimal rowEq rows cols actions A b valid c x).0 best)
+
+-- In min x subject to x = 1, x ≥ 0, the first candidate fails while
+-- a second one certifies the optimum of the very same task.
+mod _ where
+  unfolding computes check_on check_le check_nonnegative check dot and decide
+
+  abbrev example : ℚ → Bool
+  example value = accepts [ false ] [ false ] (λ i j. 𝟙)
+      (λ i. 𝟙) (λ j. 𝟙) (λ j. value) (λ i. 𝟙)
+
+  pub retry_example : example 𝟘 ≡ false × example 𝟙 ≡ true ×
+      Best [ false ] [ false ] (λ i j. 𝟙) (λ i. 𝟙) (λ j. 𝟙) (λ j. 𝟙)
+  retry_example =
+      (refl, refl, accepted [ false ] [ false ] (λ i j. 𝟙)
+        (λ i. 𝟙) (λ j. 𝟙) (λ j. 𝟙) (λ i. 𝟙) refl)
+
+-- Main pricing in either phase and the phase-one numerical finish.
+-- Unlike refinement, pricing continues to later columns when the proposed
+-- exchange is blocked. 0 skip, 1 ray, 2 pivot directly, 3 trial refactor.
+unfoldable pub phase_trial : Bool → Bool → Bool → Bool → Bool → ℕ
+phase_trial finish hasRow ray unseen refactor =
+    cond hasRow (cond unseen (cond refactor 3 2) 0)
+      (cond (not finish && ray) 1 0)
+
+pub trial_ray : (f l r u h : Bool) →
+    phase_trial f l r u h ≡ 1 ↔ (f ≡ false × l ≡ false × r ≡ true)
+unfolding phase_trial
+trial_ray f l r u h =
+    (λ p. (grind, grind, grind), λ p. grind (p.0, p.1, p.2))
+
+pub trial_exchange : (f l r u h : Bool) →
+    (phase_trial f l r u h ≡ 2 ↔ (l ≡ true × u ≡ true × h ≡ false)) ×
+    (phase_trial f l r u h ≡ 3 ↔ (l ≡ true × u ≡ true × h ≡ true))
+unfolding phase_trial
+trial_exchange f l r u h =
+    ((λ p. (grind, grind, grind), λ p. grind (p.0, p.1, p.2)),
+     (λ p. (grind, grind, grind), λ p. grind (p.0, p.1, p.2)))
+
+-- key is the ordered proposed basis. next contains all three mutable
+-- pieces of state (basis, tableau, RHS) after a successful exchange.
+-- A skipped column needs no key in the finite enumeration.
+pub record Trial (B T : Type 0) : Type 0 where
+  pub column : ℕ
+  pub key : B
+  pub hasRow : Bool
+  pub ray : Bool
+  pub refactor : Bool
+  pub rebuilt : Bool
+  pub next : T
+
+mod _ {B T : Type 0} where
+  abbrev pub trialCode : Bool → (B → Bool) → Trial B T → ℕ
+  trialCode f h a = phase_trial f a.hasRow a.ray (not (h a.key)) a.refactor
+
+  abbrev pub recordTrial : (B → Bool) → Trial B T → Bool
+  recordTrial h a = a.hasRow && not (h a.key)
+
+  abbrev pub committed : Bool → (B → Bool) → Trial B T → Bool
+  committed f h a = eqb (trialCode f h a) 2 || (eqb (trialCode f h a) 3 && a.rebuilt)
+
+  abbrev pub nextColumn : Bool → (B → Bool) → Trial B T → ℕ
+  nextColumn f h a = cond (committed f h a) 0 (suc a.column)
+
+  abbrev pub nextTable : Bool → (B → Bool) → Trial B T → T → T
+  nextTable f h a old = cond (committed f h a) a.next old
+
+  pub restart_scan : (f : Bool) (h : B → Bool) (a : Trial B T) (old : T) →
+      committed f h a ≡ true →
+      nextColumn f h a ≡ 0 × nextTable f h a old ≡ a.next ×
+      recordTrial h a ≡ true × (a.refactor ≡ true → a.rebuilt ≡ true)
+  unfolding phase_trial
+  restart_scan f h a old ok = (rw ok refl, rw ok refl, grind, λ r. grind)
+
+  pub repeated_trial : (f : Bool) (h : B → Bool) (a : Trial B T) (old : T) →
+      a.hasRow ≡ true → h a.key ≡ true →
+      trialCode f h a ≡ 0 × nextColumn f h a ≡ suc a.column × nextTable f h a old ≡ old
+  unfolding phase_trial
+  repeated_trial f h a old row seen = (grind, grind, grind)
+
+  mod _ (eq : Discrete B) where
+    abbrev pub mark : (B → Bool) → B → B → Bool
+    mark h b y = decide (eq b y) || h y
+
+    abbrev pub history : (B → Bool) → Trial B T → B → Bool
+    history h a = cond (recordTrial h a) (mark h a.key) h
+
+    pub remembers : (h : B → Bool) (a : Trial B T) (y : B) →
+        h y ≡ true → history h a y ≡ true
+    remembers h a y marked = grind
+
+    pub attempted : (h : B → Bool) (a : Trial B T) →
+        a.hasRow ≡ true → history h a a.key ≡ true
+    attempted h a row = grind ((decide_iff (eq a.key a.key)).1 refl)
+
+    -- Even a failed refactor consumes the attempted key. Every later
+    -- attempt at that key skips it in either pricing loop.
+    pub refactor_rollback : (f : Bool) (h : B → Bool) (a : Trial B T) (old : T) →
+        trialCode f h a ≡ 3 → a.rebuilt ≡ false →
+        nextTable f h a old ≡ old × nextColumn f h a ≡ suc a.column ×
+        history h a a.key ≡ true ×
+        ((z : Trial B T) → z.hasRow ≡ true → z.key ≡ a.key → trialCode f (history h a) z ≡ 0)
+    refactor_rollback f h a old selected failed =
+        let row = ((trial_exchange f a.hasRow a.ray (not (h a.key)) a.refactor).1.0 selected).0 in
+        let saved = attempted h a row in
+        (grind, grind, saved, λ z hz same. (repeated_trial f (history h a) z old hz (rw same saved)).0)
+
+    abbrev pub afterTrials : (B → Bool) → List (Trial B T) → B → Bool
+    afterTrials h [] = h
+    afterTrials h (a ∷ rest) = afterTrials (history h a) rest
+
+    pub preserves_history : (h : B → Bool) (xs : List (Trial B T)) (b : B) →
+        h b ≡ true → afterTrials h xs b ≡ true
+    preserves_history h [] b marked = marked
+    preserves_history h (a ∷ rest) b marked =
+        preserves_history (history h a) rest b (remembers h a b marked)
+
+    pub refactor_no_return : (f : Bool) (h : B → Bool) (a : Trial B T) (old : T)
+        (later : List (Trial B T)) (z : Trial B T) →
+        trialCode f h a ≡ 3 → a.rebuilt ≡ false → z.hasRow ≡ true → z.key ≡ a.key →
+        trialCode f (afterTrials (history h a) later) z ≡ 0
+    refactor_no_return f h a old later z chosen failed row same =
+        let saved = (refactor_rollback f h a old chosen failed).2 in
+        let kept = preserves_history (history h a) later a.key saved in
+        (repeated_trial f (afterTrials (history h a) later) z old row (rw same kept)).0
+
+    -- space only needs to cover the proposed bases with leaving rows.
+    -- It can contain duplicates and is used to bound the scan, never to
+    -- enumerate proposals at runtime. Width is enterMax, not the number
+    -- of all columns during Phase 2.
+    mod _ (space : List B) (width : ℕ) (f : Bool) where
+      abbrev pub Scans : (B → Bool) → ℕ → List (Trial B T) → Type 0
+      Scans h cursor [] = cursor ≤ width
+      Scans h cursor (a ∷ rest) =
+          cursor ≤ a.column × a.column < width ×
+          (a.hasRow ≡ true → Mem a.key space) ×
+          (trialCode f h a ≡ 1 → rest ≡ []) ×
+          Scans (history h a) (nextColumn f h a) rest
+
+      -- Progress is measured in columns already passed plus the width
+      -- of one full scan for each marked basis. Only a fresh attempt can
+      -- move the cursor back to zero.
+      pub scan_progress : (h : B → Bool) (a : Trial B T) →
+          a.column < width → (a.hasRow ≡ true → Mem a.key space) →
+          suc a.column + width * rank space h ≤
+          nextColumn f h a + width * rank space (history h a)
+      scan_progress h a room covers =
+          step (recordTrial h a) refl
+        where
+          step : (insert : Bool) → recordTrial h a ≡ insert →
+              suc a.column + width * rank space h ≤
+              nextColumn f h a + width * rank space (history h a)
+          step false skipped =
+              let blocked : committed f h a ≢ true = λ ok.
+                    true≢false (sym (restart_scan f h a a.next ok).2 ∙ skipped) in
+              let ok : committed f h a ≡ false = grind in
+              rw (ok, skipped) omega
+          step true inserted =
+              let y = a.key in
+              let progress = rank_grows space h (history h a) (remembers h a)
+                    y (covers grind) grind (attempted h a grind) in
+              omega (mul-le-mul_left width progress)
+
+      pub scan_bound : (h : B → Bool) (cursor : ℕ) (xs : List (Trial B T)) →
+          Scans h cursor xs →
+          length xs + cursor + width * rank space h ≤ width + width * length space
+      scan_bound h cursor [] last = omega (mul-le-mul_left width (rank_bound space h))
+      scan_bound h cursor (a ∷ rest) legal =
+          let ih = scan_bound (history h a) (nextColumn f h a) rest legal.4 in
+          omega (legal.0, scan_progress h a legal.1 legal.2, ih)
+
+    -- Every call to run seeds its own history with the starting basis.
+    -- No disjointness of the two Phase 1 histories is required.
+    abbrev pub initial_history : B → B → Bool
+    initial_history start b = decide (eq start b)
+
+    pub scan_from_basis : (space : List B) (width : ℕ) (f : Bool)
+        (start : B) (xs : List (Trial B T)) → Mem start space →
+        Scans space width f (initial_history start) 0 xs →
+        length xs ≤ width * length space
+    scan_from_basis space width f start xs present legal =
+        let raised = rank_grows space (λ _. false) (initial_history start)
+              (λ x no. absurd (true≢false (sym no))) start present refl
+              ((decide_iff (eq start start)).1 refl) in
+        let marked : 1 ≤ rank space (initial_history start) = omega in
+        omega (scan_bound space width f (initial_history start) 0 xs legal,
+            mul-le-mul_left width marked, mul-one width)
+
+    pub phase_one_scans : (space : List B) (total : ℕ)
+        (initial fine : B) (xs ys : List (Trial B T)) →
+        Mem initial space → Mem fine space →
+        Scans space total false (initial_history initial) 0 xs →
+        Scans space total true (initial_history fine) 0 ys →
+        length (xs ++ ys) ≤ total * length space + total * length space
+    phase_one_scans space total initial fine xs ys p q first second =
+        omega (length-append xs ys, scan_from_basis space total false initial xs p first,
+            scan_from_basis space total true fine ys q second)
+
+-- Rebuilding a tableau and checking a primal/dual witness are distinct.
+-- pass is the row-mask test for the original RHS or the lower-bound test
+-- for the nearby RHS. In exact mode the code only reports rebuild status.
+-- 0 restore, 1 restore then retry nearby, 2 take the rebuild, 3 reject.
+unfoldable pub recovery_step : Bool → Bool → Bool → Bool → ℕ
+recovery_step exact nearby rebuilt pass =
+    cond exact (cond rebuilt 2 3)
+      (cond (rebuilt && pass) 2 (cond nearby 0 1))
+
+pub recovery_routes : (e n r p : Bool) →
+    (recovery_step e n r p ≡ 2 ↔ (r ≡ true × (e || p) ≡ true)) ×
+    (recovery_step e n r p ≡ 3 ↔ (e ≡ true × r ≡ false)) ×
+    (recovery_step e n r p ≡ 1 ↔ (e ≡ false × n ≡ false × (r && p) ≡ false)) ×
+    (recovery_step e n r p ≡ 0 ↔ (e ≡ false × n ≡ true × (r && p) ≡ false))
+unfolding recovery_step
+recovery_routes e n r p =
+    ((λ h. (grind, grind), λ h. grind (h.0, h.1)),
+     (λ h. (grind, grind), λ h. grind (h.0, h.1)),
+     (λ h. (grind, grind, grind), λ h. grind (h.0, h.1, h.2)),
+     (λ h. (grind, grind, grind), λ h. grind (h.0, h.1, h.2)))
+
+pub record Recovery (T : Type 0) : Type 0 where
+  pub rebuilt : Bool
+  pub pass : Bool
+  pub table : T
+
+-- Snapshot the original table before the first rebuild. The retry can
+-- depend arbitrarily on its input. In particular the failed source trial
+-- must never become the starting point of the second rebuild.
+mod _ {T : Type 0} (old : T) (source : Recovery T) (retry : T → Recovery T) where
+  abbrev pub numeric_recovery : T
+  numeric_recovery =
+      let first = recovery_step false false source.rebuilt source.pass in
+      let near = retry old in
+      let second = recovery_step false true near.rebuilt near.pass in
+      cond (eqb first 1) (cond (eqb second 0) old near.table) source.table
+
+  pub source_first : (source.rebuilt && source.pass) ≡ true →
+      numeric_recovery ≡ source.table
+  unfolding recovery_step
+  source_first ok = grind
+
+  pub retry_snapshot : (source.rebuilt && source.pass) ≡ false →
+      ((retry old).rebuilt && (retry old).pass) ≡ true →
+      numeric_recovery ≡ (retry old).table
+  unfolding recovery_step
+  retry_snapshot bad ok = grind
+
+  pub restore_both : (source.rebuilt && source.pass) ≡ false →
+      ((retry old).rebuilt && (retry old).pass) ≡ false →
+      numeric_recovery ≡ old
+  unfolding recovery_step
+  restore_both bad failed = grind
+
+
+-- A change of RHS leaves the reduced-cost constraints intact. A checked
+-- nearby witness can supply multipliers for the source system, provided
+-- that the recovered primal and its objective are checked on that system.
+mod _ {R C : Type 0} (cols : List C) (A : R → C → ℚ)
+    (source near : R → ℚ) (c : C → ℚ) where
+  pub reuse_dual : (rows : List R) (x recovered : C → ℚ) (y : R → ℚ) →
+      accepts rows cols A near c x y ≡ true →
+      Equalities rows cols A source recovered →
+      dot cols recovered c ≡ dot rows y source →
+      accepts rows cols A source c recovered y ≡ true × Best rows cols A source c recovered
+  reuse_dual rows x recovered y valid feasible gap =
+      let dual = ((decide_iff (check rows cols A near c x y)).0 valid).1.0 in
+      let ok = (decide_iff (check rows cols A source c recovered y)).1 (feasible, (dual, gap)) in
+      (ok, accepted rows cols A source c recovered y ok)
+
+  -- For a fixed vector x, satisfying both equality systems forces their
+  -- right-hand sides to agree on every active row.
+  same_rhs : (rows : List R) (x : C → ℚ) →
+      On rows (λ i. apply_rows cols A x i ≡ source i) →
+      On rows (λ i. apply_rows cols A x i ≡ near i) →
+      On rows (λ i. source i ≡ near i)
+  same_rhs [] x orig nearby = orig
+  same_rhs (i ∷ is) x orig nearby =
+      (sym orig.0 ∙ nearby.0, same_rhs is x orig.1 nearby.1)
+
+  pub incompatible_rhs : (rows : List R) (x : C → ℚ) (y z : R → ℚ) →
+      ¬ On rows (λ i. source i ≡ near i) →
+      accepts rows cols A near c x y ≡ true →
+      accepts rows cols A source c x z ≡ false
+  incompatible_rhs rows x y z changed valid =
+      let nearby = (accepted rows cols A near c x y valid).0.1 in
+      (rejected rows cols A source c x z).1
+        (λ w. changed (same_rhs rows x w.0.1 nearby))

@@ -1,0 +1,382 @@
+-- sparseBasis.ts obtains a signed divisor from a bounded gcd. Link the
+-- actual helper and both its call sites to the plan's quotient premises.
+use Flow.RationalReceipt as R
+use Flow.RationalGcd as G
+use Flow.EuclidPlanChecked as E
+use Flow.LimbGcd as L
+use Flow.CertificateDivide as D
+use Flow.SparsePlan as P
+use Flow.SparseSchedule as S
+use Flow.RealDyadic as Y
+use native.Bits as B
+use native.Nat as N
+use native.Int as Z
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, shift_right, shift_right-div, ◌-◌,
+    ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌∣◌, ◌<◌, ◌≤◌
+from native.Int use ℤ, 𝟘, 𝟙, nat_abs, of_nat, neg, linear,
+    ◌*◌ as ◌*ᶻ◌, ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right
+from std.Bool use Bool, true, false
+from std.Option use Option, some, none, some_inj, none-ne-some
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr, if_pos, if_neg, ite
+from std.Path use ◌≡◌, ◌∙◌, sym, ap, ap₂, refl, subst
+
+abbrev pub Call : Type 0
+Call = ℤ → ℤ → Option ℕ
+
+abbrev pub Valid : Call → Type 0
+Valid c = (x y : ℤ) → c x y ≡ G.old x y
+
+pub routed : (b : Bool) (f : G.Device) (s : R.Reverse) → (b ≡ true → R.Valid f s) →
+    Valid (R.rationalGcd b f s)
+routed false f s h = R.unavailable f s
+routed true f s h = R.exact true f s (h refl)
+
+-- Unlike a column scaling heuristic, !common aborts on exhaustion as
+-- well as gcd(0,0). There is no default divisor of one on either path.
+abbrev pub filter : Option ℕ → Option ℕ
+filter none = none
+filter (some zero) = none
+filter (some (suc g)) = some (suc g)
+
+pub passed : (r : Option ℕ) (g : ℕ) →
+    (filter r ≡ some g) ↔ ((0 < g) × (r ≡ some g))
+passed none g =
+    ((λ eq. absurd (none-ne-some g eq)),λ p. p.1)
+passed (some zero) g =
+    ((λ eq. absurd (none-ne-some g eq)),λ p. absurd (omega only (p.0,some_inj.0 p.1)))
+passed (some (suc k)) g =
+    ((λ eq. (omega only (some_inj.0 eq),eq)),λ p. p.1)
+
+abbrev pub common : Call → ℤ → ℤ → Option ℕ
+common c x y = filter (c x y)
+
+pub permitted : (c : Call) → Valid c → (x y : ℤ) (g : ℕ) →
+    (common c x y ≡ some g) ↔ ((0 < g) × G.Reached 4096 (nat_abs x) (nat_abs y) g)
+permitted c h x y g =
+    let eq = h x y in let k = passed (c x y) g in
+    ((λ ok. let p = k.0 ok in (p.0,G.reached 4096 _ _ g (sym eq ∙ p.1))),
+     λ p. k.1 (p.0,eq ∙ G.finished p.1.2 4096 p.1.1))
+
+pub divisor : (c : Call) → Valid c → (x y : ℤ) (g : ℕ) → common c x y ≡ some g →
+    (0 < g) × (g ≡ gcd (nat_abs x) (nat_abs y)) × (g ∣ nat_abs x) × (g ∣ nat_abs y)
+divisor c h x y g ok =
+    let p = (permitted c h x y g).0 ok in
+    let eq = sym (L.stop g) ∙ E.invariant p.1.2 in
+    (p.0,eq,subst (◌∣ nat_abs x) (sym eq) (gcd-dvd_left _ _),
+       subst (◌∣ nat_abs y) (sym eq) (gcd-dvd_right _ _))
+
+pub refused : (c : Call) → Valid c → (x y : ℤ) →
+    (common c x y ≡ none) ↔
+    (((x ≡ 𝟘) × (y ≡ 𝟘)) ⊎ G.Spent 4096 (nat_abs x) (nat_abs y))
+refused c h x y =
+    let eq = h x y in
+    (λ miss. cases (c x y) refl miss, λ p. elim p [
+       inl z ↦ ap filter (eq ∙ ap₂ (λ n m. G.old n m) z.0 z.1 ∙ both)
+     | inr t ↦ ap filter (eq ∙ G.overrun t.2 4096 omega) ])
+  where
+    both : G.old 𝟘 𝟘 ≡ some 0
+    both = rw (Z.nat_abs-of_nat 0) refl
+    cases : (r : Option ℕ) → c x y ≡ r → filter r ≡ none →
+        ((x ≡ 𝟘) × (y ≡ 𝟘)) ⊎ G.Spent 4096 (nat_abs x) (nat_abs y)
+    cases none e _ = inr (G.spent 4096 _ _ (sym (h x y) ∙ e))
+    cases (some zero) e _ =
+        let path = G.reached 4096 (nat_abs x) (nat_abs y) 0 (sym (h x y) ∙ e) in
+        let z = (L.both-zero _ _).0 (sym (E.invariant path.2) ∙ L.stop 0) in
+        inl (Z.eq-zero_of_nat_abs-eq-zero z.0,Z.eq-zero_of_nat_abs-eq-zero z.1)
+    cases (some (suc k)) e miss = absurd (none-ne-some _ (sym miss))
+
+-- Each call may independently take the scalar, guarded, unavailable
+-- or faulty division route.
+abbrev pub Mode : Type 0
+Mode = Bool × D.Attempt
+
+abbrev pub divide : Mode → ℤ → ℤ → ℤ
+divide t x d = D.sparse x d t.0 t.1
+
+abbrev pub Exact : ℤ → ℤ → ℤ → Type 0
+Exact x d z = (d ≢ 𝟘) × (z *ᶻ d ≡ x) × (z ≡ x Z./ d) × (nat_abs z ≤ nat_abs x)
+
+pub exact : (t : Mode) (x d : ℤ) → d ≢ 𝟘 → nat_abs d ∣ nat_abs x →
+    Exact x d (divide t x d)
+exact t x d nz dvd =
+    let q = x Z./ d in
+    let eq = Z.div-mul_cancel d ((Z.nat_abs-dvd-nat_abs d x).0 dvd) in
+    let result = D.sparse-exact x d q t.0 t.1 nz eq in
+    let back = ap (◌*ᶻ d) result ∙ eq in
+    let size = sym (Z.nat_abs-mul (divide t x d) d) ∙ ap nat_abs back in
+    (nz,back,result,omega only (size,N.le-mul_of_pos_right (nat_abs (divide t x d)) (Z.nat_abs-pos nz)))
+
+pub pair : (c : Call) → Valid c → (x y : ℤ) (g : ℕ) (d : ℤ) (u v : Mode) →
+    common c x y ≡ some g → nat_abs d ≡ g →
+    Exact x d (divide u x d) × Exact y d (divide v y d)
+pair c h x y g d u v ok mag =
+    let p = divisor c h x y g ok in
+    let nz : d ≢ 𝟘 = λ z. absurd (omega only (p.0,mag,ap nat_abs z,Z.nat_abs-of_nat 0)) in
+    (exact u x d nz (subst (◌∣ nat_abs x) (sym mag) p.2),
+     exact v y d nz (subst (◌∣ nat_abs y) (sym mag) p.3))
+
+-- BigInt >> preserves the sign bit. A negative integer -(m+1) is
+-- the infinite one's complement of m, so its shift has the same form.
+abbrev pub right : ℤ → ℕ → ℤ
+right x k = Z.cases {motive = λ _. ℤ}
+    (λ m. of_nat (shift_right m k)) (λ m. Z.neg_succ (shift_right m k)) x
+
+pub shift : (x : ℤ) (k : ℕ) → right x k ≡ D.cut x k
+unfolding Z.computes
+shift x k =
+    Z.cases {motive = λ t. right t k ≡ D.cut t k}
+       (λ m. ap of_nat (shift_right-div m k) ∙ Z.of_nat-div m (2 ^ k))
+       (λ m. ap Z.neg_succ (shift_right-div m k) ∙ negative m (2 ^ k) (B.two-pow-pos k)) x
+  where
+    negative : (m d : ℕ) → 0 < d → Z.neg_succ (m / d) ≡ Z.neg_succ m Z./ of_nat d
+    negative m zero h = absurd (omega only h)
+    negative m (suc d) h = sym (Z.neg_succ-div-of_nat m d)
+
+-- If the low k bits of an integer vanish they also vanish in
+-- n & (n-1). Their positive difference is at least 2^k.
+pub trailing : (n k : ℕ) → 0 < n → n % (2 ^ k) ≡ 0 → 2 ^ k ≤ B.lowest_bit n
+trailing n k pos rem =
+    let h = B.bit_and-mod-two-pow k n (n - 1) ∙
+          ap (λ t. bit_and t ((n - 1) % (2 ^ k))) rem ∙ B.zero-bit_and _ in
+    let nz : 0 < B.lowest_bit n = omega only (pos,B.bit_and-le_right n (n - 1)) in
+    N.le_of_dvd nz (N.dvd-sub _ (N.dvd_of_mod-eq-zero _ rem) (N.dvd_of_mod-eq-zero _ h))
+
+pub window : (d : ℤ) → d ≢ 𝟘 → nat_abs d < 2 ^ 16384 → D.mask d ≡ 0 →
+    let k = D.shift d in
+    (32 ≤ k) × (k < 16384) × (nat_abs d % (2 ^ k) ≡ 0) ×
+    (nat_abs d % (2 ^ suc k) ≢ 0)
+window d nz fit masked =
+    let m = nat_abs d in let pos = Z.nat_abs-pos nz in
+    let k = D.shift d in
+    let bit = Y.lowest 16384 d fit in
+    let low = trailing m 32 pos ((D.whole-word d fit).0 masked) in
+    let valid : 0 < Y.bit 16384 d = omega only (bit,low) in
+    let above = B.lt-log2_self (Y.bit 16384 d) in
+    let below = B.log2_self-le (Y.bit 16384 d) valid in
+    let first : ¬ (suc k ≤ 32) = λ e.
+         absurd (omega only (above,bit,low,B.two-pow-le-two-pow _ _ e)) in
+    let last : ¬ (16384 ≤ k) = λ e.
+         absurd (omega only (below,bit,fit,B.two-pow-le-two-pow _ _ e)) in
+    (omega only first,omega only last,D.divisor d pos fit,λ more.
+       absurd (omega only (above,bit,trailing m (suc k) pos more)))
+
+pub odd : (d : ℤ) → d ≢ 𝟘 → nat_abs d < 2 ^ 16384 → D.mask d ≡ 0 →
+    nat_abs (right d (D.shift d)) % 2 ≡ 1
+odd d nz fit masked =
+    let k = D.shift d in let p = 2 ^ k in
+    let h = window d nz fit masked in
+    let j = of_nat p in
+    let dvd = (Z.nat_abs-dvd-nat_abs j d).0
+         (subst (◌∣ nat_abs d) (sym (Z.nat_abs-of_nat p)) (N.dvd_of_mod-eq-zero p h.2)) in
+    let z = right d k in
+    let eq : p * nat_abs z ≡ nat_abs d =
+         ap₂ ◌*◌ (sym (Z.nat_abs-of_nat p)) (ap nat_abs (shift d k)) ∙
+         sym (Z.nat_abs-mul j (D.cut d k)) ∙ ap nat_abs (Z.mul-div_cancel' j dvd) in
+    let bad : nat_abs z % 2 ≢ 0 = λ rem.
+       let v = N.mul-dvd-mul_left 2 p (N.dvd_of_mod-eq-zero 2 rem) in
+       h.3 (N.mod-eq-zero_of_dvd _ (subst (λ n. 2 ^ suc k ∣ n) eq
+           (subst (◌∣ p * nat_abs z) (sym (N.pow-suc 2 k)) v))) in
+    omega only bad
+
+-- Reachability hypotheses here are just the helper's two dispatch
+-- bounds and low-word test. In particular, there is no bound assumed
+-- on the divisor, no nonnegative sign restriction and no quotient guess.
+pub stripped : (t : Mode) (x d : ℤ) → d ≢ 𝟘 → nat_abs d ∣ nat_abs x →
+    2 ^ 256 ≤ nat_abs x → nat_abs x < 2 ^ 16384 → D.mask d ≡ 0 →
+    let k = D.shift d in let z = divide t x d in
+    (32 ≤ k) × (k < 16384) × (nat_abs (right d k) % 2 ≡ 1) ×
+    (right d k ≢ 𝟘) × (z *ᶻ right d k ≡ right x k) ×
+    (right d k *ᶻ of_nat (2 ^ k) ≡ d) × (right x k *ᶻ of_nat (2 ^ k) ≡ x)
+stripped t x d nz dvd lo hi masked =
+    let fit : nat_abs d < 2 ^ 16384 = omega only (N.le_of_dvd (omega only lo) dvd,hi) in
+    let h = window d nz fit masked in
+    let e = exact t x d nz dvd in
+    let k = D.shift d in
+    let s = D.reduced x d (divide t x d) k nz e.1 h.2 in
+    let result = odd d nz fit masked in
+    (h.0,h.1,result,rw (shift d k) s.0,rw (shift d k,shift x k) s.1,
+       rw (shift d k) s.2,rw (shift x k) s.3)
+
+-- The falsey common value is checked strictly before either division.
+abbrev pub bind : {A : Type 0} → Option ℕ → (ℕ → Option A) → Option A
+bind none f = none
+bind (some g) f = f g
+
+pub issued : {A : Type 0} (r : Option ℕ) (f : ℕ → Option A) (v : A) →
+    (bind r f ≡ some v) ↔ ((g : ℕ) × (r ≡ some g) × (f g ≡ some v))
+issued none f v = ((λ e. absurd (none-ne-some v e)),λ p. absurd (none-ne-some p.0 p.1))
+issued (some g) f v = ((λ e. (g,refl,e)),λ p. ap f (some_inj.0 p.1) ∙ p.2)
+
+abbrev pub Ratios : Type 0
+Ratios = ℤ × ℤ × ℤ
+
+abbrev pub eliminate : Mode → Mode → ℤ → ℤ → ℕ → Ratios
+eliminate u v p f g =
+    let d = of_nat g in (d,divide u p d,divide v f d)
+
+abbrev pub forward : Call → Mode → Mode → ℤ → ℤ → Option Ratios
+forward c u v p f = bind (common c p f) (λ g. some (eliminate u v p f g))
+
+abbrev pub Products : ℤ → ℤ → Ratios → Type 0
+Products p f r = (𝟘 <ᶻ r.0) × Exact p r.0 r.1 × Exact f r.0 r.2
+
+pub active : (c : Call) → Valid c → (u v : Mode) (p f : ℤ) (r : Ratios) →
+    forward c u v p f ≡ some r → Products p f r
+active c h u v p f r ok =
+    let e = (issued (common c p f) (λ g. some (eliminate u v p f g)) r).0 ok in
+    let g = e.0 in
+    let q = pair c h p f g (of_nat g) u v e.1 (Z.nat_abs-of_nat g) in
+    let pos = (divisor c h p f g e.1).0 in
+    subst (Products p f) (some_inj.0 e.2) (omega only (linear,pos),q.0,q.1)
+
+pub forward-stop : (c : Call) → Valid c → (u v : Mode) (p f : ℤ) →
+    (forward c u v p f ≡ none) ↔
+      (((p ≡ 𝟘) × (f ≡ 𝟘)) ⊎ G.Spent 4096 (nat_abs p) (nat_abs f))
+forward-stop c h u v p f =
+    let run = λ (r : Option ℕ). bind r (λ g. some (eliminate u v p f g)) in
+    let miss = refused c h p f in
+    ((λ e. miss.0 (failed (common c p f) e)),λ cause. ap run (miss.1 cause))
+  where
+    failed : (r : Option ℕ) → bind r (λ g. some (eliminate u v p f g)) ≡ none → r ≡ none
+    failed none e = refl
+    failed (some g) e = absurd (none-ne-some _ (sym e))
+
+-- Link the actual post-swap pivot and target to the equations required
+-- by SparseSchedule. No condition is imposed on untouched rows.
+abbrev pub Executed : Call → ℕ → ℕ → S.Job → P.Matrix → Type 0
+Executed c n j t a = (i : ℕ) → S.active n j t i ≡ true →
+    (u : Mode) × (v : Mode) ×
+      (forward c u v (a t.p j) (S.swapped j t a i j) ≡ some (t.g i,t.u i,t.v i))
+
+pub scheduled : (c : Call) → Valid c → (n j : ℕ) (t : S.Job) (a : P.Matrix) →
+    P.Schedule n j t.p a t.on t.hit → Executed c n j t a → S.Ready n j t a
+scheduled c h n j t a plan run =
+    (plan,λ i on.
+       let e = run i on in
+       let r = active c h e.0 e.1 (a t.p j) (S.swapped j t a i j) (t.g i,t.u i,t.v i) e.2 in
+       (r.1.1,r.2.1))
+
+-- Back substitution. Only the sign of the diagonal is used to
+-- orient the gcd. The factor guard precedes the numerator division.
+abbrev pub signed : ℤ → ℕ → ℤ
+signed p g = ite (Z.dec_lt p 𝟘) (neg (of_nat g)) (of_nat g)
+
+abbrev pub rescale : Mode → Mode → ℤ → ℤ → ℕ → Option (ℤ × ℤ)
+rescale u v p z g =
+    let d = signed p g in let f = divide u p d in
+    ite (Z.dec_lt f 𝟙) none (some (f,divide v z d))
+
+abbrev pub backward : Call → Mode → Mode → ℤ → ℤ → Option (ℤ × ℤ)
+backward c u v p z = ite (Z.ℤ_discrete z 𝟘) (some (𝟙,𝟘))
+    (bind (common c z p) (rescale u v p z))
+
+pub magnitude : (p : ℤ) (g : ℕ) → nat_abs (signed p g) ≡ g
+magnitude p g = elim (Z.dec_lt p 𝟘) [
+    yes neg' ↦ rw (if_pos (Z.dec_lt p 𝟘) neg' _ _) (Z.nat_abs-neg _ ∙ Z.nat_abs-of_nat _)
+  | no ge ↦ rw (if_neg (Z.dec_lt p 𝟘) ge _ _) (Z.nat_abs-of_nat _) ]
+
+pub orientation : (p : ℤ) (g : ℕ) → p ≢ 𝟘 → 0 < g →
+    ((𝟘 <ᶻ p) × (𝟘 <ᶻ signed p g)) ⊎ ((p <ᶻ 𝟘) × (signed p g <ᶻ 𝟘))
+orientation p g nz pos = elim (Z.dec_lt p 𝟘) [
+    yes lt ↦ inr (lt,rw (if_pos (Z.dec_lt p 𝟘) lt (neg (of_nat g)) (of_nat g))
+        (omega only (linear,pos)))
+  | no ge ↦ inl (omega only (linear,nz,ge),
+       rw (if_neg (Z.dec_lt p 𝟘) ge (neg (of_nat g)) (of_nat g)) (omega only (linear,pos))) ]
+
+pub scale : (c : Call) → Valid c → (u v : Mode) (p z : ℤ) (g : ℕ) →
+    z ≢ 𝟘 → p ≢ 𝟘 → common c z p ≡ some g →
+    let d = signed p g in let f = divide u p d in let q = divide v z d in
+    (backward c u v p z ≡ some (f,q)) × S.Quotients p z f q × (𝟙 ≤ᶻ f) ×
+      (nat_abs f ≤ nat_abs p) × (nat_abs q ≤ nat_abs z)
+scale c h u v p z g nz np ok =
+    let d = signed p g in let f = divide u p d in let q = divide v z d in
+    let pair' = pair c h z p g d v u ok (magnitude p g) in
+    let sign = orientation p g np (divisor c h z p g ok).0 in
+    let r : S.Quotients p z f q = inr (d,nz,sign,pair'.1.1,pair'.0.1) in
+    let positive = S.factor-guard p z f q r in
+    let pass = if_neg (Z.dec_lt f 𝟙) (λ lt. omega only (linear,positive,lt))
+                  none (some (f,q)) in
+    (rw (if_neg (Z.ℤ_discrete z 𝟘) nz _ _,ok) pass,r,positive,pair'.1.3,pair'.0.3)
+
+pub idle : (c : Call) (u v : Mode) (p : ℤ) → backward c u v p 𝟘 ≡ some (𝟙,𝟘)
+idle c u v p = if_pos (Z.ℤ_discrete 𝟘 𝟘) refl _ _
+
+-- Even if a zero diagonal were supplied on the nonzero residual
+-- path, its divisor is nonzero and its computed factor fails the guard.
+pub singular : (c : Call) → Valid c → (u v : Mode) (z : ℤ) → z ≢ 𝟘 →
+    backward c u v 𝟘 z ≡ none
+singular c h u v z nz =
+    let g = nat_abs z in let d = signed 𝟘 g in
+    let eq : c z 𝟘 ≡ some g = h z 𝟘 ∙ rw (Z.nat_abs-of_nat 0) refl in
+    let ok = (passed (c z 𝟘) g).1 (Z.nat_abs-pos nz,eq) in
+    let p = pair c h z 𝟘 g d v u ok (magnitude 𝟘 g) in
+    let f = divide u 𝟘 d in
+    let too-small : f <ᶻ 𝟙 = omega only (linear,p.1.2,Z.zero-div d) in
+    rw (if_neg (Z.ℤ_discrete z 𝟘) nz _ _,ok)
+       (if_pos (Z.dec_lt f 𝟙) too-small _ _)
+
+pub backward-stop : (c : Call) → Valid c → (u v : Mode) (p z : ℤ) →
+    (backward c u v p z ≡ none) ↔
+      ((z ≢ 𝟘) × ((p ≡ 𝟘) ⊎ G.Spent 4096 (nat_abs z) (nat_abs p)))
+backward-stop c h u v p z =
+    (λ miss. let nz : z ≢ 𝟘 = λ e. none-ne-some _ (sym miss ∙
+                ap (backward c u v p) e ∙ idle c u v p) in
+       (nz,elim (Z.ℤ_discrete p 𝟘) [
+          yes e ↦ inl e
+        | no np ↦ inr (spent (common c z p) refl nz np miss) ]),
+     λ reason. elim reason.1 [
+        inl e ↦ ap (λ t. backward c u v t z) e ∙ singular c h u v z reason.0
+      | inr k ↦ rw (if_neg (Z.ℤ_discrete z 𝟘) reason.0 _ _,(refused c h z p).1 (inr k)) refl ])
+  where
+    spent : (r : Option ℕ) → common c z p ≡ r → z ≢ 𝟘 → p ≢ 𝟘 →
+        backward c u v p z ≡ none → G.Spent 4096 (nat_abs z) (nat_abs p)
+    spent none e nz np miss = elim ((refused c h z p).0 e) [
+          inl zeroes ↦ absurd (nz zeroes.0)
+        | inr k ↦ k ]
+    spent (some g) e nz np miss =
+        absurd (none-ne-some _ (sym miss ∙ (scale c h u v p z g nz np e).0))
+
+pub quotients : (c : Call) → Valid c → (u v : Mode) (p z f q : ℤ) →
+    backward c u v p z ≡ some (f,q) → S.Quotients p z f q
+quotients c h u v p z f q ok = elim (Z.ℤ_discrete z 𝟘) [
+    yes e ↦
+       let vals = some_inj.0 (sym ok ∙ ap (backward c u v p) e ∙ idle c u v p) in
+       inl (e,ap (λ t. t.0) vals,ap (λ t. t.1) vals)
+  | no nz ↦
+       let np : p ≢ 𝟘 = λ e. none-ne-some (f,q)
+         (sym ((backward-stop c h u v p z).1 (nz,inl e)) ∙ ok) in
+       let at' = if_neg (Z.ℤ_discrete z 𝟘) nz (some (𝟙,𝟘))
+                     (bind (common c z p) (rescale u v p z)) in
+       let e = (issued (common c z p) (rescale u v p z) (f,q)).0 (sym at' ∙ ok) in
+       let result = scale c h u v p z e.0 nz np e.1 in
+       subst (λ t. S.Quotients p z t.0 t.1) (some_inj.0 (sym result.0 ∙ ok)) result.1 ]
+
+-- These guards concern the physical array and its peak. The pending
+-- scale factors need not have been applied to untouched entries.
+pub lazy : (c : Call) → Valid c → (u v : Mode) (limit n i : ℕ)
+    (a : P.Matrix) (s : S.State) (d : S.Storage) (f q : ℤ) →
+    let r = S.accessed (a i) s d in
+    S.BackGuard limit n (a i) r (a i n *ᶻ s.d) → S.PeakGrowth limit s f d.peak →
+    backward c u v (a i i) (S.remainder n i a r) ≡ some (f,q) →
+    S.LazyStep limit n i a s d f q
+lazy c h u v limit n i a s d f q back peak ok =
+    (back,peak,quotients c h u v (a i i) (S.remainder n i a (S.accessed (a i) s d)) f q ok)
+
+-- The residual bound implies the new numerator fits at the same strict
+-- limit. No additional guard or replay of the gcd is needed.
+pub committed : (c : Call) → Valid c → (u v : Mode) (limit n i : ℕ)
+    (a : P.Matrix) (s : S.State) (d : S.Storage) (f q : ℤ) →
+    let r = S.accessed (a i) s d in
+    i < n → S.Triangle n a → S.Partial n (suc i) a s → S.Represents limit n s d →
+    S.BackGuard limit n (a i) r (a i n *ᶻ s.d) → S.PeakGrowth limit s f d.peak →
+    backward c u v (a i i) (S.remainder n i a r) ≡ some (f,q) →
+    (𝟙 ≤ᶻ f) × S.Fits limit q × S.Partial n i a (S.push i s f q) ×
+    S.Represents limit n (S.push i s f q) (S.postpone i a s d f q)
+committed c h u v limit n i a s d f q hi triangle prior rep back peak ok =
+    let done = lazy c h u v limit n i a s d f q back peak ok in
+    let step = (S.lazy-step limit n i a s d f q prior.1 rep).0 done in
+    (S.factor-guard (a i i) (S.remainder n i a s) f q step.2,
+     S.new-fits limit n i a s f q prior.1 step,
+     S.solved limit n i a s f q hi triangle prior step,
+     (S.postponed limit n i a s d f q hi prior rep done).0)

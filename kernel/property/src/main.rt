@@ -1,0 +1,217 @@
+#![total]
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+fn finite(value: Scalar) -> bool
+    ensures { result ≡ specs.finite value }
+{
+    value.abs() < MaybeNan::new(f64::INFINITY)
+}
+
+// Reset the complete destination, including columns omitted by this rule.
+// Column width is a sentinel for a zero observation with no output variable.
+fn seed(row: &mut [Scalar], output: usize)
+    ensures { row.new ≡ specs.seed row.old output (length row.old) }
+{
+    let mut j = 0;
+    while j < row.len() {
+        row[j] = if j == output { 1.0 } else { 0.0 };
+        j += 1;
+    }
+}
+
+fn debit(row: &mut [Scalar], column: usize, weight: Scalar) -> bool
+    ensures { (row.new, result) ≡ specs.debit row.old column weight }
+{
+    if column >= row.len() { return false; }
+    let next = row[column] - weight;
+    row[column] = next;
+    finite(weight) & finite(next)
+}
+
+// One subtraction per occurrence, even for aliases of the output itself.
+// Retain any failed validation, including intermediate overflow.
+fn accumulate(row: &mut [Scalar], columns: &[u32], weights: &[Scalar]) -> bool
+    requires { length columns.now ≡ length weights.now }
+    ensures { (row.new, result) ≡ specs.fold row.old columns.now weights.now (length columns.now) }
+{
+    let mut valid = true;
+    let mut i = 0;
+    while i < columns.len() {
+        valid = valid & debit(row, columns[i] as usize, weights[i]);
+        i += 1;
+    }
+    valid
+}
+
+// y = bias + sum(weight * x) gives y - sum(weight * x) = bias.
+// Numeric observations have already been folded by property_rhs.
+pub fn property_row(row: &mut [Scalar], output: usize, bias: Scalar,
+                    columns: &[u32], weights: &[Scalar]) -> bool
+    ensures { (row.new, result) ≡ specs.compile row.old output bias columns.now weights.now }
+{
+    if columns.len() != weights.len() || output > row.len() || !finite(bias) { return false; }
+    seed(row, output);
+    accumulate(row, columns, weights)
+}
+
+// Known terms are ordered independently of the symbolic column writes.
+// Do not fuse multiply and add, reassociate, or elide a zero-weight term.
+fn charge_known(previous: (Scalar, bool), x: Scalar, w: Scalar) -> (Scalar, bool)
+    ensures { result ≡ specs.charge_known previous x w }
+{
+    let product = w * x;
+    let next = previous.0 + product;
+    (next, previous.1 & finite(x) & finite(w) & finite(product) & finite(next))
+}
+
+fn subtotal(base: Scalar, values: &[Scalar], weights: &[Scalar]) -> (Scalar, bool)
+    requires { length values.now ≡ length weights.now }
+    ensures { result ≡ specs.subtotal base values.now weights.now (length values.now) }
+{
+    let mut i = 0;
+    let mut state = (base, finite(base));
+    while i < values.len() {
+        state = charge_known(state, values[i], weights[i]);
+        i += 1;
+    }
+    state
+}
+
+pub fn property_rhs(offset: Scalar, observation: Scalar, known: bool,
+                    values: &[Scalar], weights: &[Scalar]) -> (u32, Scalar, Scalar)
+    ensures { result ≡ specs.rhs offset observation known values.now weights.now }
+{
+    if values.len() != weights.len() || !finite(offset) || !finite(observation) {
+        return (0, 0.0, 0.0);
+    }
+    let base = if known { offset - observation } else { offset };
+    let (rhs, valid) = subtotal(base, values, weights);
+    if !valid { return (0, 0.0, 0.0); }
+    (1, rhs, -rhs)
+}
+
+// Replay from fresh storage. Keep the replay loops independent of seed,
+// debit, accumulate, charge_known and subtotal, with the same contracts.
+fn review_seed(row: &mut [Scalar], output: usize)
+    ensures { row.new ≡ specs.seed row.old output (length row.old) }
+{
+    let mut j = 0;
+    while j < row.len() {
+        if j != output { row[j] = 0.0; } else { row[j] = 1.0; }
+        j += 1;
+    }
+}
+
+fn review_debits(row: &mut [Scalar], columns: &[u32], weights: &[Scalar]) -> bool
+    requires { length columns.now ≡ length weights.now }
+    ensures { (row.new, result) ≡ specs.fold row.old columns.now weights.now (length columns.now) }
+{
+    let mut i = 0;
+    let mut accepted = true;
+    while i < columns.len() {
+        let j = columns[i] as usize;
+        if j < row.len() {
+            let w = weights[i];
+            let next = row[j] - w;
+            row[j] = next;
+            accepted = accepted & (finite(w) & finite(next));
+        } else {
+            accepted = false;
+        }
+        i += 1;
+    }
+    accepted
+}
+
+pub fn review_property_row(row: &mut [Scalar], output: usize, bias: Scalar,
+                           columns: &[u32], weights: &[Scalar]) -> bool
+    ensures { (row.new, result) ≡ specs.compile row.old output bias columns.now weights.now }
+{
+    if finite(bias) && output <= row.len() && columns.len() == weights.len() {
+        review_seed(row, output);
+        return review_debits(row, columns, weights);
+    }
+    false
+}
+
+fn review_known(base: Scalar, values: &[Scalar], weights: &[Scalar]) -> (Scalar, bool)
+    requires { length values.now ≡ length weights.now }
+    ensures { result ≡ specs.subtotal base values.now weights.now (length values.now) }
+{
+    let mut i = 0;
+    let mut rhs = base;
+    let mut valid = finite(base);
+    while i < values.len() {
+        let x = values[i];
+        let w = weights[i];
+        let product = w * x;
+        rhs = rhs + product;
+        valid = valid & finite(x) & finite(w) & finite(product) & finite(rhs);
+        i += 1;
+    }
+    (rhs, valid)
+}
+
+pub fn review_property_rhs(offset: Scalar, observation: Scalar, known: bool,
+                           values: &[Scalar], weights: &[Scalar]) -> (u32, Scalar, Scalar)
+    ensures { result ≡ specs.rhs offset observation known values.now weights.now }
+{
+    if finite(observation) && finite(offset) && values.len() == weights.len() {
+        let base = if !known { offset } else { offset - observation };
+        let (rhs, valid) = review_known(base, values, weights);
+        if valid { return (1, rhs, -rhs); }
+    }
+    (0, 0.0, 0.0)
+}
+
+// A damaged primary receipt retires its instance. Use separate exports
+// to run both the producer and its witness in isolated recovery memory.
+pub fn recover_property_row(row: &mut [Scalar], output: usize, bias: Scalar,
+                        columns: &[u32], weights: &[Scalar]) -> bool
+    ensures { (row.new, result) ≡ specs.compile row.old output bias columns.now weights.now }
+{
+    property_row(row, output, bias, columns, weights)
+}
+
+pub fn recover_property_rhs(offset: Scalar, observation: Scalar, known: bool,
+                        values: &[Scalar], weights: &[Scalar]) -> (u32, Scalar, Scalar)
+    ensures { result ≡ specs.rhs offset observation known values.now weights.now }
+{
+    property_rhs(offset, observation, known, values, weights)
+}
+
+pub fn confirm_property_row(row: &mut [Scalar], output: usize, bias: Scalar,
+                        columns: &[u32], weights: &[Scalar]) -> bool
+    ensures { (row.new, result) ≡ specs.compile row.old output bias columns.now weights.now }
+{
+    review_property_row(row, output, bias, columns, weights)
+}
+
+pub fn confirm_property_rhs(offset: Scalar, observation: Scalar, known: bool,
+                        values: &[Scalar], weights: &[Scalar]) -> (u32, Scalar, Scalar)
+    ensures { result ≡ specs.rhs offset observation known values.now weights.now }
+{
+    review_property_rhs(offset, observation, known, values, weights)
+}
+
+fn main() {
+    let (ok, rhs, constant) = property_rhs(1.0, 2.0, true, &[6.0, 1.0], &[0.5, -1.0]);
+    assert!(ok == 1 && rhs == 1.0 && constant == -1.0);
+    assert!(property_rhs(0.0, 0.0, false, &[1e308], &[2.0]).0 == 0);
+    assert!(property_rhs(0.0, 0.0, false, &[1.0], &[]).0 == 0);
+    let mut row: [Scalar; 3] = [8.0, 8.0, 8.0];
+    assert!(review_property_rhs(0.0, 0.0, false, &[1.0], &[0.25]).1 == 0.25);
+    assert!(review_property_row(&mut row, 0, 0.25, &[1], &[0.5]));
+    assert!(recover_property_rhs(0.0, 0.0, false, &[1.0], &[0.25]).1 == 0.25);
+    assert!(recover_property_row(&mut row, 0, 0.25, &[1], &[0.5]));
+    assert!(confirm_property_rhs(0.0, 0.0, false, &[1.0], &[0.25]).1 == 0.25);
+    assert!(confirm_property_row(&mut row, 0, 0.25, &[1], &[0.5]));
+    assert!(property_row(&mut row, 2, -5.0, &[0, 0, 2], &[2.0, -1.0, 0.25]));
+    assert!(row[0] == -1.0 && row[1] == 0.0 && row[2] == 0.75);
+    assert!(property_row(&mut row, 3, 1.0, &[1], &[2.5]));
+    assert!(row[0] == 0.0 && row[1] == -2.5 && row[2] == 0.0);
+    assert!(!property_row(&mut row, 0, 0.0, &[3], &[1.0]));
+    assert!(!property_row(&mut row, 0, 0.0, &[1, 1], &[1e308, 1e308]));
+}

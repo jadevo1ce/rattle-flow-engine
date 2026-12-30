@@ -1,0 +1,352 @@
+-- The rank bit belongs to a fresh host scan of the original CSR. The
+-- proposed vector and the in-place solver's matrix do not supply pivots.
+use Flow.ShadowTerms as M
+use Flow.SparseShadow as D
+use Flow.SparseRank as X
+use Flow.SparsePeel as H
+use Flow.SparsePrime as C
+use Flow.SparseCore as O
+use Flow.SparseSweep as W
+use Flow.SparsePlan as P
+use Flow.SparseSchedule as S
+use Flow.SparseForward as F
+use Flow.SparseScaling as A
+use Flow.BasisEntries as I
+use Flow.SparseReceipt as R
+use Flow.SparseBackLimit as L
+use Flow.SparseBack as K
+use Flow.SparseDivision as G
+use SparseWideSpec.Forward as U
+use SparseWideSpec.Cell as E
+use native.Int as Z
+use native.Nat as N
+from Flow.SparseRank use Vec, dot, modulus as p, Multiple, Slice, Live
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Int use ℤ, 𝟘, 𝟙, nat_abs, linear, ring_laws,
+    ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌
+from native.Bool use ltb-eq-true_iff, leb-eq-true_iff
+from native.List use length
+from std.List use List
+from std.Bool use Bool, true, false, cond, false≢true
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, ap, ap₂, refl, sym, subst, ◌∙◌
+from std.Option use Option, some, none
+
+-- Snapshot at the selected pivot, after the row swap. The test reads
+-- only residues[abs(id)]. This includes shared slots with a negated ID.
+abbrev pub Sample : Type 0
+Sample = M.State × M.Ref
+
+abbrev pub raw : Sample → ℤ
+raw s = (s.0.slots (nat_abs (M.index s.1))).0.2
+
+abbrev pub Reads : Sample → ℤ → Type 0
+Reads s a = M.Ready s.0 × M.Present s.0 s.1 × ((M.at s.0 s.1).0 ≡ a)
+
+oriented : (neg : Bool) (t : M.Node) → t.2 ≢ 𝟘 → (M.orient neg t).2 ≢ 𝟘
+oriented false t nz = nz
+oriented true t nz = λ e. nz (omega linear)
+
+pub observed : (s : Sample) (a : ℤ) → Reads s a →
+    P.nonzero (raw s) ≡ true → ¬ Multiple p a
+observed s a h nz =
+    let v = (M.loaded s.0 s.1 h.0 h.1).0 in
+    let id = (M.address s.1.0 s.1.1 h.1.0).0 in
+    let ne = (P.nonzero-iff (raw s)).0 nz in
+    let slot = s.0.slots s.1.1 in
+    let here : slot.0.2 ≢ 𝟘 = λ z. ne (ap (λ i. (s.0.slots i).0.2) id ∙ z) in
+    let free = W.small _ v.1 (oriented s.1.0 slot.0 here) in
+    λ div. free ((W.transport _ _ v.2).0 (subst (Multiple p) (sym h.2) div))
+
+abbrev pub Tape : Type 0
+Tape = ℕ → Sample
+
+abbrev pub Readings : Bool → ℕ → ℕ → P.Matrix → ℕ → Tape → Type 0
+Readings slow n j a zero rs = Unit
+Readings slow n j a (suc k) rs =
+    let t = D.job slow j (F.choose n j a n) a in
+    Reads (rs j) (a t.p j) × Readings slow n (suc j) (S.write n j t a) k rs
+
+-- The bit is sticky inside a scan. Either initial value 1 or 2 is
+-- supported here to track the actual forward loop.
+abbrev pub grade : Tape → ℕ → ℕ → ℕ → ℕ
+grade rs j zero c = c
+grade rs j (suc k) c =
+    grade rs (suc j) k (cond (P.nonzero (raw (rs j))) c 1)
+
+stays : (b : Bool) (c : ℕ) → cond b c c ≡ c
+stays true c = refl
+stays false c = refl
+
+pub sticky : (rs : Tape) (j k : ℕ) → grade rs j k 1 ≡ 1
+sticky rs j zero = refl
+sticky rs j (suc k) =
+    rw (stays (P.nonzero (raw (rs j))) 1) (sticky rs (suc j) k)
+
+pub graded : (rs : Tape) (j k : ℕ) → (grade rs j k 2 ≡ 1) ⊎ (grade rs j k 2 ≡ 2)
+graded rs j zero = inr refl
+graded rs j (suc k) =
+    let test : (P.nonzero (raw (rs j)) ≡ true) ⊎ (P.nonzero (raw (rs j)) ≡ false) = grind_qf in
+    elim test [
+      inl on ↦ rw on (graded rs (suc j) k)
+    | inr off ↦ rw off (inl (sticky rs (suc j) k)) ]
+
+-- Physical view of the additional load. 'order' is the logical to
+-- physical map just before swapping; 'fields' stores signed cell IDs.
+-- Only nonzero entries in the current live column are constrained.
+pub record Frame : Type 0 where
+  pub arena : M.State
+  pub order : ℕ → ℕ
+  pub fields : ℕ → M.Ref
+  pub selected : ℕ
+
+abbrev pub offset : ℕ → ℕ → Frame → ℕ → ℕ
+offset n j f i = f.order i * (n + 1) + j
+
+abbrev pub load : ℕ → ℕ → Frame → ℕ → Sample
+load n j f i = (f.arena,f.fields (offset n j f i))
+
+abbrev pub Column : ℕ → ℕ → P.Matrix → Frame → Type 0
+Column n j a f = P.First n j a f.selected × M.Ready f.arena ×
+    (f.arena.next ≤ 16384) × ((i : ℕ) → P.Candidate n j a i →
+        let r = f.fields (offset n j f i) in
+        (f.order i < n) × M.Present f.arena r × ((M.at f.arena r).0 ≡ a i j))
+
+pub address : (n j : ℕ) (a : P.Matrix) (f : Frame) → n ≤ 96 → Column n j a f →
+    let i = f.selected in let s = load n j f i in
+    (offset n j f i < 96 * 97) × (nat_abs (M.index s.1) < 16384) ×
+    (f.order (P.swap j i j) ≡ f.order i) × Reads s (a i j)
+address n j a f cap valid =
+    let i = f.selected in
+    let ci = valid.0.0 in
+    let h = valid.3 i ci in
+    let r = f.fields (offset n j f i) in
+    let bd = N.mul-le-mul {n₁ = f.order i} {m₁ = n + 1} {n₂ = 95} {m₂ = 97}
+        (omega only (cap,h.0)) (omega only cap) in
+    let ident = (M.address r.0 r.1 h.1.0).0 in
+    (omega only (ci.0,ci.1,cap,bd),omega only (ident,h.1.1,valid.2),
+     ap f.order (S.at-j j i),(valid.1,h.1,h.2))
+
+abbrev pub Frames : Type 0
+Frames = ℕ → Frame
+
+abbrev pub extract : ℕ → Frames → Tape
+extract n fs j = load n j (fs j) (fs j).selected
+
+abbrev pub Columns : Bool → ℕ → ℕ → P.Matrix → ℕ → Frames → Type 0
+Columns slow n j a zero fs = Unit
+Columns slow n j a (suc k) fs =
+    let t = D.job slow j (F.choose n j a n) a in
+    Column n j a (fs j) × Columns slow n (suc j) (S.write n j t a) k fs
+
+position : (slow : Bool) (j i : ℕ) (a : P.Matrix) → (D.job slow j i a).p ≡ i
+position false j i a = refl
+position true j i a = refl
+
+pub sampled : (slow : Bool) (n j : ℕ) (a : P.Matrix) (k : ℕ) (fs : Frames) →
+    n ≤ 96 → Columns slow n j a k fs → Readings slow n j a k (extract n fs)
+sampled slow n j a zero fs cap h = tt
+sampled slow n j a (suc k) fs cap h =
+    let f = fs j in let i = F.choose n j a n in let t = D.job slow j i a in
+    let tie = position slow j i a ∙ F.first n j a f.selected h.0.0 in
+    (subst (λ l. Reads (extract n fs j) (a l j)) (sym tie) (address n j a f cap h.0).3,
+     sampled slow n (suc j) (S.write n j t a) k fs cap h.1)
+
+-- A left-to-right scan may omit the gcd, or replace both multipliers
+-- by exact quotients. Only the two exact row multipliers matter here.
+dot-eq : (j k : ℕ) (a b x : Vec) → Slice j k (λ l. a l ≡ b l) →
+    dot j k a x ≡ dot j k b x
+dot-eq j zero a b x h = refl
+dot-eq j (suc k) a b x h =
+    ap₂ ◌+ᶻ◌ (ap (λ u. u *ᶻ x j) (h j omega omega))
+        (dot-eq (suc j) k a b x (λ l lo hi. h l omega omega))
+
+blended : (j k : ℕ) (u v : ℤ) (b h x : Vec) →
+    Multiple p (dot j k b x) → Multiple p (dot j k h x) →
+    Multiple p (dot j k (W.delta u v b h) x)
+blended j k u v b h x l r =
+    (S.combine u v l.0 r.0,W.linear-dot j k u v b h x
+     ∙ ap₂ (S.combine u v) l.1 r.1 ∙ simp ring_laws refl)
+
+pub descend : (n j k : ℕ) (t : S.Job) (a : P.Matrix) (x : Vec) →
+    j + suc k ≡ n → S.Prefix n j a → S.Ready n j t a →
+    Live p j (suc k) a x → Live p (suc j) k (S.write n j t a) x
+descend n j k t a x len pre ready live i lo hi =
+    let moved = S.tail n j t.p i ready.0.0 ready.0.1 (omega only lo) (omega only (hi,len)) in
+    let b = S.swapped j t a i in
+    let left : Multiple p (dot j (suc k) b x) =
+       live (P.swap j t.p i) moved.0 (omega only (moved.1,len)) in
+    let right = live t.p ready.0.0 (omega only (ready.0.1,len)) in
+    let row = S.write n j t a i in
+    let test : (S.active n j t i ≡ true) ⊎ (S.active n j t i ≡ false) = grind_qf in
+    let whole : Multiple p (dot j (suc k) row x) = elim test [
+        inr off ↦ subst (λ v. Multiple p (dot j (suc k) v x))
+                     (sym (S.untouched n j t a i off)) left
+      | inl on ↦
+          let eq = dot-eq j (suc k) row (W.delta (t.u i) (t.v i) b (a t.p)) x
+                (λ l low high. S.active-cell n j t a ready i l pre on (omega only (high,len))) in
+          subst (Multiple p) (sym eq)
+              (blended j (suc k) (t.u i) (t.v i) b (a t.p) x left right) ] in
+    let z = S.cleared n j t a ready i (omega only lo) (omega only (hi,len)) in
+    let cut : dot j (suc k) row x ≡ dot (suc j) k row x =
+        ap (λ v. v *ᶻ x j +ᶻ dot (suc j) k row x) z ∙ simp ring_laws refl in
+    subst (Multiple p) cut whole
+
+-- Reverse substitution uses only one cancellation per column. No
+-- denominator from an elimination update has to be invertible.
+pub injective : (slow : Bool) (n j : ℕ) (a : P.Matrix) (k : ℕ) (rs : Tape) →
+    j + k ≡ n → S.Prefix n j a → D.Pass slow n j a k →
+    Readings slow n j a k rs → grade rs j k 2 ≡ 2 → W.Injective j k a
+injective slow n j a zero rs len pre ok seen finish x live i lo hi = absurd (omega only (lo,hi))
+injective slow n j a (suc k) rs len pre ok seen finish x live i lo hi =
+    let r = F.choose n j a n in
+    let t = D.job slow j r a in
+    let ready = D.initialized slow n j r a ((F.selected n j a).0.0 ok.0).0 in
+    let test : (P.nonzero (raw (rs j)) ≡ true) ⊎ (P.nonzero (raw (rs j)) ≡ false) = grind_qf in
+    elim test [
+      inr off ↦
+        let bad : grade rs j (suc k) 2 ≡ 1 = rw off (sticky rs (suc j) k) in
+        absurd (omega only (bad,finish))
+    | inl on ↦
+        let more : grade rs (suc j) k 2 ≡ 2 = sym (rw on refl) ∙ finish in
+        let tail = injective slow n (suc j) (S.write n j t a) k rs
+             (omega only len) (S.prefix-step n j t a ready pre)
+             ok.2 seen.1 more x (descend n j k t a x len pre ready live) in
+        let kills : X.Kills p (suc j) k x 𝟙 = λ l a' b'.
+             subst (Multiple p) (sym (Z.one-mul (x l))) (tail l a' b') in
+        let row = live t.p ready.0.0 (omega only (ready.0.1,len)) in
+        let all = X.backward p j k x (a t.p) 𝟙 row kills i lo hi in
+        C.cancel (a t.p j) (x i) (observed (rs j) (a t.p j) seen.0 on)
+            (subst (λ v. Multiple p (v *ᶻ x i)) (Z.mul-one (a t.p j)) all) ]
+
+pub full : (slow : Bool) (n : ℕ) (a : P.Matrix) (rs : Tape) →
+    D.Pass slow n 0 a n → Readings slow n 0 a n rs → grade rs 0 n 2 ≡ 2 → C.Full n a
+full slow n a rs ok seen finish x live i hi =
+    injective slow n 0 a n rs (N.zero-add n) (F.start n a)
+        ok seen finish x live i omega (omega only hi)
+
+-- Going back through the original peel is necessary to obtain equality
+-- of the acceptance domains. The converse direction is false, since
+-- an exact singleton may well be a multiple of the modulus.
+pub legacy : (e js : H.Ids) (vs : List ℤ) → H.Packed e js vs →
+    C.Full (length e) (H.source e js vs) → X.accept e js vs ≢ 𝟘
+legacy e js vs packed rank =
+    let core = O.core e js vs packed rank in
+    let n = length e in let log = (H.peel (H.edges e js) n).0 in
+    let cs = H.cols n log in
+    let a = H.dense (H.source e js vs) (H.rows n log) cs in
+    λ z. W.accepted (length cs) a core.1 (sym (X.output e js vs packed core.0) ∙ z)
+
+pub unchanged : (n : ℕ) (a : A.Mat) (b : A.Vec) →
+    C.Full n (R.source n a b) → C.Full n (I.csr n a)
+unchanged n a b rank x live =
+    let same : Live p 0 n (R.source n a b) x = λ i lo hi.
+        let inside : i < n = omega only hi in
+        let eq = dot-eq 0 n (I.csr n a i) (R.source n a b i) x (λ j jl jh.
+           rw ((ltb-eq-true_iff i n).1 inside,(leb-eq-true_iff j n).1 (omega only jh),
+               (ltb-eq-true_iff j n).1 (omega only jh)) refl) in
+        subst (Multiple p) eq (live i lo hi) in
+    rank x same
+
+pub certified : (n : ℕ) (a : A.Mat) (b : A.Vec) (slow : Bool) (rs : Tape) →
+    let src = R.source n a b in
+    0 < n → n ≤ 96 → D.Pass slow n 0 src n → Readings slow n 0 src n rs →
+    grade rs 0 n 2 ≡ 2 → R.Rank n a
+certified n a b slow rs pos cap ok seen finished =
+    let rank = unchanged n a b (full slow n (R.source n a b) rs ok seen finished) in
+    legacy (I.ends n a) (A.index n a) (A.values n a) (I.packed n a pos cap)
+       (subst (λ k. C.Full k (I.csr n a)) (sym (I.size n a)) rank)
+
+-- None means an actual decline (capacity, growth, or any prior guard).
+-- It does not express singularity or a converse of D.Pass. A successful
+-- first scan does not oblige the caller to prepare or inspect a second.
+abbrev pub Attempt : Type 0
+Attempt = Option Tape
+
+abbrev pub Valid : Bool → ℕ → P.Matrix → Tape → Type 0
+Valid reduce n src tape = D.Pass reduce n 0 src n × Readings reduce n 0 src n tape
+
+abbrev pub History : ℕ → P.Matrix → Attempt → Attempt → Type 0
+History n src none none = Unit
+History n src none (some rs) = Valid true n src rs
+History n src (some rs) retry = Valid false n src rs
+
+abbrev pub bounded : Attempt → Attempt → Bool
+bounded none none = false
+bounded none (some rs) = true
+bounded (some rs) retry = true
+
+abbrev pub forward : ℕ → Attempt → Attempt → ℕ
+forward n none none = 0
+forward n none (some rs) = grade rs 0 n 2
+forward n (some rs) retry = grade rs 0 n 2
+
+pub adapter : (n : ℕ) (fast slow : Attempt) →
+    (forward n fast slow ≢ 0) ↔ (bounded fast slow ≡ true)
+adapter n none none = (λ bad. absurd (bad refl),λ bad. absurd (false≢true bad))
+adapter n none (some rs) = (λ _. refl,λ _ z. elim (graded rs 0 n) [
+    inl one ↦ omega only (one,z) | inr two ↦ omega only (two,z) ])
+adapter n (some rs) retry = (λ _. refl,λ _ z. elim (graded rs 0 n) [
+    inl one ↦ omega only (one,z) | inr two ↦ omega only (two,z) ])
+
+pub accepted : (n : ℕ) (src : P.Matrix) (fast slow : Attempt) →
+    History n src fast slow → bounded fast slow ≡ true → D.Accepted n src
+accepted n src none none ok hit = absurd (false≢true hit)
+accepted n src none (some rs) ok hit = inr ok.0
+accepted n src (some rs) retry ok hit = inl ok.0
+
+-- acceptSparse retains independent() on every status 1. In particular
+-- this is not a new guard that rejects a zero residue.
+abbrev pub Guard : ℕ → A.Mat → ℕ → Type 0
+Guard n a code = (code ≡ 2) ⊎ ((code ≡ 1) × R.Rank n a)
+
+single : (n : ℕ) (a : A.Mat) (b : A.Vec) (reduce : Bool) (rs : Tape) →
+    0 < n → n ≤ 96 → Valid reduce n (R.source n a b) rs →
+    Guard n a (grade rs 0 n 2) ↔ R.Rank n a
+single n a b reduce rs pos cap ok =
+    (λ h. elim h [
+        inl hit ↦ certified n a b reduce rs pos cap ok.0 ok.1 hit
+      | inr orig ↦ orig.1 ],
+     λ rank. elim (graded rs 0 n) [
+        inl one ↦ inr (one,rank) | inr two ↦ inl two ])
+
+pub route : (n : ℕ) (a : A.Mat) (b : A.Vec) (fast slow : Attempt) →
+    0 < n → n ≤ 96 → History n (R.source n a b) fast slow →
+    Guard n a (forward n fast slow) ↔ (R.Rank n a × (bounded fast slow ≡ true))
+route n a b none none pos cap ok =
+    (λ bad. elim bad [ inl z ↦ absurd (omega only z) | inr z ↦ absurd (omega only z.0) ],
+     λ bad. absurd (false≢true bad.1))
+route n a b none (some rs) pos cap ok =
+    let same = single n a b true rs pos cap ok in
+    (λ h. (same.0 h,refl),λ h. same.1 h.0)
+route n a b (some rs) retry pos cap ok =
+    let same = single n a b false rs pos cap ok in
+    (λ h. (same.0 h,refl),λ h. same.1 h.0)
+
+abbrev pub Check : ℕ → A.Mat → A.Vec → S.State → ℕ → Type 0
+Check n a b y code = (X.content y.d y.x n ≡ 1) × R.Replay n a b y × Guard n a code
+
+pub equivalent : (n : ℕ) (a : A.Mat) (b : A.Vec) (y : S.State) (fast slow : Attempt) →
+    0 < n → n ≤ 96 → History n (R.source n a b) fast slow →
+    Check n a b y (forward n fast slow) ↔ (R.Pass n a b y × (bounded fast slow ≡ true))
+equivalent n a b y fast slow pos cap h =
+    let same = route n a b fast slow pos cap h in
+    (λ new. let old = same.0 new.2 in ((new.0,new.1,old.0),old.1),
+     λ old. (old.0.0,old.0.1,same.1 (old.0.2,old.1)))
+
+-- The previously verified forward and backward budgets apply to the
+-- same output, even if the caller's remaining allowance is too small.
+pub charged : (c : G.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : E.Vec) (used limit : ℕ) (fast slow : Attempt) →
+    let n = length o in let src = R.source n a b in let final = F.run n 0 src n in
+    let y = K.output n out in let offer = R.unpack n out in let old = R.host c m n src in
+    G.Valid c → I.Pack n a b t → U.Words out → R.Decode u o w out →
+    History n src fast slow → Check n a b y (forward n fast slow) →
+    F.Elimination n src final × R.Trace n src final × L.Width D.final-cap n final ×
+    K.Success c m D.cap n final y × (old ≡ some offer) ×
+    (R.charge n used limit (some offer) old ≡ R.charge n used limit none old)
+charged c m a b t u o w out used limit fast slow valid packed words decoded h check =
+    let n = length o in
+    let same = (equivalent n a b (K.output n out) fast slow packed.0 packed.1 h).0 check in
+    D.verified c m a b t u o w out used limit valid packed words decoded same.0
+       (accepted n (R.source n a b) fast slow h same.1)

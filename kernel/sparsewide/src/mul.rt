@@ -1,0 +1,138 @@
+ghost { from Rattle.sparsewide.specs.Cell use low, power, at, Valid, tag, mag, value };
+
+// Multiplication by a unit never reads the unused suffix.
+fn copy(y: &[u32], m: usize, out: &mut [u32])
+    requires { (m ≤ length y.now) × (m ≤ length out.old) }
+    ensures { low out.new m ≡ low y.now m }
+{
+    let mut j = 0usize;
+    while j < m {
+        out[j] = y[j];
+        j += 1;
+    }
+}
+
+// Seed the destination directly, without a preliminary clearing pass.
+fn first(a: u32, y: &[u32], m: usize, out: &mut [u32])
+    requires { (m ≤ length y.now) × (m < length out.old) }
+    ensures { low out.new (m + 1) ≡ a * low y.now m }
+{
+    let mut carry = 0u32;
+    let mut j = 0usize;
+    while j < m {
+        let t = (a as u64) * (y[j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[j] = carry;
+}
+
+// Subsequent rows accumulate only into initialized digits. The largest
+// possible t is (B-1)^2 + 2*(B-1) = B^2-1, with B = 2^32.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], m: usize)
+    requires { (i + m < length out.old) × (m ≤ length ys.now) }
+    ensures { low out.new (i + m + 1) ≡ low out.old (i + m) + power i * a * low ys.now m }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { m } else { 0 };
+    while j < m {
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    // Even a skipped zero row must overwrite its new high digit.
+    out[i + j] = carry;
+}
+
+fn multiply(xs: &[u32], n: usize, ys: &[u32], m: usize, out: &mut [u32])
+    requires { (0 < n) × (n ≤ length xs.now) × (m ≤ length ys.now) × (n + m ≤ length out.old) }
+    ensures { low out.new (n + m) ≡ low xs.now n * low ys.now m }
+{
+    first(xs[0], ys, m, out);
+    let mut i = 1usize;
+    while i < n {
+        add_row(out, i, xs[i], ys, m);
+        i += 1;
+    }
+}
+
+// The header is available as one scratch carry word before sealing.
+// A sum of lengths equal to 41 may still give a 40-word product.
+fn unsigned(x: &[u32], n: usize, y: &[u32], m: usize, out: &mut [u32]) -> Option<usize>
+    requires {
+        (n ≤ 40) × (m ≤ 40) × (n ≤ length x.now) × (m ≤ length y.now) × (length out.old ≡ 41) ×
+        (0 < n → 0 < at x.now (n - 1)) × (0 < m → 0 < at y.now (m - 1))
+    }
+    ensures {
+        (w : ℕ) → result ≡ Some w → (w ≤ 40) × (low out.new w ≡ low x.now n * low y.now m)
+    }
+    ensures overflow { result ≡ None → power 40 ≤ low x.now n * low y.now m }
+{
+    if n == 0 || m == 0 { return Some(0); }
+    if n == 1 && x[0] == 1 { copy(y, m, out); return Some(m); }
+    if m == 1 && y[0] == 1 { copy(x, n, out); return Some(n); }
+    let width = n + m;
+    if width > 41 { return None; }
+    if n <= m {
+        multiply(x, n, y, m, out);
+    } else {
+        multiply(y, m, x, n, out);
+    }
+    if width == 41 {
+        if out[40] != 0 { return None; }
+        return Some(40);
+    }
+    Some(width)
+}
+
+// Only the declared digits contribute. Sign application follows the
+// magnitude overflow check, so even a rejected carry cannot be a tag.
+pub fn mul(x: &[u32], y: &[u32], out: &mut [u32]) -> bool
+    requires { Valid x.now × Valid y.now × (length out.old ≡ 41) }
+    ensures exact { result ≡ true → Valid out.new × (value out.new ≡ value x.now *ℤ value y.now) }
+    ensures overflow { result ≡ false → power 40 ≤ mag x.now * mag y.now }
+{
+    let a = x[40];
+    let b = y[40];
+    let Some(n) = unsigned(x, (a % 64) as usize, y, (b % 64) as usize, out) else { return false; };
+    crate::file::trim(out, n, (a > 64) != (b > 64));
+    true
+}
+
+// A single-word multiplier and at most 39 active words fit even when
+// the carry is nonzero. Read the next original digit before overwriting
+// it. Do not change inactive payload words when the final carry vanishes.
+fn inplace(a: u32, m: usize, out: &mut [u32]) -> usize
+    requires { m < 40 × length out.old ≡ 41 }
+    ensures { result ≤ 40 × low out.new result ≡ a * low out.old m }
+{
+    let mut carry = 0u32;
+    let mut j = 0usize;
+    while j < m {
+        let t = (a as u64) * (out[j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[j] = word;
+        carry = high;
+        j += 1;
+    }
+    if carry == 0 { return j; }
+    out[j] = carry;
+    j + 1
+}
+
+pub fn scalar(x: &[u32], y: &mut [u32])
+    requires { Valid x.now × Valid y.old × tag x.now % 64 ≡ 1 × tag y.old % 64 < 40 }
+    ensures { Valid y.new × value y.new ≡ value x.now *ℤ value y.old }
+{
+    let neg = (x[40] > 64) != (y[40] > 64);
+    let m = (y[40] % 64) as usize;
+    let k = inplace(x[0], m, y);
+    crate::file::trim(y, k, neg);
+}

@@ -1,0 +1,591 @@
+-- lp.ts certification. Rows, mixed locks and cost belong to one source
+-- system. The local scaling and projection are independent of the basis.
+-- Basis columns, artificial entries and residual checks are basis-specific.
+use Flow.PhaseSeparation as P
+use Flow.ExactPivotResult as E
+use Flow.Simplex as S
+use Flow.SpillOptimalFace as O
+use Flow.UnitRows as U
+use Flow.UnitRows.Dyadic as D
+use Flow.DyadicWords as W
+use DyadsSpec as H
+from Flow.Certificates use On, dot
+from Prim.Native.Nat use ℕ, zero, suc, max, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, of_nat, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌
+use native.Rat as Q
+from native.Rat use ℚ, of_int, ◌*◌ as ◌*q◌
+from native.Decide use ℕ_discrete
+from native.List use get_or
+from std.Bool use Bool, true, false, true≢false, decide, decide_iff, cond
+from std.List use List, [], ◌∷◌, map
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ◌≢◌
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, fun_ext, subst, ◌∙◌
+
+abbrev all : (js : List ℕ) (A : ℕ → Type 0) →
+    ((j : ℕ) → S.Present j js → A j) → On js A
+all [] A f = tt
+all (j ∷ js) A f = (f j (inl refl),all js A (λ k h. f k (inr h)))
+
+nonzero : (x : ℚ) → Q.𝟘 Q.< x → x ≢ Q.𝟘
+nonzero x pos eq = pos (Q.≤_of_≡ x Q.𝟘 eq)
+
+-- A denominator depth of zero for a skipped zero, including -0. This
+-- normalization does not assume the supplied exponent of a zero is zero.
+abbrev trim : ℤ → ℕ → ℕ
+trim x k = cond (decide (Z.ℤ_discrete x Z.𝟘)) 0 k
+
+trimmed : (x : ℤ) (k : ℕ) → x ≡ Z.𝟘 → trim x k ≡ 0
+trimmed x k h = rw ((decide_iff (Z.ℤ_discrete x Z.𝟘)).1 h) refl
+
+zero-value : (k : ℕ) → D.value Z.𝟘 k ≡ Q.𝟘
+zero-value k = (U.scale-zero (Q.nat (2 ^ k)) (D.value Z.𝟘 k)
+    (nonzero _ (D.positive k))).1
+    (sym (D.shift-law Z.𝟘 k k omega) ∙ ap of_int (Z.zero-mul _) ∙ Q.of_int-of_nat 0)
+
+trim-value : (x : ℤ) (k : ℕ) → D.value x (trim x k) ≡ D.value x k
+trim-value x k = go (decide (Z.ℤ_discrete x Z.𝟘)) refl
+  where
+    go : (b : Bool) → decide (Z.ℤ_discrete x Z.𝟘) ≡ b → D.value x (cond b 0 k) ≡ D.value x k
+    go true h = rw ((decide_iff (Z.ℤ_discrete x Z.𝟘)).0 h) (zero-value 0 ∙ sym (zero-value k))
+    go false _ = refl
+
+-- Absorb positive powers in the numerator and negative powers in the
+-- denominator depth. This bridges the actual finite-word Rattle contract.
+abbrev pub packet : ℕ → ℕ → ℤ × ℕ
+packet m t =
+    let p = W.orient (t / 4096) (m * 2 ^ ((t % 4096) - 1074)) in
+    (p,trim p (1074 - (t % 4096)))
+
+orient-times : (s a b : ℕ) → W.orient s a *ᶻ of_nat b ≡ W.orient s (a * b)
+orient-times zero a b = sym (Z.of_nat-mul a b)
+orient-times (suc s) a b = Z.neg-mul _ _ ∙ ap Z.neg (sym (Z.of_nat-mul a b))
+
+pub decoded : (x m t : ℕ) → W.field x < 2047 → H.Entry x m t →
+    W.word x ≡ D.value (packet m t).0 (packet m t).1
+decoded x m t ok h =
+    let k = t % 4096 in
+    let e = 1074 - k in
+    let p = (packet m t).0 in
+    let a = k - 1074 in
+    let b = 1074 - e in
+    let ab : a + b ≡ k = omega in
+    let restore = N.mul_assoc m (2 ^ a) (2 ^ b)
+          ∙ ap (λ y. m * y) (sym (N.pow-add 2 a b) ∙ ap (λ y. 2 ^ y) ab) in
+    let eq = orient-times (t / 4096) (m * 2 ^ a) (2 ^ b)
+          ∙ ap (W.orient (t / 4096)) restore in
+    let output = W.orient (t / 4096) (m * 2 ^ k) in
+    let scaled = sym (D.shift-law p e 1074 omega) ∙ ap of_int eq
+          ∙ ap of_int (sym (Z.mul-one output))
+          ∙ D.shift-law output 1074 1074 omega in
+    W.recovered x m t ok h
+      ∙ sym ((U.scale-eq _ (D.value p e) (W.read m t)
+              (nonzero _ (D.positive 1074))).1 scaled)
+      ∙ sym (trim-value p e)
+
+abbrev isZero : ℤ → Bool
+isZero x = decide (Z.ℤ_discrete x Z.𝟘)
+
+abbrev pub support : P.Vec → List ℕ → List ℕ
+support p [] = []
+support p (j ∷ js) =
+    let rest = support p js in cond (isZero (p j)) rest (j ∷ rest)
+
+-- The compressed exponent scan and dense scan select the very same
+-- power, including an empty/all-zero row and the exact RHS depth k.
+pub depth : (js : List ℕ) (p : P.Vec) (e : ℕ → ℕ) (z : ℤ) (k : ℕ) →
+    D.largest p e z k (support p js) ≡ D.largest p (λ j. trim (p j) (e j)) z k js
+depth [] p e z k = refl
+depth (j ∷ js) p e z k = go (isZero (p j)) (depth js p e z k)
+  where
+    rest : List ℕ
+    rest = support p js
+    tail : ℕ
+    tail = D.largest p (λ i. trim (p i) (e i)) z k js
+    go : (b : Bool) → D.largest p e z k rest ≡ tail →
+        D.largest p e z k (cond b rest (j ∷ rest)) ≡ max (cond b 0 (e j)) tail
+    go true h = omega
+    go false h = ap (max (e j)) h
+
+-- Position in the component's ordered list. A miss falls just past the
+-- list; the scatter/gather path reads zero there.
+abbrev same : ℕ → ℕ → Bool
+same i j = decide (ℕ_discrete i j)
+
+abbrev pub position : List ℕ → ℕ → ℕ
+position [] j = 0
+position (i ∷ is) j = cond (same i j) 0 (suc (position is j))
+
+abbrev fetch : List ℕ → P.Vec → ℕ → ℤ
+fetch js p j = get_or (map p js) (position js j) Z.𝟘
+
+found : (is : List ℕ) (p : P.Vec) (j : ℕ) →
+    S.Present j is ⊎ (p j ≡ Z.𝟘) → fetch is p j ≡ p j
+found [] p j (inl bad) = absurd bad
+found [] p j (inr h) = sym h
+found (i ∷ is) p j h = go (same i j) refl (found is p j)
+  where
+    go : (b : Bool) → same i j ≡ b →
+        (S.Present j is ⊎ (p j ≡ Z.𝟘) → fetch is p j ≡ p j) →
+        get_or (p i ∷ map p is) (cond b 0 (suc (position is j))) Z.𝟘 ≡ p j
+    go true eq ih = ap p ((decide_iff (ℕ_discrete i j)).0 eq)
+    go false eq ih = ih (elim h [
+        inr z ↦ inr z
+      | inl pr ↦ elim pr [
+          inr tail ↦ inl tail
+        | inl head ↦ absurd (true≢false (sym ((decide_iff (ℕ_discrete i j)).1 head) ∙ eq)) ] ])
+
+survive : (p : P.Vec) (js : List ℕ) (j : ℕ) → S.Present j js →
+    S.Present j (support p js) ⊎ (p j ≡ Z.𝟘)
+survive p [] j h = absurd h
+survive p (i ∷ js) j h = go (isZero (p i)) refl (survive p js j) h
+  where
+    go : (b : Bool) → isZero (p i) ≡ b →
+        (S.Present j js → S.Present j (support p js) ⊎ (p j ≡ Z.𝟘)) → S.Present j (i ∷ js) →
+        S.Present j (cond b (support p js) (i ∷ support p js)) ⊎ (p j ≡ Z.𝟘)
+    go true eq ih (inl head) = inr (sym (ap p head) ∙ (decide_iff (Z.ℤ_discrete (p i) Z.𝟘)).0 eq)
+    go true eq ih (inr tail) = ih tail
+    go false eq ih (inl head) = inl (inl head)
+    go false eq ih (inr tail) = elim (ih tail) [
+        inl keep ↦ inl (inr keep) | inr z ↦ inr z ]
+
+abbrev sparse : List ℕ → P.Vec → (ℕ → ℕ) → ℕ → P.Vec
+sparse js p e m = fetch (support p js) (λ j. D.shifted (p j) (e j) m)
+
+pub scatter : (js : List ℕ) (p : P.Vec) (e : ℕ → ℕ) (m j : ℕ) → S.Present j js →
+    sparse js p e m j ≡ D.shifted (p j) (trim (p j) (e j)) m
+scatter js p e m j h =
+    let v = λ (i : ℕ). D.shifted (p i) (e i) m in
+    let entry = found (support p js) v j (elim (survive p js j h) [
+        inl present ↦ inl present
+      | inr z ↦ inr (ap (λ x. D.shifted x (e j) m) z ∙ Z.zero-mul _) ]) in
+    entry ∙ adjust (p j) (isZero (p j)) refl
+  where
+    adjust : (x : ℤ) (b : Bool) → isZero x ≡ b →
+        D.shifted x (e j) m ≡ D.shifted x (cond b 0 (e j)) m
+    adjust x true eq = rw ((decide_iff (Z.ℤ_discrete x Z.𝟘)).0 eq) (Z.zero-mul _ ∙ sym (Z.zero-mul _))
+    adjust x false eq = refl
+
+-- Dense reference for exponent comparisons. The exact source row
+-- overrides the rounded target (mixed) or the entire IEEE row (wide).
+abbrev normal : P.Row → P.Row
+normal (P.ordinary p e z k) = P.ordinary p (λ j. trim (p j) (e j)) z (trim z k)
+normal (P.mixed p e z d h) = P.mixed p (λ j. trim (p j) (e j)) z d h
+normal (P.wide v) = P.wide v
+
+same-source : (r : P.Row) → (P.entry (normal r) ≡ P.entry r) × (P.rhs (normal r) ≡ P.rhs r)
+same-source (P.ordinary p e z k) = (fun_ext (λ j. trim-value (p j) (e j)),trim-value z k)
+same-source (P.mixed p e z d h) = (fun_ext (λ j. trim-value (p j) (e j)),refl)
+same-source (P.wide v) = (refl,refl)
+
+-- Third slot is the saved diagonal coefficient for an artificial column.
+-- This is 2^m, not d * 2^m, on an equality lock with denominator d.
+-- The latter is the positive multiplier of the original physical row.
+abbrev pub encode : List ℕ → P.Row → P.Packed
+encode js (P.ordinary p e z k) =
+    let u = trim z k in
+    let m = D.largest p e z u (support p js) in
+    (sparse js p e m,D.shifted z u m,of_nat (2 ^ m))
+encode js (P.mixed p e z d h) =
+    let m = D.largest p e Z.𝟘 0 (support p js) in
+    ((λ j. sparse js p e m j *ᶻ of_nat d),z *ᶻ of_nat (2 ^ m),of_nat (2 ^ m))
+encode js (P.wide v) = (v,Z.𝟘,Z.𝟙)
+
+abbrev multiplier : P.Row → ℤ → ℤ
+multiplier (P.ordinary p e z k) u = u
+multiplier (P.mixed p e z d h) u = u *ᶻ of_nat d
+multiplier (P.wide v) u = u
+
+pub packed : (js : List ℕ) (r : P.Row) →
+    let fast = encode js r in
+    let ref = P.pack js (normal r) in
+    (fast.1 ≡ ref.1) × (multiplier r fast.2 ≡ ref.2) ×
+    ((j : ℕ) → S.Present j js → fast.0 j ≡ ref.0 j)
+packed js (P.ordinary p e z k) =
+    let u = trim z k in
+    let m = D.largest p e z u (support p js) in
+    let h = depth js p e z u in
+    (ap (D.shifted z u) h,ap (λ v. of_nat (2 ^ v)) h,
+     λ j hj. scatter js p e m j hj ∙ ap (D.shifted (p j) (trim (p j) (e j))) h)
+packed js (P.mixed p e z d pos) =
+    let m = D.largest p e Z.𝟘 0 (support p js) in
+    let h = depth js p e Z.𝟘 0 in
+    (Z.mul_comm z _ ∙ ap (λ v. of_nat (2 ^ v) *ᶻ z) h,
+     ap (λ v. of_nat (2 ^ v) *ᶻ of_nat d) h,
+     λ j hj. ap (◌*ᶻ of_nat d) (scatter js p e m j hj ∙ ap (D.shifted (p j) (trim (p j) (e j))) h))
+packed js (P.wide v) = (refl,refl,λ j hj. refl)
+
+abbrev pub factor : List ℕ → P.Row → ℚ
+factor js r = of_int (multiplier r (encode js r).2)
+
+pub scaled : (js : List ℕ) (r : P.Row) →
+    (Q.𝟘 Q.< factor js r) × (of_int (encode js r).1 ≡ factor js r *q P.rhs r) ×
+    On js (λ j. of_int ((encode js r).0 j) ≡ factor js r *q P.entry r j)
+scaled js r =
+    let ref = P.pack js (normal r) in
+    let h = P.scaled js (normal r) in
+    let match = packed js r in
+    let unit = sym (ap of_int match.1) in
+    let same = same-source r in
+    let law = λ (j : ℕ). of_int (ref.0 j) ≡ of_int ref.2 *q P.entry (normal r) j in
+    (subst (λ q. Q.𝟘 Q.< q) unit h.0,
+     ap of_int match.0 ∙ h.1 ∙ ap₂ ◌*q◌ unit same.1,
+     all js (λ j. of_int ((encode js r).0 j) ≡ factor js r *q P.entry r j)
+       (λ j hj. ap of_int (match.2 j hj) ∙ O.member j js law hj h.2
+           ∙ ap₂ ◌*q◌ unit (ap (λ f. f j) same.0)))
+
+-- The objective uses the same shift with zero RHS, with its own single
+-- positive unit independent of all equation units.
+abbrev pub Price : Type 0
+Price = P.Vec × (ℕ → ℕ)
+
+abbrev cost : Price → P.Row
+cost c = P.ordinary c.0 c.1 Z.𝟘 0
+
+abbrev pub matrix : List ℕ → (ℕ → P.Row) → ℕ → P.Vec
+matrix js rows i = (encode js (rows i)).0
+
+abbrev pub rhs : List ℕ → (ℕ → P.Row) → P.Vec
+rhs js rows i = (encode js (rows i)).1
+
+abbrev pub price : List ℕ → Price → P.Vec
+price js c = (encode js (cost c)).0
+
+abbrev pub original : (ℕ → P.Row) → ℕ → ℕ → ℚ
+original rows i = P.entry (rows i)
+
+abbrev pub target : (ℕ → P.Row) → ℕ → ℚ
+target rows i = P.rhs (rows i)
+
+pub scaling : (rs js : List ℕ) (rows : ℕ → P.Row) (c : Price) →
+    E.Scaling rs js (original rows) (target rows) (P.entry (cost c))
+      (matrix js rows) (rhs js rows) (price js c)
+scaling rs js rows c =
+    let goal = scaled js (cost c) in
+    let row = E.Row rs js (original rows) (target rows) (P.entry (cost c))
+          (matrix js rows) (rhs js rows) (price js c) in
+    (all rs row (λ i hi.
+      let h = scaled js (rows i) in (factor js (rows i),nonzero _ h.0,h.2,h.1)),
+     (factor js (cost c),goal.0,goal.2))
+
+-- Row and variable owner maps. On a component the owner test on a
+-- real column is membership in js, and on n+i it is membership in rs.
+-- Filtering the current slot order models pushing the slot indexes into
+-- freshly emptied basisRows arrays on every check.
+abbrev pub Column : Type 0
+Column = ℕ ⊎ ℕ
+
+abbrev pub decodeBasis : ℕ → (ℕ → ℕ) → ℕ → Column
+decodeBasis n b k = E.tag n (b k)
+
+abbrev present : (j : ℕ) (js : List ℕ) → Dec (S.Present j js)
+present j [] = no (λ h. h)
+present j (i ∷ is) = elim (ℕ_discrete i j) [
+    yes h ↦ yes (inl h)
+  | no ne ↦ elim (present j is) [
+      yes tail ↦ yes (inr tail)
+    | no miss ↦ no (λ p. elim p [ inl h ↦ ne h | inr tail ↦ miss tail ]) ] ]
+
+abbrev owner : (rs js : List ℕ) (t : Column) → Dec (E.Label rs js t)
+owner rs js (inl j) = present j js
+owner rs js (inr i) = present i rs
+
+mod _ (A : ℕ → Type 0) (test : (i : ℕ) → Dec (A i)) where
+  abbrev keep : List ℕ → List ℕ
+  keep [] = []
+  keep (i ∷ is) = let t = keep is in cond (decide (test i)) (i ∷ t) t
+
+  kept : (is : List ℕ) (j : ℕ) → S.Present j (keep is) ↔ (S.Present j is × A j)
+  kept [] j = (λ h. absurd h,λ p. p.0)
+  kept (i ∷ is) j = go (decide (test i)) refl (kept is j)
+    where
+      go : (b : Bool) → decide (test i) ≡ b →
+          S.Present j (keep is) ↔ (S.Present j is × A j) →
+          S.Present j (cond b (i ∷ keep is) (keep is)) ↔ (S.Present j (i ∷ is) × A j)
+      go true h ih =
+          (λ seen. elim seen [
+              inl head ↦ (inl head,subst A head ((decide_iff (test i)).0 h))
+            | inr tail ↦ (inr (ih.0 tail).0,(ih.0 tail).1) ],
+           λ p. elim p.0 [ inl head ↦ inl head | inr tail ↦ inr (ih.1 (tail,p.1)) ])
+      go false h ih =
+          (λ seen. (inr (ih.0 seen).0,(ih.0 seen).1),
+           λ p. elim p.0 [
+              inl head ↦ absurd (true≢false (sym ((decide_iff (test i)).1 (subst A (sym head) p.1)) ∙ h))
+            | inr tail ↦ ih.1 (tail,p.1) ])
+
+abbrev pub assigned : List ℕ → List ℕ → List ℕ → (ℕ → Column) → List ℕ
+assigned rs js slots basis =
+    keep (λ k. E.Label rs js (basis k)) (λ k. owner rs js (basis k)) slots
+
+pub routed : (rs js slots : List ℕ) (basis : ℕ → Column) (k : ℕ) →
+    S.Present k (assigned rs js slots basis) ↔ (S.Present k slots × E.Label rs js (basis k))
+routed rs js slots basis =
+    kept (λ k. E.Label rs js (basis k)) (λ k. owner rs js (basis k)) slots
+
+abbrev pub Basic : List ℕ → (ℕ → Column) → ℕ → Type 0
+Basic slots basis j = (k : ℕ) × S.Present k slots × (basis k ≡ inl j)
+
+abbrev matches : (t : Column) (j : ℕ) → Dec (t ≡ inl j)
+matches (inl i) j = elim (ℕ_discrete i j) [
+    yes same ↦ yes (ap inl same)
+  | no ne ↦ no (λ eq. ne (ap (E.index 0) eq)) ]
+matches (inr i) j = no (λ eq. true≢false (ap side eq))
+  where
+    side : Column → Bool
+    side (inl _) = false
+    side (inr _) = true
+
+abbrev basic : (slots : List ℕ) (basis : ℕ → Column) (j : ℕ) → Dec (Basic slots basis j)
+basic [] basis j = no (λ p. p.1)
+basic (k ∷ ks) basis j = elim (matches (basis k) j) [
+    yes eq ↦ yes (k,inl refl,eq)
+  | no ne ↦ elim (basic ks basis j) [
+      yes p ↦ yes (p.0,inr p.1,p.2)
+    | no miss ↦ no (λ p. elim p.1 [
+        inl h ↦ ne (ap basis h ∙ p.2)
+      | inr tail ↦ miss (p.0,tail,p.2) ]) ] ]
+
+abbrev notBasic : (slots : List ℕ) (basis : ℕ → Column) (j : ℕ) → Dec (¬ Basic slots basis j)
+notBasic slots basis j = elim (basic slots basis j) [
+    yes p ↦ no (λ ne. ne p) | no ne ↦ yes ne ]
+
+abbrev pub nonbasic : List ℕ → (ℕ → Column) → List ℕ → List ℕ
+nonbasic slots basis js = keep (λ j. ¬ Basic slots basis j) (notBasic slots basis) js
+
+pub remaining : (slots : List ℕ) (basis : ℕ → Column) (js : List ℕ) (j : ℕ) →
+    S.Present j (nonbasic slots basis js) ↔ (S.Present j js × ¬ Basic slots basis j)
+remaining slots basis js = kept (λ j. ¬ Basic slots basis j) (notBasic slots basis) js
+
+-- The global basic set used to omit residuals coincides, on this
+-- component, with the basis actually selected by the slot scan.
+pub partition : (rs js slots : List ℕ) (basis : ℕ → Column) (j : ℕ) → S.Present j js →
+    Basic (assigned rs js slots basis) basis j ⊎ S.Present j (nonbasic slots basis js)
+partition rs js slots basis j hj = elim (basic slots basis j) [
+    yes p ↦ inl (p.0,(routed rs js slots basis p.0).1
+        (p.1,subst (E.Label rs js) (sym p.2) hj),p.2)
+  | no ne ↦ inr ((remaining slots basis js j).1 (hj,ne)) ]
+
+-- A real column is renumbered once. An artificial slot keeps its row
+-- label, since the sentinel selects a diagonal with this *global* index.
+abbrev pub local : List ℕ → Column → Column
+local js (inl j) = inl (position js j)
+local js (inr i) = inr i
+
+abbrev pub diagonal : List ℕ → (ℕ → P.Row) → ℕ → P.Vec
+diagonal js rows i t = cond (same i t) (encode js (rows i)).2 Z.𝟘
+
+abbrev pub select : List ℕ → P.Vec → P.Vec → Column → ℤ
+select js a diag t = E.lookup (λ j. get_or (map a js) j Z.𝟘) diag (local js t)
+
+pub selected : (rs js : List ℕ) (a diag : P.Vec) (t : Column) →
+    E.Label rs js t → select js a diag t ≡ E.lookup a diag t
+selected rs js a diag (inl j) h = found js a j (inl h)
+selected rs js a diag (inr i) h = refl
+
+dot-cong : (is : List ℕ) (x a b : P.Vec) →
+    ((i : ℕ) → S.Present i is → a i ≡ b i) → E.idot is x a ≡ E.idot is x b
+dot-cong [] x a b h = refl
+dot-cong (i ∷ is) x a b h =
+    ap₂ ◌+ᶻ◌ (ap (x i *ᶻ◌) (h i (inl refl))) (dot-cong is x a b (λ j hj. h j (inr hj)))
+
+abbrev pub residual : (rs js : List ℕ) → (ℕ → P.Row) → Price → P.Vec → ℤ → ℕ → ℤ
+residual rs js rows c y e j =
+    fetch js (price js c) j *ᶻ e -ᶻ E.idot rs y (λ i. fetch js (matrix js rows i) j)
+
+pub exact-residual : (rs js : List ℕ) (rows : ℕ → P.Row) (c : Price) (y : P.Vec) (e : ℤ)
+    (j : ℕ) → S.Present j js →
+    residual rs js rows c y e j ≡ price js c j *ᶻ e -ᶻ E.idot rs y (λ i. matrix js rows i j)
+exact-residual rs js rows c y e j hj =
+    ap₂ ◌-ᶻ◌ (ap (◌*ᶻ e) (found js (price js c) j (inl hj)))
+      (dot-cong rs y (λ i. fetch js (matrix js rows i) j) (λ i. matrix js rows i j)
+        (λ i hi. found js (matrix js rows i) j (inl hj)))
+
+mod _ (rs js : List ℕ) (rows : ℕ → P.Row) (c : Price) (slots : List ℕ) (basis : ℕ → Column) where
+  abbrev ks : List ℕ
+  ks = assigned rs js slots basis
+
+  abbrev valid : On ks (λ k. E.Label rs js (basis k))
+  valid = all ks (λ k. E.Label rs js (basis k))
+      (λ k hk. ((routed rs js slots basis k).0 hk).1)
+
+  abbrev block : ℕ → P.Vec
+  block i k = E.lookup (matrix js rows i) (diagonal js rows i) (basis k)
+
+  abbrev pub integerBasis : ℕ → P.Vec
+  integerBasis i k = select js (matrix js rows i) (diagonal js rows i) (basis k)
+
+  abbrev pub integerBasisCost : P.Vec
+  integerBasisCost k = select js (price js c) (λ _. Z.𝟘) (basis k)
+
+  pub column : (k : ℕ) → S.Present k ks →
+      ((i : ℕ) → integerBasis i k ≡ block i k) ×
+      (integerBasisCost k ≡ E.lookup (price js c) (λ _. Z.𝟘) (basis k))
+  column k hk =
+      let h = ((routed rs js slots basis k).0 hk).1 in
+      ((λ i. selected rs js (matrix js rows i) (diagonal js rows i) (basis k) h),
+       selected rs js (price js c) (λ _. Z.𝟘) (basis k) h)
+
+  -- These are the two fresh common-denominator system checks and the
+  -- residual tests. Neither a candidate solve nor its sign hints suffice.
+  abbrev pub Checked : P.Vec → ℤ → P.Vec → ℤ → Type 0
+  Checked v d y e =
+      (Z.𝟘 Z.< d) × On ks (λ k. Z.𝟘 Z.≤ v k) × On ks (λ k. E.Clean (basis k) (v k)) ×
+      On rs (λ i. E.idot ks v (integerBasis i) ≡ rhs js rows i *ᶻ d) ×
+      (Z.𝟘 Z.< e) × On ks (λ k. E.idot rs y (λ i. integerBasis i k) ≡ integerBasisCost k *ᶻ e) ×
+      On (nonbasic slots basis js) (λ j. Z.𝟘 Z.≤ residual rs js rows c y e j)
+
+  mod _ (dist : S.Distinct js) (v : P.Vec) (d : ℤ) (y : P.Vec) (e : ℤ)
+      (checked : Checked v d y e) where
+    pub primal : E.Primal ℕ_discrete rs js dist ks basis valid
+        (matrix js rows) (rhs js rows) (diagonal js rows) v d
+    primal =
+        let tests = λ (i : ℕ). E.idot ks v (integerBasis i) ≡ rhs js rows i *ᶻ d in
+        (checked.0,checked.1,checked.2,
+         all rs (λ i. E.idot ks v (block i) ≡ d *ᶻ rhs js rows i)
+          (λ i hi. sym (dot-cong ks v (integerBasis i) (block i) (λ k hk. (column k hk).0 i))
+             ∙ O.member i rs tests hi checked.3 ∙ Z.mul_comm _ _))
+
+    pub dual : E.Dual ℕ_discrete rs js dist ks basis valid
+        (matrix js rows) (rhs js rows) (diagonal js rows) (price js c) y e
+    dual =
+        let price-at = λ (k : ℕ). E.lookup (price js c) (λ _. Z.𝟘) (basis k) in
+        let tests = λ (k : ℕ). E.idot rs y (λ i. integerBasis i k) ≡ integerBasisCost k *ᶻ e in
+        let covered = λ (j : ℕ). Basic ks basis j ⊎
+              (Z.𝟘 Z.≤ price js c j *ᶻ e -ᶻ E.idot rs y (λ i. matrix js rows i j)) in
+        let signs = λ (j : ℕ). Z.𝟘 Z.≤ residual rs js rows c y e j in
+        (checked.4,
+         all ks (λ k. E.idot rs y (λ i. block i k) ≡ e *ᶻ price-at k)
+           (λ k hk. sym (dot-cong rs y (λ i. integerBasis i k) (λ i. block i k)
+                          (λ i hi. (column k hk).0 i))
+              ∙ O.member k ks tests hk checked.5 ∙ Z.mul_comm _ _ ∙ ap (e *ᶻ◌) (column k hk).1),
+         all js covered (λ j hj. elim (partition rs js slots basis j hj) [
+             inl witness ↦ inl witness
+           | inr outside ↦ inr (subst (λ z. Z.𝟘 Z.≤ z) (exact-residual rs js rows c y e j hj)
+                (O.member j (nonbasic slots basis js) signs outside checked.6)) ]))
+
+    pub verified : S.Best rs js (original rows) (target rows) (P.entry (cost c))
+        (E.scatter ℕ_discrete rs js dist ks basis valid (E.read v d))
+    verified =
+        E.verified ℕ_discrete rs js dist ks basis valid (original rows) (target rows)
+          (P.entry (cost c)) (matrix js rows) (rhs js rows) (price js c)
+          (diagonal js rows) v d primal (scaling rs js rows c) y e dual
+
+-- The cache key contains the ordered slot/variable pairs. Equal row sets
+-- alone would be insufficient. Both sides below use the same immutable
+-- source, including the objective, lock payloads and projected variables.
+abbrev tagged : List ℕ → (ℕ → Column) → List (ℕ × Column)
+tagged ks b = map (λ k. (k,b k)) ks
+
+abbrev pub key : List ℕ → List ℕ → List ℕ → (ℕ → Column) → List (ℕ × Column)
+key rs js slots b = tagged (assigned rs js slots b) b
+
+keys : (ks : List ℕ) (b : ℕ → Column) → map (λ p. p.0) (tagged ks b) ≡ ks
+keys [] b = refl
+keys (k ∷ ks) b = ap (k ∷◌) (keys ks b)
+
+tagged-present : (ks : List ℕ) (b : ℕ → Column) (k : ℕ) → S.Present k ks →
+    S.Present (k,b k) (tagged ks b)
+tagged-present [] b k h = absurd h
+tagged-present (l ∷ rest) b k (inl eq) = inl (ap (λ i. (i,b i)) eq)
+tagged-present (l ∷ rest) b k (inr h) = inr (tagged-present rest b k h)
+
+correct-tags : (ks : List ℕ) (b : ℕ → Column) → On (tagged ks b) (λ p. b p.0 ≡ p.1)
+correct-tags [] b = tt
+correct-tags (k ∷ ks) b = (refl,correct-tags ks b)
+
+mod _ (rs js slots : List ℕ) (old next : ℕ → Column)
+    (hit : key rs js slots old ≡ key rs js slots next) where
+  abbrev before : List ℕ
+  before = assigned rs js slots old
+
+  abbrev after : List ℕ
+  after = assigned rs js slots next
+
+  pub ordered : before ≡ after
+  ordered = sym (keys before old) ∙ ap (map (λ p. p.0)) hit ∙ keys after next
+
+  pub agreed : (k : ℕ) → S.Present k after → old k ≡ next k
+  agreed k h =
+      let p = tagged-present after next k h in
+      let q = subst (S.Present (k,next k)) (sym hit) p in
+      O.member (k,next k) (tagged before old) (λ t. old t.0 ≡ t.1) q (correct-tags before old)
+
+  pub outside : (j : ℕ) → S.Present j (nonbasic slots next js) →
+      S.Present j (nonbasic slots old js)
+  outside j hj =
+      let h = (remaining slots next js j).0 hj in
+      (remaining slots old js j).1 (h.0,λ p.
+        let was = (routed rs js slots old p.0).1
+              (p.1,subst (E.Label rs js) (sym p.2) h.0) in
+        let here = subst (S.Present p.0) ordered was in
+        h.1 (p.0,p.1,sym (agreed p.0 here) ∙ p.2))
+
+  pub reuse : (rows : ℕ → P.Row) (c : Price) (v : P.Vec) (d : ℤ) (y : P.Vec) (e : ℤ) →
+      Checked rs js rows c slots old v d y e → Checked rs js rows c slots next v d y e
+  reuse rows c v d y e h =
+      let M = integerBasis rs js rows c slots in
+      let price-at = integerBasisCost rs js rows c slots in
+      let clear = λ (k : ℕ). E.Clean (old k) (v k) in
+      let oldEq = subst (λ ks. On rs (λ i. E.idot ks v (M old i) ≡ rhs js rows i *ᶻ d)) ordered h.3 in
+      let equation = λ (b : ℕ → Column) (i : ℕ). E.idot after v (M b i) ≡ rhs js rows i *ᶻ d in
+      let priceEq = λ (b : ℕ → Column) (k : ℕ).
+            E.idot rs y (λ i. M b i k) ≡ price-at b k *ᶻ e in
+      let signs = λ (j : ℕ). Z.𝟘 Z.≤ residual rs js rows c y e j in
+      let at = λ (k : ℕ) (p : S.Present k after). subst (S.Present k) (sym ordered) p in
+      (h.0,subst (λ ks. On ks (λ k. Z.𝟘 Z.≤ v k)) ordered h.1,
+       all after (λ k. E.Clean (next k) (v k)) (λ k hk.
+         subst (λ t. E.Clean t (v k)) (agreed k hk) (O.member k before clear (at k hk) h.2)),
+       all rs (equation next) (λ i hi.
+         sym (dot-cong after v (M old i) (M next i)
+              (λ k hk. ap (select js (matrix js rows i) (diagonal js rows i)) (agreed k hk)))
+          ∙ O.member i rs (equation old) hi oldEq),
+       h.4,all after (priceEq next) (λ k hk.
+         subst (λ t. E.idot rs y (λ i. select js (matrix js rows i) (diagonal js rows i) t)
+                       ≡ select js (price js c) (λ _. Z.𝟘) t *ᶻ e)
+           (agreed k hk) (O.member k before (priceEq old) (at k hk) h.5)),
+       all (nonbasic slots next js) signs (λ j hj.
+         O.member j (nonbasic slots old js) signs (outside j hj) h.6))
+
+abbrev pub point : (rs js : List ℕ) → (ℕ → P.Row) → Price → List ℕ →
+    (ℕ → Column) → S.Distinct js → P.Vec → ℤ → ℕ → ℚ
+point rs js rows c slots b dist v d =
+    E.scatter ℕ_discrete rs js dist (assigned rs js slots b) b
+        (valid rs js rows c slots b) (E.read v d)
+
+-- On a miss, the common data alone transfer no solve. Only rechecking
+-- the two new systems and the new nonbasic set justifies a new answer.
+-- Two accepted bases need not induce the same point on an optimal face.
+pub rechecked : (rs js slots : List ℕ) (rows : ℕ → P.Row) (c : Price)
+    (dist : S.Distinct js) (old next : ℕ → Column)
+    (v : P.Vec) (d : ℤ) (y : P.Vec) (e : ℤ) (v' : P.Vec) (d' : ℤ) (y' : P.Vec) (e' : ℤ) →
+    Checked rs js rows c slots old v d y e → Checked rs js rows c slots next v' d' y' e' →
+    dot js (point rs js rows c slots old dist v d) (P.entry (cost c)) ≡
+    dot js (point rs js rows c slots next dist v' d') (P.entry (cost c))
+rechecked rs js slots rows c dist old next v d y e v' d' y' e' h h' =
+    let a = verified rs js rows c slots old dist v d y e h in
+    let b = verified rs js rows c slots next dist v' d' y' e' h' in
+    Q.≤_antisymm _ _ (a.1 _ b.0) (b.1 _ a.0)
+
+-- x + 2y = 2, minimize x + 3y. The first column gives (2,0), with
+-- nonbasic residual 1. Replacing it by the second gives (0,1) and
+-- dual price 3/2. The newly nonbasic column has numerator -1.
+mod _ where
+  abbrev line : ℕ → P.Row
+  line i = P.ordinary (λ j. of_nat (suc j)) (λ _. 0) (of_nat 2) 0
+  abbrev objective : Price
+  objective = ((λ j. of_nat (suc (2 * j))),λ _. 0)
+  abbrev one : List ℕ
+  one = [ 0 ]
+  abbrev pair : List ℕ
+  pair = [ 0,1 ]
+
+  pub changed :
+      (nonbasic one (λ _. inl 0) pair ≡ [ 1 ]) ×
+      (nonbasic one (λ _. inl 1) pair ≡ [ 0 ]) ×
+      (integerBasis one pair line objective one (λ _. inl 0) 0 0 ≡ Z.𝟙) ×
+      (integerBasis one pair line objective one (λ _. inl 1) 0 0 ≡ of_nat 2) ×
+      (residual one pair line objective (λ _. Z.𝟙) Z.𝟙 1 ≡ Z.𝟙) ×
+      (residual one pair line objective (λ _. of_nat 3) (of_nat 2) 0 ≡ Z.neg Z.𝟙)
+  unfolding Z.computes decide ℕ_discrete
+  changed = (refl,refl,refl,refl,refl,refl)

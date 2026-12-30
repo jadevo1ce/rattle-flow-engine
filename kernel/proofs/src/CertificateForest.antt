@@ -1,0 +1,899 @@
+-- Graph semantics of the two checked certificate grouping routes.
+use Flow.CertificateRoots as R
+use Flow.SccChecked as X
+use Flow.SccValue as S
+use Flow.ExactPivotResult as E
+use Flow.Simplex as L
+use Flow.DyadicWords as W
+use PresolveSpec.Components as G
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Bool use ltb, leb, eqb
+from native.List use length, get_or, set, length-set, get_or-set-ne, get_or-set_same, replicate, length-replicate, get_or-map_of_lt, length-map,
+    length-append, get_or-append, get_or-append_right
+from native.Rat use 𝟘
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, false≢true
+from std.Option use Option, none, some, some-injective, none-ne-some
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌, ◌↔◌
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+-- A witness is a finite walk, including when there are no matrix cells.
+pub data Path (m n : ℕ) (a : R.Matrix) : ℕ → ℕ → Type 0 where
+  stay : {u : ℕ} → Path m n a u u
+  edge : {i j : ℕ} → i < m → j < n → a i j ≢ 𝟘 → Path m n a i (m + j)
+  back : {u v : ℕ} → Path m n a u v → Path m n a v u
+  via : {u v w : ℕ} → Path m n a u v → Path m n a v w → Path m n a u w
+
+abbrev pub Paths : ℕ → ℕ → R.Matrix → R.Label → Type 0
+Paths m n a f = (u v : ℕ) → u < m + n → v < m + n →
+    ((f u ≡ f v) ↔ Path m n a u v)
+
+pub color : (m n : ℕ) (a : R.Matrix) (z : R.Label) → R.Coloring m n a z →
+    (u v : ℕ) → Path m n a u v → z u ≡ z v
+color m n a z h u _ stay = refl
+color m n a z h i _ (edge {j = j} ri cj nz) = h i j ri cj nz
+color m n a z h u v (back e) = sym (color m n a z h v u e)
+color m n a z h u v (via {v = w} e d) = color m n a z h u w e ∙ color m n a z h w v d
+
+-- Each parent pointer is justified by original matrix edges, even
+-- though the pointer itself may connect two row vertices.
+abbrev pub Sound : ℕ → ℕ → R.Matrix → R.Ids → Type 0
+Sound m n a p = (i : ℕ) → Path m n a i (R.parent p i)
+
+pub follow : (m n : ℕ) (a : R.Matrix) (p : R.Ids) → Sound m n a p →
+    (fuel u : ℕ) → Path m n a u (G.walk fuel p u)
+follow m n a p h zero u = stay
+follow m n a p h (suc k) u =
+    let v = R.parent p u in
+    choose (eqb u v) (via (h u) (follow m n a p h k v))
+  where
+    choose : (b : Bool) → Path m n a u (G.walk k p (R.parent p u)) →
+      Path m n a u (cond b u (G.walk k p (R.parent p u)))
+    choose true rest = stay
+    choose false rest = rest
+
+write : (m n : ℕ) (a : R.Matrix) (p : R.Ids) → Sound m n a p →
+    (u v : ℕ) → u < length p → Path m n a u v → Sound m n a (set p u v)
+write m n a p ok u v inside route i =
+    let split : (u ≡ i) ⊎ (u ≢ i) = omega in
+    elim split [
+      inl eq ↦
+        let hit : Path m n a u (R.parent (set p u v) u) =
+              subst (Path m n a u) (sym (get_or-set_same p u v u inside)) route in
+        subst (λ j. Path m n a j (R.parent (set p u v) j)) eq hit
+    | inr ne ↦ subst (Path m n a i) (sym (get_or-set-ne p u i v i ne)) (ok i) ]
+
+branch : (m n : ℕ) (a : R.Matrix) (b : Bool) (p q : R.Ids) →
+    (b ≡ true → Sound m n a p) → (b ≡ false → Sound m n a q) → Sound m n a (cond b p q)
+branch m n a true p q left right = left refl
+branch m n a false p q left right = right refl
+
+pub join : (m n : ℕ) (a : R.Matrix) (p : R.Ids) → Sound m n a p →
+    (i j : ℕ) → Path m n a i j → Sound m n a (G.join p i j)
+join m n a p h i j link =
+    let l = G.root p i in let r = G.root p j in
+    let route = via (back link) (follow m n a p h (length p) i) in
+    let bridge = via (back (follow m n a p h (length p) j)) route in
+    branch m n a (ltb r (length p) && ltb j (length p)) (set (set p r l) j l) p
+      (λ valid.
+        let first = write m n a p h r l (grind only valid) bridge in
+        write m n a (set p r l) first j l (grind only (valid,length-set p r l)) route)
+      (λ _. h)
+
+cell : (m n : ℕ) (xs : R.Ids) (a : R.Matrix) → R.Encoded m n xs a →
+    (k bits : ℕ) → bits ≡ R.at xs k → (p : R.Ids) → Sound m n a p →
+    Sound m n a (G.entry m n k bits p)
+cell m n xs a shape k bits raw p h =
+    let i = k / n in let j = k % n in
+    let keep = ltb i m && leb (m + j) 4294967295 in
+    branch m n a (R.Empty bits || eqb n 0) p (cond keep (G.join p i (m + j)) p)
+     (λ _. h) (λ nonzero.
+       branch m n a keep (G.join p i (m + j)) p
+         (λ valid.
+           let ri : i < m = grind only valid in
+           let width : 0 < n = grind only nonzero in
+           let cj = N.mod-lt k width in
+           let src : bits ≡ R.at xs (i * n + j) =
+                raw ∙ ap (R.at xs) (sym (N.div-add-mod' k n)) in
+           let nz : a i j ≢ 𝟘 = λ zero-cell.
+                 let empty = ap R.Empty src ∙ (shape.2 i j ri cj).1 zero-cell in
+                 false≢true (sym nonzero ∙ ap (λ b. b || eqb n 0) empty) in
+           join m n a p h i (m + j) (edge {j = j} ri cj nz))
+         (λ _. h))
+
+build : (m n : ℕ) (xs : R.Ids) (a : R.Matrix) → R.Encoded m n xs a →
+    (k : ℕ) (ys p : R.Ids) → Sound m n a p →
+    ((r : ℕ) → r < length ys → R.at ys r ≡ R.at xs (k + r)) →
+    Sound m n a (G.build m n k ys p)
+build m n xs a shape k [] p h same = h
+build m n xs a shape k (w ∷ ys) p h same =
+    let next = cell m n xs a shape k w (same 0 omega ∙ ap (R.at xs) (N.add-zero k)) p h in
+    build m n xs a shape (k + 1) ys (G.entry m n k w p) next
+       (λ r hr. same (suc r) (omega only hr) ∙ ap (R.at xs) (let eq : k + suc r ≡ k + 1 + r = omega in eq))
+
+-- The physical initialization uses exactly the original node number.
+identity : (lo count i : ℕ) → get_or (R.ids lo count) i (lo + i) ≡ lo + i
+identity lo zero i = refl
+identity lo (suc n) zero = sym (N.add-zero lo)
+identity lo (suc n) (suc i) =
+    let same : lo + suc i ≡ suc lo + i = omega in
+    rw same (identity (suc lo) n i)
+
+pub construct : (m n : ℕ) (xs : R.Ids) (a : R.Matrix) → R.Encoded m n xs a →
+    Sound m n a (R.replay m n xs)
+construct m n xs a shape =
+    let p = R.ids 0 (m + n) in
+    let init : Sound m n a p = λ i.
+        let eq = ap (get_or p i) (sym (N.zero-add i)) ∙ identity 0 (m + n) i ∙ N.zero-add i in
+        subst (Path m n a i) (sym eq) stay in
+    build m n xs a shape 0 xs p init (λ r _. ap (R.at xs) (sym (N.zero-add r)))
+
+private-size : (m n k : ℕ) (xs p : R.Ids) → length (G.build m n k xs p) ≡ length p
+private-size m n k [] p = refl
+private-size m n k (w ∷ ws) p =
+    let i = k / n in let j = m + k % n in
+    let l = G.root p i in let r = G.root p j in
+    let eq : length (G.entry m n k w p) ≡ length p =
+        grind only (length-set p r l,length-set (set p r l) j l) in
+    private-size m n (k + 1) ws (G.entry m n k w p) ∙ eq
+
+pub size : (m n : ℕ) (xs : R.Ids) → length (R.replay m n xs) ≡ m + n
+size m n xs = private-size m n 0 xs (R.ids 0 (m + n)) ∙ len 0 (m + n)
+  where
+    len : (lo count : ℕ) → length (R.ids lo count) ≡ count
+    len lo zero = refl
+    len lo (suc k) = ap suc (len (suc lo) k)
+
+-- A checked output supplies actual paths, not just a partition
+-- preserving each edge. Both directions matter for per-block budgets.
+pub reaches : (m n : ℕ) (xs out : R.Ids) (a : R.Matrix) →
+    R.Encoded m n xs a → R.Accepted m n xs out →
+    (u : ℕ) → u < m + n → Path m n a u (R.at out u)
+reaches m n xs out a shape ok u hu =
+    let p = R.replay m n xs in
+    let match = R.labels m n xs out shape.0 ok u (omega only (hu,size m n xs)) in
+    subst (Path m n a u) (sym match) (follow m n a p (construct m n xs a shape) (length p) u)
+
+pub components : (m n : ℕ) (xs out : R.Ids) (a : R.Matrix) →
+    R.Encoded m n xs a → R.Accepted m n xs out → Paths m n a (R.at out)
+components m n xs out a shape ok u v hu hv =
+    let x = reaches m n xs out a shape ok u hu in
+    let y = reaches m n xs out a shape ok v hv in
+    let equiv = R.connected m n xs out a shape ok u v hu hv in
+    ((λ eq. via (subst (Path m n a u) eq x) (back y)),
+     λ path. equiv.1 (λ z h. color m n a z h u v path))
+
+-- The adapter has tested finite cells and each physical buffer length
+-- before invoking the kernel. The label array is always a fresh copy.
+abbrev pub Valid : ℕ → ℕ → R.Ids → Type 0
+Valid m n xs = R.Finite m n xs × (8 * (m * n + (m + n)) ≤ 536870912)
+
+abbrev pub finite : R.Ids → Bool
+finite [] = true
+finite (w ∷ ws) = ltb w (2 ^ 64) && ltb (W.field w) 2047 && finite ws
+
+finite-iff : (xs : R.Ids) → finite xs ≡ true ↔
+    ((i : ℕ) → i < length xs → (R.at xs i < 2 ^ 64) × (W.field (R.at xs i) < 2047))
+finite-iff [] = (λ _ i bad. absurd (omega only bad),λ _. refl)
+finite-iff (w ∷ ws) =
+    let ih = finite-iff ws in
+    (λ h. forward (grind only h) (ih.0 (grind only h)),
+     λ cells.
+       let first = cells 0 omega in
+       let tail = ih.1 (λ i hi. cells (suc i) (omega only hi)) in
+       grind only (first,tail))
+  where
+    forward : ((w < 2 ^ 64) × (W.field w < 2047)) →
+       ((i : ℕ) → i < length ws → (R.at ws i < 2 ^ 64) × (W.field (R.at ws i) < 2047)) →
+       (i : ℕ) → i < length (w ∷ ws) →
+           (R.at (w ∷ ws) i < 2 ^ 64) × (W.field (R.at (w ∷ ws) i) < 2047)
+    forward first tail zero hi = first
+    forward first tail (suc i) hi = tail i (omega only hi)
+
+abbrev pub ready : ℕ → ℕ → R.Ids → Bool
+ready m n xs =
+    eqb (length xs) (m * n) && leb (m + n) 4294967295 &&
+    leb (8 * (m * n + (m + n))) 536870912 && finite xs
+
+pub inputs : (m n : ℕ) (xs : R.Ids) → ready m n xs ≡ true ↔ Valid m n xs
+inputs m n xs =
+    ((λ h. ((grind only h,grind only h,(finite-iff xs).0 (grind only h)),grind only h)),
+     λ h. grind only (h.0.0,h.0.1,h.1,(finite-iff xs).1 h.0.2))
+
+abbrev pub Reply : Type 0
+Reply = ℕ × R.Ids
+
+-- Missing exports, traps, unsuccessful status and malformed output all
+-- fail this route. A second solver must supply its own evidence.
+abbrev pub check : ℕ → ℕ → R.Ids → Reply → Bool
+check m n xs r = ready m n xs && eqb r.0 1 && eqb (length r.1) (m + n) &&
+   R.verify (R.replay m n xs) r.1 (m + n) (m + n)
+
+abbrev pub read : ℕ → ℕ → R.Ids → Option Reply → Option R.Ids
+read m n xs none = none
+read m n xs (some r) = cond (check m n xs r) (some r.1) none
+
+pub validated : (m n : ℕ) (xs : R.Ids) (r : Reply) →
+    check m n xs r ≡ true ↔ Valid m n xs × (r.0 ≡ 1) × R.Accepted m n xs r.1
+validated m n xs r =
+    ((λ h. ((inputs m n xs).0 (grind only h),grind only h,grind only h)),
+     λ h. grind only ((inputs m n xs).1 h.0,h.1,h.2))
+
+pub receipt : (m n : ℕ) (xs : R.Ids) (reply : Option Reply) (out : R.Ids) →
+    read m n xs reply ≡ some out ↔
+      ((reply ≡ some (1,out)) × Valid m n xs × R.Accepted m n xs out)
+receipt m n xs none out =
+   (λ h. absurd (none-ne-some _ h),λ h. absurd (none-ne-some _ h.0))
+receipt m n xs (some r) out =
+   (λ hit. go (check m n xs r) refl hit,λ h.
+     let eq = some-injective _ _ h.0 in
+     let accept = (validated m n xs (1,out)).1 (h.1,refl,h.2) in
+     rw (eq,accept) refl)
+  where
+    go : (b : Bool) → check m n xs r ≡ b → cond b (some r.1) none ≡ some out →
+        (some r ≡ some (1,out)) × Valid m n xs × R.Accepted m n xs out
+    go false h hit = absurd (none-ne-some _ hit)
+    go true h hit =
+        let eq = some-injective _ _ hit in
+        let accepted = (validated m n xs r).0 h in
+        (ap some (λ i. (accepted.1 i,eq i)),accepted.0,
+          subst (R.Accepted m n xs) eq accepted.2)
+
+-- Link both concrete postconditions (plus the fixed slice lengths).
+-- parent is the mutable array AFTER join_matrix; seed is the output
+-- slice BEFORE representatives. No cleanliness is assumed for seed.
+abbrev pub Run : ℕ → ℕ → R.Ids → R.Ids → R.Ids → Bool → R.Ids → Type 0
+Run m n xs p seed result out =
+    (p ≡ G.build m n 0 xs (R.ids 0 (m + n))) ×
+    (result ≡ (eqb (length p) (length seed) && leb (length seed) 4294967295)) ×
+    (result ≡ true → G.Labels p out (length p)) ×
+    (length out ≡ length seed)
+
+pub kernel : (m n : ℕ) (xs p seed : R.Ids) (result : Bool) (out : R.Ids) →
+    Valid m n xs → length seed ≡ m + n → Run m n xs p seed result out →
+    (result ≡ true) × (read m n xs (some (cond result 1 0,out)) ≡ some out)
+kernel m n xs p seed result out input room run =
+   let correct = ap length run.0 ∙ size m n xs in
+   let ok : result ≡ true = grind only (correct,room,input.0.1,run.1) in
+   let labels = subst (λ q. G.Labels q out (length q)) run.0 (run.2 ok) in
+   let pass = (R.gate m n xs out input.0.0 (run.3 ∙ room)).1 labels in
+   (ok,(receipt m n xs (some (cond result 1 0,out)) out).1
+          (ap (λ t. some (cond t 1 0,out)) ok,input,pass))
+
+pub reject : (m n : ℕ) (xs : R.Ids) (r : Reply) →
+    ((r.0 ≢ 1) ⊎ (¬ Valid m n xs) ⊎
+      (length r.1 ≢ m + n) ⊎ (¬ G.Labels (R.replay m n xs) r.1 (length (R.replay m n xs)))) →
+    read m n xs (some r) ≡ none
+reject m n xs r bad =
+   let no-check : check m n xs r ≢ true = λ h.
+       let pass = (validated m n xs r).0 h in
+       elim bad [
+         inl code ↦ code pass.1
+       | inr rest ↦ elim rest [
+          inl invalid ↦ invalid pass.0
+        | inr tail ↦ elim tail [
+            inl short ↦ short pass.2.0
+          | inr wrong ↦ wrong (R.labels m n xs r.1 pass.0.0.0 pass.2) ] ] ] in
+   let not-ok : check m n xs r ≡ false = grind only no-check in
+   rw not-ok refl
+
+pub accepted : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (out : R.Ids) →
+    read m n xs r ≡ some out → Paths m n (R.matrix n xs) (R.at out)
+accepted m n xs r out hit =
+   let h = (receipt m n xs r out).0 hit in
+   components m n xs out (R.matrix n xs) (R.encoded m n xs h.1.0) h.2
+
+abbrev pub Blocks : Type 0
+Blocks = List (R.Ids × R.Ids × R.Ids)
+
+abbrev pub find : R.Ids → R.Label
+find out i = G.root out i
+
+-- Direct roots[i] and the old two-loop find agree on every node.
+-- Compression has no side effects on this already flattened array.
+pub shortcut : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (out : R.Ids) →
+    read m n xs r ≡ some out → (i : ℕ) → i < m + n →
+    (R.at out i < m + n) × (R.at out (R.at out i) ≡ R.at out i) ×
+    (find out i ≡ R.at out i) × (set out i (R.at out i) ≡ out)
+shortcut m n xs r out hit = R.fixed m n xs out ((receipt m n xs r out).0 hit).2
+
+pub direct : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (out basis : R.Ids) →
+    read m n xs r ≡ some out →
+    (R.groups m n (R.at out) basis ≡ R.groups m n (find out) basis) ×
+    (R.groups m n (R.at out) basis ≡ R.groups m n (R.expected m n xs) basis) ×
+    R.Distinct (R.keys m n (R.at out))
+direct m n xs r out basis hit =
+   let h = (receipt m n xs r out).0 hit in
+   let shape = R.encoded m n xs h.1.0 in
+   let order = R.order m n xs out basis shape.0 h.2 in
+   let exact : R.Exact m n (R.matrix n xs) (find out) = λ u v hu hv.
+      let left = (shortcut m n xs r out hit u hu).2 in
+      let right = (shortcut m n xs r out hit v hv).2 in
+      let both = R.physical m n xs out h.1.0 h.2 u v hu hv in
+      ((λ e. both.0 (sym left ∙ e ∙ right)),λ all. left ∙ both.1 all ∙ sym right) in
+   (R.fallback m n xs out basis (R.matrix n xs) (find out) shape h.2 exact,order.1,order.2)
+
+-- All members of the component keyed by vertex u, including the
+-- positions owned by artificial columns, are selected in source order.
+pub members : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (out basis : R.Ids) →
+    read m n xs r ≡ some out → (u : ℕ) → u < m + n →
+    let k = R.at out u in let b = R.group m n (R.at out) basis k in
+    L.Present k (R.keys m n (R.at out)) ×
+    ((i : ℕ) → i < m → L.Present i b.0 ↔ Path m n (R.matrix n xs) i u) ×
+    ((j : ℕ) → j < n → L.Present j b.1 ↔ Path m n (R.matrix n xs) (m + j) u)
+members m n xs r out basis hit u hu =
+   let f = R.at out in let k = f u in
+   let same = accepted m n xs r out hit in
+   (R.listed m n f u hu,
+    (λ i hi.
+       let row = R.located m f k i in
+       let both = same i u (omega only hi) hu in
+       ((λ e. both.0 (row.0 e).1),λ path. row.1 (hi,both.1 path))),
+    λ j hj.
+       let col = R.located n (R.columns m f) k j in
+       let both = same (m + j) u (omega only hj) hu in
+       ((λ e. both.0 (col.0 e).1),λ path. col.1 (hj,both.1 path)))
+
+-- Artificial column n+i uses the row node i and true variable j uses m+j.
+pub basis-owner : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (out basis : R.Ids) →
+    read m n xs r ≡ some out → (i : ℕ) → i < length basis → R.at basis i < n + m →
+    (u : ℕ) → u < m + n →
+    let tag = E.tag n (R.at basis i) in
+    (L.Present i (R.group m n (R.at out) basis (R.at out u)).2 ↔
+     Path m n (R.matrix n xs) (R.owner m (λ j. j) tag) u)
+basis-owner m n xs r out basis hit i hi cap u hu =
+    let tag = E.tag n (R.at basis i) in
+    let owner = R.owner m (λ j. j) tag in
+    let inv = names tag (E.decode m n (R.at basis i) cap).0 in
+    let equiv = accepted m n xs r out hit owner u inv.0 hu in
+    let located = R.routed m n (R.at out) basis (R.at out u) i hi cap in
+    ((λ in-block. equiv.0 (inv.1 ∙ located.0 in-block)),
+      λ path. located.1 (sym inv.1 ∙ equiv.1 path))
+  where
+    limit : (k j : ℕ) → L.Present j (E.columns k) → j < k
+    limit zero j h = absurd h
+    limit (suc k) j h = elim h [ inl e ↦ omega only e | inr t ↦ omega only (limit k j t) ]
+    names : (tag : ℕ ⊎ ℕ) → E.Label (E.columns m) (E.columns n) tag →
+       let owner = R.owner m (λ j. j) tag in
+       (owner < m + n) × (R.at out owner ≡ R.owner m (R.at out) tag)
+    names (inl j) h = (omega only (limit n j h),refl)
+    names (inr i) h = (omega only (limit m i h),refl)
+
+-- Symmetric CSR. A vertex's cursor advances in original row-major order:
+-- for a row it scans the columns, for a column it scans the rows.
+abbrev pub adjacent : ℕ → (ℕ → Bool) → R.Label → R.Ids
+adjacent zero skip node = []
+adjacent (suc n) skip node =
+    adjacent n skip node ++ cond (skip n) [] [ node n ]
+
+abbrev pub Entries : ℕ → (ℕ → Bool) → R.Label → ℕ → Type 0
+Entries n skip node v = (i : ℕ) × (i < n) × (skip i ≡ false) × (v ≡ node i)
+
+part : (b : Bool) (i v : ℕ) → S.Has v (cond b [] [ i ]) ↔ ((b ≡ false) × (v ≡ i))
+part true i v = (λ h. absurd h.1,λ h. absurd (false≢true (sym h.0)))
+part false i v =
+   ((λ h. elim h [ inl eq ↦ (refl,eq) | inr bad ↦ absurd bad.1 ]),λ h. inl h.1)
+
+pub adjacency : (n : ℕ) (skip : ℕ → Bool) (node : R.Label) (v : ℕ) →
+    S.Has v (adjacent n skip node) ↔ Entries n skip node v
+adjacency zero skip node v = (λ h. absurd h.1,λ h. absurd (omega only h.1))
+adjacency (suc n) skip node v =
+    let halves = X.joint v (adjacent n skip node) (cond (skip n) [] [ node n ]) in
+    let ih = adjacency n skip node v in
+    let final = part (skip n) (node n) v in
+    (λ h. elim (halves.0 h) [
+        inl prev ↦ let e = ih.0 prev in (e.0,omega only e.1,e.2,e.3)
+      | inr last ↦ let e = final.0 last in (n,omega,e.0,e.1) ],
+     λ e.
+       let cases : (e.0 < n) ⊎ (e.0 ≡ n) = omega only e.1 in
+       halves.1 (elim cases [
+          inl old ↦ inl (ih.1 (e.0,old,e.2,e.3))
+        | inr eq ↦ inr (final.1 (sym (ap skip eq) ∙ e.2,e.3 ∙ ap node eq)) ]))
+
+abbrev pub blank : ℕ → R.Ids → ℕ → ℕ → Bool
+blank n xs i j = R.Empty (R.at xs (i * n + j))
+
+abbrev pub neighbors : ℕ → ℕ → R.Ids → S.Graph
+neighbors m n xs u = cond (ltb u m)
+   (adjacent n (blank n xs u) (m +◌))
+   (adjacent m (λ i. blank n xs i (u - m)) (λ i. i))
+
+abbrev table : S.Graph → ℕ → ℕ → X.Rows
+table g start zero = []
+table g start (suc c) = g start ∷ table g (suc start) c
+
+table-size : (g : S.Graph) (start c : ℕ) → length (table g start c) ≡ c
+table-size g start zero = refl
+table-size g start (suc c) = ap suc (table-size g (suc start) c)
+
+table-hit : (g : S.Graph) (start c u : ℕ) → u < c →
+    S.row (table g start c) u ≡ g (start + u)
+table-hit g start zero u hi = absurd (omega only hi)
+table-hit g start (suc c) zero hi = ap g (sym (N.add-zero start))
+table-hit g start (suc c) (suc u) hi =
+    let eq : suc start + u ≡ start + suc u = omega in
+    table-hit g (suc start) c u (omega only hi) ∙ ap g eq
+
+abbrev pub csr : ℕ → ℕ → R.Ids → S.Graph
+csr m n xs =
+    let rows = table (neighbors m n xs) 0 (m + n) in
+    X.graph (X.offsets rows) (X.edges rows)
+
+pub unpack : (m n : ℕ) (xs : R.Ids) (u : ℕ) → u < m + n →
+    csr m n xs u ≡ neighbors m n xs u
+unpack m n xs u hi =
+    let g = neighbors m n xs in
+    X.unpack (table g 0 (m + n)) u (omega only (hi,table-size g 0 (m + n))) ∙
+    table-hit g 0 (m + n) u hi ∙ ap g (N.zero-add u)
+
+-- Each true support entry supplies both arcs and every emitted arc
+-- has a nonzero source coefficient. These are also sufficient conditions
+-- for a different filling order of the compressed rows.
+abbrev pub Bidirectional : ℕ → ℕ → R.Matrix → S.Graph → Type 0
+Bidirectional m n a g =
+   ((i j : ℕ) → i < m → j < n → a i j ≢ 𝟘 →
+       S.Edge g i (m + j) × S.Edge g (m + j) i) ×
+   ((u v : ℕ) → u < m + n → S.Edge g u v → (v < m + n) × Path m n a u v)
+
+pub arcs : (m n : ℕ) (xs : R.Ids) (a : R.Matrix) → R.Encoded m n xs a →
+    Bidirectional m n a (csr m n xs)
+arcs m n xs a shape =
+    (λ i j hi hj nz.
+      let live : blank n xs i j ≡ false = grind only (nz,(shape.2 i j hi hj).0) in
+      let fwd = (adjacency n (blank n xs i) (m +◌) (m + j)).1 (j,hj,live,refl) in
+      let bwd = (adjacency m (λ t. blank n xs t j) (λ t. t) i).1 (i,hi,live,refl) in
+      (subst (S.Has (m + j)) (sym (row i hi)) fwd,
+       subst (S.Has i) (sym (column (m + j) j hj refl)) bwd),
+     λ u v hu h.
+      let cases : (u < m) ⊎ (m ≤ u) = omega in
+      elim cases [
+        inl ru ↦
+          let found = (adjacency n (blank n xs u) (m +◌) v).0 (subst (S.Has v) (row u ru) h) in
+          let nz : a u found.0 ≢ 𝟘 = λ z.
+                false≢true (sym found.2 ∙ (shape.2 u found.0 ru found.1).1 z) in
+          (omega only (found.1,found.3),
+           subst (Path m n a u) (sym found.3) (edge {j = found.0} ru found.1 nz))
+      | inr cu ↦
+          let j = u - m in
+          let hj : j < n = omega only (hu,cu) in
+          let eq : u ≡ m + j = omega only cu in
+          let found = (adjacency m (λ t. blank n xs t j) (λ t. t) v).0
+                        (subst (S.Has v) (column u j hj eq) h) in
+          let nz : a found.0 j ≢ 𝟘 = λ z.
+                false≢true (sym found.2 ∙ (shape.2 found.0 j found.1 hj).1 z) in
+          (omega only (found.1,found.3),
+           rw (eq,found.3) (back (edge {j = j} found.1 hj nz))) ])
+  where
+    row : (i : ℕ) → i < m → csr m n xs i ≡ adjacent n (blank n xs i) (m +◌)
+    row i hi =
+        let test : ltb i m ≡ true = grind only hi in
+        unpack m n xs i (omega only hi) ∙ (rw test refl)
+    column : (u j : ℕ) → j < n → u ≡ m + j →
+        csr m n xs u ≡ adjacent m (λ t. blank n xs t j) (λ t. t)
+    column u j hj eq =
+        let test : ltb u m ≡ false = grind only eq in
+        let col : u - m ≡ j = omega only eq in
+        unpack m n xs u (omega only (hj,eq)) ∙ (rw (test,col) refl)
+
+outward : (m n : ℕ) (a : R.Matrix) (g : S.Graph) → Bidirectional m n a g →
+    (u v : ℕ) → Path m n a u v → S.Mutual g u v
+outward m n a g laws u _ stay = S.reflexive g u
+outward m n a g laws i _ (edge {j = j} ri cj nz) =
+    let pair = laws.0 i j ri cj nz in
+    (S.hop pair.0 S.stay,S.hop pair.1 S.stay)
+outward m n a g laws u v (back h) =
+    S.symmetric g v u (outward m n a g laws v u h)
+outward m n a g laws u v (via {v = w} h e) =
+    S.transitive g u w v (outward m n a g laws u w h) (outward m n a g laws w v e)
+
+inward : (m n : ℕ) (a : R.Matrix) (g : S.Graph) → Bidirectional m n a g →
+    (u v : ℕ) → u < m + n → S.Path g u v → Path m n a u v
+inward m n a g laws u _ hu S.stay = stay
+inward m n a g laws u v hu (S.hop {v = w} arc tail) =
+    let step = laws.1 u w hu arc in
+    via step.1 (inward m n a g laws w v step.0 tail)
+
+pub symmetric : (m n : ℕ) (xs : R.Ids) (a : R.Matrix) → R.Encoded m n xs a →
+    (u v : ℕ) → u < m + n →
+    S.Mutual (csr m n xs) u v ↔ Path m n a u v
+symmetric m n xs a shape u v hu =
+    let laws = arcs m n xs a shape in
+    ((λ both. inward m n a (csr m n xs) laws u v hu both.0),
+     outward m n a (csr m n xs) laws u v)
+
+-- X.decode splits actual members at successive cumulative ends. Each
+-- nonempty slice is processed by assigning its FIRST member to all its
+-- vertices. This need not be Tarjan's leader or the dense union root.
+abbrev pub first : S.Output → S.Marks → ℕ → ℕ
+first blocks marks u = R.at (S.row blocks (marks.group u)) 0
+
+abbrev pub scatter : R.Ids → ℕ → R.Ids → R.Ids
+scatter [] key p = p
+scatter (u ∷ us) key p = scatter us key (set p u key)
+
+abbrev pub fill : S.Output → R.Ids → R.Ids
+fill [] p = p
+fill (block ∷ blocks) p = fill blocks (scatter block (R.at block 0) p)
+
+abbrev pub roots : ℕ → X.Plan → R.Ids
+roots total plan = fill (X.decode plan) (replicate total 0)
+
+abbrev Uniform : S.Output → R.Label → Type 0
+Uniform blocks f = (i : ℕ) → i < length blocks →
+    (u : ℕ) → S.Has u (S.row blocks i) → f u ≡ R.at (S.row blocks i) 0
+
+scatter-correct : (vs : R.Ids) (key : ℕ) (p : R.Ids) (f : R.Label) →
+    ((u : ℕ) → S.Has u vs → f u ≡ key) →
+    let q = scatter vs key p in
+    (length q ≡ length p) × ((u : ℕ) → u < length p →
+         (S.Has u vs ⊎ (R.at p u ≡ f u)) → R.at q u ≡ f u)
+scatter-correct [] key p f same =
+   (refl,λ u hu e. elim e [ inl bad ↦ absurd bad.1 | inr kept ↦ kept ])
+scatter-correct (v ∷ vs) key p f same =
+   let len = length-set p v key in
+   let rest = scatter-correct vs key (set p v key) f (λ u h. same u (inr h)) in
+   (rest.0 ∙ len,λ u hu e.
+     let split : (v ≡ u) ⊎ (v ≢ u) = omega in
+     rest.1 u (omega only (hu,len)) (elim split [
+       inl hit ↦ inr (ap (R.at (set p v key)) (sym hit) ∙
+         get_or-set_same p v key 0 (omega only (hu,hit)) ∙ sym (same u (inl (sym hit))))
+     | inr ne ↦ elim e [
+        inl found ↦ elim found [ inl bad ↦ absurd (ne (sym bad)) | inr still ↦ inl still ]
+      | inr old ↦ inr (get_or-set-ne p v u key 0 ne ∙ old) ] ]))
+
+abbrev Member : S.Output → ℕ → Type 0
+Member blocks u = (i : ℕ) × (i < length blocks) × S.Has u (S.row blocks i)
+
+fill-correct : (blocks : S.Output) (p : R.Ids) (f : R.Label) → Uniform blocks f →
+    (length (fill blocks p) ≡ length p) × ((u : ℕ) → u < length p →
+       (Member blocks u ⊎ (R.at p u ≡ f u)) → R.at (fill blocks p) u ≡ f u)
+fill-correct [] p f same =
+   (refl,λ u hu e. elim e [ inl bad ↦ absurd (omega only bad.1) | inr kept ↦ kept ])
+fill-correct (block ∷ blocks) p f same =
+   let key = R.at block 0 in
+   let wrote = scatter-correct block key p f (same 0 omega) in
+   let tail = fill-correct blocks (scatter block key p) f (λ i hi. same (suc i) (omega only hi)) in
+   (tail.0 ∙ wrote.0,λ u hu e.
+       tail.1 u (omega only (hu,wrote.0)) (elim e [
+         inl hit ↦ elim (part-of u hit.0 hit.1 hit.2) [
+            inl here ↦ inr (wrote.1 u hu (inl here))
+          | inr after ↦ inl after ]
+       | inr kept ↦ inr (wrote.1 u hu (inr kept)) ]))
+  where
+    part-of : (u i : ℕ) → i < length (block ∷ blocks) → S.Has u (S.row (block ∷ blocks) i) →
+       (S.Has u block ⊎ Member blocks u)
+    part-of u zero hi h = inl h
+    part-of u (suc i) hi h = inr (i,omega only hi,h)
+
+pub materialized : (total : ℕ) (plan : X.Plan) (marks : S.Marks) →
+    S.Layout total marks (X.decode plan) →
+    let rs = roots total plan in
+    (length rs ≡ total) × ((u : ℕ) → u < total → R.at rs u ≡ first (X.decode plan) marks u)
+materialized total plan marks layout =
+    let blocks = X.decode plan in
+    let f = first blocks marks in
+    let same : Uniform blocks f = λ i hi u h.
+          ap (λ k. R.at (S.row blocks k) 0) ((layout.members i u hi).0 h).1 in
+    let filled = fill-correct blocks (replicate total 0) f same in
+    let size = length-replicate total 0 in
+    (filled.0 ∙ size,λ u hu.
+       let i = marks.group u in let hi = layout.placed u hu in
+       filled.1 u (omega only (size,hu)) (inl (i,hi,(layout.members i u hi).1 (hu,refl))))
+
+pub first-member : (total : ℕ) (plan : X.Plan) (marks : S.Marks) →
+    S.Layout total marks (X.decode plan) →
+    (u : ℕ) → u < total →
+    let rs = roots total plan in let key = R.at rs u in
+    (key < total) × (marks.group key ≡ marks.group u) × (R.at rs key ≡ key)
+first-member total plan marks layout u hu =
+    let blocks = X.decode plan in
+    let i = marks.group u in
+    let hi = layout.placed u hu in
+    let row = S.row blocks i in
+    let nonempty = (layout.members i u hi).1 (hu,refl) in
+    let h = (layout.members i (R.at row 0) hi).0 (head row nonempty) in
+    let same = (materialized total plan marks layout).1 in
+    let at-u = same u hu in
+    let group = ap marks.group at-u ∙ h.1 in
+    let inside : R.at (roots total plan) u < total = omega only (h.0,at-u) in
+    (inside,group,
+      same _ inside ∙ ap (λ k. R.at (S.row blocks k) 0) group ∙ sym at-u)
+  where
+    head : (vs : R.Ids) → S.Has u vs → S.Has (R.at vs 0) vs
+    head [] bad = absurd bad.1
+    head (v ∷ vs) h = inl refl
+
+pub same-block : (total : ℕ) (plan : X.Plan) (marks : S.Marks) →
+    S.Layout total marks (X.decode plan) →
+    (u v : ℕ) → u < total → v < total →
+    let rs = roots total plan in
+    (R.at rs u ≡ R.at rs v) ↔ (marks.group u ≡ marks.group v)
+same-block total plan marks layout u v hu hv =
+   let entry = (materialized total plan marks layout).1 in
+   let group = first-member total plan marks layout in
+   ((λ eq. sym (group u hu).1 ∙ ap marks.group eq ∙ (group v hv).1),
+     λ eq. entry u hu ∙ ap (λ i. R.at (S.row (X.decode plan) i) 0) eq ∙ sym (entry v hv))
+
+pub scc : (m n : ℕ) (xs : R.Ids) (a : R.Matrix) (plan : X.Plan) (marks : S.Marks) →
+    R.Encoded m n xs a → S.Audit (m + n) (csr m n xs) marks →
+    S.Layout (m + n) marks (X.decode plan) → Paths m n a (R.at (roots (m + n) plan))
+scc m n xs a plan marks shape audit layout u v hu hv =
+    let labels = same-block (m + n) plan marks layout u v hu hv in
+    let connected = S.exact (m + n) (csr m n xs) marks audit u v hu hv in
+    let graph = symmetric m n xs a shape u v hu in
+    ((λ e. graph.0 (connected.0 (labels.0 e))),
+      λ path. labels.1 (connected.1 (graph.1 path)))
+
+-- The two routes may choose different numeric names. Component lists,
+-- row/variable insertion order and basis positions agree exactly.
+pub exact : (m n : ℕ) (a : R.Matrix) (f : R.Label) →
+    Paths m n a f → R.Exact m n a f
+exact m n a f paths u v hu hv =
+   ((λ e z law. color m n a z law u v ((paths u v hu hv).0 e)),
+     λ all. all f (λ i j ri cj nz.
+         (paths i (m + j) (omega only ri) (omega only cj)).1 (edge {j = j} ri cj nz)))
+
+pub ordered : (m n : ℕ) (xs out basis : R.Ids) (plan : X.Plan) (marks : S.Marks) (journal : S.Journal) →
+    R.Finite m n xs → R.Accepted m n xs out → S.Frames (m + n) (csr m n xs) marks journal →
+    S.Layout (m + n) marks (X.decode plan) →
+    R.groups m n (R.at out) basis ≡ R.groups m n (R.at (roots (m + n) plan)) basis
+ordered m n xs out basis plan marks journal finite ok frames layout =
+    let a = R.matrix n xs in
+    let shape = R.encoded m n xs finite in
+    let audit = S.audit (m + n) (csr m n xs) marks journal frames in
+    let paths = scc m n xs a plan marks shape audit layout in
+    R.fallback m n xs out basis a (R.at (roots (m + n) plan)) shape ok
+      (exact m n a (R.at (roots (m + n) plan)) paths)
+
+-- To compare against the expected grouping when join_matrix is unavailable
+-- we can construct its mathematical result without assuming a successful call.
+abbrev pub reference : ℕ → ℕ → R.Ids → R.Ids
+reference m n xs = map (G.root (R.replay m n xs)) (R.ids 0 (m + n))
+
+pub canonical : (m n : ℕ) (xs : R.Ids) → length xs ≡ m * n →
+    R.Accepted m n xs (reference m n xs)
+canonical m n xs len =
+    let p = R.replay m n xs in let indices = R.ids 0 (m + n) in
+    let total = size m n xs in
+    let count = sym (private-size m n 0 xs indices) ∙ total in
+    let extent = length-map indices (G.root p) ∙ count in
+    (R.gate m n xs (reference m n xs) len extent).1 (λ i hi.
+       let id = identity 0 (m + n) i ∙ N.zero-add i in
+       get_or-map_of_lt indices (0 + i) 0 i (G.root p) (omega only (total,count,hi))
+        ∙ ap (G.root p) id)
+
+abbrev pub Complete : ℕ → ℕ → R.Ids → R.Ids → Type 0
+Complete m n xs out =
+    (length out ≡ m + n) ×
+    ((u : ℕ) → u < m + n → (R.at out u < m + n) × (R.at out (R.at out u) ≡ R.at out u)) ×
+    Paths m n (R.matrix n xs) (R.at out) ×
+    ((basis : R.Ids) → R.groups m n (R.at out) basis ≡ R.groups m n (R.expected m n xs) basis)
+
+pub primary : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (out : R.Ids) →
+    read m n xs r ≡ some out → Complete m n xs out
+primary m n xs r out hit =
+    (((receipt m n xs r out).0 hit).2.0,
+      (λ u hu. let h = shortcut m n xs r out hit u hu in (h.0,h.1)),
+      accepted m n xs r out hit,
+      λ basis. (direct m n xs r out basis hit).1)
+
+pub secondary : (m n : ℕ) (xs : R.Ids) (plan : X.Plan) (marks : S.Marks) (journal : S.Journal) →
+    R.Finite m n xs → S.Frames (m + n) (csr m n xs) marks journal →
+    S.Layout (m + n) marks (X.decode plan) → Complete m n xs (roots (m + n) plan)
+secondary m n xs plan marks journal finite frames layout =
+    let out = reference m n xs in
+    let ok = canonical m n xs finite.0 in
+    let audit = S.audit (m + n) (csr m n xs) marks journal frames in
+    ((materialized (m + n) plan marks layout).0,
+      (λ u hu. let entry = first-member (m + n) plan marks layout u hu in (entry.0,entry.2)),
+      scc m n xs (R.matrix n xs) plan marks (R.encoded m n xs finite) audit layout,
+      λ basis. sym (ordered m n xs out basis plan marks journal finite ok frames layout)
+                 ∙ (R.order m n xs out basis finite.0 ok).1)
+
+-- No fallback to an unchecked host result. A missing or over-capacity
+-- SCC plan is absent. The zero-vertex case requires no traversal.
+abbrev pub alternative : ℕ → Option X.Plan → Option R.Ids
+alternative zero plan = some []
+alternative (suc k) none = none
+alternative (suc k) (some plan) = some (roots (suc k) plan)
+
+abbrev pub prefer : ℕ → Option R.Ids → Option X.Plan → Option R.Ids
+prefer total (some out) plan = some out
+prefer total none plan = alternative total plan
+
+abbrev pub strict : ℕ → ℕ → R.Ids → Option Reply → Option X.Plan → Option R.Ids
+strict m n xs reply plan = prefer (m + n) (read m n xs reply) plan
+
+pub unavailable : (m n : ℕ) (xs : R.Ids) (r : Option Reply) → 0 < m + n →
+    read m n xs r ≡ none → strict m n xs r none ≡ none
+unavailable m n xs r nonempty failed =
+    let len : m + n ≡ suc (m + n - 1) = omega only nonempty in
+    ap (λ solved. prefer (m + n) solved none) failed ∙ ap (λ k. alternative k none) len
+
+pub dispatch : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (backup : Option X.Plan) (out : R.Ids) →
+    ((p : X.Plan) → read m n xs r ≡ none → 0 < m + n → backup ≡ some p →
+       R.Finite m n xs × (marks : S.Marks) × (log : S.Journal) ×
+           S.Frames (m + n) (csr m n xs) marks log × S.Layout (m + n) marks (X.decode p)) →
+    strict m n xs r backup ≡ some out → Complete m n xs out
+dispatch m n xs r backup out evidence hit = choose (read m n xs r) refl hit
+  where
+    empty : m + n ≡ 0 → Complete m n xs []
+    empty e = (sym e,λ u hu. absurd (omega only (hu,e)),
+        (λ u v hu hv. absurd (omega only (hu,e))),
+        λ basis.
+          let slice : R.ids 0 (m + n) ≡ [] = ap (R.ids 0) e in
+          rw slice refl)
+    alt : read m n xs r ≡ none → (total : ℕ) → m + n ≡ total → (p : Option X.Plan) →
+       backup ≡ p → alternative total p ≡ some out → Complete m n xs out
+    alt miss zero e p b success = subst (Complete m n xs) (some-injective _ _ success) (empty e)
+    alt miss (suc k) e none b success = absurd (none-ne-some _ success)
+    alt miss (suc k) e (some p) b success =
+        let proof = evidence p miss (omega only e) b in
+        let valid = secondary m n xs p proof.1 proof.2 proof.0 proof.3 proof.4 in
+        let ids = ap (λ total. roots total p) e ∙ some-injective _ _ success in
+        subst (Complete m n xs) ids valid
+    choose : (o : Option R.Ids) → read m n xs r ≡ o →
+        prefer (m + n) o backup ≡ some out → Complete m n xs out
+    choose none miss e = alt miss (m + n) refl backup refl e
+    choose (some ids) ok e = primary m n xs r out (ok ∙ e)
+
+-- An isolated row or variable is its own representative, including
+-- in the backend that names components by their first emitted member.
+pub isolated : (m n : ℕ) (xs out : R.Ids) → Complete m n xs out → (u : ℕ) → u < m + n →
+    ((i j : ℕ) → i < m → j < n → R.matrix n xs i j ≢ 𝟘 → (i ≢ u) × (m + j ≢ u)) →
+    (R.at out u ≡ u) ×
+     ((v : ℕ) → v < m + n → (R.at out u ≡ R.at out v) ↔ (u ≡ v))
+isolated m n xs out h u hu alone =
+   let marker = λ (v : ℕ). cond (eqb v u) 1 0 in
+   let law : R.Coloring m n (R.matrix n xs) marker =
+        λ i j ri cj nz. grind only (alone i j ri cj nz) in
+   let singleton : (v : ℕ) → v < m + n → R.at out u ≡ R.at out v → u ≡ v =
+        λ v hv same.
+          let hit = (exact m n (R.matrix n xs) (R.at out) h.2 u v hu hv).0 same marker law in
+          grind only hit in
+   let root = h.1 u hu in
+   (sym (singleton (R.at out u) root.0 (sym root.1)),λ v hv. (singleton v hv,ap (R.at out)))
+
+pub edgeless : (m n : ℕ) (xs out : R.Ids) → Complete m n xs out →
+    ((i j : ℕ) → i < m → j < n → R.matrix n xs i j ≡ 𝟘) →
+    (u : ℕ) → u < m + n → R.at out u ≡ u
+edgeless m n xs out done empty u hu =
+    (isolated m n xs out done u hu (λ i j ri cj nonzero. absurd (nonzero (empty i j ri cj)))).0
+
+pub group-order : (m n : ℕ) (xs : R.Ids) (r : Option Reply) (backup : Option X.Plan)
+    (out basis : R.Ids) → strict m n xs r backup ≡ some out →
+    ((p : X.Plan) → read m n xs r ≡ none → 0 < m + n → backup ≡ some p →
+       R.Finite m n xs × (marks : S.Marks) × (log : S.Journal) ×
+           S.Frames (m + n) (csr m n xs) marks log × S.Layout (m + n) marks (X.decode p)) →
+    R.groups m n (R.at out) basis ≡ R.groups m n (R.expected m n xs) basis
+group-order m n xs r backup out basis hit proof =
+    (dispatch m n xs r backup out proof hit).3 basis
+
+-- Two independent nonzero blocks and an isolated column. The SCC numbers
+-- need not match the forest labels. Basis [4,0] assigns position 0 via row 1.
+pub example :
+    let xs = [ 1,0,0,0,1,0 ] in
+    let dense = [ 0,1,0,1,4 ] in
+    let alternate : X.Plan = ([ 1,3,2,4,5 ],[ 2,0,3,1,4 ],[ 2,4,5 ]) in
+    let blocks : Blocks = [ ([ 0 ],[ 0 ],[ 1 ]),([ 1 ],[ 1 ],[ 0 ]),([],[ 2 ],[]) ] in
+    (read 2 3 xs (some (1,dense)) ≡ some dense) ×
+    (roots 5 alternate ≡ [ 2,3,2,3,4 ]) ×
+    (R.groups 2 3 (R.at dense) [ 4,0 ] ≡ blocks) ×
+    (R.groups 2 3 (R.at (roots 5 alternate)) [ 4,0 ] ≡ blocks)
+unfolding replicate std.Bool.decide native.Decide.dec_lt native.Decide.ℕ_discrete
+example = (refl,refl,refl,refl)
+
+pub boundary :
+    (strict 0 0 [] none none ≡ some []) ×
+    (strict 1 0 [] none none ≡ none) ×
+    (read 0 2 [] (some (1,[ 0,1 ])) ≡ some [ 0,1 ]) ×
+    (read 2 0 [] (some (1,[ 0,1 ])) ≡ some [ 0,1 ]) ×
+    (read 1 1 [ 9223372036854775808 ] (some (1,[ 0,1 ])) ≡ some [ 0,1 ]) ×
+    (read 1 1 [ 9218868437227405312 ] (some (1,[ 0,0 ])) ≡ none) ×
+    (read 1 1 [ 9221120237041090560 ] (some (1,[ 0,0 ])) ≡ none) ×
+    (read 1 1 [] (some (1,[ 0,1 ])) ≡ none) ×
+    (read 1 1 [ 1 ] (some (1,[ 0 ])) ≡ none) ×
+    (read 1 1 [ 1 ] (some (0,[ 0,0 ])) ≡ none) ×
+    (read 1 1 [ 1 ] (some (2,[ 0,0 ])) ≡ none) ×
+    (read 1 1 [ 1 ] (some (1,[ 0,2 ])) ≡ none) ×
+    (read 1 1 [ 1 ] (some (1,[ 1,0 ])) ≡ none) ×
+    (read 1 1 [ 1 ] (some (1,[ 1,1 ])) ≡ none) ×
+    (read 1 1 [ 1 ] (some (1,[ 0,1 ])) ≡ none) ×
+    (read 1 1 [ 0 ] (some (1,[ 0,0 ])) ≡ none)
+boundary = (refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl,refl)
+
+-- Each source row is checked before flattening. A matching total
+-- length cannot compensate for one short and one long row.
+abbrev pub rectangular : ℕ → X.Rows → Bool
+rectangular n [] = true
+rectangular n (row ∷ rows) = eqb (length row) n && rectangular n rows
+
+pub position : (n : ℕ) (rows : X.Rows) → rectangular n rows ≡ true →
+    (length (X.edges rows) ≡ length rows * n) ×
+    ((i : ℕ) → i < length rows →
+       (length (S.row rows i) ≡ n) ×
+       ((j : ℕ) → j < n → R.at (X.edges rows) (i * n + j) ≡ R.at (S.row rows i) j))
+position n [] good = (sym (N.zero-mul n),λ i bad. absurd (omega only bad))
+position n (row ∷ rows) good =
+   let width : length row ≡ n = grind only good in
+   let tail = position n rows (grind only good) in
+   (omega only (length-append row (X.edges rows),width,tail.0,N.suc-mul (length rows) n),
+     locate width tail.1)
+  where
+    locate : length row ≡ n →
+       ((i : ℕ) → i < length rows →
+           (length (S.row rows i) ≡ n) ×
+           ((j : ℕ) → j < n → R.at (X.edges rows) (i * n + j) ≡ R.at (S.row rows i) j)) →
+       (i : ℕ) → i < length (row ∷ rows) →
+           (length (S.row (row ∷ rows) i) ≡ n) ×
+           ((j : ℕ) → j < n →
+             R.at (X.edges (row ∷ rows)) (i * n + j) ≡ R.at (S.row (row ∷ rows) i) j)
+    locate width ih zero hi =
+        (width,λ j hj.
+           let idx : 0 * n + j ≡ j = omega only (N.zero-mul n) in
+           rw idx (get_or-append row (X.edges rows) 0 j (omega only (width,hj))))
+    locate width ih (suc i) hi =
+        let rest = ih i (omega only hi) in
+        (rest.0,λ j hj.
+          let idx : suc i * n + j - length row ≡ i * n + j = omega only (width,N.suc-mul i n) in
+          get_or-append_right row (X.edges rows) 0 (suc i * n + j)
+             (omega only (width,N.suc-mul i n)) ∙ ap (R.at (X.edges rows)) idx ∙ rest.1 j hj)
+
+abbrev pub coefficients : X.Rows → R.Matrix
+coefficients rows i j = W.word (R.at (S.row rows i) j)
+
+abbrev pub live : ℕ → R.Ids → R.Ids
+live n row = adjacent n (λ j. R.Empty (R.at row j)) (λ j. j)
+
+abbrev pub stage : ℕ → X.Rows → Option Reply → Option R.Ids
+stage n rows reply =
+    cond (rectangular n rows) (read (length rows) n (X.edges rows) reply) none
+
+pub staging : (n : ℕ) (rows : X.Rows) (reply : Option Reply) (out : R.Ids) →
+    stage n rows reply ≡ some out →
+    let m = length rows in
+    Valid m n (X.edges rows) ×
+    Paths m n (coefficients rows) (R.at out) ×
+    ((i : ℕ) → i < m → (length (S.row rows i) ≡ n) ×
+       ((j : ℕ) → S.Has j (live n (S.row rows i)) ↔
+           ((j < n) × (coefficients rows i j ≢ 𝟘))))
+staging n rows reply out done =
+    let m = length rows in let xs = X.edges rows in
+    let test = checked (rectangular n rows) refl done in
+    let shape = position n rows test.0 in
+    let h = (receipt m n xs reply out).0 test.1 in
+    let raw = R.encoded m n xs h.1.0 in
+    let source : R.Encoded m n xs (coefficients rows) =
+          (shape.0,raw.1,λ i j hi hj.
+            let both = raw.2 i j hi hj in
+            let same = ap W.word ((shape.1 i hi).1 j hj) in
+            ((λ empty. sym same ∙ both.0 empty),λ z. both.1 (same ∙ z))) in
+    (h.1,components m n xs out (coefficients rows) source h.2,
+     λ i hi.
+       let row = S.row rows i in
+       let pos = shape.1 i hi in
+       (pos.0,λ j.
+         let pick = adjacency n (λ t. R.Empty (R.at row t)) (λ t. t) j in
+         let absent : j < n → R.Empty (R.at row j) ≡ true ↔ coefficients rows i j ≡ 𝟘 = λ hj.
+             let eq = ap R.Empty (pos.1 j hj) in
+             let iff = source.2 i j hi hj in
+             ((λ u. iff.0 (eq ∙ u)),λ z. sym eq ∙ iff.1 z) in
+         ((λ mem.
+           let pair = pick.0 mem in
+           let hj : j < n = omega only (pair.3,pair.1) in
+           let test : R.Empty (R.at row j) ≡ false =
+               ap (λ k. R.Empty (R.at row k)) pair.3 ∙ pair.2 in
+           (hj,λ z. false≢true (sym test ∙ (absent hj).1 z))),
+          λ pair. pick.1 (j,pair.0,grind only ((absent pair.0).0,pair.1),refl))))
+  where
+    checked : (b : Bool) → rectangular n rows ≡ b →
+      cond b (read (length rows) n (X.edges rows) reply) none ≡ some out →
+      (rectangular n rows ≡ true) × (read (length rows) n (X.edges rows) reply ≡ some out)
+    checked true eq h = (eq,h)
+    checked false eq h = absurd (none-ne-some _ h)
+
+pub ragged :
+    (stage 1 [ [ 1,1 ],[] ] (some (1,[ 1,1,1 ])) ≡ none) ×
+    (stage 1 [ [ 1 ],[ 1 ] ] (some (1,[ 1,1,1 ])) ≡ some [ 1,1,1 ])
+ragged = (refl,refl)

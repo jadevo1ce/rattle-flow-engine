@@ -1,0 +1,669 @@
+-- Replay a returned Bareiss quotient, with no division in the checker.
+-- The trusted source buffer and the returned workspace are separate.
+-- Every live term in a fresh block is read from the latter. In particular
+-- the leading coefficient need not survive any fixed modular projection.
+use CadMinorSpec as G
+use Flow.CadMinorRing as V
+use Flow.CadMinorProjection as P
+use Flow.CadSpecialization as S
+use Flow.PscLayout as L
+use Flow.PscSymbolic as Y
+use Flow.CadMinorChecked as X
+use Flow.CadDeterminant as D
+use Flow.PscKernel as K
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, negative, ◌*ℤ◌, ◌/ℤ◌
+from native.List use length, set, get_or-set_same, get_or-set-ne, length-set, get_or-eq_default, ext_get_or
+from native.Bool use eqb, leb, leb-eq-false_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use dec_lt, ℕ_discrete
+from std.Algebra.Ring use CommRing
+from std.Bool use Bool, true, false, false≢true, cond, ◌||◌
+from std.List use List, [], ◌∷◌
+from reals.Field.CompleteField use 𝟘
+from reals.Dedekind.Real use ℝ_field
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, ap₂, sym, refl, subst, ◌≡◌, ◌∙◌
+from reals.Dedekind use ℝ
+
+minus-pos : (m n : ℕ) → negative m /ℤ pos n ≡ negative (m / n)
+minus-pos zero n = rw (N.zero-div n) refl
+minus-pos (suc m) n = refl
+
+minus-neg : (m n : ℕ) → negative m /ℤ negsuc n ≡ pos (m / suc n)
+minus-neg zero n = rw (N.zero-div (suc n)) refl
+minus-neg (suc m) n = refl
+
+-- Signed division agrees even for two negative operands. No bounds on
+-- the product are used here: the callback checks in mathematical integers.
+pub recover : (x y : ℤ) → y ≢ pos 0 → x *ℤ y /ℤ y ≡ x
+recover (pos m) (pos zero) nz = absurd (nz refl)
+recover (pos m) (pos (suc n)) nz = ap pos (N.mul-div_cancel m (N.zero-lt-suc n))
+recover (pos m) (negsuc n) nz =
+    minus-neg (m * suc n) n ∙ ap pos (N.mul-div_cancel m (N.zero-lt-suc n))
+recover (negsuc m) (pos zero) nz = absurd (nz refl)
+recover (negsuc m) (pos (suc n)) nz =
+    minus-pos (suc m * suc n) (suc n) ∙ ap negative (N.mul-div_cancel (suc m) (N.zero-lt-suc n))
+recover (negsuc m) (negsuc n) nz =
+    ap negative (N.mul-div_cancel (suc m) (N.zero-lt-suc n))
+
+-- x is the current leading entry or a live numerator entry in the
+-- monomial case. Its coefficient is nonzero because zero sums are erased.
+abbrev pub Check : G.Term → G.Term → G.Term → Type 0
+Check x y q = G.valid q.0 × (q.0 + y.0 ≡ x.0) × (q.1 *ℤ y.1 ≡ x.1) × (x.1 ≢ pos 0)
+
+zero-right : (x : ℤ) → x *ℤ pos 0 ≡ pos 0
+zero-right (pos m) = ap pos (N.mul-zero m)
+zero-right (negsuc m) = ap negative (N.mul-zero (suc m))
+
+pub exact : (x y q : G.Term) → Check x y q → (q ≡ G.quotient x y) × G.Exact x y
+exact x y q ok =
+    let nz : y.1 ≢ pos 0 = λ h. ok.3 (sym ok.2 ∙ ap (q.1 *ℤ◌) h ∙ zero-right q.1) in
+    let key : q.0 ≡ x.0 - y.0 = omega only ok.1 in
+    let coefficient = sym (recover q.1 y.1 nz) ∙ ap (◌/ℤ y.1) ok.2 in
+    ((λ i. (key i,coefficient i)),(omega only ok.1,subst G.valid key ok.0,
+     ap (◌*ℤ y.1) (sym coefficient) ∙ ok.2))
+
+abbrev pub Match : G.Buffer → G.Buffer → ℕ → ℕ → Type 0
+Match out xs s n = (i : ℕ) → i < n → G.at out (s + i) ≡ G.at xs (s + i)
+
+write : (out xs : G.Buffer) (s n : ℕ) (q : G.Term) →
+    s + n < length xs → Match out xs s n → G.at out (s + n) ≡ q →
+    Match out (set xs (s + n) q) s (suc n)
+write out xs s n q fit prev last i lt = elim (dec_lt i n) [
+    yes h ↦ prev i h ∙ sym (get_or-set-ne xs (s + n) (s + i) q (0,pos 0)
+        (λ e. omega only (h,e)))
+  | no h ↦ subst (λ j. G.at out (s + j) ≡ G.at (set xs (s + n) q) (s + j))
+        (omega only (h,lt)) (last ∙ sym (get_or-set_same xs (s + n) q (0,pos 0) fit)) ]
+
+-- The numerator at offset 2048 remains private. External terms are
+-- checked in its original insertion order, without reading stale padding.
+abbrev pub Single : G.Buffer → G.Buffer → ℕ → G.Term → ℕ → Type 0
+Single out xs s y n = (i : ℕ) → i < n → Check (G.at xs (2048 + i)) y (G.at out (s + i))
+
+pub single : (out xs : G.Buffer) (s : ℕ) (y : G.Term) (n : ℕ) →
+    2176 ≤ s → s + n ≤ length xs → n ≤ 128 → Single out xs s y n →
+    let ys = G.mono xs s y n in
+    G.Mono xs s y n × Match out ys s n × (length ys ≡ length xs) ×
+    ((i : ℕ) → i < s → G.at ys i ≡ G.at xs i)
+single out xs s y zero lo room cap ok = (refl,(λ i h. absurd omega),refl,λ i h. refl)
+single out xs s y (suc n) lo room cap ok =
+    let prev = single out xs s y n lo (omega only room) (omega only cap)
+          (λ i h. ok i (omega only h)) in
+    let ys = G.mono xs s y n in
+    let q = G.at out (s + n) in
+    let x = G.at ys (2048 + n) in
+    let r = G.quotient x y in
+    let h = exact x y q (subst (λ t. Check t y q)
+          (sym (prev.3 _ (omega only (lo,cap)))) (ok n omega)) in
+    ((prev.0,h.1),write out ys s n r (omega only (room,prev.2)) prev.1 h.0,
+      length-set ys (s + n) r ∙ prev.2,λ i lt.
+        get_or-set-ne ys (s + n) i r (0,pos 0) (λ e. omega only (lt,e)) ∙ prev.3 i lt)
+
+-- At most 128 iterations. After an empty residual the remaining
+-- iterations read nothing, change nothing and charge nothing.
+abbrev pub next : ℕ → G.Row → G.Long → G.Term → G.Long
+next s d z q =
+    let r = G.inner (z.0,z.1) 2048 q d.0 true d.1 in
+    cond (eqb z.1 0) z (set r.0 (s + z.2) q,r.1,suc z.2,z.3 + z.1 + d.1)
+
+abbrev pub entry : G.Buffer → ℕ → G.Long → G.Term
+entry out s z = G.at out (s + z.2)
+
+abbrev pub Step : G.Buffer → ℕ → G.Row → G.Long → Type 0
+Step out s d z =
+    let q = entry out s z in
+    0 < z.1 → Check (G.lead z.0 2048 z.1) (G.lead z.0 d.0 d.1) q ×
+      G.Inner (z.0,z.1) 2048 q d.0 true d.1
+
+abbrev pub walk : G.Buffer → ℕ → G.Row → G.Long → ℕ → G.Long
+walk out s d z zero = z
+walk out s d z (suc i) =
+    let u = walk out s d z i in next s d u (entry out s u)
+
+abbrev pub Steps : G.Buffer → ℕ → G.Row → G.Long → ℕ → Type 0
+Steps out s d z zero = Unit
+Steps out s d z (suc i) = Steps out s d z i × Step out s d (walk out s d z i)
+
+pub step : (out : G.Buffer) (s : ℕ) (d : G.Row) (z : G.Long) → Step out s d z →
+    G.Digit d z × (next s d z (entry out s z) ≡ G.digit s d z)
+step out s d z ok =
+    let x = G.lead z.0 2048 z.1 in
+    let y = G.lead z.0 d.0 d.1 in
+    let q = entry out s z in
+    let live = λ (h : 0 < z.1). exact x y q (ok h).0 in
+    ((λ h. ((live h).1,subst (λ t. G.Inner (z.0,z.1) 2048 t d.0 true d.1)
+          (live h).0 (ok h).1)),
+     elim (ℕ_discrete z.1 0) [
+       yes empty ↦ rw ((eqb-eq-true_iff z.1 0).1 empty) refl
+     | no nz ↦ ap (next s d z) (live (omega only nz)).0 ])
+
+-- Simulation includes the exact charge (state field 3), the residual,
+-- the live quotient length, and every write to the private workspace.
+pub simulation : (out : G.Buffer) (s : ℕ) (d : G.Row) (z : G.Long) (i : ℕ) →
+    Steps out s d z i → G.Digits s d z i × (walk out s d z i ≡ G.long s d z i)
+simulation out s d z zero ok = (refl,refl)
+simulation out s d z (suc i) ok =
+    let h = simulation out s d z i ok.0 in
+    let u = walk out s d z i in
+    let p = step out s d u ok.1 in
+    ((h.0,subst (G.Digit d) h.1 p.0),p.1 ∙ ap (G.digit s d) h.1)
+
+abbrev pub Recorded : G.Buffer → ℕ → G.Long → Type 0
+Recorded out s z = Match out z.0 s z.2
+
+mod _ {ℓ} {R : Type ℓ} (J : CommRing R) (f : G.Term → R) (law : V.Laws J f) where
+  -- The subtract loop only writes [2048,2176). Its writes cannot change
+  -- an already accepted quotient term, nor a source divisor.
+  advance : (out xs : G.Buffer) (s n : ℕ) (d : G.Row) (z : G.Long) (i : ℕ) →
+      2176 ≤ s → s + 128 ≤ length xs → i < 128 → G.Source s d → V.Row xs d →
+      V.Progress J f xs s n d i z → Recorded out s z → Step out s d z →
+      Recorded out s (next s d z (entry out s z))
+  advance out xs s n d z i low room cap src vd prev prior ok = elim (ℕ_discrete z.1 0) [
+      yes empty ↦ rw ((eqb-eq-true_iff z.1 0).1 empty) prior
+    | no nz ↦
+        let op = ok (omega only nz) in
+        let q = entry out s z in
+        let r = G.inner (z.0,z.1) 2048 q d.0 true d.1 in
+        let a = V.inner J f law (z.0,z.1) 2048 q d.0 true d.1
+            (omega only (low,room,prev.0)) prev.4 op.0.0
+            (V.still xs z.0 s d prev.1 src vd) src.2 op.1 in
+        let hold : Match out r.0 s z.2 = λ j lt.
+              prior j lt ∙ sym (a.2 (s + j) (inr (omega only low))) in
+        rw ((eqb-eq-false_iff z.1 0).1 nz)
+          (write out r.0 s z.2 q (omega only (room,cap,prev.2,prev.0,a.0)) hold refl) ]
+
+  pub recorded : (out xs : G.Buffer) (s n : ℕ) (d : G.Row) (w i : ℕ) →
+      2176 ≤ s → s + 128 ≤ length xs → i ≤ 128 → G.Source s d →
+      V.Row xs d → V.Valid xs 2048 n → Steps out s d (xs,n,0,w) i →
+      Recorded out s (walk out s d (xs,n,0,w) i)
+  recorded out xs s n d w zero low room cap src vd valid ok = λ j lt. absurd omega
+  recorded out xs s n d w (suc i) low room cap src vd valid ok =
+      let z : G.Long = (xs,n,0,w) in
+      let h = simulation out s d z i ok.0 in
+      let progress = V.long J f law xs s n d w i low room (omega only cap) src vd valid h.0 in
+      let before = recorded out xs s n d w i low room (omega only cap) src vd valid ok.0 in
+      advance out xs s n d (walk out s d z i) i low room (omega only cap) src vd
+         (subst (V.Progress J f xs s n d i) (sym h.1) progress) before ok.1
+
+-- k and bill are the width and cost at this point of the replay.
+-- A monomial unit is free. For all other monomials one unit is charged
+-- for each original numerator term. A multi-term divisor charges the
+-- two current lengths at every nonempty residual, including the last.
+abbrev pub Division : G.Buffer → G.Buffer → ℕ → ℕ → G.Row → ℕ → ℕ → ℕ → Type 0
+Division out xs s n d w k bill =
+    (d.1 ≡ 1 → Single out xs s (G.at xs d.0) n × (k ≡ n)
+       × (bill ≡ cond (G.unit (G.at xs d.0)) w (w + n))) ×
+    (1 < d.1 → let z : G.Long = (xs,n,0,w) in
+       let u = walk out s d z 128 in
+       Steps out s d z 128 × (u.1 ≡ 0) × (k ≡ u.2) × (bill ≡ u.3))
+
+abbrev pub Bound : G.Buffer → ℕ → ℕ → ℕ → G.Result → Type 0
+Bound out s k bill u = (k ≡ u.1) × (bill ≡ u.2) × Match out u.0 s u.1
+
+mod _ {ℓ} {R : Type ℓ} (J : CommRing R) (f : G.Term → R) (law : V.Laws J f) where
+  pub division : (out xs : G.Buffer) (s n : ℕ) (d : G.Row) (w k bill : ℕ) →
+      2176 ≤ s → s + 128 ≤ length xs → n ≤ 128 → G.Source s d → 0 < d.1 →
+      V.Row xs d → V.Valid xs 2048 n → Division out xs s n d w k bill →
+      G.Divide xs s n d w × Bound out s k bill (G.divide xs s n d w)
+  division out xs s n d w k bill lo room cap src nz vd valid ok =
+      let a = λ (one : d.1 ≡ 1). single out xs s (G.at xs d.0) n lo
+            (omega only (room,cap)) cap (ok.0 one).0 in
+      let z : G.Long = (xs,n,0,w) in
+      let b = λ (many : 1 < d.1). simulation out s d z 128 (ok.1 many).0 in
+      let proof : G.Divide xs s n d w = ((λ one. (a one).0),
+            λ many. ((b many).0,ap (λ u. u.1) (sym (b many).1) ∙ (ok.1 many).1)) in
+      (proof,elim (ℕ_discrete d.1 1) [
+         yes one ↦ rw ((eqb-eq-true_iff d.1 1).1 one)
+            ((ok.0 one).1,(ok.0 one).2,(a one).1)
+       | no ne ↦
+          let many : 1 < d.1 = omega only (nz,ne) in
+          let trace = ok.1 many in
+          let h = (b many).1 in
+          let seen = recorded J f law out xs s n d w 128 lo room omega src vd valid trace.0 in
+          rw ((eqb-eq-false_iff d.1 1).1 ne)
+            (trace.2 ∙ ap (λ u. u.2) h,trace.3 ∙ ap (λ u. u.3) h,subst (Recorded out s) h seen) ])
+
+-- Materialize only a private state. The checker never writes out.
+-- In the single-divisor branch read n submitted terms in insertion order.
+abbrev pub copy : G.Buffer → G.Buffer → ℕ → ℕ → G.Buffer
+copy out xs s zero = xs
+copy out xs s (suc n) = set (copy out xs s n) (s + n) (G.at out (s + n))
+
+pub restored : (out xs : G.Buffer) (s : ℕ) (y : G.Term) (n : ℕ) →
+    2176 ≤ s → s + n ≤ length xs → n ≤ 128 → Single out xs s y n →
+    copy out xs s n ≡ G.mono xs s y n
+restored out xs s y zero low room cap ok = refl
+restored out xs s y (suc n) low room cap ok =
+    let prior : Single out xs s y n = λ i h. ok i (omega only h) in
+    let before = single out xs s y n low (omega only room) (omega only cap) prior in
+    let ys = G.mono xs s y n in
+    let x = G.at ys (2048 + n) in
+    let q = G.at out (s + n) in
+    let checked = exact x y q (subst (λ t. Check t y q)
+          (sym (before.3 _ (omega only (low,cap)))) (ok n omega)) in
+    ap₂ (λ zs u. set zs (s + n) u)
+       (restored out xs s y n low (omega only room) (omega only cap) prior) checked.0
+
+abbrev pub materialize : G.Buffer → G.Buffer → ℕ → G.Row → G.Row → G.Row → G.Row → G.Row → ℕ → G.Buffer
+materialize out xs s a b c e d w =
+    let p = G.outer (xs,0) 2048 a.0 b false a.1 in
+    let q = G.outer p 2048 c.0 e true c.1 in
+    let z : G.Long = (q.0,q.1,0,w + a.1 * b.1 + c.1 * e.1) in
+    cond (eqb d.1 1) (copy out q.0 s q.1) (walk out s d z 128).0
+
+
+-- A non-skipped cell. The product loops are exactly those of CadMinorSpec,
+-- including insertion order, deletion on cancellation, per-insert capacity
+-- and the no-carry guard. The checker reads only proposed quotient words.
+abbrev pub Cell : G.Buffer → G.Buffer → ℕ → G.Row → G.Row → G.Row → G.Row → G.Row →
+    ℕ → ℕ → ℕ → Type 0
+Cell out xs s a b c e d w k bill =
+    let p = G.outer (xs,0) 2048 a.0 b false a.1 in
+    let q = G.outer p 2048 c.0 e true c.1 in
+    (2176 ≤ s) × (s + 128 ≤ 67711) × G.Source s a × G.Source s b × G.Source s c ×
+    G.Source s e × G.Source s d × (0 < d.1) ×
+    G.Outer (xs,0) 2048 a.0 b false a.1 × G.Outer p 2048 c.0 e true c.1 ×
+    Division out q.0 s q.1 d (w + a.1 * b.1 + c.1 * e.1) k bill
+
+abbrev pub Inputs : G.Buffer → G.Row → G.Row → G.Row → G.Row → G.Row → Type 0
+Inputs xs a b c e d =
+    (length xs ≡ 67712) × V.Row xs a × V.Row xs b × V.Row xs c × V.Row xs e × V.Row xs d
+
+mod _ {ℓ} {R : Type ℓ} (J : CommRing R) (f : G.Term → R) (law : V.Laws J f) where
+  infixl 70 ◌*ʳ◌
+  open J use ◌*◌ as ◌*ʳ◌
+
+  pub checked : (out xs : G.Buffer) (s : ℕ) (a b c e d : G.Row) (w k bill : ℕ) →
+      Inputs xs a b c e d → Cell out xs s a b c e d w k bill →
+      let r = G.update xs s a b c e d w in
+      G.Update xs s a b c e d w × Bound out s k bill r ×
+        (materialize out xs s a b c e d w ≡ r.0)
+  checked out xs s a b c e d w k bill inputs ok =
+      let p = G.outer (xs,0) 2048 a.0 b false a.1 in
+      let q = G.outer p 2048 c.0 e true c.1 in
+      let w' = w + a.1 * b.1 + c.1 * e.1 in
+      let h = V.outer J f law (xs,0) 2048 a.0 b false a.1 (omega only inputs.0)
+            (λ i lt. absurd omega) inputs.1 inputs.2 ok.2.2 ok.3.2 ok.8 in
+      let kept : V.Kept xs p.0 s = λ i lt safe. h.2 i safe in
+      let j = V.outer J f law p 2048 c.0 e true c.1 (omega only (inputs.0,h.0)) h.3
+            (V.still xs p.0 s c kept ok.4 inputs.3)
+            (V.still xs p.0 s e kept ok.5 inputs.4) ok.4.2 ok.5.2 ok.9 in
+      let before : V.Kept xs q.0 s = λ i lt safe. j.2 i safe ∙ h.2 i safe in
+      let u = division J f law out q.0 s q.1 d w' k bill ok.0
+            (omega only (ok.1,j.0,h.0,inputs.0)) j.1 ok.6 ok.7
+            (V.still xs q.0 s d before ok.6 inputs.5) j.3 ok.10 in
+      ((ok.0,ok.1,ok.2,ok.3,ok.4,ok.5,ok.6,ok.7,ok.8,ok.9,u.0),u.1,elim (ℕ_discrete d.1 1) [
+         yes one ↦ rw ((eqb-eq-true_iff d.1 1).1 one)
+             (restored out q.0 s (G.at q.0 d.0) q.1 ok.0
+              (omega only (inputs.0,ok.1,h.0,j.0,j.1)) j.1 (ok.10.0 one).0)
+       | no ne ↦ rw ((eqb-eq-false_iff d.1 1).1 ne)
+           (ap (λ u. u.0) (simulation out s d (q.0,q.1,0,w') 128 (ok.10.1 (omega only (ok.7,ne))).0).1) ])
+
+  -- The equality is symbolic. Even a point where the denominator
+  -- specializes to zero needs no field cancellation.
+  pub sound : (out xs : G.Buffer) (s : ℕ) (a b c e d : G.Row) (w k bill : ℕ) →
+      Inputs xs a b c e d → Cell out xs s a b c e d w k bill →
+      D.◌-◌ J (V.read J f xs a *ʳ V.read J f xs b) (V.read J f xs c *ʳ V.read J f xs e)
+        ≡ V.read J f xs d *ʳ V.eval J f out s k
+  sound out xs s a b c e d w k bill inputs ok =
+      let r = G.update xs s a b c e d w in
+      let h = checked out xs s a b c e d w k bill inputs ok in
+      let result = V.update J f law xs s a b c e d w inputs.0 inputs.1 inputs.2
+            inputs.3 inputs.4 inputs.5 h.0 in
+      let readback = ap (V.eval J f out s) h.1.0 ∙
+            V.eval-cong J f out r.0 s r.1 h.1.2 in
+      result.4 ∙ ap (V.read J f xs d *ʳ◌) (sym readback)
+-- The preceding ring-parametric proof includes structural lemmas.
+-- Instantiate it to project only these lemmas. No evaluated value
+-- is used to compare the output, even at the origin.
+abbrev origin : List ℝ
+origin = [ 𝟘,𝟘,𝟘,𝟘 ]
+
+pub fixed : (out xs : G.Buffer) (s : ℕ) (a b c e d : G.Row) (w k bill : ℕ) →
+    Inputs xs a b c e d → Cell out xs s a b c e d w k bill →
+    let u = G.update xs s a b c e d w in
+    G.Update xs s a b c e d w × Bound out s k bill u × V.Kept xs u.0 s ×
+      (materialize out xs s a b c e d w ≡ u.0)
+fixed out xs s a b c e d w k bill inputs ok =
+    let f = V.term origin in
+    let law = V.real origin refl in
+    let r = checked K.real f law out xs s a b c e d w k bill inputs ok in
+    let kept = (V.update K.real f law xs s a b c e d w
+           inputs.0 inputs.1 inputs.2 inputs.3 inputs.4 inputs.5 r.0).2 in
+    (r.0,r.1,kept,r.2)
+
+-- Two accepting workspaces for the same input must agree word for
+-- word in every live slot. In particular, adding a multiple of a prime
+-- to one coefficient cannot escape this test. Padding is unconstrained.
+pub unique : (out other xs : G.Buffer) (s : ℕ) (a b c e d : G.Row) (w k l bill charge : ℕ) →
+    Inputs xs a b c e d → Cell out xs s a b c e d w k bill → Cell other xs s a b c e d w l charge →
+    (k ≡ l) × (bill ≡ charge) × Match out other s k
+unique out other xs s a b c e d w k l bill charge inputs ok ok' =
+    let p = (fixed out xs s a b c e d w k bill inputs ok).1 in
+    let q = (fixed other xs s a b c e d w l charge inputs ok').1 in
+    (p.0 ∙ sym q.0,p.1 ∙ sym q.1,λ i lt.
+       let live = subst (i <◌) p.0 lt in p.2 i live ∙ sym (q.2 i live))
+
+-- A link only speaks about a live descriptor. Its source is either in the
+-- immutable input prefix or in an earlier completed block, never scratch.
+abbrev pub Link : G.Buffer → G.State → G.Row → Type 0
+Link out z r = G.Source z.3 r × V.Row z.1 r × Match out z.1 r.0 r.1
+
+abbrev Table : G.Buffer → G.State → List G.Row → Type 0
+Table out z rs = (i : ℕ) → Link out z (G.slot rs i)
+
+abbrev pub Ready : G.Buffer → G.State → Type 0
+Ready out z = (length z.1 ≡ 67712) × Link out z z.4 × Table out z z.0
+
+abbrev pub Frame : G.Buffer → G.State → G.State → Type 0
+Frame out z t = Ready out t × ((r : G.Row) → Link out z r → Link out t r)
+
+unchanged : (out : G.Buffer) (z : G.State) → Ready out z → Frame out z z
+unchanged out z ok = (ok,λ r h. h)
+
+put : (out : G.Buffer) (z : G.State) (rs : List G.Row) (i : ℕ) (r : G.Row) →
+    Table out z rs → Link out z r → Table out z (set rs i r)
+put out z rs i r good live j = elim (ℕ_discrete i j) [
+    no ne ↦ subst (Link out z) (sym (get_or-set-ne rs i j r (0,0) ne)) (good j)
+  | yes eq ↦
+      let h : Link out z (G.slot (set rs i r) i) = elim (dec_lt i (length rs)) [
+          yes lt ↦ subst (Link out z) (sym (get_or-set_same rs i r (0,0) lt)) live
+        | no ge ↦
+            let a = get_or-eq_default rs (0,0) {n = i} (omega only ge) in
+            let b = get_or-eq_default (set rs i r) (0,0) {n = i}
+                 (omega only (ge,length-set rs i r)) in
+            subst (Link out z) (a ∙ sym b) (good i) ] in
+      subst (λ u. Link out z (G.slot (set rs i r) u)) eq h ]
+
+permutation : (out : G.Buffer) (z : G.State) (n k p j : ℕ) → Ready out z →
+    Table out z (G.swap n k p z.0 j)
+permutation out z n k p zero ok = ok.2
+permutation out z n k p (suc j) ok =
+    let rs = G.swap n k p z.0 j in
+    let h = permutation out z n k p j ok in
+    let a = k * n + j in
+    let b = p * n + j in
+    put out z (set rs a (G.slot rs b)) b (G.slot rs a) (put out z rs a (G.slot rs b) h (h b)) (h a)
+
+abbrev replaced : G.State → ℕ → G.Result → G.State
+replaced z index q = (set z.0 index (z.3,q.1),q.0,q.2,z.3 + 128,z.4,z.5)
+
+abbrev submitted : G.Buffer → G.State → ℕ → G.Row → G.Row → G.Row → G.Row → ℕ → ℕ → G.State
+submitted out z index a b c e k bill =
+    replaced z index (materialize out z.1 z.3 a b c e z.4 z.2,k,bill)
+
+safe : (r : G.Row) (s i : ℕ) → G.Source s r → i < r.1 →
+    (r.0 + i < 2048) ⊎ (2176 ≤ r.0 + i)
+safe r s i src lt = elim (dec_lt r.0 2176) [
+    yes h ↦ inl (omega only (lt,src.2 h))
+  | no h ↦ inr (omega only h) ]
+
+pub append-block : (out : G.Buffer) (z : G.State) (index : ℕ) (a b c e : G.Row) (k bill : ℕ) →
+    Ready out z → Inputs z.1 a b c e z.4 → Cell out z.1 z.3 a b c e z.4 z.2 k bill →
+    let u = G.update z.1 z.3 a b c e z.4 z.2 in
+    G.Update z.1 z.3 a b c e z.4 z.2 × (submitted out z index a b c e k bill ≡ replaced z index u)
+      × Frame out z (replaced z index u)
+append-block out z index a b c e k bill ready inputs ok =
+    let u = G.update z.1 z.3 a b c e z.4 z.2 in
+    let t = replaced z index u in
+    let p = fixed out z.1 z.3 a b c e z.4 z.2 k bill inputs ok in
+    let result = V.update K.real (V.term origin) (V.real origin refl) z.1 z.3 a b c e z.4 z.2
+          inputs.0 inputs.1 inputs.2 inputs.3 inputs.4 inputs.5 p.0 in
+    let hold : (r : G.Row) → Link out z r → Link out t r =
+          λ r h. ((h.0.0,omega only h.0.1,h.0.2),V.still z.1 u.0 z.3 r p.2 h.0 h.1,
+            λ i lt. h.2 i lt ∙ sym (p.2 _ (omega only (lt,h.0.1)) (safe r z.3 i h.0 lt))) in
+    let fresh : Link out t (z.3,u.1) =
+          ((result.1,omega only result.1,λ bad. absurd (omega only (bad,ok.0))),result.3,p.1.2) in
+    let write-eq : (materialize out z.1 z.3 a b c e z.4 z.2,k,bill) ≡ u =
+          λ i. (p.3 i,p.1.0 i,p.1.1 i) in
+    (p.0,ap (replaced z index) write-eq,
+      ((result.0 ∙ inputs.0,hold z.4 ready.1,
+        put out t z.0 index (z.3,u.1) (λ i. hold _ (ready.2 i)) fresh),hold))
+
+-- Only affected coordinates consume a block. The host's skip of a
+-- complete row is the first equality branch of G.skip at every column.
+abbrev pub Visit : G.Buffer → ℕ → ℕ → ℕ → G.State → G.State → Type 0
+Visit out n k i z t =
+    let a = G.slot z.0 (k * n + k) in
+    let b = G.slot z.0 i in
+    let c = G.slot z.0 (i / n * n + k) in
+    let e = G.slot z.0 (k * n + i % n) in
+    let ignore = leb (i / n) k || leb (i % n) k in
+    ((ignore ≡ true) × (t ≡ z)) ⊎
+    ((ignore ≡ false) × (((G.skip a b c e z.4 ≡ true) × (t ≡ z)) ⊎
+       ((G.skip a b c e z.4 ≡ false) × (size : ℕ) × (bill : ℕ) ×
+        Cell out z.1 z.3 a b c e z.4 z.2 size bill ×
+        (t ≡ submitted out z i a b c e size bill))))
+
+pub visit : (out : G.Buffer) (n k i : ℕ) (z t : G.State) → Ready out z → Visit out n k i z t →
+    G.Step n k i z × (t ≡ G.step n k i z) × Frame out z t
+visit out n k i z t ready (inl h) =
+    let disjoint : k < i / n → k < i % n → ⊥ = λ x y.
+          let off = (leb-eq-false_iff (i / n) k).1 x in
+          let off' = (leb-eq-false_iff (i % n) k).1 y in
+          false≢true (rw (off,off') at h.0) in
+    ((λ x y _. absurd (disjoint x y)),rw h.0 h.1,
+      subst (Frame out z) (sym h.1) (unchanged out z ready))
+visit out n k i z t ready (inr (active,inl h)) =
+    ((λ _ _ no. absurd (false≢true (sym no ∙ h.0))),rw (active,h.0) h.1,
+      subst (Frame out z) (sym h.1) (unchanged out z ready))
+visit out n k i z t ready (inr (active,inr h)) =
+    let a = k * n + k in
+    let c = i / n * n + k in
+    let e = k * n + i % n in
+    let p = append-block out z i (G.slot z.0 a) (G.slot z.0 i) (G.slot z.0 c) (G.slot z.0 e)
+          h.1 h.2 ready (ready.0,(ready.2 a).1,(ready.2 i).1,(ready.2 c).1,(ready.2 e).1,
+          ready.1.1) h.3 in
+    let eq = h.4 ∙ p.1 in
+    ((λ _ _ _. p.0),rw (active,h.0) eq,subst (Frame out z) (sym eq) p.2)
+
+abbrev pub Visits : G.Buffer → ℕ → ℕ → G.State → ℕ → G.State → Type 0
+Visits out n k z zero t = t ≡ z
+Visits out n k z (suc i) t =
+    (u : G.State) × Visits out n k z i u × Visit out n k i u t
+
+pub visits : (out : G.Buffer) (n k : ℕ) (z : G.State) (i : ℕ) (t : G.State) →
+    Ready out z → Visits out n k z i t →
+    G.Cells n k z i × (t ≡ G.cells n k z i) × Frame out z t
+visits out n k z zero t ready ok =
+    (refl,ok,subst (Frame out z) (sym ok) (unchanged out z ready))
+visits out n k z (suc i) t ready ok =
+    let prev = visits out n k z i ok.0 ready ok.1 in
+    let h = visit out n k i ok.0 t prev.2.0 ok.2 in
+    ((prev.0,subst (G.Step n k i) prev.1 h.0),h.1 ∙ ap (G.step n k i) prev.1,
+      (h.2.0,λ r p. h.2.1 r (prev.2.1 r p)))
+
+when : (a : Bool) (x y : G.State) → a ≡ true → x ≡ cond a x y
+when true x y ok = refl
+when false x y ok = absurd (false≢true ok)
+
+otherwise : (a : Bool) (x y : G.State) → a ≡ false → y ≡ cond a x y
+otherwise false x y ok = refl
+otherwise true x y ok = absurd (false≢true (sym ok))
+
+-- No untrusted pivot index is accepted. The pivot scan sees only the
+-- reconstructed descriptors. Exact ties retain the first nonempty row.
+abbrev finish : ℕ → ℕ → G.State → G.State → G.State
+finish n k r u = (u.0,u.1,u.2,u.3,G.slot r.0 (k * n + k),false)
+
+abbrev pub Column : G.Buffer → ℕ → ℕ → G.State → G.State → Type 0
+Column out n k z t =
+    let p = (G.pivot n k z.0 n).0 in
+    let r = G.permute n k p z in
+    ((z.5 ≡ true) × (t ≡ z)) ⊎
+    ((z.5 ≡ false) × (((p ≡ n) × (t ≡ (z.0,z.1,z.2,z.3,z.4,true))) ⊎
+       ((p ≢ n) × (u : G.State) × Visits out n k r (n * n) u × (t ≡ finish n k r u))))
+
+pub column : (out : G.Buffer) (n k : ℕ) (z t : G.State) →
+    Ready out z → Column out n k z t →
+    G.Stage n k z × (t ≡ G.stage n k z) × Frame out z t
+column out n k z t ready (inl h) =
+    ((λ no _. absurd (false≢true (sym no ∙ h.0))),h.1 ∙ when z.5 z _ h.0,
+      subst (Frame out z) (sym h.1) (unchanged out z ready))
+column out n k z t ready (inr (active,inl h)) =
+    let p = (G.pivot n k z.0 n).0 in
+    let eq = (eqb-eq-true_iff p n).1 h.0 in
+    let w : G.State = (z.0,z.1,z.2,z.3,z.4,true) in
+    let progress : Frame out z w = (ready,λ r seen. seen) in
+    ((λ _ lt. absurd (omega only (lt,h.0))),h.1 ∙ when (eqb p n) w _ eq ∙ otherwise z.5 z _ active,
+      subst (Frame out z) (sym h.1) progress)
+column out n k z t ready (inr (active,inr h)) =
+    let p = (G.pivot n k z.0 n).0 in
+    let r = G.permute n k p z in
+    let eq = (eqb-eq-false_iff p n).1 h.0 in
+    let start : Ready out r = (ready.0,ready.1,permutation out z n k p n ready) in
+    let pass = visits out n k r (n * n) h.1 start h.2 in
+    let updated = pass.2.1 _ (start.2 (k * n + k)) in
+    let progress : Frame out z (finish n k r h.1) =
+         ((pass.2.0.0,updated,pass.2.0.2),pass.2.1) in
+    ((λ _ _. pass.0),h.3 ∙ ap (finish n k r) pass.1 ∙
+      otherwise (eqb p n) _ _ eq ∙ otherwise z.5 z _ active,
+      subst (Frame out z) (sym h.3) progress)
+
+abbrev pub Replay : G.Buffer → ℕ → List G.Row → G.Buffer → ℕ → G.State → Type 0
+Replay out n rs xs zero t = t ≡ (rs,xs,0,2176,(0,1),false)
+Replay out n rs xs (suc k) t =
+    (z : G.State) × Replay out n rs xs k z × Column out n k z t
+
+pub replay : (out : G.Buffer) (n : ℕ) (rs : List G.Row) (xs : G.Buffer) (k : ℕ) (t : G.State) →
+    Ready out (G.run n rs xs 0) → Replay out n rs xs k t →
+    G.Run n rs xs k × (t ≡ G.run n rs xs k) × Ready out t
+replay out n rs xs zero t ready ok = (refl,ok,subst (Ready out) (sym ok) ready)
+replay out n rs xs (suc k) t ready ok =
+    let prev = replay out n rs xs k ok.0 ready ok.1 in
+    let h = column out n k ok.0 t prev.2 ok.2 in
+    ((prev.0,subst (G.Stage n k) prev.1 h.0),h.1 ∙ ap (G.stage n k) prev.1,h.2.0)
+
+-- The saved prefix only extends through the last packed input. Do not
+-- require equality of the unused tail, scratch, or block padding.
+abbrev pub Saved : List G.Row → G.Buffer → G.Buffer → ℕ → Type 0
+Saved rs xs out count = (0 < count) × (count ≤ 2048) × Match out xs 0 count ×
+    ((i : ℕ) → i < length rs → let r = G.slot rs i in r.0 + r.1 ≤ count)
+
+entries : (xs : G.Buffer) (s t : ℕ) → G.Entries xs s t → V.Valid xs s t
+entries xs s zero h i hi = absurd omega
+entries xs s (suc t) h i hi = elim (dec_lt i t) [
+    yes lt ↦ entries xs s t h.0 i lt
+  | no ge ↦ subst (λ j. G.valid (G.at xs (s + j)).0) (omega only (hi,ge)) h.1 ]
+
+incoming : (n : ℕ) (rs : List G.Row) (xs out : G.Buffer) (count t : ℕ) →
+    Saved rs xs out count → t ≤ length rs → G.Inputs rs xs t →
+    (i : ℕ) → i < t → Link out (G.run n rs xs 0) (G.slot rs i)
+incoming n rs xs out count zero saved le given i hi = absurd omega
+incoming n rs xs out count (suc t) saved le given i hi = elim (dec_lt i t) [
+    yes lt ↦ incoming n rs xs out count t saved (omega only le) given.0 i lt
+  | no ge ↦
+      let r = G.slot rs t in
+      let fit = saved.3 t (omega only le) in
+      let link : Link out (G.run n rs xs 0) r =
+          ((given.1,omega only given.2,λ _. given.2),entries xs r.0 r.1 given.4,
+           λ j lt. let k = r.0 + j in
+             let eq : 0 + k ≡ k = omega in
+             sym (ap (G.at out) eq) ∙ saved.2 k (omega only (lt,fit)) ∙ ap (G.at xs) eq) in
+      subst (λ j. Link out (G.run n rs xs 0) (G.slot rs j)) (omega only (ge,hi)) link ]
+
+pub start : (n budget : ℕ) (rs : List G.Row) (xs out : G.Buffer) (count : ℕ) →
+    G.shape n budget rs xs → Saved rs xs out count → Ready out (G.run n rs xs 0)
+start n budget rs xs out count shape saved =
+    let unit : G.valid (G.at xs 0).0 =
+          subst G.valid (sym (ap (λ t. t.0) shape.5)) (omega,omega,omega,omega) in
+    let valid : V.Valid xs 0 1 =
+          λ i hi. subst (λ j. G.valid (G.at xs j).0) {x = 0} {y = 0 + i} (omega only hi) unit in
+    let empty : Link out (G.run n rs xs 0) (0,0) =
+          ((omega,omega,λ _. omega),(λ i lt. absurd omega),(λ i lt. absurd omega)) in
+    (shape.4,((omega,omega,λ _. omega),valid,λ i lt. saved.2 i (omega only (lt,saved.0))),
+     λ i. elim (dec_lt i (length rs)) [
+       yes lt ↦ incoming n rs xs out count (length rs) saved omega shape.6 i lt
+     | no ge ↦ subst (Link out (G.run n rs xs 0))
+         (sym (get_or-eq_default rs (0,0) {n = i} (omega only ge))) empty ])
+
+head : (out : G.Buffer) (n : ℕ) (z : G.State) → Ready out z →
+    Match out z.1 (G.head n z).0 (G.head n z).1
+head out n z ready =
+    let r = G.slot z.0 (n * n - 1) in
+    let choose : (b : Bool) → let a = cond b (0,0) r in Match out z.1 a.0 a.1 =
+          elim [ true ↦ (λ i lt. absurd omega) | false ↦ (ready.2 (n * n - 1)).2 ] in
+    choose z.5
+
+-- Observation equality, not equality of the whole dirty workspace.
+-- The replay derives the final row descriptors and the exact work,
+-- including an early singular pivot, independently of the claimed status.
+abbrev pub Accepted : ℕ → ℕ → List G.Row → G.Buffer → X.Result → List G.Row → G.Buffer → Type 0
+Accepted n budget rs xs r rows out =
+    G.shape n budget rs xs × X.Bounds budget r × (length out ≡ 67712) ×
+    (count : ℕ) × Saved rs xs out count ×
+    (z : G.State) × Replay out n rs xs (n - 1) z ×
+    (r ≡ (1,(G.head n z).0,(G.head n z).1,z.2)) ×
+    (rows ≡ G.publish n z) × (G.at out 67711 ≡ (r.2,pos r.3))
+
+pub verified : (n budget : ℕ) (rs : List G.Row) (xs : G.Buffer) (r : X.Result)
+    (rows : List G.Row) (out : G.Buffer) → Accepted n budget rs xs r rows out →
+    let z = X.final n rs xs in let ideal = G.stamp n z in
+    (r.0 ≡ 1) × X.Run n budget rs xs r rows ideal × (X.read out r ≡ X.read ideal r)
+verified n budget rs xs r rows out ok =
+    let t = ok.5 in
+    let z = X.final n rs xs in
+    let ideal = G.stamp n z in
+    let replayed = replay out n rs xs (n - 1) t (start n budget rs xs out ok.3 ok.0 ok.4) ok.6 in
+    let eq = replayed.1 in
+    let code = ap (λ a. a.0) ok.7 in
+    let status = ok.7 ∙ ap (λ u. (1,(G.head n u).0,(G.head n u).1,u.2)) eq in
+    let answer : X.Exact n z r rows ideal = (status,ok.8 ∙ ap (G.publish n) eq,refl) in
+    let contract : X.Run n budget rs xs r rows ideal =
+          ((λ ne. absurd (ne code)),(λ _. ok.0),(λ _. ok.1),(λ _. replayed.0),(λ _. answer)) in
+    let ready = subst (Ready out) eq replayed.2 in
+    let live : Match out z.1 r.1 r.2 =
+          subst (λ a. Match out z.1 a.1 a.2) (sym status) (head out n z ready) in
+    let size = X.size out r (omega only (ok.2,ok.1.2)) in
+    let len = length-set z.1 67711 ((G.head n z).1,pos z.2) ∙ ready.0 in
+    let size' = X.size ideal r (omega only (len,ok.1.2)) in
+    (code,contract,ext_get_or (0,pos 0) (X.read out r) (X.read ideal r) (size ∙ sym size')
+         (λ i hi. let lt : i < r.2 = omega only (hi,size) in
+           X.item out r i lt ∙ live i lt ∙ sym (X.live n z r rows ideal answer ok.1.2 i lt)))
+
+-- The complete response is fixed by the source, including all row
+-- descriptors, the zero-minor case, and consumption of the original bill.
+pub unalterable : (n budget : ℕ) (rs : List G.Row) (xs : G.Buffer) (r u : X.Result)
+    (rows other : List G.Row) (out alt : G.Buffer) →
+    Accepted n budget rs xs r rows out → Accepted n budget rs xs u other alt →
+    (r ≡ u) × (rows ≡ other) × (X.read out r ≡ X.read alt u) ×
+    (r.3 ≡ (X.final n rs xs).2) × ((budget - r.3) + (X.final n rs xs).2 ≡ budget)
+unalterable n budget rs xs r u rows other out alt ok ok' =
+    let ideal = G.stamp n (X.final n rs xs) in
+    let x = verified n budget rs xs r rows out ok in
+    let y = verified n budget rs xs u other alt ok' in
+    let p = x.1.4 x.0 in
+    let q = y.1.4 y.0 in
+    let eq = p.0 ∙ sym q.0 in
+    let charge = X.charge n budget rs xs r rows ideal x.1 x.0 in
+    (eq,p.1 ∙ sym q.1,x.2 ∙ ap (X.read ideal) eq ∙ sym y.2,charge.0,charge.3)
+
+-- Transport the final key guard and canonical map checks over equality
+-- of just the exposed block. The trusted kernel postcondition is used
+-- only on the reconstructed state, never assumed for the incoming bytes.
+host : (out ideal : G.Buffer) (r : X.Result) (mask : List Bool) →
+    X.read out r ≡ X.read ideal r → X.Host mask r out → X.Host mask r ideal
+host out ideal r mask eq h =
+    let entry : (i : ℕ) → i < r.2 → G.at out (r.1 + i) ≡ G.at ideal (r.1 + i) =
+          λ i lt. sym (X.item out r i lt) ∙ ap (λ a. G.at a i) eq ∙ X.item ideal r i lt in
+    (h.0,λ i lt. (rw (sym (entry i lt)) (h.1 i lt)),rw (sym eq) h.2)
+
+-- Reuse the determinant theorem without a pointwise nonzero assumption.
+-- The principal coefficient has one fixed sign across all substitutions.
+mod _ {ℓ} {R : Type ℓ} (J : CommRing R) (f : G.Term → R) where
+  pub principal : D.Domain J → J.𝟙 ≢ J.𝟘 → V.Laws J f →
+      (p q : List R) (j : ℕ) (dst : List ℕ) (budget : ℕ) (rs : List G.Row) (xs : G.Buffer)
+      (r : X.Result) (rows : List G.Row) (out : G.Buffer) (mask : List Bool) (a b : S.Univariate) →
+      let n = L.width (L.degree p) (L.degree q) j in
+      L.shape (L.degree p) (L.degree q) j → L.cost (L.degree p) (L.degree q) j ≤ length dst →
+      P.Layout J p q j dst (P.table J f n (G.run n rs xs 0)) → P.Regular J f n rs xs →
+      Accepted n budget rs xs r rows out → X.Host mask r out → P.Represents J f mask p q a b →
+      P.Unified mask (P.received mask out r) (Y.principal a b j)
+  principal domain one law p q j dst budget rs xs r rows out mask a b shape cap layout reg ok check repr =
+      let n = L.width (L.degree p) (L.degree q) j in
+      let ideal = G.stamp n (X.final n rs xs) in
+      let u = verified n budget rs xs r rows out ok in
+      let certified = P.unified J f domain one law p q j dst budget rs xs r rows ideal mask a b
+           shape cap layout reg u.1 u.0 (host out ideal r mask u.2 check) repr in
+      rw u.2 certified

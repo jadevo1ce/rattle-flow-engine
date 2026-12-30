@@ -1,0 +1,530 @@
+-- Positive, safe block reductions for limbdiv and limbgcd. All
+-- magnitudes are naturals. A word holds one digit in radix 2^32.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌, ◌∣◌
+use native.Nat as N
+use native.Int as Z
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right, dvd-gcd
+from native.Decide use dec_lt, dec_le
+from native.List use length, get_or, take, drop, length-take_of_le, length-drop,
+    take-append-drop, length-append, take-length
+from Flow.MultiDivision use B, Words, value, space, Fits, room
+use Flow.MultiDivision as M
+use Flow.LimbEstimate as E
+use Flow.LimbDigit as D
+from Flow.LimbDigit use joined
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌
+from std.Path use ap, ap₂, sym, subst, subst₂, refl, ◌≡◌, ◌∙◌
+
+pub positive : (s : ℕ) → 0 < B ^ s
+positive zero = omega
+positive (suc s) = rw (N.pow-suc B s) (N.mul-pos (positive s) omega)
+
+-- The same identity handles an unshifted quotient digit and a
+-- multiple with a limb displacement. Cancellation is in the naturals.
+pub decrease : (a b k r : ℕ) → 0 < b → 0 < k → a ≡ r + k * b → r < a
+decrease a b k r pb pk eq = omega only (eq, N.mul-pos pk pb)
+
+pub common : (a b k r : ℕ) → a ≡ r + k * b →
+    (c : ℕ) → c ∣ b → (c ∣ r) ↔ (c ∣ a)
+common a b k r eq c hb =
+    subst (λ t. (c ∣ r) ↔ (c ∣ t)) (sym eq)
+      (N.dvd-add_iff_left c (N.dvd-mul_left_of_dvd c hb k))
+
+pub invariant : (a b k r : ℕ) → a ≡ r + k * b → gcd r b ≡ gcd a b
+invariant a b k r eq =
+    let old = gcd-dvd_right a b in
+    let new = gcd-dvd_right r b in
+    N.dvd_antisymm
+      (dvd-gcd _ a b ((common a b k r eq _ new).0 (gcd-dvd_left r b)) new)
+      (dvd-gcd _ r b ((common a b k r eq _ old).1 (gcd-dvd_left a b)) old)
+
+pub exchange : (a b : ℕ) → gcd a b ≡ gcd b a
+exchange a b = N.dvd_antisymm
+    (dvd-gcd _ b a (gcd-dvd_right a b) (gcd-dvd_left a b))
+    (dvd-gcd _ a b (gcd-dvd_right b a) (gcd-dvd_left b a))
+
+terminal : (a : ℕ) → a ≡ gcd a 0
+terminal a = N.dvd_antisymm
+    (dvd-gcd a a 0 (N.dvd_refl a) (N.dvd-zero a)) (gcd-dvd_left a 0)
+
+-- Each action records the shifted digit, the exact new magnitude and
+-- the buffer that was modified. Equality chooses the left buffer.
+abbrev pub Block : ℕ → ℕ → ℕ → Type 0
+Block a b r = (s : ℕ) × (q : ℕ) × (0 < q) × (q < B) × (a ≡ r + B ^ s * q * b)
+
+pub progress : (a b r : ℕ) → 0 < b → Block a b r → (r < a) × (gcd r b ≡ gcd a b)
+progress a b r pos w =
+    (decrease a b _ r pos (N.mul-pos (positive w.0) w.2) w.4, invariant a b _ r w.4)
+
+pub data Trace : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0 where
+  right : (b : ℕ) → Trace 0 b 2 b 0
+  left : (a : ℕ) → 0 < a → Trace a 0 1 a 0
+  reduce-left : {a b r side answer steps : ℕ} → 0 < b → b ≤ a → Block a b r →
+      Trace r b side answer steps → Trace a b side answer (suc steps)
+  reduce-right : {a b r side answer steps : ℕ} → 0 < a → a < b → Block b a r →
+      Trace a r side answer steps → Trace a b side answer (suc steps)
+
+-- Any legal sequence, regardless of how each safe estimate was
+-- chosen, returns the same gcd and takes at most a+b subtractions.
+pub trace-law : {a b side answer steps : ℕ} → Trace a b side answer steps →
+    ((side ≡ 1) ⊎ (side ≡ 2)) × (answer ≡ gcd a b) × (steps ≤ a + b)
+trace-law (right b) = (inr refl, terminal b ∙ exchange b 0, omega)
+trace-law (left a pos) = (inl refl, terminal a, omega)
+trace-law {a} {b} (reduce-left {r = r} pos order block tail) =
+    let z = progress a b r pos block in
+    let ih = trace-law tail in
+    (ih.0, ih.1 ∙ z.1, omega only (ih.2, z.0))
+trace-law {a} {b} (reduce-right {r = r} pos order block tail) =
+    let z = progress b a r pos block in
+    let ih = trace-law tail in
+    (ih.0, ih.1 ∙ exchange a r ∙ z.1 ∙ exchange b a, omega only (ih.2, z.0))
+
+-- One 32-bit digit of the quotient. The extra word is part of the
+-- remainder until the final guard proves that it is zero.
+abbrev top-word : List ℕ → ℕ
+top-word xs = get_or xs (length xs - 1) 0
+
+mod _ (ds : List ℕ) (hd : Words ds) (pos : 0 < value ds) where
+  abbrev d : ℕ
+  d = value ds
+
+  pub size-positive : 0 < length ds
+  size-positive = nonempty ds pos
+    where
+      nonempty : (xs : List ℕ) → 0 < value xs → 0 < length xs
+      nonempty [] p = absurd omega
+      nonempty (_ ∷ xs) p = omega
+
+  pub guard : (xs : List ℕ) (c : ℕ) → Fits ds xs →
+      (0 < c ⊎ d ≤ value xs) ↔ (d ≤ joined c xs)
+  guard xs c h =
+      let room-d = room ds hd in
+      let eq = D.same-space xs ds h.1 in
+      ((λ w. elim w [
+          inl p ↦ omega only (room-d, eq, N.le-mul_of_pos_right (space xs) p)
+        | inr p ↦ omega only p ]),
+       λ w. elim (dec_lt 0 c) [
+          yes p ↦ inl p
+        | no n ↦ let e : c ≡ 0 = omega in
+            inr (omega only (w, ap (space xs *◌) e, N.mul-zero (space xs))) ])
+
+  -- Every trial uses the top two dividend words, including the
+  -- zero-estimate fallback. The digit sweep settles the actual borrow.
+  abbrev digit : List ℕ → ℕ → ℕ
+  digit xs c = E.guess c (top-word xs) (top-word ds)
+
+  pub trial : (xs : List ℕ) (c : ℕ) → Fits ds xs → c < B →
+      d ≤ joined c xs → joined c xs < B * d →
+      let k = digit xs c in
+      let z = D.sub_mul xs ds k in
+      (0 < k) × (k < B) × Fits ds z.0 × (z.1 ≤ c) × (c - z.1 < B) ×
+      (joined c xs ≡ joined (c - z.1) z.0 + k * d)
+  trial xs c hx hc low high =
+      let k = digit xs c in
+      let leading = E.leading xs hx.0 (omega only (hx.1, size-positive)) in
+      let l = subst (λ n. E.Leading (value xs) n (top-word xs)) hx.1 leading in
+      let m = length ds in
+      let same = E.space-power xs ∙ ap (B ^◌) hx.1 in
+      let eq : joined c xs ≡ c * B ^ m + value xs =
+            omega only (ap (◌* c) same, N.mul_comm (B ^ m) c) in
+      let e = E.guess-safe (value xs) d m c _ _ l (E.leading ds hd size-positive)
+               hc (omega only (low, eq)) (omega only (high, eq)) in
+      let sub = D.subtract xs ds k c hx hd e.2 hc (omega only (e.1, eq)) in
+      (e.0, e.2, sub.0, sub.1, sub.2, sub.3)
+
+  abbrev pub Word : ℕ → ℕ → Type 0
+  Word n q = (out : ℕ) × (rem : List ℕ) × (count : ℕ) × Fits ds rem ×
+      (out < B) × (value rem < d) × (d * out + value rem ≡ n) × (q + count ≤ out)
+
+  -- Remaining proof fuel decreases once per subtraction. The lower
+  -- bound on the accumulated quotient grows by at least one and the
+  -- upper bound remains B-1, even when a digit needs multiple trials.
+  pub loop : (fuel n q c : ℕ) (xs : List ℕ) → Fits ds xs → c < B →
+      d * q + joined c xs ≡ n → n < B * d → B ≤ q + fuel → Word n q
+  loop zero n q c xs hx hc eq high remaining =
+      absurd (omega only (N.mul-le-mul_right d remaining, N.mul_comm d q, eq, high))
+  loop (suc fuel) n q c xs hx hc eq high remaining =
+      elim (dec_le d (joined c xs)) [
+        no done ↦
+            let zero-high : c ≡ 0 = elim (dec_lt 0 c) [
+              yes p ↦ absurd (done ((guard xs c hx).0 (inl p)))
+            | no h ↦ omega ] in
+            let e = ap (space xs *◌) zero-high ∙ N.mul-zero (space xs) in
+            let short : value xs < d = omega only (e, done) in
+            let safe : q < B = N.lt_of_mul-lt-mul_right d
+                  (omega only (N.mul_comm d q, eq, high)) in
+            (q, xs, 0, hx, safe, short, omega only (eq, e), omega)
+      | yes more ↦
+            let k = digit xs c in
+            let z = D.sub_mul xs ds k in
+            let sub = trial xs c hx hc more (omega only (eq, high)) in
+            let next : d * (q + k) + joined (c - z.1) z.0 ≡ n =
+                 omega only (eq, sub.5, N.mul-add d q k, N.mul_comm d k) in
+            let ih = loop fuel n (q + k) (c - z.1) z.0 sub.2 sub.4 next high
+                 (omega only (sub.0, remaining)) in
+            (ih.0, ih.1, suc ih.2, ih.3, ih.4, ih.5, ih.6, omega only (ih.7, sub.0)) ]
+
+  pub word-step : (rs : List ℕ) (word : ℕ) → Fits ds rs → value rs < d → word < B →
+      Word (B * value rs + word) 0
+  word-step rs word hr small in-range =
+      let z = D.push rs word in
+      let p = D.push-correct rs word hr.0 in-range in
+      loop B (B * value rs + word) 0 z.1 z.0 (p.0.0, p.0.1 ∙ hr.1) p.1
+        (omega only (p.2, N.mul-zero d))
+        (omega only (N.mul-le-mul_left B small, N.mul-suc B (value rs), in-range)) omega
+
+  pub accumulator : (n q c : ℕ) (xs : List ℕ) → Fits ds xs → c < B →
+      d * q + joined c xs ≡ n → n < B * d → d ≤ joined c xs →
+      (q < q + digit xs c) × (q + digit xs c < B)
+  accumulator n q c xs hx hc eq high more =
+      let k = digit xs c in
+      let h = trial xs c hx hc more (omega only (eq, high)) in
+      (omega only h.0, N.lt_of_mul-lt-mul_left d
+        (omega only (h.5, eq, high, N.mul-add d q k, N.mul_comm d k, N.mul_comm B d)))
+
+-- Big-endian storage of the emitted digit, mirroring split/write_word.
+abbrev pub write : ℕ → ℕ → List ℕ
+write zero n = []
+write (suc m) n = elim (dec_lt n (2 ^ m)) [
+    yes small ↦ 0 ∷ write m n
+  | no large ↦ 1 ∷ write m (n - 2 ^ m) ]
+
+pub write-law : (m n : ℕ) → n < 2 ^ m →
+    M.Bits (write m n) × (length (write m n) ≡ m) × (M.read 0 (write m n) ≡ n)
+write-law zero n small = (tt, refl, omega)
+write-law (suc m) n small = check (write-law m) (dec_lt n (2 ^ m))
+  where
+    check : ((x : ℕ) → x < 2 ^ m → M.Bits (write m x) ×
+             (length (write m x) ≡ m) × (M.read 0 (write m x) ≡ x)) → (t : Dec (n < 2 ^ m)) →
+        let xs : List ℕ = elim t [
+            yes low ↦ 0 ∷ write m n
+          | no high ↦ 1 ∷ write m (n - 2 ^ m) ] in
+        M.Bits xs × (length xs ≡ suc m) × (M.read 0 xs ≡ n)
+    check ih (yes low) = let z = ih n low in ((omega, z.0), ap suc z.1, z.2)
+    check ih (no high) =
+        let z = ih (n - 2 ^ m) (omega only (high, small, N.two-pow-succ m)) in
+        let xs = write m (n - 2 ^ m) in
+        ((omega, z.0), ap suc z.1, E.read-seed 1 xs ∙
+           ap₂ ◌+◌ (N.one-mul _ ∙ ap (2 ^◌) z.1) z.2 ∙ (omega only high))
+
+bits-append : (xs ys : List ℕ) → M.Bits xs → M.Bits ys → M.Bits (xs ++ ys)
+bits-append [] ys a b = b
+bits-append (x ∷ xs) ys a b = (a.0, bits-append xs ys a.1 b)
+
+bits-split : (n : ℕ) (xs : List ℕ) → M.Bits xs → M.Bits (take n xs) × M.Bits (drop n xs)
+bits-split zero xs h = (tt, h)
+bits-split (suc n) [] h = (tt, tt)
+bits-split (suc n) (x ∷ xs) h =
+    let z = bits-split n xs h.1 in ((h.0, z.0), z.1)
+
+-- Continue with arbitrary already-emitted quotient prefix p, so the
+-- full-word induction composes directly with the final one-bit loop.
+mod _ (ds : List ℕ) (hd : Words ds) (pos : 0 < value ds) where
+  abbrev divisor : ℕ
+  divisor = value ds
+
+  abbrev pub Output : List ℕ → List ℕ → Type 0
+  Output rs xs = (ys : List ℕ) × (zs : List ℕ) × M.Bits ys × (length ys ≡ length xs) ×
+      Fits ds zs × (value zs < divisor) ×
+      ((p : ℕ) → divisor * M.read p ys + value zs ≡ M.read (divisor * p + value rs) xs)
+
+  pub tail : (rs xs : List ℕ) → Fits ds rs → value rs < divisor → M.Bits xs →
+      Output rs xs
+  tail rs xs hr short bits =
+      let z = M.run ds rs xs in
+      let h = M.scan ds rs xs hd hr short bits in
+      (z.0, z.1, h.0, h.1, h.2, h.3, h.4)
+
+  pub finish : (fuel : ℕ) (rs xs : List ℕ) → Fits ds rs → value rs < divisor →
+      M.Bits xs → length xs ≤ fuel → Output rs xs
+  finish zero rs xs hr short bits bound = tail rs xs hr short bits
+  finish (suc fuel) rs xs hr short bits bound = elim (dec_lt (length xs) 32) [
+      yes small ↦ tail rs xs hr short bits
+    | no enough ↦
+        let src = take 32 xs in
+        let rest = drop 32 xs in
+        let width = length-take_of_le 32 xs omega in
+        let cut = take-append-drop 32 xs in
+        let b = bits-split 32 xs bits in
+        let w = M.read 0 src in
+        let z = word-step ds hd pos rs w hr short
+            (E.read-word (value rs) divisor src short b.0 width).0 in
+        let out = write 32 z.0 in
+        let valid = write-law 32 z.0 z.4 in
+        let ih = finish fuel z.1 rest z.3 z.5 b.1
+            (omega only (length-drop 32 xs, enough, bound)) in
+        (out ++ ih.0, ih.1, bits-append out ih.0 valid.0 ih.2,
+         omega only (length-append out ih.0, valid.1, ih.3, length-drop 32 xs, enough),
+         ih.4, ih.5, λ p.
+            let init = divisor * p + value rs in
+            let block = (E.read-word p (suc p) out omega valid.0 valid.1).1 in
+            let input = (E.read-word init (suc init) src omega b.0 width).1 in
+            let carry : divisor * M.read p out + value z.1 ≡ M.read init src =
+                omega only (input, z.6, N.mul_assoc divisor p B, N.add-mul (divisor * p) (value rs) B,
+                    N.mul_comm B (value rs), ap (divisor *◌) (block ∙ ap (p * B +◌) valid.2),
+                    N.mul-add divisor (p * B) z.0) in
+            ap (λ t. divisor * t + value ih.1) (E.read-append p out ih.0)
+            ∙ ih.6 (M.read p out)
+            ∙ ap (λ t. M.read t rest) carry
+            ∙ sym (E.read-append init src rest)
+            ∙ ap (M.read init) cut) ]
+
+  -- The observable result is the quotient bit vector and the reduced
+  -- multiword remainder, with the original bit and limb counts.
+  mod _ (rs xs : List ℕ) (hr : Fits ds rs) (short : value rs < divisor)
+      (bits : M.Bits xs) where
+    abbrev pub output : Output rs xs
+    output = finish (length xs) rs xs hr short bits omega
+
+    pub unsigned :
+        let n = E.extended rs xs in
+        let q = M.read 0 output.0 in
+        let r = value output.1 in
+        M.Bits output.0 × (length output.0 ≡ length xs) × Fits ds output.1 ×
+        (r < divisor) × (q ≡ n / divisor) × (r ≡ n % divisor)
+    unsigned =
+        let q = M.read 0 output.0 in
+        let r = value output.1 in
+        let e = output.6 0 ∙ ap (λ t. M.read t xs)
+            (ap (◌+ value rs) (N.mul-zero divisor) ∙ N.zero-add _) ∙ E.read-seed (value rs) xs in
+        (output.2, output.3, output.4, output.5,
+         sym (ap (◌/ divisor) (sym e) ∙ N.mul-add-div pos q r
+            ∙ ap (q +◌) (N.div-eq_of_lt output.5) ∙ N.add-zero q),
+         sym (ap (◌% divisor) (sym e) ∙ N.mul-add-mod_self_left divisor q r
+            ∙ N.mod-eq_of_lt output.5))
+
+    pub bit-equivalent :
+        let old = M.run ds rs xs in
+        (M.read 0 output.0 ≡ M.read 0 old.0) × (value output.1 ≡ value old.1)
+    bit-equivalent =
+        let h = E.unsigned ds rs xs hd hr short bits in
+        (unsigned.4 ∙ sym h.4, unsigned.5 ∙ sym h.5)
+
+    pub div-rem : (a b : Bool) →
+        let n = E.extended rs xs in
+        let q = M.read 0 output.0 in
+        let r = value output.1 in
+        (M.quotient a b q ≡ M.quotient a b (n / divisor)) ×
+        (M.signed a r ≡ M.signed a (n % divisor)) ×
+        (M.signed b divisor Z.* M.quotient a b q Z.+ M.signed a r ≡ M.signed a n) ×
+        (Z.nat_abs (M.signed a r) < Z.nat_abs (M.signed b divisor))
+    div-rem a b =
+        let h = E.signed a b (E.extended rs xs) divisor _ _ unsigned.4 unsigned.5 unsigned.3 in
+        (ap (M.quotient a b) unsigned.4, ap (M.signed a) unsigned.5, h.0, h.1)
+
+-- The buffer chosen for reduction is the one with larger magnitude.
+-- In the equal-length case the comparison must inspect the low limbs.
+pub trim-order : (a b i j : ℕ) → B ^ i ≤ a → a < B ^ suc i →
+    B ^ j ≤ b → b < B ^ suc j →
+    (suc j < suc i ⊎ ((suc i ≡ suc j) × (b ≤ a))) ↔ (b ≤ a)
+trim-order a b i j la ua lb ub =
+    ((λ h. elim h [
+       inl shorter ↦
+           let p = N.pow-le-pow_right {n = B} omega {i = suc j} {j = i} omega in
+           omega only (p, ub, la)
+     | inr tie ↦ tie.1 ]),
+     λ order. elim (dec_lt j i) [
+       yes shorter ↦ inl omega
+     | no n ↦ elim (dec_lt i j) [
+         yes longer ↦
+             let p = N.pow-le-pow_right {n = B} omega {i = suc i} {j = j} omega in
+             absurd (omega only (order, ua, lb, p))
+       | no m ↦ inr (omega, order) ] ])
+
+-- A bridge to the indexed, in-place operations. Here the stored
+-- arrays may contain scratch words above either active prefix.
+power-law : (i : ℕ) → D.power i ≡ B ^ i
+power-law zero = refl
+power-law (suc i) = ap (◌* B) (power-law i) ∙ sym (N.pow-suc B i)
+
+word-bound : (xs : List ℕ) (i : ℕ) → Words xs → get_or xs i 0 < B
+word-bound [] i h = omega
+word-bound (x ∷ xs) zero h = h.0
+word-bound (x ∷ xs) (suc i) h = word-bound xs i h.1
+
+abbrev pub trim : List ℕ → ℕ → ℕ
+trim xs zero = 0
+trim xs (suc n) = elim (dec_lt 0 (get_or xs n 0)) [
+    yes p ↦ suc n
+  | no nzero ↦ trim xs n ]
+
+pub trim-law : (xs : List ℕ) (n : ℕ) →
+    let m = trim xs n in
+    (m ≤ n) × (D.low xs m ≡ D.low xs n) × (0 < m → 0 < get_or xs (m - 1) 0)
+trim-law xs zero = (omega, refl, λ p. absurd omega)
+trim-law xs (suc n) = check (dec_lt 0 (get_or xs n 0)) (trim-law xs n)
+  where
+    check : (t : Dec (0 < get_or xs n 0)) →
+        (trim xs n ≤ n) × (D.low xs (trim xs n) ≡ D.low xs n) ×
+        (0 < trim xs n → 0 < get_or xs (trim xs n - 1) 0) →
+        let m : ℕ = elim t [ yes p ↦ suc n | no z ↦ trim xs n ] in
+        (m ≤ suc n) × (D.low xs m ≡ D.low xs (suc n)) × (0 < m → 0 < get_or xs (m - 1) 0)
+    check (yes p) h =
+        let e : suc n - 1 ≡ n = omega in
+        (omega, refl, λ _. subst (λ i. 0 < get_or xs i 0) (sym e) p)
+    check (no z) h =
+        let e : get_or xs n 0 ≡ 0 = omega in
+        (omega only h.0, omega only (h.1, ap (D.power n *◌) e, N.mul-zero (D.power n)), h.2)
+
+pub leading-low : (xs : List ℕ) (i : ℕ) → Words xs → suc i ≤ length xs →
+    E.Leading (D.low xs (suc i)) (suc i) (get_or xs i 0)
+leading-low xs i h size =
+    let w = get_or xs i 0 in
+    let j : suc i - 1 ≡ i = omega in
+    let e = ap (B ^◌) j ∙ sym (power-law i) in
+    (omega, word-bound xs i h,
+     omega only (ap (◌* w) e),
+     omega only (ap (◌* (w + 1)) e, N.mul-suc (D.power i) w, D.bounded xs i h omega))
+
+pub normalized : (xs : List ℕ) (i : ℕ) → Words xs → suc i ≤ length xs →
+    0 < get_or xs i 0 → (B ^ i ≤ D.low xs (suc i)) × (D.low xs (suc i) < B ^ suc i)
+normalized xs i h size top-pos =
+    (omega only (N.le-mul_of_pos_right (D.power i) top-pos, power-law i),
+     omega only (D.bounded xs (suc i) h size, power-law (suc i)))
+
+-- For the exact shift and digit returned by amount, run the indexed
+-- borrow loop and settle its debt. This produces a legal Trace step.
+pub indexed-step : (xs ys : List ℕ) (i j : ℕ) → Words xs → Words ys →
+    suc i ≤ length xs → suc j ≤ length ys → 0 < get_or xs i 0 → 0 < get_or ys j 0 →
+    D.low ys (suc j) ≤ D.low xs (suc i) →
+    let w = E.amount (suc i) (suc j) (get_or xs i 0) (get_or ys j 0) in
+    let z = D.indexed (suc j) 0 w.0 xs ys w.1 0 in
+    let out = D.settle z.0 (suc i) (suc j + w.0) z.1 in
+    let a = D.low xs (suc i) in
+    let b = D.low ys (suc j) in
+    let r = D.low out (suc i) in
+    Words out × (length out ≡ length xs) × Block a b r × (r < a) × (gcd r b ≡ gcd a b)
+indexed-step xs ys i j hx hy nx ny px py order =
+    let a = D.low xs (suc i) in
+    let b = D.low ys (suc j) in
+    let l = normalized xs i hx nx px in
+    let r = normalized ys j hy ny py in
+    let cmp = (trim-order a b i j l.0 l.1 r.0 r.1).1 order in
+    let idx : suc j ≤ suc i = elim cmp [ inl h ↦ omega | inr k ↦ omega only k.0 ] in
+    let x = get_or xs i 0 in
+    let y = get_or ys j 0 in
+    let w = E.amount (suc i) (suc j) x y in
+    let fit = E.amount-safe a b (suc i) (suc j) x y (leading-low xs i hx nx)
+        (leading-low ys j hy ny) px py idx (λ e. order) in
+    let eq = ap (λ t. t * w.1 * b) (power-law w.0) in
+    let h = D.indexed-subtract xs ys (suc i) (suc j) w.0 w.1 hx hy fit.3 fit.4 nx ny
+        fit.2 (omega only (fit.1, eq)) in
+    let z = D.indexed (suc j) 0 w.0 xs ys w.1 0 in
+    let out = D.settle z.0 (suc i) (suc j + w.0) z.1 in
+    let block : Block a b (D.low out (suc i)) = (w.0, w.1, fit.0, fit.2, omega only (h.4, eq)) in
+    let p = progress a b _ (omega only (positive j, r.0)) block in
+    (h.2, h.3, block, p.0, p.1)
+
+-- Trim before each comparison, retaining the full scratch arrays.
+abbrev Active : List ℕ → ℕ → Type 0
+Active xs a = (i : ℕ) × (suc i ≤ length xs) × (0 < get_or xs i 0) ×
+    (0 < a) × (D.low xs (suc i) ≡ a)
+
+inspect : (xs : List ℕ) (n : ℕ) → Words xs → n ≤ length xs →
+    (D.low xs n ≡ 0) ⊎ Active xs (D.low xs n)
+inspect xs n hx size =
+    let h = trim-law xs n in
+    view (trim xs n) (omega only (size, h.0)) h.1 h.2
+  where
+    view : (k : ℕ) → k ≤ length xs → D.low xs k ≡ D.low xs n →
+        (0 < k → 0 < get_or xs (k - 1) 0) →
+        (D.low xs n ≡ 0) ⊎ Active xs (D.low xs n)
+    view zero le eq top = inl (sym eq)
+    view (suc i) le eq top =
+        let e : suc i - 1 ≡ i = omega in
+        let p = subst (λ t. 0 < get_or xs t 0) e (top omega) in
+        let lower = (normalized xs i hx le p).0 in
+        inr (i, le, p, omega only (lower, eq, positive i), eq)
+
+-- The output array is the actual updated buffer. Entries above n
+-- are not interpreted as part of the returned magnitude.
+abbrev pub Run : ℕ → ℕ → Type 0
+Run a b = (side : ℕ) × (out : List ℕ) × (n : ℕ) × (steps : ℕ) × Words out ×
+    (n ≤ length out) × (0 < n → 0 < get_or out (n - 1) 0) ×
+    Trace a b side (D.low out n) steps
+
+abbrev Step : ℕ → ℕ → Type 0
+Step a b = (out : List ℕ) × (n : ℕ) × Words out × (n ≤ length out) ×
+    Block a b (D.low out n) × (D.low out n < a)
+
+pub reduce : (xs ys : List ℕ) (a b : ℕ) → Words xs → Words ys →
+    Active xs a → Active ys b → b ≤ a → Step a b
+reduce xs ys a b hx hy l r order =
+    let i = l.0 in
+    let j = r.0 in
+    let w = E.amount (suc i) (suc j) (get_or xs i 0) (get_or ys j 0) in
+    let z = D.indexed (suc j) 0 w.0 xs ys w.1 0 in
+    let out = D.settle z.0 (suc i) (suc j + w.0) z.1 in
+    let h = indexed-step xs ys i j hx hy l.1 r.1 l.2 r.2 (omega only (l.4, r.4, order)) in
+    (out, suc i, h.0, omega only (h.1, l.1),
+     subst₂ (λ x y. Block x y (D.low out (suc i))) l.4 r.4 h.2, omega only (h.3, l.4))
+
+-- This is a proof bound on recursion, not an ABI iteration limit.
+-- The value a+b drops strictly in either branch. Trimming does not
+-- change a or b. The zero-zero exit uses buffer two.
+pub run : (fuel : ℕ) (xs ys : List ℕ) (n m : ℕ) → Words xs → Words ys →
+    n ≤ length xs → m ≤ length ys → D.low xs n + D.low ys m < fuel →
+    Run (D.low xs n) (D.low ys m)
+run zero xs ys n m hx hy nx ny bound = absurd omega
+run (suc fuel) xs ys n m hx hy nx ny bound =
+    let a = D.low xs n in
+    let b = D.low ys m in
+    elim (inspect xs n hx nx) [
+      inl empty ↦
+          let h = trim-law ys m in
+          (2, ys, trim ys m, 0, hy, omega only (ny, h.0), h.2,
+           subst₂ (λ u v. Trace u b 2 v 0) (sym empty) (sym h.1) (right b))
+    | inr l ↦ elim (inspect ys m hy ny) [
+        inl empty ↦
+            let h = trim-law xs n in
+            (1, xs, trim xs n, 0, hx, omega only (nx, h.0), h.2,
+             subst₂ (λ u v. Trace a u 1 v 0) (sym empty) (sym h.1) (left a l.3))
+      | inr r ↦ elim (dec_le b a) [
+          yes order ↦
+              let z = reduce xs ys a b hx hy l r order in
+              let w = run fuel z.0 ys z.1 (suc r.0) z.2 hy z.3 r.1
+                    (omega only (bound, z.5, r.4)) in
+              let t = subst (λ u. Trace (D.low z.0 z.1) u w.0 (D.low w.1 w.2) w.3) r.4 w.7 in
+              (w.0, w.1, w.2, suc w.3, w.4, w.5, w.6, reduce-left r.3 order z.4 t)
+        | no smaller ↦
+              let z = reduce ys xs b a hy hx r l omega in
+              let w = run fuel xs z.0 (suc l.0) z.1 hx z.2 l.1 z.3
+                    (omega only (bound, z.5, l.4)) in
+              let t = subst (λ u. Trace u (D.low z.0 z.1) w.0 (D.low w.1 w.2) w.3) l.4 w.7 in
+              (w.0, w.1, w.2, suc w.3, w.4, w.5, w.6, reduce-right l.3 omega z.4 t) ] ] ]
+
+whole : (xs : List ℕ) → D.low xs (length xs) ≡ value xs
+whole xs = D.low-take xs (length xs) omega ∙ ap value (take-length xs)
+
+pub limb-gcd : (xs ys : List ℕ) → Words xs → Words ys → Run (value xs) (value ys)
+limb-gcd xs ys hx hy =
+    subst₂ Run (whole xs) (whole ys)
+      (run (suc (value xs + value ys)) xs ys (length xs) (length ys) hx hy omega omega
+        (omega only (whole xs, whole ys)))
+
+pub gcd-correct : (xs ys : List ℕ) (hx : Words xs) (hy : Words ys) →
+    let z = limb-gcd xs ys hx hy in
+    ((z.0 ≡ 1) ⊎ (z.0 ≡ 2)) × (D.low z.1 z.2 ≡ gcd (value xs) (value ys)) ×
+    (z.3 ≤ value xs + value ys)
+gcd-correct xs ys hx hy = trace-law (limb-gcd xs ys hx hy).7
+
+pub zero-exit : {b side answer steps : ℕ} → Trace 0 b side answer steps →
+    (side ≡ 2) × (answer ≡ b) × (steps ≡ 0)
+zero-exit (right b) = (refl, refl, refl)
+zero-exit (left a pos) = absurd omega
+zero-exit (reduce-left pos order block tail) = absurd omega
+zero-exit (reduce-right pos order block tail) = absurd omega
+
+pub examples :
+    let a = limb-gcd [ 6 ] [ 9 ] (omega, tt) (omega, tt) in
+    let z = limb-gcd [ 0 ] [ 0 ] (omega, tt) (omega, tt) in
+    (D.low a.1 a.2 ≡ 3) × (z.0 ≡ 2) × (D.low z.1 z.2 ≡ 0) × (z.3 ≡ 0) ×
+    (M.read 0 (write 32 4294967295) ≡ 4294967295)
+unfolding gcd
+examples =
+    let z = limb-gcd [ 0 ] [ 0 ] (omega, tt) (omega, tt) in
+    let empty = zero-exit z.7 in
+    ((gcd-correct [ 6 ] [ 9 ] (omega, tt) (omega, tt)).1, empty.0, empty.1, empty.2,
+     (write-law 32 4294967295 omega).2)

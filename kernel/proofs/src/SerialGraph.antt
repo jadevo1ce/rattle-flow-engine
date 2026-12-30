@@ -1,0 +1,886 @@
+-- The graph counts participants by driver, not by recipe occurrence.
+-- Each recipe contributes a direction only for gross flow > FLOW_TOL.
+-- The direction's two endpoints are disjoint (drivers first), and a
+-- material can be consumed and produced by the very same driver.
+use Flow.SccValue as V
+use PhasePlanSpec.Serial as S
+use Flow.Certificates as C
+use Flow.MixedSearch as M
+use Flow.SpillOptimalFace as O
+use Flow.Simplex as T
+use Flow.LexStages as L
+use native.Rat as Q
+from native.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+q◌, ◌*◌, ◌≤◌ as ◌≤q◌, ◌<◌ as ◌<q◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌, ◌-◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use get_or, length, set, replicate, length-replicate, get_or-replicate,
+    get_or-set_same, get_or-set-ne, length-set
+from native.Decide use ℕ_discrete
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, cond, ◌&&◌, false≢true
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+abbrev pub Ids : Type 0
+Ids = List ℕ
+
+abbrev pub Edge : Type 0
+Edge = ℕ × ℕ × ℕ
+
+abbrev pub Edges : Type 0
+Edges = List Edge
+
+abbrev pub edge : Edges → ℕ → Edge
+edge = S.edge
+
+abbrev pub ordinary : Edge → Bool
+ordinary = S.ordinary
+
+-- A driver with several recipes may produce the same material twice.
+-- Such a driver is never ordinary. A single-recipe driver has just
+-- one record per material, with independent input and output flags.
+abbrev pub Clean : Edges → Type 0
+Clean es =
+    (i j : ℕ) → i < length es → j < length es → ordinary (edge es i) ≡ true →
+      (edge es i).0 ≡ (edge es j).0 → (edge es i).1 ≡ (edge es j).1 → i ≡ j
+
+abbrev pub Simple : Edges → Ids → Type 0
+Simple es eligible =
+    (i j : ℕ) → i < length es → j < length es → get_or eligible (edge es i).0 0 ≡ 1 →
+      (edge es i).0 ≡ (edge es j).0 → (edge es i).1 ≡ (edge es j).1 → i ≡ j
+
+pub simple : (es : Edges) (eligible : Ids) → Clean es →
+    ((i : ℕ) → i < length es → get_or eligible (edge es i).0 0 ≡ 1 →
+      ordinary (edge es i) ≡ true) → Simple es eligible
+simple es eligible h all i j a b hit = h i j a b (all i a hit)
+
+-- The first predicate counts occurrences. The second counts distinct
+-- identities as a mathematical set, requiring its member to be ordinary.
+abbrev pub Single : (ℕ → Bool) → ℕ → ℕ → Type 0
+Single live n i = (i < n) × (live i ≡ true) ×
+    ((j : ℕ) → j < n → live j ≡ true → i ≡ j)
+
+abbrev pub Participant : (ℕ → Bool) → (ℕ → Bool) → (ℕ → ℕ) → ℕ → Type 0
+Participant live ok label n =
+    (i : ℕ) × (i < n) × (live i ≡ true) × (ok i ≡ true) ×
+       ((j : ℕ) → j < n → live j ≡ true → (label i ≡ label j) × (ok j ≡ true))
+
+pub singleton : (live ok : ℕ → Bool) (label : ℕ → ℕ) (n : ℕ) →
+    ((i j : ℕ) → i < n → j < n → live i ≡ true → live j ≡ true →
+       ok i ≡ true → label i ≡ label j → i ≡ j) →
+    ((i : ℕ) × Single live n i × (ok i ≡ true)) ↔ Participant live ok label n
+singleton live ok label n clean =
+    (λ h. (h.0,h.1.0,h.1.1,h.2,
+        λ j lt hit. let same = h.1.2 j lt hit in (ap label same,sym (ap ok same) ∙ h.2)),
+     λ h. (h.0,(h.1,h.2,λ j lt hit. clean h.0 j h.1 lt h.2 hit h.3 (h.4 j lt hit).0),h.3))
+
+
+abbrev pub active : Bool → Edge → Bool
+active output e = cond output (S.produces e) (S.consumes e)
+
+abbrev pub driver : Edges → ℕ → Bool → ℕ → Bool
+driver es i output j = eqb (edge es j).0 i && active output (edge es j)
+
+abbrev pub material : Edges → ℕ → Bool → ℕ → Bool
+material es m output j = eqb (edge es j).1 m && active output (edge es j)
+
+abbrev pub Sole : Edges → ℕ → Bool → ℕ → Type 0
+Sole es i output j =
+    (j < length es) × (driver es i output j ≡ true) ×
+      ((k : ℕ) → k < length es → driver es i output k ≡ true → (edge es j).1 ≡ (edge es k).1)
+
+abbrev pub Unique : Edges → ℕ → Bool → Type 0
+Unique es m output = Participant (material es m output) (λ j. ordinary (edge es j))
+    (λ j. (edge es j).0) (length es)
+
+abbrev pub Ends : Edges → ℕ → Type 0
+Ends es m = Unique es m false × Unique es m true
+
+abbrev pub PriceOK : Ids → ℕ → ℕ → Type 0
+PriceOK ps u v = (u ≢ v) × (0 < S.at ps u) × (S.at ps u ≡ S.at ps v)
+
+-- The list presentation keeps duplicate arcs, which do not affect
+-- reachability. Both directions may occur on one record.
+abbrev insert : Bool → ℕ → ℕ → ℕ → Ids → Ids
+insert on a b v ns = cond (on && eqb a v) (b ∷ ns) ns
+
+abbrev graph-at : Edges → ℕ → ℕ → V.Graph
+graph-at es d zero v = []
+graph-at es d (suc j) v =
+    let e = edge es j in
+    insert (S.produces e) e.0 (d + e.1) v
+       (insert (S.consumes e) (d + e.1) e.0 v (graph-at es d j v))
+
+abbrev pub graph : Edges → ℕ → V.Graph
+graph es d = graph-at es d (length es)
+
+abbrev pub Local : Ids → Ids → Edges → ℕ → ℕ → ℕ → Type 0
+Local ds ps es i j k =
+    let u = (edge es j).1 in let v = (edge es k).1 in
+    (S.at ds i ≡ 1) × Sole es i false j × Sole es i true k ×
+        PriceOK ps u v × Ends es u × Ends es v
+
+abbrev pub Candidate : Ids → Ids → Edges → ℕ → ℕ → ℕ → Type 0
+Candidate ds ps es i j k =
+    let d = length ds in
+    Local ds ps es i j k ×
+        (¬ V.Path (graph es d) (d + (edge es k).1) (d + (edge es j).1))
+
+
+-- The two summary arrays use different encodings. A driver retains
+-- a one-based edge ID until a second record makes that side ambiguous.
+-- A material retains a count of one only for a sole ordinary record.
+abbrev Idle : (ℕ → Bool) → ℕ → Type 0
+Idle p n = (j : ℕ) → j < n → p j ≢ true
+
+abbrev Count : (ℕ → Bool) → (ℕ → Bool) → ℕ → ℕ → Type 0
+Count p good n z =
+    ((z ≡ 0) ↔ Idle p n) × ((z ≡ 1) ↔ ((j : ℕ) × Single p n j × (good j ≡ true)))
+
+abbrev Remember : (ℕ → Bool) → ℕ → ℕ → Type 0
+Remember p n z =
+    ((z ≡ 0) ↔ Idle p n) × ((j : ℕ) → j < 8192 → ((z ≡ j + 1) ↔ Single p n j))
+
+absent : (p : ℕ → Bool) (n : ℕ) → p n ≡ false → Idle p (suc n) ↔ Idle p n
+absent p n e =
+    (λ h j l. h j (omega only l),λ h j l hit. elim (ℕ_discrete j n) [
+        yes eq ↦ false≢true (sym e ∙ sym (ap p eq) ∙ hit)
+      | no ne ↦ h j (omega only (l,ne)) hit ])
+
+prior : (p : ℕ → Bool) (n j : ℕ) → p n ≡ false → Single p (suc n) j ↔ Single p n j
+prior p n j e =
+    (λ h. let ne : j ≢ n = λ eq. false≢true (sym e ∙ sym (ap p eq) ∙ h.1) in
+        (omega only (ne,h.0),h.1,λ k l. h.2 k (omega only l)),
+     λ h. (omega only h.0,h.1,λ k l hit.
+       let ne : k ≢ n = λ eq. false≢true (sym e ∙ sym (ap p eq) ∙ hit) in
+       h.2 k (omega only (l,ne)) hit))
+
+latest : (p : ℕ → Bool) (n j : ℕ) → p n ≡ true →
+    Single p (suc n) j ↔ ((j ≡ n) × Idle p n)
+latest p n j e =
+    (λ h. let here = h.2 n omega e in
+        (here,λ k l hit. absurd (omega only (l,here,h.2 k (omega only l) hit))),
+     λ h. (omega only h.0,ap p h.0 ∙ e,λ k l hit. elim (ℕ_discrete k n) [
+       yes eq ↦ h.0 ∙ sym eq | no ne ↦ absurd (h.1 k (omega only (l,ne)) hit) ]))
+
+increment : (p good : ℕ → Bool) (n z : ℕ) → Count p good n z →
+    Count p good (suc n) (S.count (p n) z (good n))
+increment p good n z old = step (p n) refl
+  where
+    step : (b : Bool) → p n ≡ b → Count p good (suc n) (S.count b z (good n))
+    step false e =
+       ((λ eq. (absent p n e).1 (old.0.0 eq), λ h. old.0.1 ((absent p n e).0 h)),
+        (λ eq. let h = old.1.0 eq in (h.0,(prior p n h.0 e).1 h.1,h.2),
+         λ h. old.1.1 (h.0,(prior p n h.0 e).0 h.1,h.2)))
+    step true e =
+       ((λ eq. absurd (grind_qf only eq),λ h. absurd (h n omega e)),
+        (λ eq. let empty : z ≡ 0 = grind_qf only eq in
+           (n,(latest p n n e).1 (refl,old.0.0 empty),grind_qf only eq),
+         λ h. let a = (latest p n h.0 e).0 h.1 in
+           let same = sym (ap good a.0) ∙ h.2 in grind_qf only (same,old.0.1 a.1)))
+
+remember : (p : ℕ → Bool) (n z : ℕ) → Remember p n z →
+    Remember p (suc n) (S.remember (p n) z n)
+remember p n z old = step (p n) refl
+  where
+    step : (b : Bool) → p n ≡ b → Remember p (suc n) (S.remember b z n)
+    step false e =
+       ((λ eq. (absent p n e).1 (old.0.0 eq), λ h. old.0.1 ((absent p n e).0 h)),
+        λ j lt. (λ eq. (prior p n j e).1 ((old.1 j lt).0 eq),
+                 λ h. (old.1 j lt).1 ((prior p n j e).0 h)))
+    step true e =
+       ((λ eq. absurd (grind_qf only eq),λ h. absurd (h n omega e)),
+        λ j lt. (λ eq. (latest p n j e).1 (grind_qf only (lt,eq),old.0.0 (grind_qf only (lt,eq))),
+                 λ h. let a = (latest p n j e).0 h in grind_qf only (a.0,old.0.1 a.1)))
+
+
+abbrev port : Bool → S.Pair → ℕ
+port col z = cond col z.1 z.0
+
+sizes : (es : Edges) (n : ℕ) →
+   (length (S.gather es n).0 ≡ 192) × (length (S.gather es n).1 ≡ 512)
+sizes es zero = (length-replicate 192 (0,0),length-replicate 512 (0,0))
+sizes es (suc n) =
+    let g = S.gather es n in let e = edge es n in let prev = sizes es n in
+    (length-set g.0 e.0 (S.routes (S.pair g.0 e.0) e n) ∙ prev.0,
+     length-set g.1 e.1 (S.incidence (S.pair g.1 e.1) e) ∙ prev.1)
+
+place : (xs : S.Pairs) (at key : ℕ) (f : S.Pair → S.Pair) → at < length xs →
+    S.pair (set xs key (f (S.pair xs key))) at ≡
+       cond (eqb key at) (f (S.pair xs at)) (S.pair xs at)
+place xs at key f lt = elim (ℕ_discrete key at) [
+    yes eq ↦ subst (λ j. S.pair (set xs j (f (S.pair xs j))) at ≡
+        cond (eqb j at) (f (S.pair xs at)) (S.pair xs at))
+        (sym eq) (rw ((eqb-eq-true_iff at at).1 refl)
+          (get_or-set_same xs at (f (S.pair xs at)) (0,0) lt))
+  | no ne ↦ rw ((eqb-eq-false_iff key at).1 ne)
+        (get_or-set-ne xs key at (f (S.pair xs key)) (0,0) ne) ]
+
+route : (col b : Bool) (e : Edge) (i : ℕ) (t : S.Pair) →
+    port col (cond b (S.routes t e i) t) ≡ S.remember (b && active col e) (port col t) i
+route true true e i t = refl
+route false true e i t = refl
+route col false e i t = refl
+
+meter : (col b : Bool) (e : Edge) (t : S.Pair) →
+    port col (cond b (S.incidence t e) t) ≡ S.count (b && active col e) (port col t) (ordinary e)
+meter true true e t = refl
+meter false true e t = refl
+meter col false e t = refl
+
+driver-count : (es : Edges) (i : ℕ) (col : Bool) (n : ℕ) → i < 192 →
+    Remember (driver es i col) n (port col (S.pair (S.gather es n).0 i))
+driver-count es i col zero h =
+    let init = get_or-replicate {A = S.Pair} (0,0) (0,0) {i = i} 192 h in
+    let clear : port col (0,0) ≡ 0 = elim col as (λ s. port s (0,0) ≡ 0)
+         [ true ↦ refl | false ↦ refl ] in
+    rw (init,clear)
+      ((λ _ j lt. absurd (omega only lt),λ _. refl),
+       λ j lt. (λ eq. absurd (omega only eq),λ p. absurd (omega only p.0)))
+driver-count es i col (suc n) h =
+    let xs = (S.gather es n).0 in let e = edge es n in
+    let update = ap (port col) (place xs i e.0 (λ z. S.routes z e n)
+                    (omega only (h,(sizes es n).0))) ∙ route col (eqb e.0 i) e n (S.pair xs i) in
+    subst (Remember (driver es i col) (suc n)) (sym update)
+      (remember (driver es i col) n (port col (S.pair xs i)) (driver-count es i col n h))
+
+material-count : (es : Edges) (m : ℕ) (col : Bool) (n : ℕ) → m < 512 →
+    Count (material es m col) (λ j. ordinary (edge es j)) n (port col (S.pair (S.gather es n).1 m))
+material-count es m col zero h =
+    let init = get_or-replicate {A = S.Pair} (0,0) (0,0) {i = m} 512 h in
+    let clear : port col (0,0) ≡ 0 = elim col as (λ s. port s (0,0) ≡ 0)
+         [ true ↦ refl | false ↦ refl ] in
+    rw (init,clear)
+      ((λ _ j lt. absurd (omega only lt),λ _. refl),
+       (λ eq. absurd (omega only eq),λ p. absurd (omega only p.1.0)))
+material-count es m col (suc n) h =
+    let xs = (S.gather es n).1 in let e = edge es n in
+    let update = ap (port col) (place xs m e.1 (λ z. S.incidence z e)
+                    (omega only (h,(sizes es n).1))) ∙ meter col (eqb e.1 m) e (S.pair xs m) in
+    subst (Count (material es m col) (λ j. ordinary (edge es j)) (suc n)) (sym update)
+      (increment (material es m col) (λ j. ordinary (edge es j)) n (port col (S.pair xs m))
+        (material-count es m col n h))
+
+
+pub column : (es : Edges) (m : ℕ) (output : Bool) → Clean es → m < 512 →
+    (port output (S.pair (S.gather es (length es)).1 m) ≡ 1) ↔ Unique es m output
+column es m output clean lt =
+    let a = (material-count es m output (length es) lt).1 in
+    let b = singleton (material es m output) (λ j. ordinary (edge es j)) (λ j. (edge es j).0)
+       (length es) (λ i j hi hj u v ok id. clean i j hi hj ok id (grind_qf only (u,v))) in
+    (λ h. b.0 (a.0 h), λ h. a.1 (b.1 h))
+
+pub endpoints : (es : Edges) (m : ℕ) → Clean es → m < 512 →
+    (S.unique (S.pair (S.gather es (length es)).1 m) ≡ true) ↔ Ends es m
+endpoints es m clean lt =
+    let a = column es m false clean lt in let b = column es m true clean lt in
+    (λ h. (a.0 (grind_qf only h),b.0 (grind_qf only h)),
+     λ h. grind_qf only (a.1 h.0,b.1 h.1))
+
+pub index : (es : Edges) (ds : Ids) (i : ℕ) (output : Bool) (j : ℕ) →
+    Simple es ds → i < 192 → S.at ds i ≡ 1 → j < 8192 →
+    (port output (S.pair (S.gather es (length es)).0 i) ≡ j + 1) ↔ Sole es i output j
+index es ds i output j simple hi enabled bound =
+    let law = (driver-count es i output (length es) hi).1 j bound in
+    (λ eq. let h = law.0 eq in (h.0,h.1,λ k lt live.
+        ap (λ t. (edge es t).1) (h.2 k lt live)),
+     λ h. let act : (edge es j).0 ≡ i = grind_qf only h.1 in
+       law.1 (h.0,h.1,λ k lt live. simple j k h.0 lt
+                    (ap (S.at ds) act ∙ enabled) (grind_qf only (live,act)) (h.2 k lt live)))
+
+pub local : (ps : Ids) (es : Edges) (u v : ℕ) → Clean es → u < 512 → v < 512 →
+     (S.eligible ps (S.gather es (length es)).1 u v ≡ true) ↔
+       (PriceOK ps u v × Ends es u × Ends es v)
+local ps es u v clean hu hv =
+    let a = endpoints es u clean hu in let b = endpoints es v clean hv in
+    (λ h. ((grind_qf only h,grind_qf only h,grind_qf only h),
+        a.0 (grind_qf only h),b.0 (grind_qf only h)),
+     λ h. grind_qf only (h.0.0,h.0.1,h.0.2,a.1 h.1,b.1 h.2))
+
+abbrev pass : Bool → Bool → S.Pair → S.Pair
+pass on ok z = cond on (cond ok z (0,0)) (0,0)
+
+granted : (on ok : Bool) (z : S.Pair) (j k : ℕ) →
+    (pass on ok z ≡ (j + 1,k + 1)) ↔ ((on ≡ true) × (ok ≡ true) × (z ≡ (j + 1,k + 1)))
+granted true true z j k = (λ e. (refl,refl,e),λ h. h.2)
+granted true false z j k =
+    (λ e. absurd (omega only (ap (λ t. t.0) e)),λ h. absurd (false≢true h.1))
+granted false ok z j k =
+    (λ e. absurd (omega only (ap (λ t. t.0) e)),λ h. absurd (false≢true h.0))
+
+abbrev pub issued : Ids → Ids → Edges → ℕ → S.Pair
+issued ds ps es i = S.ticket ds ps es (S.gather es (length es)) i
+
+pub ticket : (ds ps : Ids) (es : Edges) (i j k : ℕ) →
+    length ds ≤ 192 → length ps ≤ 512 → length es ≤ 8192 →
+    S.Valid es (length ds) (length ps) (length es) →
+    Clean es → Simple es ds → i < length ds →
+    (issued ds ps es i ≡ (j + 1,k + 1)) ↔ Local ds ps es i j k
+ticket ds ps es i j k hd hm he valid clean simple hi =
+    let g = S.gather es (length es) in let z = S.pair g.0 i in
+    let gate = eqb (S.at ds i) 1 && S.fits z (length es) in
+    let allows : S.Pair → Bool = λ a. S.eligible ps g.1 (S.from-id es a) (S.to-id es a) in
+    let test = granted gate (allows z) z j k in
+    let a = index es ds i false j simple (omega only (hi,hd)) in
+    let b = index es ds i true k simple (omega only (hi,hd)) in
+    let u = (edge es j).1 in let v = (edge es k).1 in
+    let price : j < length es → k < length es →
+          (allows (j + 1,k + 1) ≡ true) ↔ (PriceOK ps u v × Ends es u × Ends es v) =
+          λ lj lk. let hj : j + 1 - 1 ≡ j = omega in let hk : k + 1 - 1 ≡ k = omega in
+            rw (hj,hk) (local ps es u v clean (omega only (hm,(valid j lj).1))
+                                       (omega only (hm,(valid k lk).1))) in
+    (λ e. let h = test.0 e in let allowed : S.at ds i ≡ 1 = grind_qf only h.0 in
+        let fit : S.fits (j + 1,k + 1) (length es) ≡ true =
+                  ap (λ p. S.fits p (length es)) (sym h.2) ∙ grind_qf only h.0 in
+        let lj : j < length es = grind_qf only fit in let lk : k < length es = grind_qf only fit in
+        let p = (price lj lk).0 (ap allows (sym h.2) ∙ h.1) in
+        (allowed,(a allowed (omega only (lj,he))).0 (ap (λ p. p.0) h.2),
+          (b allowed (omega only (lk,he))).0 (ap (λ p. p.1) h.2),p.0,p.1,p.2),
+     λ h. let ij = (a h.0 (omega only (h.1.0,he))).1 h.1 in
+          let ik = (b h.0 (omega only (h.2.0,he))).1 h.2 in
+          let same : z ≡ (j + 1,k + 1) = rw (ij,ik) refl in
+          test.1 (grind_qf only (h.0,ij,ik,h.1.0,h.2.0),
+                  ap allows same ∙ (price h.1.0 h.2.0).1 (h.3,h.4,h.5),same))
+
+
+-- Exactly the gross incidences, irrespective of the orientation or
+-- sign of the NET coefficient. In particular, a simultaneous input
+-- and output on the same edge represents a directed two-cycle.
+abbrev pub Link : ℕ → Edge → ℕ → ℕ → Type 0
+Link d t u v =
+    ((S.consumes t ≡ true) × (u ≡ d + t.1) × (v ≡ t.0)) ⊎
+    ((S.produces t ≡ true) × (u ≡ t.0) × (v ≡ d + t.1))
+
+pushed : (on : Bool) (a b u v : ℕ) (xs : Ids) →
+    V.Has v (insert on a b u xs) ↔ (((on ≡ true) × (u ≡ a) × (v ≡ b)) ⊎ V.Has v xs)
+pushed on a b u v xs = test (on && eqb a u) refl
+  where
+    test : (flag : Bool) → on && eqb a u ≡ flag →
+        V.Has v (cond flag (b ∷ xs) xs) ↔ (((on ≡ true) × (u ≡ a) × (v ≡ b)) ⊎ V.Has v xs)
+    test true e = (λ h. elim h [
+        inl x ↦ inl (grind_qf only e,grind_qf only e,x) | inr y ↦ inr y ],
+      λ h. elim h [ inl x ↦ inl x.2 | inr y ↦ inr y ])
+    test false e = (inr,λ h. elim h [
+        inl x ↦ absurd (grind_qf only (x.0,x.1,e)) | inr y ↦ y ])
+
+step-arc : (es : Edges) (d i u v : ℕ) →
+    V.Edge (graph-at es d (suc i)) u v ↔
+        (Link d (edge es i) u v ⊎ V.Edge (graph-at es d i) u v)
+step-arc es d i u v =
+    let t = edge es i in let a = S.consumes t in
+    let xs = graph-at es d i u in
+    let incoming = pushed a (d + t.1) t.0 u v xs in
+    let outgoing = pushed (S.produces t) t.0 (d + t.1) u v (insert a (d + t.1) t.0 u xs) in
+    (λ h. elim (outgoing.0 h) [
+        inl y ↦ inl (inr y)
+      | inr row ↦ elim (incoming.0 row) [ inl x ↦ inl (inl x) | inr prev ↦ inr prev ] ],
+     λ h. outgoing.1 (elim h [
+        inl link ↦ elim link [ inl x ↦ inr (incoming.1 (inl x)) | inr y ↦ inl y ]
+      | inr prev ↦ inr (incoming.1 (inr prev)) ]))
+
+pub arc : (es : Edges) (d u v : ℕ) →
+    V.Edge (graph es d) u v ↔ ((j : ℕ) × (j < length es) × Link d (edge es j) u v)
+arc es d u v = prefix (length es)
+  where
+    prefix : (n : ℕ) →
+        V.Edge (graph-at es d n) u v ↔ ((j : ℕ) × (j < n) × Link d (edge es j) u v)
+    prefix zero = (λ h. absurd h.1,λ x. absurd (omega only x.1))
+    prefix (suc n) =
+        let add = step-arc es d n u v in let prior = prefix n in
+        (λ h. elim (add.0 h) [
+            inl l ↦ (n,omega,l)
+          | inr e ↦ let h = prior.0 e in (h.0,omega only h.1,h.2) ],
+         λ h. add.1 (elim (ℕ_discrete h.0 n) [
+            yes eq ↦ inl (subst (λ j. Link d (edge es j) u v) eq h.2)
+          | no ne ↦ inr (prior.1 (h.0,omega only (h.1,ne),h.2)) ]))
+
+pub direct : (ds ps : Ids) (es : Edges) (i j k : ℕ) → Local ds ps es i j k →
+    let d = length ds in let g = graph es d in
+    V.Path g (d + (edge es j).1) (d + (edge es k).1)
+direct ds ps es i j k h =
+    let d = length ds in let u = d + (edge es j).1 in let v = d + (edge es k).1 in
+    let a = (arc es d u i).1 (j,h.1.0,inl (grind_qf only h.1.1,refl,grind_qf only h.1.1)) in
+    let b = (arc es d i v).1 (k,h.2.0,inr (grind_qf only h.2.1,grind_qf only h.2.1,refl)) in
+    V.hop a (V.hop b V.stay)
+
+-- Under the usual Tarjan audit, a return path is precisely sharing a
+-- component. For a proposed converter the forward path is not optional.
+pub scc : (ds ps : Ids) (es : Edges) (i j k n : ℕ) (m : V.Marks) →
+    let d = length ds in let u = d + (edge es j).1 in let v = d + (edge es k).1 in
+    V.Audit n (graph es d) m → u < n → v < n →
+    Candidate ds ps es i j k ↔ (Local ds ps es i j k × (m.group u ≢ m.group v))
+scc ds ps es i j k n m audit hu hv =
+    let d = length ds in let u = d + (edge es j).1 in let v = d + (edge es k).1 in
+    let exact = V.exact n (graph es d) m audit u v hu hv in
+    (λ h. (h.0,λ e. h.1 (exact.0 e).1),
+     λ h. (h.0,λ path. h.1 (exact.1 (direct ds ps es i j k h.0,path))))
+
+
+-- No step of the propagation can invent a path. Within a sweep the
+-- second direction sees the first one's update. Changes are monotone.
+abbrev Hit : Ids → ℕ → Type 0
+Hit xs i = S.at xs i ≡ 1
+
+abbrev Live : V.Graph → ℕ → Ids → Type 0
+Live g src xs =
+    (length xs ≡ 704) × ((i : ℕ) → i < 704 → S.at xs i ≤ 1) ×
+    ((i : ℕ) → i < 704 → Hit xs i → V.Path g src i)
+
+abbrev Grows : Ids → Ids → Type 0
+Grows xs ys = (i : ℕ) → i < 704 → Hit xs i → Hit ys i
+
+initial : (g : V.Graph) (src : ℕ) → src < 704 → Live g src (S.seed src) × Hit (S.seed src) src
+initial g src lt =
+    let xs = replicate 704 0 in let len = length-replicate 704 0 in
+    let first = get_or-set_same xs src 1 0 (omega only (lt,len)) in
+    let elsewhere : (i : ℕ) → i < 704 → src ≢ i → S.at (S.seed src) i ≡ 0 =
+       λ i h ne. get_or-set-ne xs src i 1 0 ne ∙ get_or-replicate 0 0 704 h in
+    ((length-set xs src 1 ∙ len,
+      λ i h. elim (ℕ_discrete src i) [
+        yes eq ↦ omega only (first,ap (S.at (S.seed src)) eq) | no ne ↦ omega only (elsewhere i h ne) ],
+      λ i h one. elim (ℕ_discrete src i) [
+        yes eq ↦ subst (V.Path g src) eq V.stay
+      | no ne ↦ absurd (omega only (one,elsewhere i h ne)) ]),first)
+
+mark : (g : V.Graph) (src : ℕ) (xs : Ids) (on : Bool) (a b : ℕ) →
+    Live g src xs → a < 704 → b < 704 → (on ≡ true → V.Edge g a b) →
+    let ys = S.mark on a b xs in
+    Live g src ys × Grows xs ys × (on ≡ true → Hit xs a → Hit ys b)
+mark g src xs on a b prior la lb edge-ok =
+    branch ((on && eqb (S.at xs a) 1) && eqb (S.at xs b) 0) refl
+  where
+    branch : (flag : Bool) → ((on && eqb (S.at xs a) 1) && eqb (S.at xs b) 0) ≡ flag →
+        let ys = cond flag (set xs b 1) xs in
+        Live g src ys × Grows xs ys × (on ≡ true → Hit xs a → Hit ys b)
+    branch false e = (prior,λ i _ h. h,λ yes' old. grind_qf only (e,yes',old,prior.1 b lb))
+    branch true e =
+        let here = get_or-set_same xs b 1 0 (omega only (lb,prior.0)) in
+        let path = V.compose g src a b (prior.2 a la (grind_qf only e))
+                            (V.hop (edge-ok (grind_qf only e)) V.stay) in
+        ((length-set xs b 1 ∙ prior.0,
+          λ i h. elim (ℕ_discrete b i) [
+             yes eq ↦ omega only (ap (S.at (set xs b 1)) eq,here)
+           | no ne ↦ omega only (prior.1 i h,get_or-set-ne xs b i 1 0 ne) ],
+          λ i h seen. elim (ℕ_discrete b i) [
+             yes eq ↦ subst (V.Path g src) eq path
+           | no ne ↦ prior.2 i h (sym (get_or-set-ne xs b i 1 0 ne) ∙ seen) ]),
+         λ i _ seen. elim (ℕ_discrete b i) [
+             yes eq ↦ ap (S.at (set xs b 1)) (sym eq) ∙ here
+           | no ne ↦ get_or-set-ne xs b i 1 0 ne ∙ seen ],
+         λ _ _. here)
+
+abbrev Spread : V.Graph → ℕ → Ids → Ids → Type 0
+Spread g src xs ys = Live g src ys × Grows xs ys
+
+sweep : (es : Edges) (d m src : ℕ) (xs : Ids) (n : ℕ) →
+    d ≤ 192 → m ≤ 512 → S.Valid es d m (length es) → n ≤ length es →
+    Live (graph es d) src xs →
+    let ys = S.round es d xs n in
+    Spread (graph es d) src xs ys ×
+      ((u v : ℕ) → V.Edge (graph-at es d n) u v → (u < 704) × (v < 704) × (Hit xs u → Hit ys v))
+sweep es d m src xs zero hd hm ok nle prior =
+    ((prior,λ i _ h. h),λ u v h. absurd h.1)
+sweep es d m src xs (suc j) hd hm ok nle prior =
+    let prev = sweep es d m src xs j hd hm ok (omega only nle) prior in
+    let g = graph es d in let e = edge es j in
+    let k = e.0 in let x = d + e.1 in
+    let hit : j < length es = omega only nle in
+    let lk : k < 704 = omega only (hd,(ok j hit).0) in
+    let lx : x < 704 = omega only (hd,hm,(ok j hit).1) in
+    let ys = S.round es d xs j in
+    let first = mark g src ys (S.consumes e) x k prev.0.0 lx lk
+          λ h. (arc es d x k).1 (j,hit,inl (h,refl,refl)) in
+    let mid = S.mark (S.consumes e) x k ys in
+    let second = mark g src mid (S.produces e) k x first.0 lk lx
+          λ h. (arc es d k x).1 (j,hit,inr (h,refl,refl)) in
+    let zs = S.step e d ys in
+    ((second.0,λ i lt h. second.1 i lt (first.1 i lt (prev.0.1 i lt h))),
+      λ u v edge'. elim ((step-arc es d j u v).0 edge') [
+        inl link ↦ elim link [
+          inl a ↦ (omega only (lx,a.1),omega only (lk,a.2),
+            λ h. ap (S.at zs) a.2 ∙ second.1 k lk (first.2 a.0 (prev.0.1 x lx (sym (ap (S.at xs) a.1) ∙ h))))
+        | inr a ↦ (omega only (lk,a.1),omega only (lx,a.2),
+            λ h. ap (S.at zs) a.2 ∙ second.2 a.0 (first.1 k lk (prev.0.1 k lk (sym (ap (S.at xs) a.1) ∙ h)))) ]
+      | inr old ↦ let law = prev.1 u v old in
+          (law.0,law.1,λ h. second.1 v law.1 (first.1 v law.1 (law.2 h))) ])
+
+
+reachable : (es : Edges) (d m src k : ℕ) →
+    d ≤ 192 → m ≤ 512 → S.Valid es d m (length es) → src < 704 →
+    let xs = S.iter es d src k in Live (graph es d) src xs × Hit xs src
+reachable es d m src zero hd hm valid lt = initial (graph es d) src lt
+reachable es d m src (suc k) hd hm valid lt =
+    let old = reachable es d m src k hd hm valid lt in
+    let round = (sweep es d m src (S.iter es d src k) (length es) hd hm valid omega old.0).0 in
+    (round.0,round.1 src lt old.1)
+
+closed : (g : V.Graph) (xs : Ids) →
+    ((u v : ℕ) → V.Edge g u v → Hit xs u → Hit xs v) →
+    (a b : ℕ) → V.Path g a b → Hit xs a → Hit xs b
+closed g xs step a _ V.stay h = h
+closed g xs step a b (V.hop {v = u} arc tail) h =
+    closed g xs step u b tail (step a u arc h)
+
+-- A hit may return before convergence. A miss must be a fixed point;
+-- interrupting the search or exhausting a work budget is not a miss.
+pub answer : (es : Edges) (d m src dst hit : ℕ) →
+    d ≤ 192 → m ≤ 512 → S.Valid es d m (length es) → src < 704 → dst < 704 →
+    S.Answer es d src dst hit →
+    let path = V.Path (graph es d) src dst in
+    ((hit ≡ 1) × path) ⊎ ((hit ≡ 0) × (¬ path))
+answer es d m src dst hit hd hm valid ls lt receipt =
+    let k = receipt.0 in let xs = S.iter es d src k in
+    let proof = reachable es d m src k hd hm valid ls in
+    let moved = sweep es d m src xs (length es) hd hm valid omega proof.0 in
+    elim receipt.1 [
+      inl yes' ↦ inl (yes'.0,proof.0.2 dst lt yes'.1)
+    | inr no' ↦ inr (no'.0,λ p.
+        let found = closed (graph es d) xs
+            (λ a b arc h. sym (ap (λ ys. S.at ys b) no'.2) ∙ (moved.1 a b arc).2 h)
+            src dst p proof.1 in absurd (omega only (found,no'.1))) ]
+
+-- The charged variant records the terminal sweep itself. Its fixed
+-- point case stores the same state before and after that sweep.
+pub charged : (es : Edges) (d m src dst hit before left : ℕ) →
+    d ≤ 192 → m ≤ 512 → S.Valid es d m (length es) → src < 704 → dst < 704 →
+    S.Scan es d src dst hit before left →
+    let path = V.Path (graph es d) src dst in
+    ((hit ≡ 1) × path) ⊎ ((hit ≡ 0) × (¬ path))
+charged es d m src dst hit before left hd hm valid ls lt scan =
+    answer es d m src dst hit hd hm valid ls lt (elim scan.3 [
+      inl h ↦ (suc scan.0,inl h)
+    | inr f ↦ (scan.0,inr (f.0,sym (ap (λ x. S.at x dst) f.2) ∙ f.1,f.2)) ])
+
+-- Positive tickets always name actual, bounded incidences. This also
+-- prevents the saturated sentinel 8193 from becoming a graph endpoint.
+pub entries : (ds ps : Ids) (es : Edges) (i : ℕ) →
+    let z = issued ds ps es i in
+    (z ≡ (0,0)) ⊎ (((z.0 - 1) < length es) × ((z.1 - 1) < length es) ×
+                    (0 < z.0) × (0 < z.1))
+entries ds ps es i =
+    let g = S.gather es (length es) in let p = S.pair g.0 i in
+    let on = eqb (S.at ds i) 1 && S.fits p (length es) in
+    let ok = S.eligible ps g.1 (S.from-id es p) (S.to-id es p) in
+    test p on ok (λ active. grind_qf only active)
+  where
+    test : (p : S.Pair) (go ok : Bool) → (go ≡ true → S.fits p (length es) ≡ true) →
+        let z = pass go ok p in
+        (z ≡ (0,0)) ⊎ (((z.0 - 1) < length es) × ((z.1 - 1) < length es) ×
+                        (0 < z.0) × (0 < z.1))
+    test p false ok h = inl refl
+    test p true false h = inl refl
+    test p true true h = inr (grind_qf only (h refl),grind_qf only (h refl),
+                               grind_qf only (h refl),grind_qf only (h refl))
+
+abbrev Return : Edges → ℕ → S.Pair → Type 0
+Return es d z = V.Path (graph es d) (d + S.to-id es z) (d + S.from-id es z)
+
+pub result : (ds ps : Ids) (es : Edges) (out : S.Pairs) (i : ℕ) →
+    S.Result ds ps es out → i < length ds →
+    let z = issued ds ps es i in let y = S.pair out i in
+    ((y ≡ (0,0)) × ((z ≡ (0,0)) ⊎ Return es (length ds) z)) ⊎
+    ((y ≡ z) × (0 < z.0) × (0 < z.1) × (¬ Return es (length ds) z))
+result ds ps es out i ok hi =
+    let d = length ds in let m = length ps in let z = issued ds ps es i in
+    let selected = (ok.5 i hi).1 in
+    elim (entries ds ps es i) [
+      inl empty ↦ elim selected [
+        inl skip ↦ inl (skip.1,inl empty)
+      | inr trial ↦ absurd (omega only (trial.0,ap (λ p. p.0) empty)) ]
+    | inr fit ↦ elim selected [
+        inl skip ↦ absurd (omega only (skip.0,fit.2))
+      | inr trial ↦
+          let src = d + S.to-id es z in let dst = d + S.from-id es z in
+          let hs : src < 704 = omega only (ok.0,ok.1,(ok.4 (z.1 - 1) fit.1).1) in
+          let ht : dst < 704 = omega only (ok.0,ok.1,(ok.4 (z.0 - 1) fit.0).1) in
+          elim (answer es d m src dst trial.1 ok.0 ok.1 ok.4 hs ht trial.2) [
+            inl hit ↦ inl (rw hit.0 at trial.3,inr hit.1)
+          | inr miss ↦ inr (rw miss.0 at trial.3,fit.2,fit.3,miss.1) ] ] ]
+
+
+abbrev Back : Edges → ℕ → ℕ → ℕ → Type 0
+Back es d j k = V.Path (graph es d) (d + (edge es k).1) (d + (edge es j).1)
+
+labels : (es : Edges) (d j k : ℕ) (z : S.Pair) →
+    z ≡ (j + 1,k + 1) → Return es d z ↔ Back es d j k
+labels es d j k z eq =
+    let x : z.0 - 1 ≡ j = omega only (ap (λ t. t.0) eq) in
+    let y : z.1 - 1 ≡ k = omega only (ap (λ t. t.1) eq) in
+    rw (x,y) (λ p. p,λ p. p)
+
+pub chosen : (ds ps : Ids) (es : Edges) (out : S.Pairs) (i j k : ℕ) →
+    S.Result ds ps es out → Clean es → Simple es ds → i < length ds →
+    (S.pair out i ≡ (j + 1,k + 1)) ↔ Candidate ds ps es i j k
+chosen ds ps es out i j k valid clean simple hi =
+    let z = issued ds ps es i in
+    let from = ticket ds ps es i j k valid.0 valid.1 valid.2 valid.4 clean simple hi in
+    elim (result ds ps es out i valid hi) [
+      inl denied ↦
+        ((λ h. absurd (omega only (ap (λ p. p.0) (sym denied.0 ∙ h)))),
+         λ h. let named = from.1 h.0 in
+           elim denied.1 [
+             inl empty ↦ absurd (omega only (ap (λ p. p.0) (sym empty ∙ named)))
+           | inr path ↦ absurd (h.1 ((labels es (length ds) j k z named).0 path)) ])
+    | inr yes' ↦
+        (λ h. let issued' = sym yes'.0 ∙ h in
+          (from.0 issued',λ p. yes'.3 ((labels es (length ds) j k z issued').1 p)),
+         λ h. yes'.0 ∙ from.1 h.0) ]
+
+pub total : (ds ps : Ids) (es : Edges) (out : S.Pairs) (i : ℕ) →
+    S.Result ds ps es out → Clean es → Simple es ds → i < length ds →
+    (S.pair out i ≡ (0,0)) ⊎
+    ((j k : ℕ) × (S.pair out i ≡ (j + 1,k + 1)) × Candidate ds ps es i j k)
+total ds ps es out i valid clean simple hi =
+    let z = issued ds ps es i in
+    elim (result ds ps es out i valid hi) [
+      inl denied ↦ inl denied.0
+    | inr yes' ↦ let j = z.0 - 1 in let k = z.1 - 1 in
+      let x : z.0 ≡ j + 1 = omega only yes'.1 in
+      let y : z.1 ≡ k + 1 = omega only yes'.2 in
+      let named : S.pair out i ≡ (j + 1,k + 1) = yes'.0 ∙ ap₂ (λ a b. (a,b)) x y in
+      inr (j,k,named,(chosen ds ps es out i j k valid clean simple hi).0 named) ]
+
+
+-- Sink-first SCC ranks strictly decrease along every selected
+-- conversion. This is a mathematical ordering, not an optimizer tie
+-- breaker: neither the target map nor the solve needs to choose one.
+pub descending : (ds ps : Ids) (es : Edges) (out : S.Pairs) (i j k n : ℕ) (m : V.Marks) →
+    let d = length ds in let u = d + (edge es j).1 in let v = d + (edge es k).1 in
+    S.Result ds ps es out → Clean es → Simple es ds → i < length ds →
+    S.pair out i ≡ (j + 1,k + 1) → V.Audit n (graph es d) m →
+    u < n → v < n → m.group v < m.group u
+descending ds ps es out i j k n m valid clean simple hi hit audit hu hv =
+    let h = (chosen ds ps es out i j k valid clean simple hi).0 hit in
+    let ne = ((scc ds ps es i j k n m audit hu hv).0 h).1 in
+    let d = length ds in let u = d + (edge es j).1 in let v = d + (edge es k).1 in
+    omega only (ne,V.downhill n (graph es d) m audit u v hu (direct ds ps es i j k h.0))
+
+-- LP interface. All statements from here on condition on actual exact
+-- row equations on the locked face. Neither a structural nomination
+-- nor a zero obtained by floating-point cancellation establishes them.
+abbrev pub Point : Type 0
+Point = ℕ → ℚ
+
+abbrev pub Move : (Point → Type 0) → (Point → ℚ) → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Type 0
+Move face cost col rank u =
+    (x : Point) → face x →
+    (y : Point) × face y × (cost y ≤q cost x) × (y (col u) ≡ 𝟘) ×
+      ((v : ℕ) → rank u ≤ rank v → x (col v) ≡ 𝟘 → y (col v) ≡ 𝟘)
+
+left-zero : (x : ℚ) → 𝟘 +q x ≡ x
+left-zero x = Q.add_comm _ _ ∙ Q.add-zero _
+
+nonincrease : (k a x : ℚ) → 𝟘 ≤q k → a ≤q 𝟘 → k * a +q x ≤q x
+unfolding C.dot
+nonincrease k a x hk ha =
+    let h : C.On [ 0 ] (λ (_ : ℕ). 𝟘 ≤q k) = (hk,tt) in
+    let test : k * a +q 𝟘 ≤q k * 𝟘 +q 𝟘 = C.dot_mono [ 0 ] (λ (_ : ℕ). k) (λ _. a) (λ _. 𝟘) h (ha,tt) in
+    let small : k * a ≤q 𝟘 =
+          rw (Q.add-zero (k * a),Q.add-zero (k * 𝟘),Q.mul-zero k) at test in
+    subst (k * a +q x ≤q◌) (left-zero x) (Q.add_mono _ _ x small)
+
+on-change : (ids : Ids) (P Q : ℕ → Type 0) →
+    ((i : ℕ) → T.Present i ids → P i → Q i) → C.On ids P → C.On ids Q
+on-change [] P Q f h = tt
+on-change (i ∷ ids) P Q f h = (f i (inl refl) h.0,on-change ids P Q (λ j m. f j (inr m)) h.1)
+
+-- Advance by the current upstream spill divided by the input rate.
+-- The advance may use positive copy coordinates. All other targeted
+-- outlets are untouched except the designated downstream outlet.
+pub direction : (rs js : Ids) (a : ℕ → Point) (b fee : Point)
+    (col rank : ℕ → ℕ) (u v : ℕ) (delta : Point) (input : ℚ) →
+    rank v < rank u → T.Present (col u) js →
+    𝟘 <q input → delta (col u) +q input ≡ 𝟘 →
+    ((j : ℕ) → T.Present j js → j ≢ col u → 𝟘 ≤q delta j) →
+    ((w : ℕ) → w ≢ u → w ≢ v → delta (col w) ≡ 𝟘) →
+    ((i : ℕ) → T.Present i rs → C.dot js delta (a i) ≡ 𝟘) →
+    C.dot js delta fee ≤q 𝟘 →
+    Move (T.Equalities rs js a b) (λ x. C.dot js x fee) col rank u
+direction rs js a b fee col rank u v delta input lower place pos take positive unchanged null cost x h =
+    let z = x (col u) in
+    let k = z * Q.inv input in
+    let hz = O.member (col u) js (λ j. 𝟘 ≤q x j) place h.0 in
+    let hk = Q.mul_nonneg z (Q.inv input) hz (Q.total _ _ (Q.inv-pos input pos)) in
+    let back : k * input ≡ z = Q.mul_assoc _ _ _ ∙
+          ap (z *◌) (Q.mul_comm _ _ ∙ Q.mul-inv_of_pos input pos) ∙ Q.mul-one _ in
+    let y : Point = λ j. k * delta j +q x j in
+    let zeroed : y (col u) ≡ 𝟘 = ap (k * delta (col u) +q◌) (sym back) ∙
+           sym (Q.mul-add _ _ _) ∙ ap (k *◌) take ∙ Q.mul-zero _ in
+    let nn : (j : ℕ) → T.Present j js → 𝟘 ≤q x j → 𝟘 ≤q y j = λ j m old. elim (ℕ_discrete j (col u)) [
+          yes eq ↦ Q.≤_of_≡ _ _ (sym (ap y eq ∙ zeroed))
+        | no ne ↦ Q.≤_trans _ _ _ old (subst (◌≤q y j) (left-zero (x j))
+                         (Q.add_mono _ _ (x j) (Q.mul_nonneg _ _ hk (positive j m ne)))) ] in
+    let eq : (i : ℕ) → T.Present i rs → C.apply_rows js a x i ≡ b i → C.apply_rows js a y i ≡ b i =
+           λ i m old. C.dot_along js (a i) x delta k ∙ ap (λ r. k * r +q C.dot js x (a i)) (null i m)
+              ∙ ap (◌+q C.dot js x (a i)) (Q.mul-zero _) ∙ left-zero _ ∙ old in
+    (y,(on-change js (λ j. 𝟘 ≤q x j) (λ j. 𝟘 ≤q y j) nn h.0,
+        on-change rs (λ i. C.apply_rows js a x i ≡ b i)
+                     (λ i. C.apply_rows js a y i ≡ b i) eq h.1),
+     subst (◌≤q C.dot js x fee) (sym (C.dot_along js fee x delta k))
+       (nonincrease k (C.dot js delta fee) (C.dot js x fee) hk cost),
+     zeroed,
+     λ w high empty. elim (ℕ_discrete w u) [
+        yes e ↦ ap (λ i. y (col i)) e ∙ zeroed
+      | no ne ↦ let diff : w ≢ v = λ e. absurd (omega only (ap rank e,high,lower)) in
+           ap (λ r. k * r +q x (col w)) (unchanged w ne diff)
+              ∙ ap (◌+q x (col w)) (Q.mul-zero k) ∙ left-zero _ ∙ empty ])
+
+
+-- Constructive feasibility lemma for exact local moves. The descending
+-- rank argument closes upstream spills before lower-ranked outlets.
+-- No acyclicity is required outside the proposed conversions.
+mod _ (face : Point → Type 0) (cost : Point → ℚ) (col rank : ℕ → ℕ) where
+  abbrev Keep : ℕ → Point → Point → Type 0
+  Keep r x y = (i : ℕ) → r ≤ rank i → x (col i) ≡ 𝟘 → y (col i) ≡ 𝟘
+
+  abbrev Reached : ℕ → Ids → Point → Type 0
+  Reached r goals x = (i : ℕ) → T.Present i goals → r ≤ rank i → x (col i) ≡ 𝟘
+
+  layer : (r : ℕ) (goals : Ids) → C.On goals (Move face cost col rank) →
+      (x : Point) → face x → Reached (suc r) goals x →
+      (y : Point) × face y × (cost y ≤q cost x) × Keep r x y × Reached r goals y
+  layer r [] moves x h old =
+      (x,h,Q.≤_refl _,λ _ _ p. p,λ _ bad. absurd bad)
+  layer r (u ∷ us) moves x h old =
+      let tail = layer r us moves.1 x h (λ j m. old j (inr m)) in
+      let y = tail.0 in
+      elim (ℕ_discrete r (rank u)) [
+        no ne ↦ (y,tail.1,tail.2,tail.3,
+          λ i loc above. elim loc [
+            inl eq ↦ tail.3 i above (old i (inl eq) (omega only (above,ne,ap rank eq)))
+          | inr hit ↦ tail.4 i hit above ])
+      | yes here ↦ let one = moves.0 y tail.1 in
+          (one.0,one.1,Q.≤_trans _ _ _ one.2 tail.2,
+           λ i above zero. one.4 i (omega only (above,here)) (tail.3 i above zero),
+           λ i loc above. elim loc [
+             inl eq ↦ sym (ap (λ j. one.0 (col j)) eq) ∙ one.3
+           | inr hit ↦ one.4 i (omega only (here,above)) (tail.4 i hit above) ]) ]
+
+  descend : (r : ℕ) (goals : Ids) → C.On goals (Move face cost col rank) →
+      (x : Point) → face x → Reached r goals x →
+      (y : Point) × face y × (cost y ≤q cost x) × Reached 0 goals y
+  descend zero goals moves x h old = (x,h,Q.≤_refl _,old)
+  descend (suc r) goals moves x h old =
+      let pass = layer r goals moves x h old in
+      let rest = descend r goals moves pass.0 pass.1 pass.4 in
+      (rest.0,rest.1,Q.≤_trans _ _ _ rest.2 pass.2,rest.3)
+
+  pub joint : (goals : Ids) → C.On goals (Move face cost col rank) → (x : Point) → face x →
+      (y : Point) × face y × (cost y ≤q cost x) × C.On goals (λ i. y (col i) ≡ 𝟘)
+  joint goals moves x hx =
+      let top = finite goals in
+      let h = descend top.0 goals moves x hx
+            (λ j m ge. absurd (omega only (ge,top.1 j m))) in
+      (h.0,h.1,h.2,fill h.0 goals h.3)
+    where
+      finite : (js : Ids) → (k : ℕ) × ((j : ℕ) → T.Present j js → rank j < k)
+      finite [] = (0,λ _ bad. absurd bad)
+      finite (i ∷ js) =
+          let bound = finite js in
+          (suc (rank i + bound.0),λ j m. elim m [
+            inl eq ↦ omega only (ap rank eq)
+          | inr rest ↦ omega only (bound.1 j rest) ])
+      fill : (y : Point) (js : Ids) → Reached 0 js y → C.On js (λ i. y (col i) ≡ 𝟘)
+      fill y [] ok = tt
+      fill y (i ∷ js) ok = (ok i (inl refl) omega,fill y js (λ j m. ok j (inr m)))
+
+
+-- A selected pair supplies ONLY the graph portion of the certificate.
+-- Include all already locked rows (and copy coordinates) in rs and js.
+-- col maps material vertices to extN columns, and unused vertices to
+-- inactive coordinates. fee measures spill cost, not the main score.
+mod _ (ds ps : Ids) (es : Edges) (out : S.Pairs) (rs js : Ids)
+      (a : ℕ → Point) (b fee : Point) (col : ℕ → ℕ) where
+  abbrev pub Target : ℕ → Type 0
+  Target u = (i j k : ℕ) × (i < length ds) × (S.pair out i ≡ (j + 1,k + 1)) ×
+      let d = length ds in let v = d + (edge es k).1 in
+      (u ≡ d + (edge es j).1) × T.Present (col u) js ×
+      (delta : Point) × (rate : ℚ) × (𝟘 <q rate) × (delta (col u) +q rate ≡ 𝟘) ×
+      ((t : ℕ) → T.Present t js → t ≢ col u → 𝟘 ≤q delta t) ×
+      ((w : ℕ) → w ≢ u → w ≢ v → delta (col w) ≡ 𝟘) ×
+      ((h : ℕ) → T.Present h rs → C.dot js delta (a h) ≡ 𝟘) × (C.dot js delta fee ≤q 𝟘)
+
+  pub delivery : (m : V.Marks) (goals : Ids) →
+      S.Result ds ps es out → Clean es → Simple es ds →
+      V.Audit (length ds + length ps) (graph es (length ds)) m →
+      C.On goals Target → (x : Point) → T.Equalities rs js a b x →
+      (y : Point) × T.Equalities rs js a b y × (C.dot js y fee ≤q C.dot js x fee) ×
+          C.On goals (λ u. y (col u) ≡ 𝟘)
+  delivery m goals valid clean simple audit done =
+      let face = T.Equalities rs js a b in let cost : Point → ℚ = λ x. C.dot js x fee in
+      joint face cost col m.group goals
+        (on-change goals Target (Move face cost col m.group) (λ u _ h. build u h) done)
+    where
+      build : (u : ℕ) → Target u →
+          Move (T.Equalities rs js a b) (λ x. C.dot js x fee) col m.group u
+      build u h =
+          let place = (chosen ds ps es out h.0 h.1 h.2 valid clean simple h.3).0 h.4 in
+          let d = length ds in let n = d + length ps in let v = d + (edge es h.2).1 in
+          let down = descending ds ps es out h.0 h.1 h.2 n m valid clean simple h.3 h.4 audit
+                (omega only (valid.4 h.1 place.0.1.0).1) (omega only (valid.4 h.2 place.0.2.0).1) in
+          direction rs js a b fee col m.group u v h.5.2 h.5.3
+                (omega only (ap m.group h.5.0,down)) h.5.1 h.5.4 h.5.5 h.5.6 h.5.7 h.5.8 h.5.9
+
+-- The upper solver must still accept one feasible point on all target
+-- rows simultaneously. Given the exact priority log, this is an extra
+-- priority before main. It need not preserve every prior main optimum.
+pub priority : (g : L.Features) (f : ℕ → Point → ℚ) (retain : ℕ → Point → Point → Type 0)
+    (log : List (ℕ × Point)) (domain : Point → Type 0) (goals : Ids) (col : ℕ → ℕ) →
+    L.labels log ≡ L.schedule (L.mask-of g) → L.Verified f retain log domain →
+    let face = L.Locked retain log domain in
+    let zeroes = λ (x : Point). C.On goals (λ j. x (col j) ≡ 𝟘) in
+    ((x : Point) → face x → C.On goals (λ j. 𝟘 ≤q x (col j))) →
+    (w : Point) → face w → zeroes w → (x : Point) →
+    L.Optimal (L.scores (L.masked (L.bit (L.mask-of g)) f) L.pre ++
+       [ (λ z. T.penalty goals (λ j. z (col j))), f 10 ]) domain x ↔
+    M.Best (f 10) (λ z. face z × zeroes z) x
+priority g f retain log domain goals col order verified =
+    L.joint-probe g f retain log domain order verified goals (λ x j. x (col j))
+
+
+-- Both examples have a unique ordinary converter from material 0
+-- to material 1 and equal boundary prices. The return through a third
+-- material needs two sweeps in the given edge order.
+mod _ where
+  abbrev ds : Ids
+  ds = [ 0,1,0 ]
+
+  abbrev chain : Edges
+  chain = [ (0,0,6), (1,0,5), (1,1,6), (2,1,5) ]
+
+  abbrev loop : Edges
+  loop = chain ++ [ (2,2,6), (0,2,5) ]
+
+  pub examples :
+      (issued ds [ 1,1 ] chain 1 ≡ (2,3)) ×
+      (issued ds [ 1,2 ] chain 1 ≡ (0,0)) ×
+      (issued ds [ 1,1,0 ] loop 1 ≡ (2,3)) ×
+      (S.at (S.iter loop 3 4 1) 3 ≡ 0) ×
+      S.Scan chain 3 4 3 0 262144 262136 × S.Scan loop 3 4 3 1 262144 262132
+  unfolding replicate
+  examples = (refl,refl,refl,refl,(1,omega,refl,inr (refl,refl,refl)),(1,omega,refl,inl (refl,refl)))
+
+  pub directions :
+      S.Selected chain 3 (issued ds [ 1,1 ] chain 1) (2,3) ×
+      S.Selected loop 3 (issued ds [ 1,1,0 ] loop 1) (0,0) ×
+      (issued ds [ 1,1 ] [ (0,0,2), (0,0,2), (1,0,5), (1,1,6), (2,1,5) ] 1 ≡ (0,0)) ×
+      S.Selected [ (0,0,7) ] 1 (issued [ 1 ] [ 1 ] [ (0,0,7) ] 0) (0,0)
+  unfolding replicate
+  directions =
+      (inr (omega,0,(1,inr (refl,refl,refl)),refl),
+       inr (omega,1,(2,inl (refl,refl)),refl),refl,inl (refl,refl))
+
+  -- Local zero targets can strictly worsen the final main optimum.
+  -- x=1 places no outlet spill, x=0 has zero machine cost.
+  abbrev score : Bool → ℚ
+  score b = cond b 𝟙 𝟘
+
+  pub trade :
+      M.Best score (λ _. Unit) false ×
+      M.Best score (λ b. Unit × (b ≡ true)) true ×
+      ¬ M.Best score (λ _. Unit) true
+  trade =
+      ((tt,λ b _. elim b as (λ z. 𝟘 ≤q score z) [
+          true ↦ Q.total 𝟙 𝟘 Q.zero-lt-one | false ↦ Q.≤_refl _ ]),
+       ((tt,refl),λ b h. Q.≤_of_≡ _ _ (ap score (sym h.1))),
+       λ best. Q.zero-lt-one (best.1 false tt))

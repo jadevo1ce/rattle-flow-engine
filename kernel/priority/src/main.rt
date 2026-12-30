@@ -1,0 +1,436 @@
+#![total]
+
+mod frontier;
+mod cost;
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+// The boundary value itself triggers a price retry, never a held input.
+// In particular !(x > t) includes unordered prices, unlike x <= t.
+pub fn objective_signal(price: bool, value: Scalar) -> bool
+    ensures { result ≡ specs.signal price value }
+{
+    if value > 1e-7 { return !price; }
+    price
+}
+
+pub fn review_objective_signal(price: bool, value: Scalar, proposed: bool) -> bool
+    ensures { result ≡ true ↔ proposed ≡ specs.signal price value }
+{
+    let threshold: Scalar = 1e-7;
+    if price { return proposed != (threshold < value); }
+    proposed == (threshold < value)
+}
+
+// Math.max(Math.abs(x), Math.abs(y)), propagating NaN from either side.
+fn peak(x: Scalar, y: Scalar) -> Scalar
+    ensures { result ≡ specs.peak x y }
+{
+    let a = x.abs();
+    let b = y.abs();
+    if (a != a) | (a > b) { a } else { b }
+}
+
+// Positions 3 and 4 are fairSupply and totalSupply (zero based).
+fn tolerance(i: usize, x: Scalar, y: Scalar, bound: bool) -> Scalar
+    ensures { result ≡ specs.tolerance i x y bound }
+{
+    if (i == 3) | (i == 4) {
+        if bound { return 1e-7; }
+        return 1e-9;
+    }
+    let scaled = peak(x, y) * 1e-9;
+    let ordinary: Scalar = if scaled < 1e-8 { 1e-8 } else { scaled };
+    if bound && ordinary < 1e-7 { return 1e-7; }
+    ordinary
+}
+
+// Codes: 0 continue, 1 left wins, 2 right wins, 3 uncertain bound.
+// Bounds stop at the first unequal value, even if it is inside the margin.
+fn compare(i: usize, x: Scalar, y: Scalar, bound: bool) -> u32
+    ensures { result ≡ specs.decision i x y bound }
+{
+    if i >= 11 {
+        if x < y { return 1; }
+        if x > y { return 2; }
+        return 0;
+    }
+    let t = tolerance(i, x, y, bound);
+    if bound {
+        if x == y { return 0; }
+        if x > y + t { return 2; }
+        if x < y - t { return 1; }
+        return 3;
+    }
+    if x < y - t { return 1; }
+    if x > y + t { return 2; }
+    0
+}
+
+// Exactly eleven objectives, then optionally the tie-breaking driver counts.
+// A pruning query cannot use driver counts.
+pub fn order(left: &[Scalar], right: &[Scalar], bound: bool) -> u32
+    requires { length left.now ≡ length right.now }
+    requires { 11 ≤ length left.now }
+    requires { bound ≡ false ⊎ length left.now ≡ 11 }
+    ensures { result ≡ specs.rank 0 left.now right.now bound }
+{
+    let mut i = 0;
+    while i < left.len() {
+        let code = compare(i, left[i], right[i], bound);
+        if code != 0 { return code; }
+        i += 1;
+    }
+    0
+}
+
+fn face_values(values: &[Scalar]) -> bool
+    ensures { result ≡ specs.face_values values.now }
+{
+    for &x in values {
+        if !(x.abs() < MaybeNan::new(f64::INFINITY)) { return false; }
+    }
+    true
+}
+
+// The strict branch of compare applies to every continuous score.
+// In particular, do not subtract the two values: that can overflow.
+fn face_front(left: &[Scalar], right: &[Scalar]) -> u32
+    requires { length left.now ≡ length right.now }
+    ensures { result ≡ specs.face_order left.now right.now }
+{
+    let mut i = 0usize;
+    while i < left.len() {
+        let code = compare(11, left[i], right[i], false);
+        if code != 0 { return code; }
+        i += 1;
+    }
+    0
+}
+
+// Independent replay: scan from the last slot and replace a decision
+// only when a more important score differs.
+fn face_back(left: &[Scalar], right: &[Scalar]) -> u32
+    requires { length left.now ≡ length right.now }
+    ensures { result ≡ specs.face_order left.now right.now }
+{
+    let mut i = left.len();
+    let mut code = 0u32;
+    while i > 0 {
+        i -= 1;
+        let x = left[i];
+        let y = right[i];
+        if x < y {
+            code = 1;
+        } else if y < x {
+            code = 2;
+        }
+    }
+    code
+}
+
+// A malformed LP score or row is never a tie. Prefix compares only
+// breakpoint import, demand excess and residual export.
+pub fn supply_face_order(left: &[Scalar], right: &[Scalar], prefix: bool) -> u32
+    ensures { result ≡ specs.supply_face left.now right.now prefix }
+{
+    if left.len() != 11 || right.len() != 11 { return 3; }
+    if !face_values(left) || !face_values(right) { return 3; }
+    if prefix { return face_front(&left[..3], &right[..3]); }
+    face_front(left, right)
+}
+
+pub fn review_supply_face_order(left: &[Scalar], right: &[Scalar], prefix: bool) -> u32
+    ensures { result ≡ specs.supply_face left.now right.now prefix }
+{
+    if left.len() != 11 || right.len() != 11 { return 3; }
+    if !face_values(right) || !face_values(left) { return 3; }
+    if prefix { return face_back(&left[..3], &right[..3]); }
+    face_back(left, right)
+}
+
+// A solved node precedes an unsolved one. A tie keeps insertion order.
+pub fn queue(left: &[Scalar], right: &[Scalar], has_left: bool, has_right: bool,
+             a: u64, b: u64) -> u32
+    requires { length left.now ≡ 11 × length right.now ≡ 11 }
+    ensures { result ≡ specs.queue left.now right.now has_left has_right a b }
+{
+    if has_left {
+        if !has_right { return 1; }
+        let code = order(left, right, false);
+        if code != 0 { return code; }
+    } else if has_right {
+        return 2;
+    }
+    if a < b { return 1; }
+    if a > b { return 2; }
+    0
+}
+
+// Select two solved nodes in a staged frontier. The host keeps its own
+// comparison schedule because the tolerance can produce non-transitive ties.
+pub fn queue_at(values: &[Scalar], serials: &[u64], left: u32, right: u32) -> u32
+    requires { length values.now ≡ 11 * length serials.now }
+    requires { left < length serials.now × right < length serials.now }
+    ensures { result ≡ specs.queue_at values.now serials.now left right }
+{
+    let i = left as usize;
+    let j = right as usize;
+    let a = i * 11;
+    let b = j * 11;
+    queue(&values[a..a + 11], &values[b..b + 11], true, true, serials[i], serials[j])
+}
+
+// Build a candidate without assuming the tolerance comparator is
+// transitive. Only the independent full-pair check may authorize it.
+fn place(values: &[Scalar], serials: &[u64], out: &mut [u32], row: usize) -> bool
+    requires { length values.now ≡ 11 * length serials.now }
+    requires { length out.old ≡ length serials.now }
+    requires { row < length out.old × length out.old ≤ 63 }
+{
+    let mut p = row;
+    while p > 0 {
+        let prior = out[p - 1];
+        if prior as usize >= serials.len() { return false; }
+        if queue_at(values, serials, row as u32, prior) != 1 { break; }
+        out[p] = prior;
+        p -= 1;
+    }
+    out[p] = row as u32;
+    true
+}
+
+fn precedes(values: &[Scalar], serials: &[u64], out: &[u32], right: u32, end: usize) -> bool
+    requires { length values.now ≡ 11 * length serials.now }
+    requires { end ≤ length out.now × right < length serials.now }
+    ensures { result ≡ true → specs.Before values.now serials.now out.now right end }
+{
+    let mut i = 0usize;
+    while i < end {
+        let left = out[i];
+        if left as usize >= serials.len() || left == right { return false; }
+        if queue_at(values, serials, left, right) != 1 { return false; }
+        if queue_at(values, serials, right, left) != 2 { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn ranked(values: &[Scalar], serials: &[u64], out: &[u32]) -> bool
+    requires { length values.now ≡ 11 * length serials.now }
+    requires { length out.now ≡ length serials.now }
+    ensures { result ≡ true → specs.Ranked values.now serials.now out.now (length serials.now) }
+{
+    let mut j = 0usize;
+    while j < out.len() {
+        let right = out[j];
+        if right as usize >= serials.len() { return false; }
+        if !precedes(values, serials, out, right, j) { return false; }
+        j += 1;
+    }
+    true
+}
+
+pub fn queue_rank(values: &[Scalar], serials: &[u64], out: &mut [u32]) -> u32
+    ensures { 0 < result → specs.Winner values.now serials.now out.new result }
+{
+    let n = serials.len();
+    if n < 4 || n > 63 || out.len() != n || values.len() != 11 * n { return 0; }
+    let mut i = 0usize;
+    while i < n {
+        if !place(values, serials, out, i) { return 0; }
+        i += 1;
+    }
+    if !ranked(values, serials, out) { return 0; }
+    let head = out[0];
+    if head as usize >= n { return 0; }
+    head + 1
+}
+
+fn permutation(perm: &[u32], inverse: &[u32]) -> bool
+    requires { length perm.now ≡ length inverse.now }
+    ensures { result ≡ true → specs.Permutation perm.now inverse.now (length perm.now) }
+{
+    let mut i = 0usize;
+    while i < perm.len() {
+        let k = perm[i] as usize;
+        if k >= perm.len() || inverse[k] as usize != i { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn transcript(values: &[Scalar], serials: &[u64], trace: &[u32], count: usize) -> bool
+    requires { length values.now ≡ 11 * length serials.now }
+    requires { length trace.now ≡ 3 * count }
+    ensures { result ≡ true → specs.Transcript values.now serials.now trace.now count }
+{
+    let mut i = 0usize;
+    while i < count {
+        let l = trace[3 * i];
+        let r = trace[3 * i + 1];
+        if l as usize >= serials.len() || r as usize >= serials.len() { return false; }
+        if queue_at(values, serials, l, r) != trace[3 * i + 2] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// A full trace binds all comparisons to the same rows, in the engine's
+// actual comparison order. This route does not promise transitivity.
+pub fn queue_accept(values: &[Scalar], serials: &[u64], trace: &[u32], perm: &[u32], inverse: &[u32]) -> u32
+    ensures { 0 < result → specs.Approved values.now serials.now trace.now perm.now inverse.now result }
+{
+    let n = serials.len();
+    if n < 4 || n > 16777216 || perm.len() != n || inverse.len() != n || values.len() != 11 * n { return 0; }
+    let count = trace.len() / 3;
+    if trace.len() != 3 * count || count < n - 1 { return 0; }
+    if !permutation(perm, inverse) { return 0; }
+    if !transcript(values, serials, trace, count) { return 0; }
+    let head = perm[0];
+    if head as usize >= n { return 0; }
+    head + 1
+}
+// Match c.reduce((sum, coefficient, j) => sum + coefficient * x[j], 0).
+// Each multiplication and each addition rounds separately, left to right.
+fn goal_sum(costs: &[Scalar], values: &[Scalar]) -> Scalar
+    requires { length costs.now ≡ length values.now }
+    ensures { result ≡ specs.dot costs.now values.now (length costs.now) }
+{
+    let mut sum: Scalar = 0.0;
+    let mut i = 0;
+    while i < costs.len() {
+        let term = costs[i] * values[i];
+        sum = sum + term;
+        i += 1;
+    }
+    sum
+}
+
+// Numeric cross-check after the exact LP witness was validated. Return the
+// computed cost on success and +infinity on rejection, never the target.
+pub fn check_goal(costs: &[Scalar], values: &[Scalar], goal: Scalar) -> Scalar
+    requires { length costs.now ≡ length values.now }
+    ensures { result ≡ specs.checked (specs.dot costs.now values.now (length costs.now)) goal }
+{
+    let value = goal_sum(costs, values);
+    let reject = MaybeNan::new(f64::INFINITY);
+    if !(value.abs() < reject) { return reject; }
+    if !(goal.abs() < reject) { return reject; }
+    let relative = MaybeNan::new(1e-12) * peak(value, goal);
+    let tolerance = MaybeNan::new(1e-10) + relative;
+    if (value - goal).abs() > tolerance { return reject; }
+    value
+}
+
+// Validate the submitted permutation itself, including non-adjacent
+// comparisons in both directions. A valid head alone is insufficient.
+pub fn queue_confirm(values: &[Scalar], serials: &[u64], out: &[u32]) -> u32
+    ensures { 0 < result → specs.Winner values.now serials.now out.now result }
+{
+    let n = serials.len();
+    if n < 4 || n > 63 || out.len() != n || values.len() != 11 * n { return 0; }
+    if !ranked(values, serials, out) { return 0; }
+    let head = out[0];
+    if head as usize >= n { return 0; }
+    head + 1
+}
+
+fn main() -> u8 {
+    let top = cost::review_cost_anchor(&[3.0, 6.0, 4.0], 5.0);
+    assert!(top == 6.0);
+    let (role, unit, main_price, phase_price) = cost::review_cost_member(top, 2.0, 25.0, 1.0, 0.5);
+    assert!(role == 1);
+    assert!(unit == 0.0625);
+    assert!(main_price == 3.0);
+    assert!(phase_price == 2.0625);
+    assert!(cost::review_cost_post(1, 10.0, 100.0, 0.0) == -90.0);
+    assert!(cost::review_cost_post(3, 10.0, 100.0, 2.0) == 210.0);
+    assert!(cost::review_cost_post(6, 0.0, 100.0, 0.0) == -100.0);
+    assert!(objective_signal(true, 1e-7));
+    assert!(!objective_signal(false, 1e-7));
+    assert!(review_objective_signal(false, 1.1e-7, true));
+    assert!(!review_objective_signal(true, 1.1e-7, true));
+    let mut proposed = [0u32;4];
+    let mut inverse = [0u32;4];
+    let mut trace = [0u32;64];
+    let (head,words) = frontier::queue_reissue(&[0.0;44], &[7,3,8,2], &mut proposed, &mut inverse, &mut trace);
+    if head != 4 || words < 9 { return 1; }
+    if queue_confirm(&[0.0;44], &[9,4,8,7], &[1,3,2,0]) != 2 { return 1; }
+    let mut out = [0u32; 4];
+    let tied: [Scalar; 44] = [0.0; 44];
+    let ids = [8u64, 2, 5, 9];
+    if queue_rank(&tied, &ids, &mut out) != 2 { return 1; }
+    if out[0] != 1 || out[1] != 2 || out[2] != 0 || out[3] != 3 { return 2; }
+    let trace = [1u32, 0, 1, 2, 1, 2, 2, 0, 1, 3, 0, 2];
+    if review_queue_accept(&tied, &ids, &trace, &out, &[2, 0, 1, 3]) != 2 { return 3; }
+    let zero: [Scalar; 11] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let uncertain: [Scalar; 11] = [1e-9, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let supply: [Scalar; 11] = [0.0, -0.0, 0.0, -1e-12, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    if supply_face_order(&supply, &zero, false) != 1 { return 4; }
+    if review_supply_face_order(&supply, &zero, false) != 1 { return 5; }
+    if supply_face_order(&supply, &zero, true) != 0 { return 6; }
+    if review_supply_face_order(&uncertain, &supply, true) != 2 { return 7; }
+    if supply_face_order(&zero, &[0.0; 3], true) != 3 { return 8; }
+    assert!(review_order(&uncertain, &zero, false) == 2);
+    assert!(order(&uncertain, &zero, true) == 3);
+    assert!(compare(3, 2e-9, 0.0, false) == 2);
+    assert!(compare(4, -2e-9, 0.0, false) == 1);
+    assert!(compare(5, -2e-9, 0.0, false) == 0);
+    assert!(compare(11, 1000000000.0, 1000000001.0, false) == 1);
+    assert!(review_queue(&zero, &zero, true, false, 9, 1) == 1);
+    assert!(queue(&zero, &zero, false, true, 1, 9) == 2);
+    assert!(queue(&zero, &zero, false, false, 9, 1) == 2);
+    let values: [Scalar; 22] = [
+        1e-9, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    assert!(review_queue_at(&values, &[0, 1], 1, 0) == 1);
+    assert!(review_check_goal(&[3.0, -2.0], &[2.0, 4.0], -2.0) == -2.0);
+    assert!(check_goal(&[1.0], &[0.0], 1e-10) == 0.0);
+    let reject = MaybeNan::new(f64::INFINITY);
+    assert!(check_goal(&[1.0], &[0.0], 1e-9) == reject);
+    assert!(check_goal(&[1.0], &[0.0], reject) == reject);
+    assert!(check_goal(&[reject], &[0.0], 0.0) == reject);
+    0
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_order(left: &[Scalar], right: &[Scalar], bound: bool) -> u32
+    requires { length left.now ≡ length right.now }
+    requires { 11 ≤ length left.now }
+    requires { bound ≡ false ⊎ length left.now ≡ 11 }
+    ensures { result ≡ specs.rank 0 left.now right.now bound }
+{
+    order(left,right,bound)
+}
+
+pub fn review_queue(left: &[Scalar], right: &[Scalar], has_left: bool, has_right: bool,
+             a: u64, b: u64) -> u32
+    requires { length left.now ≡ 11 × length right.now ≡ 11 }
+    ensures { result ≡ specs.queue left.now right.now has_left has_right a b }
+{
+    queue(left,right,has_left,has_right,a,b)
+}
+
+pub fn review_queue_at(values: &[Scalar], serials: &[u64], left: u32, right: u32) -> u32
+    requires { length values.now ≡ 11 * length serials.now }
+    requires { left < length serials.now × right < length serials.now }
+    ensures { result ≡ specs.queue_at values.now serials.now left right }
+{
+    queue_at(values,serials,left,right)
+}
+
+pub fn review_check_goal(costs: &[Scalar], values: &[Scalar], goal: Scalar) -> Scalar
+    requires { length costs.now ≡ length values.now }
+    ensures { result ≡ specs.checked (specs.dot costs.now values.now (length costs.now)) goal }
+{
+    check_goal(costs,values,goal)
+}
+
+pub fn review_queue_accept(values: &[Scalar], serials: &[u64], trace: &[u32], perm: &[u32], inverse: &[u32]) -> u32
+    ensures { 0 < result → specs.Approved values.now serials.now trace.now perm.now inverse.now result }
+{
+    queue_accept(values,serials,trace,perm,inverse)
+}

@@ -1,0 +1,176 @@
+use crate::{Scalar, staging};
+ghost { from Rattle.refactor.specs use entry, zero64 };
+ghost { from Rattle.refactor.specs.Scatter use Recorded, Covered, Plan, Maps, Peak };
+ghost { from Rattle.refactor.specs.Packing use at, Prefix };
+ghost { from Rattle.refactor.specs.Staging use Shape, Indices, staged, basis, gathered, Numeric };
+ghost { from Rattle.refactor.specs.Pivot use Region, Tableau };
+ghost { from Rattle.refactor.specs.Rebuild use Scaled, Factored };
+ghost { from Rattle.refactor.specs.Refine use maximum };
+ghost { from Rattle.refactor.specs.Scatter use mag };
+ghost { from native.Bool use ltb };
+ghost { from std.Bool use cond };
+
+// A zero code declines the index. A successful code is one past the
+// number of stored columns. Preserve -0, even on an all-zero source row.
+fn scan(source: &[Scalar], base: usize, width: usize, ids: &mut [u32], start: usize) -> usize
+    requires {
+        (base + width ≤ length source.now) × (width ≤ 512) ×
+        (start ≤ length ids.old) × (length ids.old ≤ 4096)
+    }
+    ensures {
+        0 < result → Covered source.now base width ids.new start (result - 1) ×
+            Prefix ids.old ids.new start
+    }
+{
+    let mut j = 0usize;
+    let mut end = start;
+    while j < width {
+        if source[base + j].to_bits() == 0 {
+            j += 1;
+            continue;
+        }
+        if end == ids.len() { return 0; }
+        ids[end] = j as u32;
+        end += 1;
+        j += 1;
+    }
+    end + 1
+}
+
+// One read of the original source can serve every subsequent permutation.
+// If the scratch fills up or the source is dense, keep ordinary staging.
+pub fn record(source: &[Scalar], m: usize, w: usize, offsets: &mut [u32], ids: &mut [u32]) -> bool
+    ensures { result ≡ true → Recorded source.now m w offsets.new ids.new }
+{
+    if m < 8 || m > 192 || w <= m || w > 512 || source.len() != m * w { return false; }
+    if offsets.len() <= m || ids.len() > 4096 { return false; }
+    if !staging::numeric(source, 0, source.len()) { return false; }
+    offsets[0] = 0;
+    let mut i = 0usize;
+    let mut cursor = 0usize;
+    while i < m {
+        let code = scan(source, i * w, w, ids, cursor);
+        if code == 0 { return false; }
+        cursor = code - 1;
+        offsets[i + 1] = cursor as u32;
+        i += 1;
+    }
+    cursor <= source.len() / 4
+}
+
+fn bump(peak: Scalar, x: Scalar, col: usize, m: usize) -> Scalar
+    ensures { result ≡ cond (ltb col m) (maximum peak (mag x)) peak }
+{
+    if col < m {
+        let magnitude = x.abs();
+        if peak == peak && !(peak >= magnitude) { return magnitude; }
+    }
+    peak
+}
+
+// Scatter only the indexed coefficients into a row cleared to positive
+// zeros. The first m destinations are precisely the basis columns.
+fn put(source: &[Scalar], base: usize, order: &[u32], position: &[u32], row: &mut [Scalar],
+       ids: &[u32], start: usize, end: usize, m: usize) -> Scalar
+    requires {
+        Maps order.now position.now × Covered source.now base (length order.now) ids.now start end ×
+        (length row.old ≡ length order.now) × (base + length order.now ≤ length source.now) ×
+        (m < length order.now) × Numeric source.now 0 (length source.now) ×
+        ((j : ℕ) → j < length order.now → entry row.old j ≡ zero64)
+    }
+    ensures placed {
+        (j : ℕ) → j < length order.now → entry row.new j ≡ gathered source.now base order.now 0 j
+    }
+    ensures scaled { Peak (gathered source.now base order.now 0) m result }
+{
+    let mut slot = start;
+    let mut peak: Scalar = 0.0;
+    while slot < end {
+        let j = ids[slot] as usize;
+        let col = position[j] as usize;
+        let x = source[base + j];
+        row[col] = x;
+        peak = bump(peak, x, col, m);
+        slot += 1;
+    }
+    peak
+}
+
+fn gather(source: &[Scalar], base: usize, order: &[u32], position: &[u32],
+          target: &mut [Scalar], dst: usize, ids: &[u32], start: usize, end: usize,
+          m: usize, zeros: &[Scalar]) -> Scalar
+    requires {
+        Maps order.now position.now × Covered source.now base (length order.now) ids.now start end ×
+        (dst + length order.now ≤ length target.old) × (base + length order.now ≤ length source.now) ×
+        (m < length order.now) × Numeric source.now 0 (length source.now) ×
+        (length zeros.now ≡ length order.now) × ((j : ℕ) → j < length order.now → entry zeros.now j ≡ zero64)
+    }
+    ensures placed {
+        Region target.old target.new dst (length order.now) (gathered source.now base order.now 0)
+    }
+    ensures scaled { Peak (gathered source.now base order.now 0) m result }
+{
+    let row = target.split_at_mut(dst).1.split_at_mut(order.len()).0;
+    staging::block(zeros, row);
+    put(source, base, order, position, row, ids, start, end, m)
+}
+
+// Unmodified coefficients stay resident across candidate bases.
+// Write only the active table and the leading square basis.
+pub fn stage(source: &[Scalar], rhs: &[Scalar], order: &[u32],
+             position: &[u32], active: bool, offsets: &[u32], ids: &[u32],
+             scales: &mut [Scalar], table: &mut [Scalar], matrix: &mut [Scalar]) -> u32
+    requires {
+        (length scales.old ≡ length rhs.now) ×
+        (active ≡ true → Plan source.now (length rhs.now) order.now position.now offsets.now ids.now)
+    }
+    ensures code { result ≤ 1 }
+    ensures accepted {
+        result ≡ 1 ↔
+        Shape (length rhs.now) (length order.now) (length table.old) (length matrix.old) ×
+        (length source.now ≡ length rhs.now * length order.now) × Indices order.now (length order.now)
+    }
+    ensures permuted {
+        result ≡ 1 → Tableau table.old table.new (length rhs.now) (length order.now + 1)
+          (staged source.now rhs.now order.now)
+    }
+    ensures square {
+        result ≡ 1 → Tableau matrix.old matrix.new (length rhs.now) (length rhs.now)
+          (basis source.now order.now)
+    }
+    ensures scaled {
+        active ≡ true → result ≡ 1 → Scaled table.new scales.new (length rhs.now) (length rhs.now)
+    }
+{
+    if !active { return staging::stage(source, rhs, order, table, matrix); }
+    let m = rhs.len();
+    let w = order.len();
+    if m == 0 || m > 192 || w <= m || w > 512 { return 0; }
+    if table.len() != m * 1032 || matrix.len() != m * 1032 || source.len() != m * w {
+        return 0;
+    }
+    let zeros: [Scalar; 512] = [0.0; 512];
+    let cleared = zeros.split_at(w).0;
+    let mut i = 0usize;
+    while i < m {
+        let dst = i * 1032;
+        scales[i] = gather(source, i * w, order, position, table, dst, ids,
+            offsets[i] as usize, offsets[i + 1] as usize, m, cleared);
+        staging::copy_basis(table, matrix, dst, m);
+        table[dst + w] = rhs[i];
+        i += 1;
+    }
+    1
+}
+
+pub fn factoring(table: &mut [Scalar], scales: &mut [Scalar], rows: usize, cols: usize, quiet: bool, active: bool) -> u32
+    requires dimensions {
+        (0 < rows) × (rows < cols) × (cols ≤ 1024) ×
+        (rows * 1032 ≤ length table.old) × (rows ≤ length scales.old)
+    }
+    requires scaled { active ≡ true → Scaled table.old scales.old rows rows }
+    ensures { Factored table.old table.new scales.new rows cols result }
+{
+    if active { return crate::rebuild::rebuild(table, scales, rows, cols, quiet); }
+    crate::rebuild::factoring(table, scales, rows, cols, quiet)
+}

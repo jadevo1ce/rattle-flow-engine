@@ -1,0 +1,831 @@
+-- Host validation in rt/cadproject.ts. The Rattle exports supply a
+-- coefficient-index grid and a proposed pivot, never a determinant.
+use CadProjectSpec as G
+use Flow.PscLayout as L
+use Flow.CadBandReceipt as B
+use Flow.CadSpecialization as S
+use Flow.PscSymbolic as Y
+use Flow.CadDeterminant as D
+use Flow.CadMinorProjection as A
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.List use length, get_or, get_or-eq_default, ext_get_or, length-set
+from native.Bool use eqb, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Decide use ℕ_discrete, dec_lt, dec_le
+from reals.Dedekind use ℝ
+from std.Bool use false, cond
+from std.List use List, [], ◌∷◌, List-discrete, map, reverse
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌, ite
+from std.HLevel use ×_discrete
+from std.Option use Option, some, none
+from std.Algebra.Ring use CommRing, RingHom
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+-- Integer arrays carry bytes for minor, u32 counts for column. Only
+-- the grid is restricted by Octets. No count is truncated to a byte.
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+abbrev pub Stream : Type 0
+Stream = ℕ → ℕ
+
+abbrev pub byte : Bytes → Stream
+byte buf i = get_or buf i 0
+
+abbrev pub Octets : Stream → Type 0
+Octets f = (i : ℕ) → f i < 256
+
+-- getUint32 without a second argument reads the most significant
+-- byte first. These four bytes may start at an unaligned address.
+abbrev pub word : Stream → ℕ → ℕ
+word f i = 16777216 * f i + (65536 * f (i + 1) + 256 * f (i + 2) + f (i + 3))
+
+abbrev pub Chunks : Stream → Stream → ℕ → Type 0
+Chunks x y n =
+    ((k : ℕ) → 4 * k + 4 ≤ n → word x (4 * k) ≡ word y (4 * k)) ×
+    ((i : ℕ) → 4 * (n / 4) ≤ i → i < n → x i ≡ y i)
+
+pub four : (x y : Stream) (i : ℕ) → Octets x → Octets y →
+    (word x i ≡ word y i) ↔ ((j : ℕ) → i ≤ j → j < i + 4 → x j ≡ y j)
+four x y i bx by =
+    let same = (B.four-bytes (x (i + 3)) (x (i + 2)) (x (i + 1)) (x i)
+        (y (i + 3)) (y (i + 2)) (y (i + 1)) (y i)
+        (bx _) (bx _) (bx _) (bx _) (by _) (by _) (by _) (by _)).1 in
+    ((λ e j lo hi.
+        let h = same e in
+        let c : (j ≡ i) ⊎ (j ≡ i + 1) ⊎ (j ≡ i + 2) ⊎ (j ≡ i + 3) = omega only (lo,hi) in
+        elim c [
+           inl z ↦ rw z h.3
+         | inr more ↦ elim more [
+              inl z ↦ rw z h.2
+            | inr last ↦ elim last [ inl z ↦ rw z h.1 | inr z ↦ rw z h.0 ] ] ]),
+     λ h. rw (h i omega omega,h (i + 1) omega omega,h (i + 2) omega omega,h (i + 3) omega omega) refl)
+
+pub chunks : (x y : Stream) (n : ℕ) → Octets x → Octets y →
+    Chunks x y n ↔ ((i : ℕ) → i < n → x i ≡ y i)
+chunks x y n bx by =
+    ((λ h i lt. elim (dec_lt i (4 * (n / 4))) [
+       no suffix ↦ h.1 i (omega only suffix) lt
+     | yes first ↦ (four x y (4 * (i / 4)) bx by).0
+          (h.0 (i / 4) (omega only first)) i omega omega ]),
+      λ eq. ((λ k fit. (four x y (4 * k) bx by).1 (λ i _ hi. eq i (omega only (hi,fit)))),
+          λ i _ lt. eq i lt))
+
+abbrev pub fill : ℕ → Bytes
+fill zero = []
+fill (suc n) = 255 ∷ fill n
+
+pub size : (n : ℕ) → length (fill n) ≡ n
+size zero = refl
+size (suc n) = ap suc (size n)
+
+pub filled : (n i : ℕ) → i < n → byte (fill n) i ≡ 255
+filled zero i lt = absurd omega
+filled (suc n) zero lt = refl
+filled (suc n) (suc i) lt = filled n i (omega only lt)
+
+-- The budget sentinel is checked with Uint32Array (native endian).
+-- All four target bytes are 255, so reversing either word convention
+-- gives the identical all-ones test.
+abbrev pub Untouched : Bytes → ℕ → Type 0
+Untouched buf n =
+    ((k : ℕ) → 4 * k + 4 ≤ n → word (byte buf) (4 * k) ≡ 4294967295) ×
+    ((i : ℕ) → 4 * (n / 4) ≤ i → i < n → byte buf i ≡ 255)
+
+pub sentinel : (buf : Bytes) (n : ℕ) → length buf ≡ n → Octets (byte buf) →
+    Untouched buf n ↔ (buf ≡ fill n)
+sentinel buf n len bytes =
+    let eq = chunks (byte buf) (λ _. 255) n bytes (λ _. omega) in
+    ((λ h. ext_get_or 0 buf (fill n) (len ∙ sym (size n)) (λ i low.
+        let hi : i < n = omega only (len,low) in eq.0 h i hi ∙ sym (filled n i hi))),
+     λ e. eq.1 (λ i low. rw e (filled n i low)))
+
+abbrev pub cell : Bytes → ℕ → ℕ → ℕ → ℕ
+cell buf w r c = byte buf (r * w + c)
+
+abbrev current : Bytes → ℕ → ℕ → Stream
+current buf w r i = byte buf (r * w + (1 + i))
+
+abbrev previous : Bytes → ℕ → ℕ → Stream
+previous buf w r i = byte buf (r * w + (1 + i) - w - 1)
+
+-- r is the absolute row number. r*w is the byte offset used by
+-- checkBlock. The first word comparison starts at column one.
+pub pair : (buf : Bytes) (w r i : ℕ) →
+    (current buf w (suc r) i ≡ cell buf w (suc r) (suc i)) ×
+    (previous buf w (suc r) i ≡ cell buf w r i)
+pair buf w r i =
+    (ap (byte buf) omega,ap (byte buf) (omega only (N.suc-mul r w)))
+
+abbrev pub Block : Bytes → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Block buf w start rows d base =
+    ((c : ℕ) → c < w → cell buf w start c ≡ cond (leb c d) (base + d - c) 0) ×
+    ((s : ℕ) → suc s < rows →
+       let r = suc (start + s) in (cell buf w r 0 ≡ 0) ×
+          Chunks (current buf w r) (previous buf w r) (w - 1))
+
+pub first : (base d c : ℕ) → cond (leb c d) (base + d - c) 0 ≡ G.index base d 0 c
+first base d c = grind
+
+pub shift : (base d s c : ℕ) → G.index base d (suc s) (suc c) ≡ G.index base d s c
+shift base d s c = grind
+
+pub block : (buf : Bytes) (w start rows d base : ℕ) → Octets (byte buf) → 0 < w → 0 < rows →
+    Block buf w start rows d base ↔
+      ((s c : ℕ) → s < rows → c < w → cell buf w (start + s) c ≡ G.index base d s c)
+block buf w start rows d base bs pos live =
+    (go,λ grid.
+       ((λ c lt. rw (← N.add-zero start) (grid 0 c live lt ∙ sym (first base d c))),
+         λ s h.
+           let r = suc (start + s) in
+           let e : start + suc s ≡ r = omega in
+           let step : (i : ℕ) → i < w - 1 → current buf w r i ≡ previous buf w r i =
+               λ i low.
+                 let a = pair buf w (start + s) i in
+                 a.0 ∙ (rw e at (grid (suc s) (suc i) h (omega only low)))
+                   ∙ shift base d s i ∙ sym (grid s i (omega only h) (omega only low)) ∙ sym a.1 in
+           ((rw e at (grid (suc s) 0 h pos)) ∙ (grind),
+             (chunks (current buf w r) (previous buf w r) (w - 1) (λ _. bs _) (λ _. bs _)).1 step)))
+  where
+    go : Block buf w start rows d base →
+        (s c : ℕ) → s < rows → c < w → cell buf w (start + s) c ≡ G.index base d s c
+    go h zero c lt low = rw (N.add-zero start) (h.0 c low ∙ first base d c)
+    go h (suc s) zero lt low =
+        let e : start + suc s ≡ suc (start + s) = omega in rw e ((h.1 s lt).0 ∙ grind)
+    go h (suc s) (suc i) lt low =
+        let r = suc (start + s) in
+        let e : start + suc s ≡ r = omega in
+        let eq = (chunks (current buf w r) (previous buf w r) (w - 1)
+            (λ _. bs _) (λ _. bs _)).0 (h.1 s lt).1 i (omega only low) in
+        let a = pair buf w (start + s) i in
+        rw e (sym a.0 ∙ eq ∙ a.1 ∙ go h s i (omega only lt) (omega only low)
+                    ∙ sym (shift base d s i))
+
+abbrev pub Blocks : Bytes → ℕ → ℕ → ℕ → Type 0
+Blocks buf a b j =
+    let w = G.width a b j in
+    Block buf w 0 (b - j) a 1 × Block buf w (b - j) (a - j) b 34
+
+abbrev pub Grid : Bytes → ℕ → ℕ → ℕ → Type 0
+Grid buf a b j =
+    let w = G.width a b j in
+    (r c : ℕ) → r < w → c < w → cell buf w r c ≡ L.tag a b j r c
+
+pub grid : (buf : Bytes) (a b j : ℕ) → G.shape a b j → Octets (byte buf) →
+    Blocks buf a b j ↔ Grid buf a b j
+grid buf a b j h bs =
+    let w = G.width a b j in let top = b - j in
+    let pos : 0 < w = omega only (h.2,h.3) in
+    let upper = block buf w 0 top a 1 bs pos (omega only h.3) in
+    let lower = block buf w top (a - j) b 34 bs pos (omega only h.2) in
+    ((λ checks r c hr hc. elim (dec_lt r top) [
+        yes above ↦
+            rw ((ltb-eq-true_iff r top).1 above)
+              (rw (N.zero-add r) at (upper.0 checks.0 r c above hc))
+      | no below ↦
+            let e : top + (r - top) ≡ r = omega only below in
+            rw ((ltb-eq-false_iff r top).1 (omega only below))
+              (rw e at (lower.0 checks.1 (r - top) c (omega only (hr,below)) hc)) ]),
+     λ eq.
+       (upper.1 (λ r c low hc.
+           rw (N.zero-add r) (rw ((ltb-eq-true_iff r top).1 low) at
+             (eq r c (omega only low) hc))),
+        lower.1 (λ s c low hc.
+           let t : ltb (top + s) top ≡ false = grind in
+           let e : top + s - top ≡ s = omega in
+           rw (t,e) at (eq (top + s) c (omega only low) hc))))
+
+-- Only the requested slice is passed to Rattle. On a budget refusal
+-- the initialized slice must survive unmodified. Bytes outside this
+-- slice belong to the reused page and have no semantic meaning.
+abbrev pub Minor : ℕ → ℕ → ℕ → ℕ → ℕ → Bytes → Type 0
+Minor a b j budget w buf =
+    let cost = G.cost a b j in
+    G.shape a b j × (budget ≤ 3000000) × (length buf ≡ cost) × Octets (byte buf) ×
+      (((budget < cost) × (w ≡ 1) × Untouched buf cost) ⊎
+       ((cost ≤ budget) × (w ≡ G.width a b j) × Blocks buf a b j))
+
+pub flat : (w i : ℕ) → i < w * w →
+    (i / w < w) × (i % w < w) × ((i / w) * w + i % w ≡ i)
+flat w i lt =
+    let pos : 0 < w = elim (ℕ_discrete w 0) [
+        yes e ↦ absurd (omega only (rw e at lt))
+      | no nz ↦ omega only nz ] in
+    let high = N.le-div_iff_mul-le {k = w} {x = w} {y = i} pos in
+    (grind only (high,lt),N.mod-lt i pos,omega only (N.mod-add-div i w,N.mul_comm w (i / w)))
+
+pub safe : (buf : Bytes) (a b j : ℕ) → length buf ≡ G.cost a b j →
+    G.shape a b j → Grid buf a b j → Octets (byte buf)
+safe buf a b j len shape law i = elim (dec_lt i (length buf)) [
+    no beyond ↦ rw (get_or-eq_default buf 0 (omega only beyond)) omega
+  | yes low ↦
+       let w = G.width a b j in
+       let ok = flat w i (omega only (len,low)) in
+       let e = rw ok.2 at (law (i / w) (i % w) ok.0 ok.1) in
+       omega only (e,(L.valid-tag a b j (i / w) (i % w) shape).0) ]
+
+abbrev pub original : ℕ → ℕ → ℕ → Bytes
+original a b j = fill (G.cost a b j)
+
+abbrev pub assembled : ℕ → ℕ → ℕ → Bytes
+assembled a b j = L.cells (original a b j) a b j
+
+length-write : (xs : Bytes) (f : Stream) (n : ℕ) → length (G.write xs f n) ≡ length xs
+length-write xs f zero = refl
+length-write xs f (suc n) = length-set (G.write xs f n) n (f n) ∙ length-write xs f n
+
+pub built : (a b j : ℕ) →
+    (length (assembled a b j) ≡ G.cost a b j) × Grid (assembled a b j) a b j
+built a b j =
+    let n = G.cost a b j in let xs = original a b j in
+    (length-write xs (G.grid a b (b - j) (G.width a b j)) n ∙ size n,
+       λ r c. L.cell xs a b j r c (omega only (size n)))
+
+pub exact : (buf : Bytes) (a b j : ℕ) → G.shape a b j → length buf ≡ G.cost a b j →
+    Octets (byte buf) → Blocks buf a b j ↔ (buf ≡ assembled a b j)
+exact buf a b j shape len bs =
+    let w = G.width a b j in let xs = assembled a b j in
+    let actual = built a b j in let meaning = grid buf a b j shape bs in
+    ((λ h. ext_get_or 0 buf xs (len ∙ sym actual.0) (λ i low.
+         let ok = flat w i (omega only (len,low)) in
+         let agreed = meaning.0 h (i / w) (i % w) ok.0 ok.1 ∙
+             sym (actual.1 (i / w) (i % w) ok.0 ok.1) in
+         rw ok.2 at agreed)),
+     λ eq. meaning.1 (rw eq actual.1))
+
+pub layout : (a b j budget w : ℕ) (buf : Bytes) → Minor a b j budget w buf →
+    L.Returned a b j budget (original a b j) w buf
+layout a b j budget w buf h =
+    let n = G.cost a b j in
+    let fits : n ≤ length (original a b j) = omega only (size n) in
+    let dims = L.dimensions a b j h.0 in
+    elim h.4 [
+      inl low ↦
+          (((λ bad. absurd (omega only (bad,low.1))),λ bad. absurd (bad (h.0,fits))),
+           ((λ _. (h.0,fits,low.0)),λ _. low.1),
+           (λ large. absurd (omega only (large,low.1))),
+           λ _. (sentinel buf n h.2 h.3).0 low.2)
+    | inr good ↦
+          let ok = (exact buf a b j h.0 h.2 h.3).0 good.2 in
+          let big : 1 < w = omega only (good.1,dims.1) in
+          (((λ bad. absurd (omega only (big,bad))),λ bad. absurd (bad (h.0,fits))),
+           ((λ bad. absurd (omega only (bad,big))),λ short. absurd (omega only (short.2,good.0))),
+           (λ _. rw good.1 (refl,dims.2,good.0,ok)),
+           λ small. absurd (omega only (small,big))) ]
+
+pub minor : (p q : S.Univariate) (j budget w : ℕ) (buf : Bytes) →
+    Minor (L.degree p) (L.degree q) j budget w buf →
+    G.cost (L.degree p) (L.degree q) j ≤ budget → (xs : List ℝ) →
+    S.value (L.minor p q w buf) xs ≡ S.value (Y.principal p q j) xs
+minor p q j budget w buf h pay xs =
+    let a = L.degree p in let b = L.degree q in
+    elim h.4 [
+       inl short ↦ absurd (omega only (pay,short.0))
+     | inr ok ↦
+         rw (ok.1,(exact buf a b j h.0 h.2 h.3).0 ok.2)
+           (L.sparse-principal p q j (original a b j) xs h.0
+               (omega only (size (G.cost a b j))) ∙ sym (Y.law p q j xs)) ]
+
+-- Every authentic return is accepted and every accepted return has
+-- the four genuine minor postconditions. In particular a forged code
+-- 1 cannot replace a matrix that was affordable at this call.
+pub receipt : (a b j budget w : ℕ) (buf : Bytes) → G.shape a b j → budget ≤ 3000000 →
+    Minor a b j budget w buf ↔ L.Returned a b j budget (original a b j) w buf
+receipt a b j budget w buf shape bound =
+    let n = G.cost a b j in let fits : n ≤ length (original a b j) = omega only (size n) in
+    (layout a b j budget w buf,λ post. elim (dec_lt budget n) [
+       yes short ↦
+          let one = post.1.1 (shape,fits,short) in
+          let keep = post.3 (omega only one) in
+          let len = ap length keep ∙ size n in
+          let bytes : Octets (byte buf) = λ i. elim (dec_lt i n) [
+             yes low ↦ rw (keep,filled n i low) omega
+           | no high ↦ rw (get_or-eq_default buf 0 (omega only (high,len))) omega ] in
+          (shape,bound,len,bytes,inl (short,one,(sentinel buf n len bytes).1 keep))
+     | no pay ↦
+          let nz : w ≢ 0 = λ e. post.0.0 e (shape,fits) in
+          let ok : w ≢ 1 = λ e. absurd (pay (post.1.0 e).2) in
+          let live = post.2 (omega only (nz,ok)) in
+          let eq : buf ≡ assembled a b j =
+              live.3 ∙ ap (λ v. G.write (original a b j) (G.grid a b (b - j) v) (v * v)) live.0 in
+          let x = built a b j in
+          let len = ap length eq ∙ x.0 in
+          let bytes = safe buf a b j len shape (rw eq x.1) in
+          (shape,bound,len,bytes,inr (omega only pay,live.0,(exact buf a b j shape len bytes).1 eq)) ])
+
+-- projectionColumn checks the absolute order of equal positive counts,
+-- using zero only for a singular column. Wire pivot indices are one-based.
+abbrev pub chosen : Bytes → ℕ → ℕ
+chosen sizes zero = 8193
+chosen sizes (suc i) = byte sizes i
+
+abbrev pub Preferred : ℕ → ℕ → ℕ → ℕ → Type 0
+Preferred a id b other = (a ≤ b) × (a ≡ b → id ≤ other)
+
+abbrev pub Policy : Bytes → ℕ → ℕ → Type 0
+Policy sizes n code =
+    (code ≤ n) × (0 < chosen sizes code) ×
+    ((i : ℕ) → i < n → 0 < byte sizes i →
+        Preferred (chosen sizes code) code (byte sizes i) (suc i))
+
+abbrev pub Column : Bytes → Bytes → ℕ → Type 0
+Column sizes after code =
+    let n = length sizes in let best = chosen sizes code in
+    (0 < n) × (n ≤ 64) × G.valid sizes 8192 × (length after ≡ n) ×
+    (code ≤ n) × (0 < best) × ((i : ℕ) → i < n →
+       (byte after i ≡ byte sizes i) ×
+       (0 < byte sizes i → ¬ ((byte sizes i < best) ⊎
+          ((byte sizes i ≡ best) × (i < code - 1)))))
+
+pub minimum : (sizes : Bytes) (n : ℕ) →
+    let best = G.best sizes n in
+    (best.0 ≡ chosen sizes best.1) × Policy sizes n best.1
+minimum sizes zero = (refl,(omega,omega,λ i low. absurd (omega only low)))
+minimum sizes (suc n) =
+    let prev = G.best sizes n in let here = byte sizes n in
+    let ih = minimum sizes n in
+    elim (dec_lt 0 here) [
+      no skip ↦ let e : G.best sizes (suc n) ≡ prev = grind only skip in
+          rw e (ih.0,(omega only ih.1.0,ih.1.1,
+             λ i low pos. ih.1.2 i (narrow i low pos skip) pos))
+    | yes pos ↦ elim (dec_lt here prev.0) [
+        yes less ↦
+           let e : G.best sizes (suc n) ≡ (here,suc n) = grind only (less,pos) in
+           rw e (refl,(omega,pos,λ i low nz. elim (dec_lt i n) [
+              yes earlier ↦
+                  let pick = ih.1.2 i earlier nz in
+                  let better : here < byte sizes i = omega only (less,ih.0,pick.0) in
+                  (omega only better,λ tie. absurd (omega only (better,tie)))
+            | no last ↦ let k : i ≡ n = omega only (low,last) in rw k (omega,λ _. omega) ]))
+      | no worse ↦
+           let e : G.best sizes (suc n) ≡ prev = grind only worse in
+           rw e (ih.0,(omega only ih.1.0,ih.1.1,λ i low nz. elim (dec_lt i n) [
+              yes earlier ↦ ih.1.2 i earlier nz
+            | no last ↦ let k : i ≡ n = omega only (low,last) in
+               rw k (omega only (ih.0,worse),λ _. omega only ih.1.0) ])) ] ]
+  where
+    narrow : (i : ℕ) → i < suc n → 0 < byte sizes i → ¬ (0 < byte sizes n) → i < n
+    narrow i lt pos z = elim (dec_lt i n) [
+       yes low ↦ low
+     | no high ↦ let e : i ≡ n = omega only (lt,high) in absurd (z (rw e at pos)) ]
+
+pub bounded : (sizes : Bytes) (cap : ℕ) → G.valid sizes cap →
+    (i : ℕ) → i < length sizes → byte sizes i ≤ cap
+bounded [] cap ok i low = absurd (omega only low)
+bounded (x ∷ xs) cap ok zero low = ok.0
+bounded (x ∷ xs) cap ok (suc i) low = bounded xs cap ok.1 i (omega only low)
+
+pub dominates : (sizes : Bytes) (a b : ℕ) → G.valid sizes 8192 →
+    Policy sizes (length sizes) a → Policy sizes (length sizes) b →
+    Preferred (chosen sizes a) a (chosen sizes b) b
+dominates sizes zero zero good x y = (omega,λ _. omega)
+dominates sizes (suc i) zero good x y =
+    let small = bounded sizes 8192 good i x.0 in
+    (omega only small,λ tie. absurd (omega only (tie,small)))
+dominates sizes a (suc i) good x y = x.2 i y.0 y.1
+
+pub unique : (sizes : Bytes) (a b : ℕ) → G.valid sizes 8192 →
+    Policy sizes (length sizes) a → Policy sizes (length sizes) b → a ≡ b
+unique sizes a b good x y =
+    let ab = dominates sizes a b good x y in
+    let ba = dominates sizes b a good y x in
+    let e : chosen sizes a ≡ chosen sizes b = omega only (ab.0,ba.0) in
+    omega only (ab.1 e,ba.1 (sym e))
+
+pub singular : (sizes : Bytes) (code : ℕ) → G.valid sizes 8192 →
+    Policy sizes (length sizes) code →
+    (code ≡ 0) ↔ ((i : ℕ) → i < length sizes → byte sizes i ≡ 0)
+singular sizes zero good ok =
+    ((λ _ i low. let small = bounded sizes 8192 good i low in elim (dec_lt 0 (byte sizes i)) [
+        yes nz ↦ absurd (omega only (small,(ok.2 i low nz).0))
+      | no empty ↦ omega only empty ]),
+     λ _. refl)
+singular sizes (suc i) good ok =
+    ((λ e. absurd (omega only e)),λ empty. absurd (omega only (ok.1,empty i ok.0)))
+
+pub policy : (sizes after : Bytes) (code : ℕ) → Column sizes after code →
+    (after ≡ sizes) × Policy sizes (length sizes) code
+policy sizes after code h =
+    (ext_get_or 0 after sizes h.3 (λ i low. (h.6 i (omega only (h.3,low))).0),
+      (h.4,h.5,λ i low nz.
+          let keep = (h.6 i low).1 nz in
+          (order (λ small. keep (inl small)),
+             λ eq. order (λ early. keep (inr (sym eq,omega only early))))))
+  where
+    order : {a b : ℕ} → ¬ (b < a) → a ≤ b
+    order h = omega only h
+
+pub column : (sizes after : Bytes) (code : ℕ) → Column sizes after code →
+    code ≡ (G.best sizes (length sizes)).1
+column sizes after code h =
+    unique sizes code _ h.2 (policy sizes after code h).1 (minimum sizes (length sizes)).1
+
+pub verified : (sizes after : Bytes) (code : ℕ) → 0 < length sizes → length sizes ≤ 64 →
+    G.valid sizes 8192 →
+    Column sizes after code ↔ ((after ≡ sizes) × (code ≡ (G.best sizes (length sizes)).1))
+verified sizes after code nz len good =
+    ((λ ok. ((policy sizes after code ok).0,column sizes after code ok)),
+     λ h.
+       let best = (minimum sizes (length sizes)).1 in
+       rw (h.0,h.1) (nz,len,good,refl,best.0,best.1,λ i low.
+          (refl,λ pos.
+             let a = best.2 i low pos in
+             λ bad. elim bad [
+                inl smaller ↦ absurd (omega only (smaller,a.0))
+              | inr earlier ↦ absurd (omega only (earlier.1,a.1 (sym earlier.0))) ])))
+
+-- Exactly the three ensures clauses of cadproject.column. The empty
+-- slice is accepted by the export, but the host always has k < n.
+abbrev pub Returned : Bytes → ℕ → Type 0
+Returned sizes code =
+    ((code ≡ 65) ↔ ¬ ((length sizes ≤ 64) × G.valid sizes 8192)) ×
+    ((code ≡ 65) ⊎ (code ≤ length sizes)) ×
+    (code ≤ 64 → code ≡ (G.best sizes (length sizes)).1)
+
+pub machine : (sizes : Bytes) (code : ℕ) → 0 < length sizes → length sizes ≤ 64 →
+    G.valid sizes 8192 → Returned sizes code → Column sizes sizes code
+machine sizes code nz len good h =
+    let ok : code ≢ 65 = λ e. h.0.0 e (len,good) in
+    (verified sizes sizes code nz len good).1 (refl,h.2 (omega only (h.1,len,ok)))
+
+-- Normalize either response to a pair. Budget failure carries the
+-- prefilled sentinel, while the fallback for an affordable minor is
+-- represented by its coefficient indices. Below we identify the
+-- loaded entries with the direct shifted-row construction.
+abbrev pub Wire : Type 0
+Wire = ℕ × Bytes
+
+abbrev pub direct : ℕ → ℕ → ℕ → ℕ → Wire
+direct a b j budget = cond (ltb budget (G.cost a b j))
+     (1,original a b j) (G.width a b j,assembled a b j)
+
+pub reference : (a b j budget : ℕ) → G.shape a b j → budget ≤ 3000000 →
+    let t = direct a b j budget in Minor a b j budget t.0 t.1
+reference a b j budget shape max =
+    let n = G.cost a b j in
+    elim (dec_lt budget n) [
+       yes short ↦
+           let xs = original a b j in let len = size n in
+           let octets : Octets (byte xs) = λ i. elim (dec_lt i n) [
+              yes low ↦ rw (filled n i low) omega
+            | no high ↦ rw (get_or-eq_default xs 0 (omega only (high,len))) omega ] in
+           rw ((ltb-eq-true_iff budget n).1 short)
+             (shape,max,len,octets,inl (short,refl,(sentinel xs n len octets).1 refl))
+     | no enough ↦
+           let ok = built a b j in let xs = assembled a b j in
+           let octets = safe xs a b j ok.0 shape ok.1 in
+           rw ((ltb-eq-false_iff budget n).1 (omega only enough))
+             (shape,max,ok.0,octets,inr (omega only enough,refl,
+                (exact xs a b j shape ok.0 octets).1 refl)) ]
+
+pub checked : (a b j budget : ℕ) (q : Wire) → G.shape a b j → budget ≤ 3000000 →
+    Minor a b j budget q.0 q.1 ↔ (q ≡ direct a b j budget)
+checked a b j budget q shape max =
+    let n = G.cost a b j in
+    ((λ h. elim h.4 [
+       inl low ↦
+          rw ((ltb-eq-true_iff budget n).1 low.0)
+             (let e = (sentinel q.1 n h.2 h.3).0 low.2 in λ i. (low.1 i,e i))
+     | inr ok ↦
+          rw ((ltb-eq-false_iff budget n).1 ok.0)
+             (let e = (exact q.1 a b j shape h.2 h.3).0 ok.2 in λ i. (ok.1 i,e i)) ]),
+     λ e. rw e (reference a b j budget shape max))
+
+abbrev pub best : Bytes → Wire
+best sizes = ((G.best sizes (length sizes)).1,sizes)
+
+pub checked-column : (sizes : Bytes) (q : Wire) → 0 < length sizes → length sizes ≤ 64 →
+    G.valid sizes 8192 → Column sizes q.1 q.0 ↔ (q ≡ best sizes)
+checked-column sizes q nz len good =
+    let law = verified sizes q.1 q.0 nz len good in
+    ((λ h. let e = law.0 h in λ i. (e.1 i,e.0 i)),
+     λ e. law.1 (ap (λ t. t.1) e,ap (λ t. t.0) e))
+
+-- A disabled kernel, a trap or a malformed result all take the same
+-- host path. The equality decision is justified by checked and
+-- checked-column, not assumed of an arbitrary reply.
+abbrev pub route : Wire → Option Wire → Wire
+route fallback none = fallback
+route fallback (some reply) =
+    ite (×_discrete ℕ_discrete (List-discrete ℕ_discrete) reply fallback) reply fallback
+
+pub arbitrary : (fallback : Wire) (raw : Option Wire) → route fallback raw ≡ fallback
+arbitrary fallback none = refl
+arbitrary fallback (some reply) =
+    go (×_discrete ℕ_discrete (List-discrete ℕ_discrete) reply fallback)
+  where
+    go : (d : Dec (reply ≡ fallback)) → ite d reply fallback ≡ fallback
+    go (yes h) = h
+    go (no _) = refl
+
+pub charge : (a b j budget : ℕ) (raw : Option Wire) → G.shape a b j → budget ≤ 3000000 →
+    let n = G.cost a b j in let t = route (direct a b j budget) raw in
+    Minor a b j budget t.0 t.1 × ((t.0 ≡ 1) ↔ (budget < n)) ×
+      (n ≤ budget → (t.0 ≡ G.width a b j) × (length t.1 ≡ n) ×
+         (budget - length t.1 + n ≡ budget))
+charge a b j budget raw shape max =
+    let n = G.cost a b j in let t = route (direct a b j budget) raw in
+    let ok = (checked a b j budget t shape max).1 (arbitrary _ raw) in
+    let ret = layout a b j budget t.0 t.1 ok in
+    let cap : n ≤ length (original a b j) = omega only (size n) in
+    (ok,((λ e. (ret.1.0 e).2),λ short. ret.1.1 (shape,cap,short)),
+       λ enough. elim ok.4 [
+         inl short ↦ absurd (omega only (short.0,enough))
+       | inr paid ↦ (paid.1,ok.2,omega only (enough,ok.2)) ])
+
+-- The fallback has no 8192 sentinel. Compare against the first active
+-- row even when all nonzero sizes exceed the export's supported range.
+abbrev pub scan : Bytes → ℕ → ℕ
+scan sizes zero = 0
+scan sizes (suc i) =
+    let id = scan sizes i in let x = byte sizes i in
+    cond (ltb 0 x) (cond (eqb id 0) (suc i)
+       (cond (ltb x (chosen sizes id)) (suc i) id)) id
+
+abbrev pub Pick : Bytes → ℕ → ℕ → Type 0
+Pick sizes n id =
+    ((id ≡ 0) × ((i : ℕ) → i < n → byte sizes i ≡ 0)) ⊎
+    ((0 < id) × Policy sizes n id)
+
+pub scanned : (sizes : Bytes) (n : ℕ) → Pick sizes n (scan sizes n)
+scanned sizes zero = inl (refl,λ i low. absurd (omega only low))
+scanned sizes (suc n) =
+    let x = byte sizes n in let id = scan sizes n in
+    let prior = scanned sizes n in
+    elim (dec_lt 0 x) [
+       no skip ↦
+          let e : scan sizes (suc n) ≡ id = grind only skip in
+          rw e (elim prior [
+            inl empty ↦ inl (empty.0,λ i low. elim (dec_lt i n) [
+              yes earlier ↦ empty.1 i earlier
+            | no last ↦ let eq : i ≡ n = omega only (low,last) in rw eq (omega only skip) ])
+          | inr active ↦ inr (active.0,(omega only active.1.0,active.1.1,λ i low pos.
+              active.1.2 i (elim (dec_lt i n) [
+                 yes earlier ↦ earlier
+               | no last ↦ let eq : i ≡ n = omega only (low,last) in
+                   absurd (skip (rw eq at pos)) ]) pos)) ])
+     | yes pos ↦ elim prior [
+         inl empty ↦ let e : scan sizes (suc n) ≡ suc n = grind only (pos,empty.0) in
+            rw e (inr (omega,(omega,pos,λ i low nz. elim (dec_lt i n) [
+               yes earlier ↦ absurd (omega only (empty.1 i earlier,nz))
+             | no last ↦ let eq : i ≡ n = omega only (low,last) in rw eq (omega,λ _. omega) ])))
+       | inr active ↦ elim (dec_lt x (chosen sizes id)) [
+           yes better ↦ let e : scan sizes (suc n) ≡ suc n = grind only (pos,better) in
+             rw e (inr (omega,(omega,pos,λ i low nz. elim (dec_lt i n) [
+               yes earlier ↦
+                  let less : x < byte sizes i = omega only (better,(active.1.2 i earlier nz).0) in
+                  (omega only less,λ tie. absurd (omega only (tie,less)))
+             | no last ↦ let eq : i ≡ n = omega only (low,last) in rw eq (omega,λ _. omega) ])))
+         | no keep ↦ let e : scan sizes (suc n) ≡ id = grind only (pos,keep,active.0) in
+             rw e (inr (active.0,(omega only active.1.0,active.1.1,λ i low nz. elim (dec_lt i n) [
+               yes earlier ↦ active.1.2 i earlier nz
+             | no last ↦ let eq : i ≡ n = omega only (low,last) in
+                  rw eq (omega only keep,λ _. omega only active.1.0) ]))) ] ] ]
+
+pub same-pivot : (sizes after : Bytes) (code : ℕ) → Column sizes after code →
+    code ≡ scan sizes (length sizes)
+same-pivot sizes after code h =
+    let actual = (policy sizes after code h).1 in
+    elim (scanned sizes (length sizes)) [
+       inl all ↦ (singular sizes code h.2 actual).1 all.1 ∙ sym all.0
+     | inr pick ↦ unique sizes _ _ h.2 actual pick.1 ]
+
+-- Decidable check of the same supported domain as projectionColumn.
+supported : (sizes : Bytes) → Dec (G.valid sizes 8192)
+supported [] = yes tt
+supported (x ∷ xs) = elim (dec_le x 8192) [
+    no high ↦ no (λ h. high h.0)
+  | yes small ↦ elim (supported xs) [
+       no next ↦ no (λ h. next h.1)
+     | yes rest ↦ yes (small,rest) ] ]
+
+pub check : (sizes : Bytes) (q : Wire) → Dec (Column sizes q.1 q.0)
+check sizes q = elim (dec_lt 0 (length sizes)) [
+    no empty ↦ no (λ h. empty h.0)
+  | yes nz ↦ elim (dec_le (length sizes) 64) [
+       no long ↦ no (λ h. long h.1)
+     | yes small ↦ elim (supported sizes) [
+         no wide ↦ no (λ h. wide h.2)
+       | yes valid ↦
+          let e = checked-column sizes q nz small valid in
+          elim (×_discrete ℕ_discrete (List-discrete ℕ_discrete) q (best sizes)) [
+            no bad ↦ no (λ h. bad (e.0 h))
+          | yes ok ↦ yes (e.1 ok) ] ] ] ]
+
+abbrev pub pivot : Bytes → Option Wire → ℕ
+pivot sizes none = scan sizes (length sizes)
+pivot sizes (some q) = ite (check sizes q) q.0 (scan sizes (length sizes))
+
+pub fallback : (sizes : Bytes) (r : Option Wire) → pivot sizes r ≡ scan sizes (length sizes)
+fallback sizes none = refl
+fallback sizes (some q) = result (check sizes q)
+  where
+    result : (d : Dec (Column sizes q.1 q.0)) →
+        ite d q.0 (scan sizes (length sizes)) ≡ scan sizes (length sizes)
+    result (yes ok) = same-pivot sizes q.1 q.0 ok
+    result (no _) = refl
+
+-- Turn the relative, one-based choice into an absolute row. code=0
+-- corresponds to -1 at the TypeScript boundary and makes no row read.
+pub selected : (sizes : Bytes) (r : Option Wire) →
+    Pick sizes (length sizes) (pivot sizes r)
+selected sizes r = rw (fallback sizes r) (scanned sizes (length sizes))
+
+pub pivot-row : (sizes : Bytes) (r : Option Wire) (n k i : ℕ) → k < n →
+    length sizes ≡ n - k → pivot sizes r ≡ suc i →
+    (k ≤ k + i) × (k + i < n) × (0 < byte sizes i) ×
+      ((j : ℕ) → j < length sizes → 0 < byte sizes j →
+         (byte sizes i ≤ byte sizes j) × (byte sizes i ≡ byte sizes j → k + i ≤ k + j))
+pivot-row sizes r n k i lt len pick =
+    let live = rw pick at (selected sizes r) in
+    elim live [
+      inl zeroes ↦ absurd (omega only zeroes.0)
+    | inr win ↦
+       (omega,omega only (win.1.0,len,lt),win.1.1,λ j low nz.
+           let best = win.1.2 j low nz in
+           (best.0,λ tie. omega only (best.1 tie))) ]
+
+-- The generic array theorem in CadMinorProjection needs no invocation
+-- of cadminor. Use it for the separate TS Bareiss loop. Empty maps must
+-- denote exactly zero in the symbolic domain, before specialization.
+mod _ {ℓ} {R : Type ℓ} (K : CommRing R) where
+  infixl 70 ◌*ʳ◌
+  open K use 𝟘, 𝟙, ◌*◌ as ◌*ʳ◌
+
+  abbrev pub Counts : ℕ → ℕ → Bytes → (ℕ → ℕ → R) → Type ℓ
+  Counts n k sizes M = (length sizes ≡ n - k) ×
+      ((i : ℕ) → i < length sizes → (byte sizes i ≡ 0) ↔ (M (k + i) k ≡ 𝟘))
+
+  pub missing : (n k : ℕ) (sizes : Bytes) (M : ℕ → ℕ → R) (r : Option Wire) →
+      Counts n k sizes M →
+      (pivot sizes r ≡ 0) ↔ ((i : ℕ) → k ≤ i → i < n → M i k ≡ 𝟘)
+  missing n k sizes M r counts =
+      let selected = selected sizes r in
+      ((λ e i low high.
+          let fit : i - k < length sizes = omega only (low,high,counts.0) in
+          let empty : byte sizes (i - k) ≡ 0 = elim selected [
+               inl none-left ↦ none-left.1 (i - k) fit
+             | inr candidate ↦ absurd (omega only (e,candidate.0)) ] in
+          let add : k + (i - k) ≡ i = omega only low in
+          rw add at ((counts.1 (i - k) fit).0 empty)),
+       λ all. elim selected [
+           inl no-rows ↦ no-rows.0
+         | inr candidate ↦
+             let id = pivot sizes r in
+             let fit : id - 1 < length sizes = omega only (candidate.0,candidate.1.0) in
+             let eq : id ≡ suc (id - 1) = omega only candidate.0 in
+             let nz = rw eq at candidate.1.1 in
+             let gone = (counts.1 (id - 1) fit).1
+                   (all (k + (id - 1)) omega (omega only (fit,counts.0))) in
+             absurd (omega only (nz,gone)) ])
+
+  -- The only changes in the active submatrix are a previous-pivot
+  -- shortcut, a zero shortcut, or an exact division. In the first
+  -- case identity of maps implies the equality used here.
+  abbrev pub Update : R → R → R → R → R → R → Type ℓ
+  Update d a b c e out =
+      ((a ≡ d) × (c ≡ 𝟘) × (out ≡ b)) ⊎
+      ((b ≡ 𝟘) × ((c ≡ 𝟘) ⊎ (e ≡ 𝟘)) × (out ≡ b)) ⊎
+      (A.diff K a b c e ≡ d *ʳ out)
+
+  pub update : (d a b c e out : R) → Update d a b c e out →
+      A.diff K a b c e ≡ d *ʳ out
+  update d a b c e out (inl skip) =
+      let vanish = K.mul_comm 𝟘 e ∙ D.mul-zero K e in
+      rw (skip.0,skip.1,skip.2,vanish) (D.sub-zero K (d *ʳ b))
+  update d a b c e out (inr (inl skip)) =
+      let vanish : c *ʳ e ≡ 𝟘 = elim skip.1 [
+         inl left ↦ rw left (K.mul_comm 𝟘 e ∙ D.mul-zero K e)
+       | inr right ↦ rw right (D.mul-zero K c) ] in
+      rw (skip.2,skip.0,vanish,D.mul-zero K a,D.mul-zero K d) (D.sub-zero K 𝟘)
+  update d a b c e out (inr (inr division)) = division
+
+  abbrev pub Loop : ℕ → ℕ → ℕ → R → (ℕ → ℕ → R) → R → Type ℓ
+  Loop n k zero d M z =
+      ((n ≡ suc k) × (z ≡ M k k)) ⊎
+      ((sizes : Bytes) × (r : Option Wire) × (suc k < n) ×
+          Counts n k sizes M × (pivot sizes r ≡ 0) × (z ≡ 𝟘))
+  Loop n k (suc m) d M z =
+      (sizes : Bytes) × (r : Option Wire) × (i : ℕ) × (next : ℕ → ℕ → R) ×
+      (suc k < n) × Counts n k sizes M × (pivot sizes r ≡ suc i) ×
+      ((u v : ℕ) → k < u → u < n → k < v → v < n →
+        let p = k + i in let t = A.swap k p u in
+        Update d (M p k) (M t v) (M t k) (M p v) (next u v)) ×
+      Loop n (suc k) m (M (k + i) k) next z
+
+  pub steps : (n k m : ℕ) (d : R) (M : ℕ → ℕ → R) (z : R) →
+      Loop n k m d M z → A.Steps K n k m d M z
+  steps n k zero d M z (inl last) = inl last
+  steps n k zero d M z (inr none-left) =
+      inr ((missing n k none-left.0 M none-left.1 none-left.3).0 none-left.4,none-left.5)
+  steps n k (suc m) d M z t =
+      let live = pivot-row t.0 t.1 n k t.2 (omega only t.4) t.5.0 t.6 in
+      let at = t.5.1 t.2 (omega only (live.1,t.5.0)) in
+      (k + t.2,t.3,live.0,live.1,t.4,λ eq. absurd (omega only (live.2,at.1 eq)),
+       λ u v ku un kv vn. update d _ _ _ _ _ (t.7 u v ku un kv vn),
+       steps n (suc k) m (M (k + t.2) k) t.3 z t.8)
+
+  abbrev pub matrix : List R → List R → ℕ → Bytes → ℕ → ℕ → R
+  matrix p q w buf = L.load 𝟘 p q buf w
+
+  -- The explicit row fallback uses p[p.length-1+shift-c] or zero.
+  -- This is exactly D.shifted. Restriction to c<w is essential to
+  -- avoid aliasing the beginning of the next row in the flat buffer.
+  pub loaded : (p q : List R) (j budget : ℕ) (raw : Option Wire) →
+      let a = L.degree p in let b = L.degree q in let w = G.width a b j in
+      let t = route (direct a b j budget) raw in
+      G.shape a b j → budget ≤ 3000000 → G.cost a b j ≤ budget →
+      (r c : ℕ) → r < w → c < w →
+      matrix p q t.0 t.1 r c ≡ get_or (D.rows K p q j) r (λ _. 𝟘) c
+  loaded p q j budget raw shape bound enough r c hr hc =
+      let a = L.degree p in let b = L.degree q in let w = G.width a b j in
+      let t = route (direct a b j budget) raw in
+      let h = (charge a b j budget raw shape bound).0 in
+      elim h.4 [
+         inl low ↦ absurd (omega only (enough,low.0))
+       | inr fit ↦
+          let eq = (grid t.1 a b j shape h.3).0 fit.2 r c hr hc in
+          ap (L.decode 𝟘 p q) (ap (byte t.1) (ap (λ v. r * v + c) fit.1) ∙ eq)
+            ∙ L.row K p q j r c shape hr ]
+
+  pub run : D.Domain K → 𝟙 ≢ 𝟘 → (p q : List R) (j budget : ℕ)
+      (raw : Option Wire) (m : ℕ) (z : R) →
+      let a = L.degree p in let b = L.degree q in let w = G.width a b j in
+      let t = route (direct a b j budget) raw in
+      G.shape a b j → budget ≤ 3000000 → G.cost a b j ≤ budget →
+      Loop w 0 m 𝟙 (matrix p q t.0 t.1) z →
+      D.Run K m 𝟙 (reverse (D.rows K p q j)) (reverse (D.indices K p q j)) (λ x i. x i) z
+  run domain one p q j budget raw m z shape bound enough loop =
+      let a = L.degree p in let b = L.degree q in let w = G.width a b j in
+      let t = route (direct a b j budget) raw in
+      let M = matrix p q t.0 t.1 in
+      let cols = L.columns K p q j in
+      A.array K domain one w m M z (D.rows K p q j) (D.indices K p q j)
+        (omega only (L.dimensions a b j shape).1) cols.0 cols.1 cols.2
+        (loaded p q j budget raw shape bound enough) (steps w 0 m 𝟙 M z loop)
+
+  pub determinant : D.Domain K → 𝟙 ≢ 𝟘 → (p q : List R) (j budget : ℕ)
+      (raw : Option Wire) (m : ℕ) (z : R) →
+      let a = L.degree p in let b = L.degree q in let w = G.width a b j in
+      let t = route (direct a b j budget) raw in
+      G.shape a b j → budget ≤ 3000000 → G.cost a b j ≤ budget →
+      Loop w 0 m 𝟙 (matrix p q t.0 t.1) z → D.Signed K z (D.principal K p q j)
+  determinant domain one p q j budget raw m z shape bound enough loop =
+      D.array-determinant K domain one m (D.rows K p q j) (D.indices K p q j)
+           (D.square K p q j) z (run domain one p q j budget raw m z shape bound enough loop)
+
+-- Specialize only after the symbolic loop, including pivot permutations.
+-- The primitive part is valid if its discarded content stays nonzero.
+mod _ {ℓ κ} {R : Type ℓ} {T : Type κ} (K : CommRing R) (H : CommRing T)
+      (eval : RingHom K H) where
+  open eval use fun as ev
+
+  pub principal : D.Domain K → K.𝟙 ≢ K.𝟘 → D.Domain H → (p q : List R)
+      (j budget : ℕ) (raw : Option Wire) (m : ℕ) (z content normalized : R) →
+      let a = L.degree p in let b = L.degree q in let w = G.width a b j in
+      let t = route (direct a b j budget) raw in
+      G.shape a b j → budget ≤ 3000000 → G.cost a b j ≤ budget →
+      Loop K w 0 m K.𝟙 (matrix K p q t.0 t.1) z →
+      z ≡ K.◌*◌ content normalized → ev content ≢ H.𝟘 →
+      (ev normalized ≡ H.𝟘) ↔ (D.principal H (map ev p) (map ev q) j ≡ H.𝟘)
+  principal domain one target p q j budget raw m z content normalized shape bound enough loop =
+      D.principal-zero K H eval domain one target m p q j z content normalized
+          (run K domain one p q j budget raw m z shape bound enough loop)
+
+-- Physical access bounds for the two unaligned getUint32 calls. The
+-- short suffix has at most three byte reads. The split from the last
+-- row of block A to the first row of block B resets the shift.
+pub workspace : (a b j r k : ℕ) → G.shape a b j →
+    let w = G.width a b j in let c = 1 + 4 * k in let pos = suc r * w + c in
+    suc r < w → c + 4 ≤ w →
+    (w + 1 ≤ pos) × (pos - w - 1 ≡ r * w + 4 * k) ×
+    (pos - w - 1 + 4 ≤ suc r * w) × (pos + 4 ≤ G.cost a b j) ×
+    (G.cost a b j ≤ 4096) × (w - 1 - 4 * ((w - 1) / 4) ≤ 3)
+workspace a b j r k h low fit =
+    let w = G.width a b j in
+    let last = (L.address w (suc r) (1 + 4 * k + 3) low (omega only fit)).0 in
+    let base = N.suc-mul r w in
+    (omega only base,omega only base,omega only (base,fit),
+     omega only last,(L.dimensions a b j h).3,omega)
+
+-- At either machine byte order the all-ones word test is identical.
+abbrev pub little : Stream → ℕ → ℕ
+little f i = 16777216 * f (i + 3) + (65536 * f (i + 2) + 256 * f (i + 1) + f i)
+
+pub endian : (f : Stream) (i : ℕ) → Octets f →
+    (little f i ≡ 4294967295) ↔ (word f i ≡ 4294967295)
+endian f i h =
+    let a = B.four-bytes (f i) (f (i + 1)) (f (i + 2)) (f (i + 3)) 255 255 255 255
+         (h _) (h _) (h _) (h _) omega omega omega omega in
+    let b = B.four-bytes (f (i + 3)) (f (i + 2)) (f (i + 1)) (f i) 255 255 255 255
+         (h _) (h _) (h _) (h _) omega omega omega omega in
+    ((λ e. let t = a.1 e in rw (t.0,t.1,t.2,t.3) refl),
+       λ e. let t = b.1 e in rw (t.0,t.1,t.2,t.3) refl)
+
+-- One count beyond the wire bound must still be treated as a pivot
+-- on the host. At exactly the grid cost a 64-by-64 minor is affordable.
+pub boundary :
+    (scan [ 0,8193,8193 ] 3 ≡ 2) × (scan [ 0,0 ] 2 ≡ 0) ×
+    (scan [ 0,8192,2,2 ] 4 ≡ 3) × (G.cost 32 32 0 ≡ 4096) ×
+    ((direct 32 32 0 4095).0 ≡ 1) × ((direct 32 32 0 4096).0 ≡ 64)
+boundary = (refl,refl,refl,refl,refl,refl)

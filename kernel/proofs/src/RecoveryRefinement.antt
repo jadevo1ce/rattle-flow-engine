@@ -1,0 +1,817 @@
+-- Recovery of an exact simplex basis. The outer LP policy and its
+-- reserve are handled in RecoverPlan. This module treats each invocation
+-- of proposePivot, proposeWidePivot or proposeBlockPivot, including
+-- the effects of invoking their callbacks and the final LP checks.
+use RecoverPlanSpec as P
+use Flow.RecoverPlan as H
+use Flow.Simplex as S
+use Flow.ExactPivotResult as E
+use Flow.WidePivotResult as W
+use Flow.ExactPivotEmpty as I
+use Flow.PivotUnits as U
+use Flow.SpillOptimalFace as O
+from Flow.Certificates use On
+from native.Int use ℤ
+from native.Rat use ℚ, 𝟘, ◌<◌ as ◌<ᵣ◌, ◌*◌ as ◌*ᵣ◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff, ltb-eq-true_iff
+from native.Decide use ℕ_discrete
+from std.Option use Option, some, none, none-ne-some, some-injective
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, and-eq-true_iff
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+pub data Mode : Type 0 where
+  narrow : Mode
+  wide : Mode
+  block : Mode
+
+abbrev pub code : Mode → ℕ
+code narrow = 1
+code wide = 2
+code block = 3
+
+abbrev pub room : ℕ → ℕ → Bool
+room m n = ltb 0 m && leb m 12 && ltb 0 n && leb n 20
+
+abbrev pub allowed : Mode → ℕ → Bool
+allowed narrow limit = leb limit 64
+allowed wide limit = leb limit 16
+allowed block limit = leb limit 16
+
+-- The old input guards include shape and width checks. In the wide
+-- modes supportsWidePivot also entails that the matrix fits this box.
+abbrev pub ready : Mode → ℕ → ℕ → ℕ → Bool → Bool
+ready mode m n limit supported = (room m n && supported) && allowed mode limit
+
+-- Independent TypeScript fallback, with a rejected invocation encoded
+-- by the all-zero plan. The equality below includes the continuation
+-- after structural failure and the destination after a native fault.
+abbrev pub host-plan : ℕ → Bool → Bool → Bool → Bool → P.Proposal
+host-plan mode big retry ok small =
+    let pair = eqb mode 2 && not small && big in
+    let direct = cond retry 6 (cond (eqb mode 2 && small) 2 3) in
+    cond ok
+      (cond (eqb mode 1) (cond retry 5 1,0,cond retry 0 5)
+        (cond pair 4 direct,cond pair direct 0,cond retry 0 6))
+      (0,0,0)
+
+abbrev pub host : Mode → ℕ → ℕ → ℕ → Bool → Bool → Bool → P.Proposal
+host mode m n limit retry supported small =
+    host-plan (code mode) (ltb 4 m || ltb 8 n) retry (ready mode m n limit supported) small
+
+abbrev guarded : Mode → Bool → Bool → Bool → Bool → P.Proposal
+guarded mode big retry ok small =
+    let first = cond retry (5,0,0) (1,0,5) in
+    let second = cond retry (6,0,0) (2,0,6) in
+    let third = cond retry (6,0,0) (3,0,6) in
+    let pair = cond retry (4,6,0) (4,3,6) in
+    cond ok (cond (eqb (code mode) 1) first (cond (eqb (code mode) 3) third
+      (cond small second (cond big pair third)))) (0,0,0)
+
+matching : (mode : Mode) (big retry ok small : Bool) →
+    guarded mode big retry ok small ≡ host-plan (code mode) big retry ok small
+matching mode big retry false small = refl
+matching narrow big false true small = refl
+matching narrow big true true small = refl
+matching wide big false true true = refl
+matching wide big true true true = refl
+matching wide false false true false = refl
+matching wide false true true false = refl
+matching wide true false true false = refl
+matching wide true true true false = refl
+matching block big false true small = refl
+matching block big true true small = refl
+
+pub agreement : (mode : Mode) (m n limit : ℕ) (retry supported small : Bool) →
+    P.proposal (code mode) m n limit retry supported small ≡ host mode m n limit retry supported small
+agreement narrow m n limit r s w = matching narrow (P.large m n) r (ready narrow m n limit s) w
+agreement wide m n limit r s w = matching wide (P.large m n) r (ready wide m n limit s) w
+agreement block m n limit r s w = matching block (P.large m n) r (ready block m n limit s) w
+
+-- Missing, quarantined, stale and malformed replies all resolve before
+-- any solver runs. Even an otherwise legal change of action is checked.
+abbrev choose : (w p : P.Proposal) → Dec (p.0 ≡ w.0) → Dec (p.1 ≡ w.1) → Dec (p.2 ≡ w.2) → P.Proposal
+choose w p (no _) _ _ = w
+choose w p (yes _) (no _) _ = w
+choose w p (yes _) (yes _) (no _) = w
+choose w p (yes _) (yes _) (yes _) = p
+
+chosen : (w p : P.Proposal) (x : Dec (p.0 ≡ w.0)) (y : Dec (p.1 ≡ w.1)) (z : Dec (p.2 ≡ w.2)) →
+    choose w p x y z ≡ w
+chosen w p (no _) _ _ = refl
+chosen w p (yes _) (no _) _ = refl
+chosen w p (yes _) (yes _) (no _) = refl
+chosen w p (yes x) (yes y) (yes z) =
+    ap (λ t. (t,p.1,p.2)) x ∙ ap (λ t. (w.0,t,p.2)) y ∙ ap (λ t. (w.0,w.1,t)) z
+
+abbrev pub decide : P.Proposal → Option P.Proposal → P.Proposal
+decide w none = w
+decide w (some p) = choose w p (ℕ_discrete p.0 w.0) (ℕ_discrete p.1 w.1) (ℕ_discrete p.2 w.2)
+
+pub receipt : (w : P.Proposal) (reply : Option P.Proposal) → decide w reply ≡ w
+receipt w none = refl
+receipt w (some p) = chosen w p (ℕ_discrete p.0 w.0) (ℕ_discrete p.1 w.1) (ℕ_discrete p.2 w.2)
+
+
+-- X contains the live callback state (including primal reports). The
+-- candidate and exceptional payloads are opaque. No idempotence or
+-- determinism across invocations with different states is used.
+pub data Reply (A : Type 0) : Type 0 where
+  miss : Reply A
+  found : ℕ → A → Reply A
+  raised : A → Reply A
+
+abbrev pub Events : Type 0
+Events = List (ℕ × ℕ)
+
+abbrev pub View : Type 0 → Type 0 → Type 0
+View A X = X × Reply A × Events
+
+-- native returns enabled *after* the call. A compatibility overflow
+-- caught by the narrow host yields miss; uncaught errors use raised.
+-- prepare returns null (none) or the folded child input. Its Boolean
+-- records the independent width guard at the child block entry.
+pub record Calls (A X : Type 0) : Type 0 where
+  pub enabled : X → Bool
+  pub engine : ℕ → ℕ → X → X × Reply A × Bool
+  pub compatible : ℕ → ℕ → X → X × Reply A
+  pub prepare : ℕ → X → X × Option Bool
+  pub restore : A → X → X × Option A
+
+abbrev pub prepend : {A X : Type 0} → ℕ → ℕ → View A X → View A X
+prepend tag q v = (v.0,v.1,(tag,q) ∷ v.2)
+
+abbrev pub debit : {A : Type 0} → ℕ → Reply A → ℕ
+debit q miss = q
+debit q (found steps a) = steps
+debit q (raised e) = 0
+
+-- freePair commits one pivot in addition to the child's step count,
+-- even if columnFold did not compress. Reject a corrupt count before
+-- reporting a lift. A bad lift after entry is final (miss), never null.
+abbrev pub lifted : {A : Type 0} → ℕ → Option A → Reply A
+lifted k none = miss
+lifted k (some a) = found (suc k) a
+
+mod _ {A X : Type 0} (f : Calls A X) where
+  abbrev pub compat : ℕ → ℕ → X → View A X
+  compat key q s =
+      let p = f.compatible key q s in (p.0,p.1,(key,q) ∷ [])
+
+  abbrev pub after : ℕ → ℕ → X → Reply A → Bool → View A X
+  after key q s miss enabled = cond enabled (s,miss,[]) (compat key q s)
+  after key q s (found k a) enabled = (s,found k a,[])
+  after key q s (raised e) enabled = (s,raised e,[])
+
+  abbrev pub probe : ℕ → ℕ → ℕ → X → View A X
+  probe tag key q s =
+      let p = f.engine tag q s in prepend tag q (after key q p.0 p.1 p.2)
+
+  abbrev pub blocks : ℕ → ℕ → X → View A X
+  blocks key q s = cond (f.enabled s) (probe 3 key q s) (compat key q s)
+
+  -- Direct transcription of each old engine entry, including the
+  -- asymmetric enabled preflight of the block implementation.
+  abbrev pub original : Mode → Bool → ℕ → X → View A X
+  original narrow retry q s = cond retry (compat 5 q s) (probe 1 5 q s)
+  original wide retry q s = cond retry (compat 6 q s) (probe 2 6 q s)
+  original block retry q s = cond retry (compat 6 q s) (blocks 6 q s)
+
+  -- Numeric action dispatch after proposalDecision. The compatibility
+  -- destination is read only on a disabled engine or a fault.
+  abbrev pub dispatch : ℕ → ℕ → ℕ → X → View A X
+  dispatch a key q s =
+      cond (eqb a 1) (probe 1 key q s)
+        (cond (eqb a 2) (probe 2 key q s)
+          (cond (eqb a 3) (blocks key q s)
+            (cond (eqb a 6) (compat 6 q s)
+              (cond (eqb a 5) (compat 5 q s) (s,miss,[])))))
+
+  abbrev pub finish : ℕ → X → Reply A → X × Reply A
+  finish q s miss = (s,miss)
+  finish q s (raised e) = (s,raised e)
+  finish q s (found k a) =
+      let out = f.restore a s in cond (ltb k q) (out.0,lifted k out.1) (s,miss)
+
+  -- Event 4 is the structural test and 7 is entry to columnFold.
+  -- There is one block attempt at the child's quota with either the
+  -- retained or the reduced columns. Lift keeps the child's event log.
+  abbrev pub commit : ℕ → View A X → View A X
+  commit q v = let p = finish q v.0 v.1 in (p.0,p.1,(7,q - 1) ∷ v.2)
+
+  abbrev pub attempt : ℕ → X → X × Option Bool
+  attempt zero s = (s,none)
+  attempt (suc q) s = f.prepare (suc q) s
+
+  abbrev pub continue : ℕ → (X → View A X) → (ℕ → X → View A X) →
+      X → Option Bool → View A X
+  continue q onNull child s none = onNull s
+  continue q onNull child s (some supported) =
+      commit q (cond supported (child (q - 1) s) (s,miss,[]))
+
+  abbrev pub reduce : ℕ → (X → View A X) → (ℕ → X → View A X) → X → View A X
+  reduce q onNull child s =
+      let p = attempt q s in prepend 4 q (continue q onNull child p.0 p.1)
+
+  abbrev pub legacy : Mode → Bool → Bool → Bool → Bool → ℕ → X → View A X
+  legacy narrow big r ok small q s = cond ok (original narrow r q s) (s,miss,[])
+  legacy wide big r ok small q s =
+      let direct = original block r in
+      cond ok (cond small (original wide r q s)
+        (cond big (reduce q (direct q) direct s) (direct q s))) (s,miss,[])
+  legacy block big r ok small q s = cond ok (original block r q s) (s,miss,[])
+
+  -- The folded child invokes proposeBlockPivot, with its own receipt.
+  abbrev pub child-plan : Bool → Option P.Proposal → ℕ → X → View A X
+  child-plan r reply q s =
+      let p = decide (host-plan 3 false r true false) reply in dispatch p.0 p.2 q s
+
+  abbrev pub execute : P.Proposal → Bool → Option P.Proposal → ℕ → X → View A X
+  execute p r child q s =
+      cond (eqb p.0 4) (reduce q (dispatch p.1 p.2 q) (child-plan r child) s)
+        (dispatch p.0 p.2 q s)
+
+  abbrev pub machine : Mode → ℕ → ℕ → ℕ → Bool → Bool → Bool →
+      Option P.Proposal → Option P.Proposal → X → View A X
+  machine mode m n limit r supported small reply child s =
+      execute (decide (host mode m n limit r supported small) reply) r child limit s
+
+
+  pub child-equivalent : (r : Bool) (reply : Option P.Proposal) →
+      child-plan r reply ≡ original block r
+  child-equivalent false reply =
+      ap (λ p. dispatch p.0 p.2) (receipt (3,0,6) reply)
+  child-equivalent true reply =
+      ap (λ p. dispatch p.0 p.2) (receipt (6,0,0) reply)
+
+  direct : (mode : Mode) (big r ok small : Bool) (child : Option P.Proposal) (q : ℕ) (s : X) →
+      execute (host-plan (code mode) big r ok small) r child q s ≡
+      legacy mode big r ok small q s
+  direct narrow big r false small child q s = refl
+  direct wide big r false small child q s = refl
+  direct block big r false small child q s = refl
+  direct narrow big true true small child q s = refl
+  direct narrow big false true small child q s = refl
+  direct block big true true small child q s = refl
+  direct block big false true small child q s = refl
+  direct wide big true true true child q s = refl
+  direct wide big false true true child q s = refl
+  direct wide false true true false child q s = refl
+  direct wide false false true false child q s = refl
+  direct wide true true true false child q s =
+      ap (λ v. reduce q (compat 6 q) v s) (child-equivalent true child)
+  direct wide true false true false child q s =
+      ap (λ v. reduce q (blocks 6 q) v s) (child-equivalent false child)
+
+  -- The equality includes state effects, exceptional exits, step counts,
+  -- and the exact ordered sequence of callbacks with their budgets.
+  pub equivalent : (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) →
+      machine mode m n q retry supported small reply child s ≡
+      legacy mode (P.large m n) retry (ready mode m n q supported) small q s
+  equivalent mode m n q retry supported small reply child s =
+      ap (λ p. execute p retry child q s) (receipt (host mode m n q retry supported small) reply)
+        ∙ direct mode (P.large m n) retry (ready mode m n q supported) small child q s
+
+  pub planned : (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+      (child : Option P.Proposal) (s : X) →
+      execute (P.proposal (code mode) m n q retry supported small) retry child q s ≡
+      legacy mode (P.large m n) retry (ready mode m n q supported) small q s
+  planned mode m n q retry supported small child s =
+      ap (λ p. execute p retry child q s) (agreement mode m n q retry supported small)
+        ∙ direct mode (P.large m n) retry (ready mode m n q supported) small child q s
+
+
+-- A decreasing stage records entry, not just the winning action.
+-- Stage 3 tests for a free pair, 2 enters a reduced child, 1 probes
+-- the native table, and 0 is compatibility. A reduced child and its
+-- entire suffix have exactly one pivot less, never the original quota.
+abbrev pub stage : ℕ → ℕ
+stage j = cond (eqb j 4) 3 (cond (eqb j 7) 2 (cond (ltb j 4) 1 0))
+
+abbrev pub tailQuota : ℕ → ℕ → ℕ
+tailQuota tag q = cond (eqb tag 7) (q - 1) q
+
+abbrev pub Ordered : ℕ → ℕ → Events → Type 0
+Ordered q r [] = Unit
+Ordered q r (a ∷ es) =
+    (stage a.0 < r) × (a.1 ≡ tailQuota a.0 q) × Ordered a.1 (stage a.0) es
+
+-- These are guarantees on accepted steps, not a premise that an engine
+-- succeeds, yields a feasible point, or supplies an optimal basis.
+pub record Measured {A X : Type 0} (f : Calls A X) : Type 0 where
+  pub nativeLimit : (key q : ℕ) (s : X) → debit q (f.engine key q s).1 ≤ q
+  pub hostLimit : (key q : ℕ) (s : X) → debit q (f.compatible key q s).1 ≤ q
+
+abbrev pub Safe : {A X : Type 0} → (f : Calls A X) → ℕ → ℕ → View A X → Type 0
+Safe f q r v = (Measured f → debit q v.1 ≤ q) × Ordered q r v.2
+
+abbrev pub count : ℕ → Events → ℕ
+count j [] = 0
+count j (a ∷ es) = cond (eqb j a.0) 1 0 + count j es
+
+grow : (q i j : ℕ) (es : Events) → i ≤ j → Ordered q i es → Ordered q j es
+grow q i j [] le h = h
+grow q i j (a ∷ es) le h = (omega (h.0,le),h.1,h.2)
+
+pub once : (q r j : ℕ) (es : Events) → Ordered q r es →
+    (count j es ≤ 1) × (r ≤ stage j → count j es ≡ 0)
+once q r j [] h = (omega,λ _. refl)
+once q r j (a ∷ es) h = at-head (eqb j a.0) refl (once a.1 (stage a.0) j es h.2)
+  where
+    at-head : (b : Bool) → eqb j a.0 ≡ b →
+        ((count j es ≤ 1) × (stage a.0 ≤ stage j → count j es ≡ 0)) →
+        (cond b 1 0 + count j es ≤ 1) × (r ≤ stage j → cond b 1 0 + count j es ≡ 0)
+    at-head true hbit ih =
+        let same = ap stage ((eqb-eq-true_iff j a.0).0 hbit) in
+        let tail = ih.1 (omega (same)) in
+        (omega (tail),λ ge. absurd (omega (ge,same,h.0)))
+    at-head false _ ih = (omega (ih.0),λ ge. omega (ih.1 (omega (ge,h.0))))
+
+-- Conditional propagation without any purity assumption on callback state.
+pick : {A X : Type 0} (f : Calls A X) (q r : ℕ) (u v : View A X) (test : Bool) →
+    Safe f q r u → Safe f q r v → Safe f q r (cond test u v)
+pick f q r u v true hu hv = hu
+pick f q r u v false hu hv = hv
+
+widen : {A X : Type 0} (f : Calls A X) (q i j : ℕ) (v : View A X) → i ≤ j → Safe f q i v → Safe f q j v
+widen f q i j v le h = (h.0,grow q i j v.2 le h.1)
+
+
+
+mod _ {A X : Type 0} (f : Calls A X) where
+  silent : (q r : ℕ) (s : X) → Safe f q r (s,miss,[])
+  silent q r s = (λ _. omega,tt)
+
+  checked-host : (key q : ℕ) (s : X) → stage key < 1 → eqb key 7 ≡ false →
+      Safe f q 1 (compat f key q s)
+  checked-host key q s hk low =
+      (λ h. h.hostLimit key q s,(hk,sym (ap (λ b. cond b (q - 1) q) low),tt))
+
+  checked-after : (key q : ℕ) (s : X) (reply : Reply A) (active : Bool) →
+      stage key < 1 → eqb key 7 ≡ false → (Measured f → debit q reply ≤ q) →
+      Safe f q 1 (after f key q s reply active)
+  checked-after key q s miss true hk low bound = silent q 1 s
+  checked-after key q s miss false hk low bound = checked-host key q s hk low
+  checked-after key q s (found steps a) active hk low bound = (bound,tt)
+  checked-after key q s (raised e) active hk low bound = (bound,tt)
+
+  checked-probe : (tag key q : ℕ) (s : X) → stage tag ≡ 1 → eqb tag 7 ≡ false →
+      stage key < 1 → eqb key 7 ≡ false → Safe f q 2 (probe f tag key q s)
+  checked-probe tag key q s rank notChild hk low =
+      let p = f.engine tag q s in
+      let a = checked-after key q p.0 p.1 p.2 hk low (λ h. h.nativeLimit tag q s) in
+      (a.0,(omega (rank),sym (ap (λ b. cond b (q - 1) q) notChild),
+        grow q 1 (stage tag) (after f key q p.0 p.1 p.2).2 (omega (rank)) a.1))
+
+  pub leaf : (mode : Mode) (r : Bool) (q : ℕ) (s : X) →
+      Safe f q 2 (original f mode r q s)
+  leaf narrow true q s = widen f q 1 2 (compat f 5 q s) omega (checked-host 5 q s omega refl)
+  leaf narrow false q s = checked-probe 1 5 q s refl refl omega refl
+  leaf wide true q s = widen f q 1 2 (compat f 6 q s) omega (checked-host 6 q s omega refl)
+  leaf wide false q s = checked-probe 2 6 q s refl refl omega refl
+  leaf block true q s = widen f q 1 2 (compat f 6 q s) omega (checked-host 6 q s omega refl)
+  leaf block false q s =
+      pick f q 2 (probe f 3 6 q s) (compat f 6 q s) (f.enabled s)
+        (checked-probe 3 6 q s refl refl omega refl)
+        (widen f q 1 2 (compat f 6 q s) omega (checked-host 6 q s omega refl))
+
+  -- A free-pair child is charged safely even if its measured bound
+  -- cannot be assumed. Late lack of a checked lift consumes the attempt.
+  pub restored : (q : ℕ) (s : X) (a : Reply A) → debit q (finish f q s a).1 ≤ q
+  restored q s miss = omega
+  restored q s (raised e) = omega
+  restored q s (found k a) = check (ltb k q) refl (f.restore a s)
+    where
+      check : (b : Bool) → ltb k q ≡ b → (out : X × Option A) →
+          debit q (cond {A = X × Reply A} b (out.0,lifted k out.1) (s,miss)).1 ≤ q
+      check false eq out = omega
+      check true eq (t,none) = omega
+      check true eq (t,some v) = omega ((ltb-eq-true_iff k q).0 eq)
+
+  entered : (q : ℕ) (v : View A X) → Safe f (q - 1) 2 v → Safe f q 3 (commit f q v)
+  entered q v h = (λ _. restored q v.0 v.1,(omega,refl,h.1))
+
+  pair-step : (q : ℕ) (r : Bool) (s : X) (ok : Option Bool) →
+      Safe f q 3 (continue f q (original f block r q) (original f block r) s ok)
+  pair-step q r s none = widen f q 2 3 (original f block r q s) omega (leaf block r q s)
+  pair-step q r s (some false) = entered q (s,miss,[]) (silent (q - 1) 2 s)
+  pair-step q r s (some true) =
+      entered q (original f block r (q - 1) s) (leaf block r (q - 1) s)
+
+
+  ordinary : (mode : Mode) (r : Bool) (q : ℕ) (s : X) → Safe f q 4 (original f mode r q s)
+  ordinary mode r q s = widen f q 2 4 (original f mode r q s) omega (leaf mode r q s)
+
+  original-safe : (mode : Mode) (big r ok small : Bool) (q : ℕ) (s : X) →
+      Safe f q 4 (legacy f mode big r ok small q s)
+  original-safe narrow big r false small q s = silent q 4 s
+  original-safe block big r false small q s = silent q 4 s
+  original-safe wide big r false small q s = silent q 4 s
+  original-safe narrow big r true small q s = ordinary narrow r q s
+  original-safe block big r true small q s = ordinary block r q s
+  original-safe wide big r true true q s = ordinary wide r q s
+  original-safe wide false r true false q s = ordinary block r q s
+  original-safe wide true r true false q s =
+      let p = attempt f q s in
+      let bound = pair-step q r p.0 p.1 in
+      (bound.0,(omega,refl,bound.1))
+
+  pub audit : (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) →
+      Safe f q 4 (machine f mode m n q retry supported small reply child s)
+  audit mode m n q retry supported small reply child s =
+      subst (Safe f q 4) (sym (equivalent f mode m n q retry supported small reply child s))
+        (original-safe mode (P.large m n) retry (ready mode m n q supported) small q s)
+
+  pub no-replay : (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) (j : ℕ) →
+      count j (machine f mode m n q retry supported small reply child s).2 ≤ 1
+  no-replay mode m n q retry supported small reply child s j =
+      (once q 4 j (machine f mode m n q retry supported small reply child s).2
+        (audit mode m n q retry supported small reply child s).1).0
+
+  -- q is the primary allocation, not the total remaining budget. Even
+  -- if a native fault takes a compatibility edge, debit occurs once on
+  -- the final result. The outer recovery keeps the whole reserve.
+  pub budget : (mode : Mode) (m n q spent spare limit : ℕ) (retry supported small : Bool)
+      (reply child : Option P.Proposal) (s : X) → Measured f → spent + q + spare ≤ limit →
+      spent + debit q (machine f mode m n q retry supported small reply child s).1 + spare ≤ limit
+  budget mode m n q spent spare limit retry supported small reply child s measured room =
+      omega ((audit mode m n q retry supported small reply child s).0 measured,room)
+
+  pub declined : (tag key q : ℕ) (s t : X) →
+      f.engine tag q s ≡ (t,miss,true) → probe f tag key q s ≡ (t,miss,(tag,q) ∷ [])
+  declined tag key q s t h =
+      ap (λ (p : X × Reply A × Bool). prepend tag q (after f key q p.0 p.1 p.2)) h
+
+  pub fault : (tag key q : ℕ) (s t : X) →
+      f.engine tag q s ≡ (t,miss,false) → probe f tag key q s ≡ prepend tag q (compat f key q t)
+  fault tag key q s t h =
+      ap (λ (p : X × Reply A × Bool). prepend tag q (after f key q p.0 p.1 p.2)) h
+
+  pub child-miss : (q : ℕ) (onNull : X → View A X) (child : ℕ → X → View A X)
+      (s t u : X) (log : Events) → f.prepare (suc q) s ≡ (t,some true) →
+      child (suc q - 1) t ≡ (u,miss,log) →
+      reduce f (suc q) onNull child s ≡ (u,miss,(4,suc q) ∷ (7,suc q - 1) ∷ log)
+  child-miss q onNull child s t u log hp hc =
+      ap (λ (p : X × Option Bool). prepend 4 (suc q) (continue f (suc q) onNull child p.0 p.1)) hp
+        ∙ ap (λ v. prepend 4 (suc q) (commit f (suc q) v)) hc
+
+  pub structural-null : (q : ℕ) (onNull : X → View A X) (child : ℕ → X → View A X)
+      (s t : X) → attempt f q s ≡ (t,none) →
+      reduce f q onNull child s ≡ prepend 4 q (onNull t)
+  structural-null q onNull child s t h =
+      ap (λ (p : X × Option Bool). prepend 4 q (continue f q onNull child p.0 p.1)) h
+
+
+-- Publication is a distinct operation. A basis, proposed ray, or
+-- machine flag cannot establish these facts by itself. Model records
+-- the exact pre-presolve equalities (including exact source locks).
+pub record Model : Type 0 where
+  pub rows : List ℕ
+  pub kept : List ℕ
+  pub cols : List ℕ
+  pub live : ℕ → Bool
+  pub matrix : ℕ → W.Point
+  pub rhs : W.Point
+  pub cost : W.Point
+
+-- Integer rows before column compression and their further globally
+-- divided table. A direction has already been restored to original
+-- units when checking the integer rows. The conflict multiplier is
+-- independently tested on the table before column compression.
+pub record Integers : Type 0 where
+  pub primitive : W.Mat
+  pub right : W.Vec
+  pub prices : W.Vec
+  pub table : W.Mat
+  pub scaled : W.Vec
+  pub g : ℚ
+  pub h : ℚ
+
+-- Independent integer-system certificates reconstructed by the host.
+-- ks indexes the checked basis. Its columns can differ completely from
+-- a provisional basis and include artificial columns. Their checked
+-- primal values must be zero. The two denominators must be positive.
+pub record Recheck {C : Type 0} (rs : List ℕ) (js : List C)
+    (A : ℕ → C → ℚ) (b : W.Point) (c x : C → ℚ) : Type 0 where
+  pub discrete : Discrete C
+  pub distinct : S.Distinct js
+  pub ks : List ℕ
+  pub basis : ℕ → C ⊎ ℕ
+  pub labels : On ks (λ k. E.Label rs js (basis k))
+  pub table : ℕ → C → ℤ
+  pub side : W.Vec
+  pub prices : C → ℤ
+  pub art : W.Mat
+  pub primal : W.Vec
+  pub den : ℤ
+  pub dual : W.Vec
+  pub scale : ℤ
+  pub cleared : E.Scaling rs js A b c table side prices
+  pub assigned : E.Primal discrete rs js distinct ks basis labels table side art primal den
+  pub reduced : E.Dual discrete rs js distinct ks basis labels table side art prices dual scale
+  pub read : E.scatter discrete rs js distinct ks basis labels (E.read primal den) ≡ x
+
+pub rechecked : {C : Type 0} (rs : List ℕ) (js : List C)
+    (A : ℕ → C → ℚ) (b : W.Point) (c x : C → ℚ) → Recheck rs js A b c x → S.Best rs js A b c x
+rechecked rs js A b c x h =
+    subst (S.Best rs js A b c) h.read
+      (E.verified h.discrete rs js h.distinct h.ks h.basis h.labels A b c h.table h.side h.prices
+        h.art h.primal h.den h.assigned h.cleared h.dual h.scale h.reduced)
+
+pub data ProofInput : Type 0 where
+  optimum : W.Point → ProofInput
+  direction : W.Point → W.Vec → ProofInput
+  conflict : W.Vec → ProofInput
+  residual : ((ℕ ⊎ ℕ) → ℚ) → ℕ → ProofInput
+
+pub data Report : Type 0 where
+  finite : W.Point → Report
+  unbounded : Report
+  infeasible : Report
+
+-- The index i in residual identifies one nonzero exact slack in the
+-- *outer* [A | I] problem. It need not be basic in the inner solver.
+mod _ (d : Model) where
+  abbrev pub active : List ℕ
+  active = O.pending d.live d.cols
+
+  abbrev pub Prepared : Type 0
+  Prepared = E.Presolve d.rows d.kept d.cols d.live d.matrix d.rhs
+
+  abbrev pub publish : ProofInput → Report
+  publish (optimum x) = finite (O.restore d.live x)
+  publish (direction x r) = unbounded
+  publish (conflict y) = infeasible
+  publish (residual z i) = infeasible
+
+  abbrev pub TrueReport : Report → Type 0
+  TrueReport (finite x) = S.Best d.rows d.cols d.matrix d.rhs d.cost x
+  TrueReport unbounded = E.Unbounded d.rows d.cols d.matrix d.rhs d.cost
+  TrueReport infeasible = I.Empty d.rows d.cols d.matrix d.rhs
+
+  mod _ (s : Integers) where
+    abbrev pub ExactRows : Type 0
+    ExactRows = E.Scaling d.kept active d.matrix d.rhs d.cost s.primitive s.right s.prices
+
+    abbrev pub Units : Type 0
+    Units = ExactRows × (𝟘 <ᵣ s.g) × (𝟘 <ᵣ s.h) ×
+        ((i : ℕ) → On active (λ j. s.g *ᵣ E.embed (s.table i) j ≡ E.embed (s.primitive i) j)) ×
+        ((i : ℕ) → s.h *ᵣ E.embed s.scaled i ≡ E.embed s.right i)
+
+    abbrev pub Evidence : ProofInput → Type 0
+    Evidence (optimum x) = Recheck d.kept active d.matrix d.rhs d.cost x
+    Evidence (direction x r) =
+        Recheck d.kept active d.matrix d.rhs (λ _. 𝟘) x × ExactRows ×
+        E.Ray d.kept active d.matrix d.rhs d.cost s.primitive s.right s.prices r
+    Evidence (conflict y) = Units × W.Conflict d.kept active s.table s.scaled y
+    Evidence (residual z i) =
+        Units × (u : S.Distinct d.kept) ×
+        Recheck d.kept (S.augmented active d.kept)
+          (I.matrix ℕ_discrete d.kept active (λ k. E.embed (s.table k)) (E.embed s.scaled) u)
+          (E.embed s.scaled)
+          (I.cost ℕ_discrete d.kept active (λ k. E.embed (s.table k)) (E.embed s.scaled) u) z ×
+        S.Present i d.kept × (z (inr i) ≢ 𝟘)
+
+    -- Even a single nonzero slack contradicts feasibility once the
+    -- augmented minimum has been independently certified. A bare
+    -- nonzero Phase I coordinate before minimization proves nothing.
+    pub slack-conflict : (z : (ℕ ⊎ ℕ) → ℚ) (i : ℕ) → Evidence (residual z i) →
+        I.Empty d.kept active d.matrix d.rhs
+    slack-conflict z i h x hx =
+        let A = λ (k : ℕ). E.embed (s.table k) in
+        let b = E.embed s.scaled in
+        let mapped = U.changed d.kept active d.matrix d.rhs d.cost
+              s.primitive s.table s.right s.prices s.scaled h.0.0 s.g s.h h.0.1 h.0.2 h.0.3 h.0.4 x hx in
+        let opt = rechecked d.kept (S.augmented active d.kept)
+              (I.matrix ℕ_discrete d.kept active A b h.1) b (I.cost ℕ_discrete d.kept active A b h.1) z h.2 in
+        let phase = I.phase ℕ_discrete d.kept active A b h.1 z opt in
+        let free = (S.phase-one-test d.kept active A b (I.variables z) (I.slack z) phase).1 (_,mapped) in
+        let all = S.zero-penalty d.kept (I.slack z) phase.0.1 free in
+        h.4 (O.member i d.kept (λ k. z (inr k) ≡ 𝟘) h.3 all)
+
+    pub sound : Prepared → (p : ProofInput) → Evidence p → TrueReport (publish p)
+    sound prepare (optimum x) h =
+        E.original-optimum d.rows d.kept d.cols d.live d.matrix d.rhs prepare d.cost x
+          (rechecked d.kept active d.matrix d.rhs d.cost x h)
+    sound prepare (direction x r) h =
+        E.original-unbounded d.rows d.kept d.cols d.live d.matrix d.rhs prepare d.cost
+          (E.unbounded d.kept active d.matrix d.rhs d.cost s.primitive s.right s.prices h.1 x
+            (rechecked d.kept active d.matrix d.rhs (λ _. 𝟘) x h.0).0 r h.2)
+    sound prepare (conflict y) h = λ x hx.
+        U.conflict d.kept active d.matrix d.rhs d.cost s.primitive s.table s.right s.prices s.scaled
+          h.0.0 s.g s.h h.0.1 h.0.2 h.0.3 h.0.4 y h.1 x
+          (E.forward d.rows d.kept d.cols d.live d.matrix d.rhs prepare x hx)
+    sound prepare (residual z i) h = λ x hx.
+        slack-conflict z i h x (E.forward d.rows d.kept d.cols d.live d.matrix d.rhs prepare x hx)
+
+
+-- Status and projection checks are logically separate from exact
+-- optimality. In particular no rounded coordinate is used below as
+-- an exact witness. A fresh auxiliary trial has its own reply.
+pub record Flags : Type 0 where
+  pub auxiliary : Bool
+  pub hasConflict : Bool
+  pub hasRay : Bool
+  pub complete : Bool
+  pub shape : Bool
+  pub converted : Bool
+  pub finiteValue : Bool
+  pub restored : Bool
+  pub checked : Bool
+
+-- shape checks the full vector size. converted denotes successful
+-- projection of each finite primal entry to a nonnegative Number.
+-- checked is the independent sign/residual check on a conflict or ray,
+-- or the nonzero exact slack test after the auxiliary optimum.
+abbrev pub gate : Flags → ProofInput → Bool
+gate f (optimum x) = f.complete &&
+    (not f.auxiliary && not f.hasConflict && not f.hasRay && f.shape && f.converted && f.finiteValue)
+gate f (direction x r) = f.complete &&
+    (not f.auxiliary && not f.hasConflict && f.hasRay && f.restored && f.shape && f.checked)
+gate f (conflict y) = not f.auxiliary && f.hasConflict && f.shape && f.checked
+gate f (residual z i) = f.complete && (f.auxiliary && not f.hasRay && f.checked)
+
+pub requires-check : (f : Flags) (p : ProofInput) → gate f p ≡ true →
+    (f.complete ≡ true) ⊎ ((y : W.Vec) × (p ≡ conflict y) × (f.hasConflict ≡ true) × (f.checked ≡ true))
+requires-check f (optimum x) h = inl ((and-eq-true_iff _ _).0 h).0
+requires-check f (direction x r) h = inl ((and-eq-true_iff _ _).0 h).0
+requires-check f (residual z i) h = inl ((and-eq-true_iff _ _).0 h).0
+requires-check f (conflict y) h =
+    let a = (and-eq-true_iff _ _).0 h in
+    let b = (and-eq-true_iff _ _).0 a.0 in
+    inr (y,refl,((and-eq-true_iff _ _).0 b.0).1,a.1)
+
+-- The external verifier may return no witness. Its trusted interface
+-- requires evidence about the model checked after pivoting, without
+-- any assumption on the solver's proposed pivot path or status.
+mod _ (d : Model) (s : Integers) where
+  abbrev pub Validation : Type 0
+  Validation = Flags × Option ((p : ProofInput) × Evidence d s p)
+
+  abbrev pub release : Validation → Option Report
+  release (flags,none) = none
+  release (flags,some w) = cond (gate flags w.0) (some (publish d w.0)) none
+
+  abbrev pub Authorized : Validation → Report → Type 0
+  Authorized check result =
+      (w : (p : ProofInput) × Evidence d s p) × (check.1 ≡ some w) ×
+        (gate check.0 w.0 ≡ true) × (publish d w.0 ≡ result)
+
+  pub necessary : (check : Validation) (r : Report) → release check ≡ some r → Authorized check r
+  necessary (flags,none) r h = absurd (none-ne-some r h)
+  necessary (flags,some w) r h = test (gate flags w.0) refl h
+    where
+      test : (ok : Bool) → gate flags w.0 ≡ ok →
+          cond ok (some (publish d w.0)) none ≡ some r → Authorized (flags,some w) r
+      test false _ h = absurd (none-ne-some r h)
+      test true e h = (w,refl,e,some-injective _ _ h)
+
+  pub authorized : Prepared d → (check : Validation) (r : Report) →
+      Authorized check r → TrueReport d r
+  authorized prepared check r h =
+      subst (TrueReport d) h.3 (sound d s prepared h.0.0 h.0.1)
+
+  mod _ {A X : Type 0} (review : A → X → Validation) where
+    abbrev pub answer : View A X → Option Report
+    answer (x,miss,es) = none
+    answer (x,raised e,es) = none
+    answer (x,found k a,es) = release (review a x)
+
+    pub submitted : (v : View A X) (r : Report) → answer v ≡ some r →
+        (k : ℕ) × (a : A) × (v.1 ≡ found k a) × Authorized (review a v.0) r
+    submitted (x,miss,es) r h = absurd (none-ne-some r h)
+    submitted (x,raised e,es) r h = absurd (none-ne-some r h)
+    submitted (x,found k a,es) r h = (k,a,refl,necessary (review a x) r h)
+
+    -- An accepted result exhibits a submitted candidate within the
+    -- primary quota, successful release checks, and an exact statement
+    -- on all original coordinates, including restored forced zeros.
+    pub published : (f : Calls A X) (mode : Mode) (m n q : ℕ) (retry supported small : Bool)
+        (reply child : Option P.Proposal) (x : X) (r : Report) →
+        Prepared d → Measured f →
+        let v = machine f mode m n q retry supported small reply child x in
+        answer v ≡ some r →
+        TrueReport d r × ((k : ℕ) × (a : A) × (k ≤ q) × (v.1 ≡ found k a) × Authorized (review a v.0) r)
+    published f mode m n q retry supported small reply child x r prepared cost h =
+        let v = machine f mode m n q retry supported small reply child x in
+        let a = submitted v r h in
+        let bill = (audit f mode m n q retry supported small reply child x).0 cost in
+        (authorized prepared (review a.1 v.0) r a.3,
+          (a.0,a.1,subst (λ t. debit q t ≤ q) a.2 bill,a.2,a.3))
+
+
+    -- Connect the inner reply to the primary callback slot in the LP
+    -- controller. Allocation of retries and auxiliary work stays in H.
+    -- In particular a failed numerical projection after a complete
+    -- optimum check is not an incomplete check.
+    abbrev pub status : Flags → Option Report → H.Status
+    status flags (some (finite x)) = H.optimal
+    status flags (some unbounded) = H.unbounded
+    status flags (some infeasible) = H.infeasible
+    status flags none =
+        cond (not flags.complete && not flags.auxiliary && not flags.hasConflict &&
+          (not flags.hasRay || flags.restored)) H.incomplete H.stopped
+
+    abbrev pub outcome : Validation → H.Status
+    outcome check = status check.0 (release check)
+
+    pub failed-check : (check : Validation) → outcome check ≡ H.incomplete →
+        (release check ≡ none) × (check.0.complete ≡ false) ×
+        (check.0.hasConflict ≡ false) × (check.0.hasRay ≡ true → check.0.restored ≡ true)
+    failed-check check = infer (release check)
+      where
+        infer : (z : Option Report) → status check.0 z ≡ H.incomplete →
+            (z ≡ none) × (check.0.complete ≡ false) ×
+            (check.0.hasConflict ≡ false) × (check.0.hasRay ≡ true → check.0.restored ≡ true)
+        infer (some (finite x)) h = absurd (grind_qf)
+        infer (some unbounded) h = absurd (grind_qf)
+        infer (some infeasible) h = absurd (grind_qf)
+        infer none h = (refl,grind_qf,grind_qf,λ ray. grind_qf)
+
+    mod _ (fee : A → X → ℕ) (p : P.Plan) (u b : ℕ) (t : H.Attempt) where
+      -- Connection to an outer attempt is local to its actual plan.
+      -- An uncaught exception cannot be supplied as an ordinary miss.
+      abbrev pub Connected : View A X → Type 0
+      Connected (x,miss,es) = t.propose p ≡ none
+      Connected (x,raised e,es) = Unit
+      Connected (x,found k a,es) = (bound : k ≤ p.1) ×
+          (t.propose p ≡ some (k,bound,fee a x,outcome (review a x)))
+
+      abbrev pub settle : View A X → A ⊎ H.Bill
+      settle (x,miss,es) = inr (H.declined p u b t)
+      settle (x,raised e,es) = inl e
+      settle (x,found k a,es) = inr (k,0,fee a x,outcome (review a x))
+
+      pub connected : (v : View A X) → Connected v →
+          ((e : A) × (v.1 ≡ raised e) × (settle v ≡ inl e) × (answer v ≡ none)) ⊎
+          ((settle v ≡ inr (H.run p u b t)) ×
+            (debit p.1 v.1 ≤ (H.run p u b t).0) × ((H.run p u b t).0 ≤ p.1 + p.2))
+      connected (x,miss,es) h =
+          let stop = H.no-refund p u b t h in
+          inr (ap inr (sym (ap (H.settle p u b t) h)),stop.0,stop.1)
+      connected (x,raised e,es) h = inl (e,refl,refl,refl)
+      connected (x,found k a,es) h =
+          let run = ap (H.settle p u b t) h.1 in
+          let steps = ap (λ (z : H.Bill). z.0) run in
+          inr (ap inr (sym run),omega only steps,omega only (steps,h.0))
+
+
+      -- End-to-end, for one proposal callback in the main recovery.
+      -- Planner failure, an inconsistent receipt, and an honest reply
+      -- give the same ordered effects. A caller that substitutes an
+      -- unrelated candidate, fee or status cannot use Connected.
+      pub refinement : (f : Calls A X) (mode : Mode) (m n : ℕ) (retry supported small : Bool)
+          (reply child : Option P.Proposal) (x : X) → Prepared d → Measured f →
+          let v = machine f mode m n p.1 retry supported small reply child x in
+          let old = legacy f mode (P.large m n) retry (ready mode m n p.1 supported) small p.1 x in
+          let bill = H.run p u b t in
+          Connected v →
+          (v ≡ old) × (settle v ≡ settle old) × (answer v ≡ answer old) ×
+          Ordered p.1 4 v.2 × ((tag : ℕ) → count tag v.2 ≤ 1) ×
+          (((e : A) × (v.1 ≡ raised e) × (settle v ≡ inl e) × (answer v ≡ none)) ⊎
+            ((settle v ≡ inr bill) × (debit p.1 v.1 ≤ bill.0) × (bill.0 ≤ p.1 + p.2))) ×
+          ((r : Report) → answer v ≡ some r →
+            TrueReport d r × ((k : ℕ) × (a : A) × (k ≤ p.1) ×
+              (v.1 ≡ found k a) × Authorized (review a v.0) r))
+      refinement f mode m n retry supported small reply child x prepared bounded link =
+          let eq = equivalent f mode m n p.1 retry supported small reply child x in
+          let v = machine f mode m n p.1 retry supported small reply child x in
+          (eq,ap settle eq,ap answer eq,
+           (audit f mode m n p.1 retry supported small reply child x).1,
+           no-replay f mode m n p.1 retry supported small reply child x,
+           connected v link,
+           λ r. published f mode m n p.1 retry supported small reply child x r prepared bounded)
+
+
+-- A stateful witness for the distinct exits. State one is a disabled
+-- engine after a miss. State two on entry to prepare gives null. Every
+-- invoked callback increments the state, making a replay observable.
+abbrev demo : Calls ℕ ℕ
+demo = record {
+    enabled = λ _. true;
+    engine = λ tag q s. (s + 1,miss,not (eqb s 1));
+    compatible = λ tag q s. (s + 1,found q 8);
+    prepare = λ q s. (s + 1,cond (eqb s 2) none (some true));
+    restore = λ a s. (s + 1,some (a + 1)) }
+
+pub boundary :
+    (machine demo wide 2 9 2 false true false (some (4,6,0)) (some (3,0,5)) 0 ≡
+      (4,found 2 9,(4,2) ∷ (7,1) ∷ (3,1) ∷ (6,1) ∷ [])) ×
+    (machine demo wide 2 9 2 false true false none none 1 ≡
+      (3,miss,(4,2) ∷ (7,1) ∷ (3,1) ∷ [])) ×
+    (machine demo wide 2 9 2 false true false none none 2 ≡
+      (4,miss,(4,2) ∷ (3,2) ∷ [])) ×
+    (machine demo wide 2 9 0 false true false none none 0 ≡
+      (1,miss,(4,0) ∷ (3,0) ∷ [])) ×
+    (machine demo wide 2 9 2 true true false none none 0 ≡
+      (3,found 2 9,(4,2) ∷ (7,1) ∷ (6,1) ∷ [])) ×
+    (machine demo narrow 12 20 64 true true false (some (1,0,5)) none 0 ≡
+      (1,found 64 8,(5,64) ∷ [])) ×
+    (machine demo narrow 12 20 65 true true false (some (5,0,0)) none 0 ≡ (0,miss,[]))
+unfolding ℕ_discrete
+boundary = (refl,refl,refl,refl,refl,refl,refl)

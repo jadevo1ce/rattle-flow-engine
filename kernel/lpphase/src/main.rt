@@ -1,0 +1,171 @@
+#![total]
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+mod initial;
+mod cleanup;
+mod feasibility;
+mod nearby;
+mod objective;
+mod residual;
+mod schedule;
+mod review;
+mod source;
+mod status;
+
+// Mutate only the private workspace. Preserve original variables at the
+// phase-one boundary, then clamp only while publishing a numeric solution.
+pub fn project(row: &mut [Scalar], mask: &[u32], preserve: bool)
+    requires { length row.old ≡ length mask.now }
+    ensures { specs.Projected row.old row.new (specs.output row.old mask.now preserve) }
+{
+    let mut j = 0;
+    while j < row.len() {
+        let value = objective::basic_value(row[j], preserve);
+        let next = nearby::retained(value, mask[j]);
+        row[j] = next;
+        j += 1;
+    }
+}
+
+// These entry points replay immutable snapshots. They share only proved
+// definitions with the producer, never a reported subtotal or verdict.
+ghost { use Rattle.lpphase.specs.Status as StatusProof };
+ghost { use Rattle.lpphase.specs.Objective as ObjectiveProof };
+ghost { use Rattle.lpphase.specs.Residual as ResidualProof };
+ghost { use Rattle.lpphase.specs.Nearby as NearbyProof };
+ghost { use Rattle.lpphase.specs.Review as ReviewProof };
+
+pub fn audit_phase(costs: &[Scalar], values: &[Scalar], passed: bool) -> bool
+    requires { length costs.now ≡ length values.now }
+    ensures { result ≡ true ↔ passed ≡ StatusProof.exact_pass costs.now values.now }
+{
+    passed == status::exact_accepted(costs,values)
+}
+
+pub fn audit_allowance(value: Scalar, rhs: Scalar, row: &[Scalar], values: &[Scalar],
+                       factor: Scalar, passed: bool) -> bool
+    requires { length row.now ≡ length values.now }
+    ensures { result ≡ true ↔ passed ≡ ResidualProof.accepted value rhs row.now values.now factor }
+{
+    passed == residual::acceptable(value,rhs,row,values,factor)
+}
+
+pub fn audit_nearby(row: &[Scalar], values: &[Scalar], mask: &[u32]) -> Scalar
+    requires { length row.now ≡ length values.now }
+    requires { length row.now ≡ length mask.now }
+    ensures { result ≡ NearbyProof.prefix row.now values.now mask.now (length row.now) }
+    ensures independent { NearbyProof.Independent row.now values.now mask.now result }
+{
+    nearby::nearby(row, values, mask)
+}
+
+// Values are already projected. In particular a zero cost must still
+// contribute a product in source row order.
+pub fn audit_price(costs: &[Scalar], values: &[Scalar]) -> Scalar
+    requires { length costs.now ≡ length values.now }
+    ensures { result ≡ ObjectiveProof.prefix costs.now values.now true (length costs.now) }
+{
+    objective::objective(costs,values,true)
+}
+
+pub fn audit_review(table: &[Scalar], costs: &[Scalar], weights: &[Scalar], basic: &[u8],
+                    blocked: usize, answer: u32) -> bool
+    ensures { result ≡ true ↔ answer ≡ ReviewProof.review table.now costs.now weights.now basic.now blocked }
+{
+    answer == review::review_price(table,costs,weights,basic,blocked)
+}
+
+// A separate export replays the immutable input under the same contract.
+// Mutating calls receive a restored private row. No exported check consumes
+// a result from the first invocation.
+pub fn review_project(row: &mut [Scalar], mask: &[u32], preserve: bool)
+    requires { length row.old ≡ length mask.now }
+    ensures { specs.Projected row.old row.new (specs.output row.old mask.now preserve) }
+{
+    project(row, mask, preserve);
+}
+
+fn check_pick() {
+    assert!(cleanup::pick(&[0.0, 1.0], &[0, 0], false) == 2);
+    assert!(cleanup::review_pick(&[0.0, 1.0], &[0, 0], false) == 2);
+}
+
+fn main() {
+    check_pick();
+    assert!(audit_phase(&[],&[],true));
+    let _scale = residual::allowance_scale(1.0);
+    let _scale_replay = residual::review_allowance_scale(1.0);
+    let _pass = audit_allowance(0.0,0.0,&[],&[],0.0,true);
+    let _near = audit_nearby(&[],&[],&[]);
+    let _objective = audit_price(&[],&[]);
+    let _review = audit_review(&[],&[],&[],&[],0,1);
+    assert!(review::review_price(&[], &[], &[], &[], 0) == 1);
+    assert!(review::review_price(&[0.0], &[0.0], &[0.0], &[0], 2) == 0);
+    assert!(review::review_price(&[], &[0.0], &[0.5], &[0], 0) == 4);
+    assert!(review::review_price(&[1e-9], &[0.0], &[1.0], &[0], 1) == 2);
+    assert!(review::review_price(&[-1e-200], &[0.0], &[-1e-200], &[0], 0) == 2);
+    assert!(review::review_price(&[1e-200, -1e-200], &[0.0], &[1e-200, 1e-200], &[0], 0) == 1);
+    assert!(cleanup::review_next_candidate(&[], &[]) == 0);
+    assert!(cleanup::next_candidate(&[1.0], &[]) == u32::MAX);
+    assert!(cleanup::next_candidate(&[1e-9, 2.0, -2.0], &[0, 1, 0]) == 3);
+    assert!(cleanup::next_candidate(&[1e-12, -1e-9], &[0, 0]) == 0);
+    let positive = schedule::review_inspect_column(&[-0.0, 1e-9], 20);
+    assert!(!positive.0 & positive.1);
+    let negative = schedule::inspect_column(&[-1e-9, -1.0], 20);
+    assert!(negative.0 & negative.1);
+    let outside = schedule::inspect_column(&[0.0, -1e-9], 21);
+    assert!(outside.0 & !outside.1);
+    assert!(schedule::review_phase_trial(false, false, &[-2.0, 0.0], false, false) == 1);
+    assert!(schedule::phase_trial(false, false, &[1e-12], false, true) == 0);
+    assert!(schedule::phase_trial(true, false, &[], false, true) == 0);
+    assert!(schedule::phase_trial(false, true, &[], true, true) == 3);
+    assert!(schedule::phase_trial(true, true, &[], true, false) == 2);
+    assert!(schedule::review_recovery_step(true, false, false, &[], &[]) == 3);
+    assert!(schedule::recovery_step(false, false, true, &[-1e-7], &[1]) == 1);
+    assert!(schedule::recovery_step(false, true, true, &[-1e-7], &[]) == 2);
+    assert!(schedule::recovery_step(false, true, true, &[-2e-6], &[]) == 0);
+    assert!(schedule::review_repair_step(true, true, false, 15, 16) == 1);
+    assert!(schedule::repair_step(false, true, false, 15, 16) == 2);
+    assert!(schedule::repair_step(true, false, true, 16, 16) == 3);
+    assert!(schedule::repair_step(false, true, true, 15, 16) == 4);
+    assert!(schedule::review_refine_step(15, 16, true, true, false, -1e-9) == 0);
+    assert!(schedule::refine_step(15, 16, true, true, false, -2e-9) == 2);
+    assert!(schedule::refine_step(15, 16, false, false, true, 0.0) == 1);
+    assert!(schedule::review_commit_step(15, 16, false) == 15);
+    assert!(schedule::commit_step(15, 16, true) == 16);
+    let mut input: [Scalar; 4] = [3.0, -2.0, 9.0, 9.0];
+    let start = initial::initial_row(&mut input, 2, 1, -5.0);
+    assert!(start.0 == 3);
+    assert!(start.1 == 5.0);
+    assert!(input[0] == -3.0);
+    assert!(input[1] == 2.0);
+    assert!(input[2] == 0.0);
+    assert!(input[3] == 1.0);
+    initial::phase_cost(&mut input, 2);
+    assert!(input[1] == 0.0);
+    assert!(input[2] == 1.0);
+    let mut copy: [Scalar; 4] = [3.0, -2.0, 9.0, 9.0];
+    let second = initial::review_initial_row(&mut copy, 2, 1, -5.0);
+    assert!(second.0 == 3);
+    assert!(second.1 == 5.0);
+    initial::review_phase_cost(&mut copy, 2);
+    let mut data: [Scalar; 2] = [-1.0, 2.0];
+    review_project(&mut data, &[1, 0], true);
+    assert!(data[0] == -1.0);
+    assert!(data[1] == 0.0);
+    project(&mut data, &[1, 1], false);
+    assert!(data[0] == 0.0);
+    assert!(status::review_empty_bounded(&[-1e-9, 0.0, 1.0]));
+    assert!(!status::empty_bounded(&[-1e-8]));
+    assert!(status::exact_accepted(&[1.0], &[1e-6]));
+    assert!(!status::exact_accepted(&[1.0], &[2e-6]));
+    assert!(residual::acceptable(0.0, 1.0, &[1.0], &[0.0], 7.105427357601002e-15));
+    assert!(nearby::nearby(&[2.0, 9.0], &[3.0, 7.0], &[1, 0]) == 6.0);
+    assert!(objective::objective(&[2.0, 1.0], &[-1.0, 3.0], false) == 3.0);
+    assert!(source::source(&[-1e-6]));
+    assert!(source::review_source(&[-1e-6]));
+    assert!(!feasibility::feasible(&[-1e-6], &[1]));
+    assert!(!feasibility::review_feasible(&[-1e-6], &[1]));
+}

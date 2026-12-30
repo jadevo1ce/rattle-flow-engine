@@ -1,0 +1,265 @@
+use crate::{feasibility, source};
+ghost { from Rattle.lpphase.specs.Schedule use nonpositive, trial };
+ghost { from Rattle.lpphase.specs.Feasibility use All, test };
+ghost { from Rattle.lpphase.specs.Source use Clear };
+
+use crate::Scalar;
+use std::num::MaybeNan;
+ghost { from Rattle.lpphase.specs.Schedule use refinement, repair, reliable };
+
+// Decide before touching the basis history. A missing ratio-test candidate
+// does not prove a ray if a small positive or unordered entry was skipped.
+pub fn refine_step(used: u32, limit: u32, exact: bool, has_row: bool, ray: bool, entry: Scalar) -> u32
+    ensures action { result ≡ refinement used limit exact has_row ray entry }
+    ensures unbounded {
+        result ≡ 1 ↔ (used < limit × exact ≡ false × has_row ≡ false × ray ≡ true)
+    }
+    ensures candidate {
+        result ≡ 2 ↔ (used < limit × has_row ≡ true × (exact ≡ false ⊎ reliable entry ≡ true))
+    }
+{
+    if used >= limit { return 0; }
+    if !has_row {
+        if !exact & ray { return 1; }
+        return 0;
+    }
+    let finite = entry.abs() < MaybeNan::new(f64::INFINITY);
+    if exact & !(finite & (entry < -1e-9)) { return 0; }
+    2
+}
+
+// A revisited basis blocks this refinement without spending a pivot. In
+// particular the no-change case cannot wrap at the largest u32 counter.
+pub fn commit_step(used: u32, limit: u32, fresh: bool) -> u32
+    ensures advance { result ≡ used + 1 ↔ (used < limit × fresh ≡ true) }
+    ensures unchanged { result ≡ used ↔ (limit ≤ used ⊎ fresh ≡ false) }
+    ensures bound { used ≤ limit → result ≤ limit }
+{
+    if fresh && used < limit { return used + 1; }
+    used
+}
+
+// Certificate repair and numerical pricing draw on the same pivot budget.
+// Primal feasibility must be restored before a numerical ratio test is safe.
+pub fn repair_step(primal: bool, reduced: bool, exhausted: bool, used: u32, limit: u32) -> u32
+    ensures action { result ≡ repair primal reduced exhausted used limit }
+    ensures budget {
+        result ≡ 3 ↔ ((primal ≡ true ⊎ reduced ≡ true) × limit ≤ used)
+    }
+    ensures dual {
+        result ≡ 2 ↔ (primal ≡ false × reduced ≡ true × exhausted ≡ false × used < limit)
+    }
+{
+    if !(primal | reduced) { return 0; }
+    if used >= limit { return 3; }
+    if exhausted { return 4; }
+    if primal { return 1; }
+    2
+}
+
+fn ray_test(column: &[Scalar]) -> bool
+    ensures { result ≡ nonpositive column.now (length column.now) }
+{
+    let mut pass = true;
+    let mut i = 0;
+    while i < column.len() {
+        let entry = column[i];
+        pass = pass & (entry <= 0.0);
+        i += 1;
+    }
+    pass
+}
+
+// A column is needed only for a failed main ratio test. Phase-one finishing
+// skips missing rows, even if all its coefficients are nonpositive.
+pub fn phase_trial(finish: bool, has_row: bool, column: &[Scalar], fresh: bool, refactor: bool) -> u32
+    ensures action {
+        result ≡ trial finish has_row (nonpositive column.now (length column.now)) fresh refactor
+    }
+    ensures admit { 2 ≤ result ↔ (has_row ≡ true × fresh ≡ true) }
+    ensures ray {
+        result ≡ 1 ↔ (finish ≡ false × has_row ≡ false ×
+            nonpositive column.now (length column.now) ≡ true)
+    }
+{
+    if has_row {
+        if !fresh { return 0; }
+        if refactor { return 3; }
+        return 2;
+    }
+    if finish { return 0; }
+    if ray_test(column) { 1 } else { 0 }
+}
+
+// Recovery has one terminal failure, an unsuccessful exact rebuild.
+// Numeric mode prefers the unmodified source, then its fixed nearby RHS.
+// If both trials fail, the previous numeric representative is retained.
+pub fn recovery_step(exact: bool, nearby: bool, rebuilt: bool, values: &[Scalar], original: &[u32]) -> u32
+    requires { exact ≡ false → nearby ≡ false → rebuilt ≡ true → length values.now ≡ length original.now }
+    ensures exact_result {
+        exact ≡ true → result ≡ cond rebuilt 2 3
+    }
+    ensures source_result {
+        exact ≡ false → nearby ≡ false →
+          ((result ≡ 2 ↔ (rebuilt ≡ true × All (test values.now original.now) (length values.now))) ×
+           (result ≡ 1 ⊎ result ≡ 2))
+    }
+    ensures nearby_result {
+        exact ≡ false → nearby ≡ true →
+          ((result ≡ 2 ↔ (rebuilt ≡ true × Clear values.now (length values.now))) ×
+           (result ≡ 0 ⊎ result ≡ 2))
+    }
+{
+    if exact {
+        if rebuilt { return 2; }
+        return 3;
+    }
+    if nearby {
+        if rebuilt && source::source(values) { return 2; }
+        return 0;
+    }
+    if rebuilt && feasibility::feasible(values, original) { return 2; }
+    1
+}
+
+ghost { from Rattle.lpphase.specs.Schedule use tiny, ambiguous };
+
+fn tiny_entry(x: Scalar) -> bool
+    ensures { result ≡ tiny x }
+{
+    (x != 0.0) & (x.abs() <= 1e-9)
+}
+
+fn tiny_column(column: &[Scalar]) -> bool
+    ensures { result ≡ ambiguous column.now (length column.now) }
+{
+    let mut found = false;
+    let mut i = 0;
+    while i < column.len() {
+        let entry = column[i];
+        let small = tiny_entry(entry);
+        found = found | small;
+        i += 1;
+    }
+    found
+}
+
+// A rejected ratio test may leave a tiny positive coefficient. Even
+// when the column is nonpositive, a small problem records ambiguity if
+// any nonzero entry was below or exactly at the pricing tolerance.
+pub fn inspect_column(column: &[Scalar], n: usize) -> (bool, bool)
+    ensures ray { result.0 ≡ nonpositive column.now (length column.now) }
+    ensures diagnostic {
+        result.1 ≡ true ↔ (length column.now ≤ 12 × n ≤ 20 ×
+            ambiguous column.now (length column.now) ≡ true)
+    }
+{
+    let ray = ray_test(column);
+    if column.len() > 12 || n > 20 { return (ray, false); }
+    (ray, tiny_column(column))
+}
+
+// A separate export replays the immutable input under the same contract.
+// Mutating calls receive a restored private row. No exported check consumes
+// a result from the first invocation.
+pub fn review_refine_step(used: u32, limit: u32, exact: bool, has_row: bool, ray: bool, entry: Scalar) -> u32
+    ensures action { result ≡ refinement used limit exact has_row ray entry }
+    ensures unbounded {
+        result ≡ 1 ↔ (used < limit × exact ≡ false × has_row ≡ false × ray ≡ true)
+    }
+    ensures candidate {
+        result ≡ 2 ↔ (used < limit × has_row ≡ true × (exact ≡ false ⊎ reliable entry ≡ true))
+    }
+{
+    if used < limit {
+        if has_row {
+            if !exact { return 2; }
+            if (entry < -1e-9) & (entry.abs() < MaybeNan::new(f64::INFINITY)) { return 2; }
+        } else if ray & !exact { return 1; }
+    }
+    0
+}
+
+pub fn review_commit_step(used: u32, limit: u32, fresh: bool) -> u32
+    ensures advance { result ≡ used + 1 ↔ (used < limit × fresh ≡ true) }
+    ensures unchanged { result ≡ used ↔ (limit ≤ used ⊎ fresh ≡ false) }
+    ensures bound { used ≤ limit → result ≤ limit }
+{
+    if !fresh || used >= limit { used } else { used + 1 }
+}
+
+pub fn review_repair_step(primal: bool, reduced: bool, exhausted: bool, used: u32, limit: u32) -> u32
+    ensures action { result ≡ repair primal reduced exhausted used limit }
+    ensures budget {
+        result ≡ 3 ↔ ((primal ≡ true ⊎ reduced ≡ true) × limit ≤ used)
+    }
+    ensures dual {
+        result ≡ 2 ↔ (primal ≡ false × reduced ≡ true × exhausted ≡ false × used < limit)
+    }
+{
+    if primal | reduced {
+        if used >= limit { return 3; }
+        if exhausted { return 4; }
+        if !primal { return 2; }
+        return 1;
+    }
+    0
+}
+
+pub fn review_phase_trial(finish: bool, has_row: bool, column: &[Scalar], fresh: bool, refactor: bool) -> u32
+    ensures action {
+        result ≡ trial finish has_row (nonpositive column.now (length column.now)) fresh refactor
+    }
+    ensures admit { 2 ≤ result ↔ (has_row ≡ true × fresh ≡ true) }
+    ensures ray {
+        result ≡ 1 ↔ (finish ≡ false × has_row ≡ false ×
+            nonpositive column.now (length column.now) ≡ true)
+    }
+{
+    if !has_row {
+        if !finish && ray_test(column) { return 1; }
+        return 0;
+    }
+    if !fresh { return 0; }
+    if refactor { 3 } else { 2 }
+}
+
+pub fn review_recovery_step(exact: bool, nearby: bool, rebuilt: bool, values: &[Scalar], original: &[u32]) -> u32
+    requires { exact ≡ false → nearby ≡ false → rebuilt ≡ true → length values.now ≡ length original.now }
+    ensures exact_result {
+        exact ≡ true → result ≡ cond rebuilt 2 3
+    }
+    ensures source_result {
+        exact ≡ false → nearby ≡ false →
+          ((result ≡ 2 ↔ (rebuilt ≡ true × All (test values.now original.now) (length values.now))) ×
+           (result ≡ 1 ⊎ result ≡ 2))
+    }
+    ensures nearby_result {
+        exact ≡ false → nearby ≡ true →
+          ((result ≡ 2 ↔ (rebuilt ≡ true × Clear values.now (length values.now))) ×
+           (result ≡ 0 ⊎ result ≡ 2))
+    }
+{
+    if !rebuilt {
+        if exact { return 3; }
+        if nearby { return 0; }
+        return 1;
+    }
+    if exact { return 2; }
+    if !nearby {
+        if feasibility::feasible(values, original) { return 2; }
+        return 1;
+    }
+    if source::source(values) { 2 } else { 0 }
+}
+
+pub fn review_inspect_column(column: &[Scalar], n: usize) -> (bool, bool)
+    ensures ray { result.0 ≡ nonpositive column.now (length column.now) }
+    ensures diagnostic {
+        result.1 ≡ true ↔ (length column.now ≤ 12 × n ≤ 20 ×
+            ambiguous column.now (length column.now) ≡ true)
+    }
+{
+    let small = column.len() <= 12 && n <= 20;
+    (ray_test(column), small && tiny_column(column))
+}

@@ -1,0 +1,804 @@
+-- Main dispatch and pivot accounting in lp.ts recoverPivot.
+-- Observations such as the measured peak, supportsWidePivot and a failed
+-- certificate are data. They never stand for a feasibility proof.
+use RecoverPlanSpec as S
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, min, ◌≤◌, ◌<◌
+use native.Nat as N
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, false≢true
+from std.Option use Option, none, some
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+abbrev pub Range : ℕ → ℕ → ℕ → Type 0
+Range m n l = (0 < m) × (m ≤ 24) × (0 < n) × (n ≤ 32) × (0 < l) × (l ≤ 16)
+
+-- rhs.includes(0) is read before rescaling. scaledB.includes(0n) is
+-- observed later. Mixed exact right sides may make these independent.
+pub record Flags : Type 0 where
+  pub face : Bool
+  pub originalZero : Bool
+  pub supported : Bool
+  pub zeroRhs : Bool
+  pub suspect : Bool
+  pub tiny : Bool
+  pub infeasible : Bool
+  pub mixed : Bool
+  pub peak : Bool
+  pub blocks : Bool
+
+-- The reserve is a suffix, capped at half the remaining pivot budget.
+abbrev pub half : ℕ → ℕ → ℕ
+half m l = min (m + 1) (l / 2)
+
+pub suffix : (m l : ℕ) →
+    (half m l ≤ m + 1) × (2 * half m l ≤ l) × ((0 < half m l) ↔ (2 ≤ l))
+suffix m l =
+    let h = N.min-le_right (m + 1) (l / 2) in
+    let cap = (N.le-div_iff_mul-le {k = 2} (omega)).0 h in
+    (N.min-le_left _ _,omega only cap,
+      (λ z. omega only (z,cap), λ z. N.le-min (omega)
+        ((N.le-div_iff_mul-le {k = 2} (omega)).1 (omega))))
+
+
+-- Bounds on all three work expressions before the adapter truncates
+-- available operations to 2^31-1 or Rattle multiplies in a u32.
+pub request-bound : (m n l k : ℕ) → Range m n l → 2 ≤ k → k ≤ 3 →
+    let fee = (n + m + 1) * m * (1 + k * l) in
+    (0 < fee) × (fee ≤ 67032)
+request-bound m n l k h lo hi =
+    (N.mul-pos (N.mul-pos omega h.0) omega,
+     N.mul-le-mul {m₂ = 49} (N.mul-le-mul {n₂ = 57} (omega only (h.1,h.3)) h.1)
+       (omega only (N.mul-le-mul hi h.5)))
+
+pub alternate-bound : (m n l r : ℕ) → Range m n l → 2 * r ≤ l →
+    let aux = (n + 2 * m + 1) * m * (1 + 2 * r) in
+    let rank = 4 * m * n * (m + n + 1) in
+    (0 < aux) × (aux ≤ 33048) × (0 < rank) × (rank ≤ 175104)
+alternate-bound m n l r h cap =
+    (N.mul-pos (N.mul-pos omega h.0) omega,
+     N.mul-le-mul {m₂ = 17} (N.mul-le-mul {n₂ = 81} (omega only (h.1,h.3)) h.1)
+       (omega only (h.5,cap)),
+     N.mul-pos (N.mul-pos (N.mul-pos omega h.0) h.2) omega,
+     N.mul-le-mul {m₂ = 57} (N.mul-le-mul (N.mul-le-mul (N.le_refl 4) h.1) h.3)
+       (omega only (h.1,h.3)))
+
+abbrev pub left : ℕ → ℕ → ℕ
+left used ceiling = min 2147483647 (ceiling - used)
+
+pub fits : (fee used ceiling : ℕ) → 0 < fee → fee ≤ 2147483647 →
+    (fee ≤ left used ceiling) ↔ (used + fee ≤ ceiling)
+fits fee used ceiling pos small =
+    (λ h. omega only (N.min-le_right 2147483647 (ceiling - used),h,pos),
+      λ h. N.le-min small (omega only h))
+
+
+pub valid : (m n l : ℕ) → (S.valid m n l ≡ true) ↔ Range m n l
+valid m n l =
+    ((λ h. (grind,grind,grind,grind,grind,grind)),
+     λ h. grind (h.0,h.1,h.2,h.3,h.4,h.5))
+
+pub work : (m n l : ℕ) → Range m n l →
+    (0 < S.work m n l) × (S.work m n l ≤ 67032)
+work m n l ok =
+    let h = bounds (S.large m n) in
+    request-bound m n l (cond (S.large m n) 3 2) ok h.0 h.1
+  where
+    bounds : (b : Bool) → (2 ≤ cond b 3 2) × (cond b 3 2 ≤ 3)
+    bounds true = (omega,omega)
+    bounds false = (omega,omega)
+
+abbrev pub Room : ℕ → ℕ → ℕ → Flags → Type 0
+Room m n l s = ((m ≤ 12) × (n ≤ 20)) ⊎
+    ((s.face ≡ true) × (s.originalZero ≡ true) × (m - l ≤ 12) × (n - l ≤ 20))
+
+abbrev room : ℕ → ℕ → ℕ → Flags → Bool
+room m n l s = (leb m 12 && leb n 20) ||
+    (s.face && s.originalZero && leb m (12 + l) && leb n (20 + l))
+
+pub capacity : (m n l : ℕ) (s : Flags) → (room m n l s ≡ true) ↔ Room m n l s
+capacity m n l s =
+    (λ h. elim (either (leb m 12 && leb n 20) (s.face && s.originalZero && leb m (12 + l) && leb n (20 + l)) h) [
+          inl a ↦ inl (grind,grind)
+        | inr a ↦ inr (grind,grind,grind,grind) ],
+     λ h. elim h [ inl a ↦ grind (a.0,a.1) | inr a ↦ grind (a.0,a.1,a.2,a.3) ])
+
+  where
+    either : (u v : Bool) → (u || v) ≡ true → (u ≡ true) ⊎ (v ≡ true)
+    either true v _ = inl refl
+    either false v h = inr h
+
+abbrev pub Start : ℕ → ℕ → ℕ → Flags → Bool → ℕ → ℕ → ℕ
+Start m n l s stopped used ceiling =
+    S.start m n l s.face s.originalZero stopped (left used ceiling)
+
+abbrev pub Eligible : ℕ → ℕ → ℕ → Flags → Bool → ℕ → ℕ → Type 0
+Eligible m n l s stopped used ceiling =
+    Range m n l × Room m n l s × (stopped ≡ false) × (used + S.work m n l ≤ ceiling)
+
+-- Evaluate the guard in the original untruncated operation counter.
+pub opening : (m n l : ℕ) (s : Flags) (stop : Bool) (u b : ℕ) →
+    (0 < Start m n l s stop u b) ↔ Eligible m n l s stop u b
+opening m n l s stop u b =
+    let fee = S.work m n l in
+    let cash = λ (ok : Range m n l). fits fee u b (work m n l ok).0 (omega only (work m n l ok).1) in
+    let t = gate (S.valid m n l) (room m n l s) stop fee (left u b) in
+    ((λ h. let a = t.0 h in let ok = (valid m n l).0 a.0 in
+        (ok,(capacity m n l s).0 a.1,a.2,(cash ok).0 a.3)),
+     λ ok. t.1 ((valid m n l).1 ok.0,(capacity m n l s).1 ok.1,ok.2,
+                (cash ok.0).1 ok.3,(work m n l ok.0).0))
+  where
+    gate : (v r halted : Bool) (fee remain : ℕ) →
+        (0 < cond (v && r && not halted && leb fee remain) fee 0) ↔
+        ((v ≡ true) × (r ≡ true) × (halted ≡ false) × (fee ≤ remain) × (0 < fee))
+    gate v r halted fee remain =
+        (λ h. (grind,grind,grind,grind,grind), λ h. grind (h.0,h.1,h.2,h.3,h.4))
+
+pub debit : (m n l : ℕ) (s : Flags) (stop : Bool) (u b : ℕ) →
+    Eligible m n l s stop u b → Start m n l s stop u b ≡ S.work m n l
+debit m n l s stop u b h = exact (S.valid m n l && room m n l s && not stop && leb (S.work m n l) (left u b)) (S.work m n l) ((opening m n l s stop u b).1 h)
+  where
+    exact : (q : Bool) (x : ℕ) → 0 < cond q x 0 → cond q x 0 ≡ x
+    exact true x _ = refl
+    exact false x z = absurd (omega)
+
+pub blocked : (m n l : ℕ) (s : Flags) (stop : Bool) (u b : ℕ) →
+    (Start m n l s stop u b ≡ 0) ↔ ¬ Eligible m n l s stop u b
+blocked m n l s stop u b =
+    let h = opening m n l s stop u b in
+    (λ z live. omega only (z,h.1 live),λ none. let z : ¬ (0 < Start m n l s stop u b) = λ p. none (h.0 p) in omega only z)
+
+
+-- Internal guards are factored out for comparison with the three TS
+-- paths: wide solve, contraction, and ordinary-width proposal.
+abbrev pub signal : ℕ → ℕ → Flags → Bool
+signal m n s = (s.suspect && s.tiny) || s.infeasible || s.mixed || S.large m n || s.peak
+
+abbrev pub Wide : ℕ → ℕ → Flags → Type 0
+Wide m n s = (s.face ≡ true) × (s.supported ≡ true) × (signal m n s ≡ true)
+
+abbrev pub Chain : Flags → Type 0
+Chain s = (s.face ≡ true) × (s.supported ≡ false) × (s.zeroRhs ≡ true)
+
+abbrev pub path : ℕ → ℕ → Flags → ℕ
+path m n s = S.action m n s.face s.supported s.zeroRhs s.suspect s.tiny s.infeasible s.mixed s.peak
+
+abbrev pub reserve : ℕ → ℕ → ℕ → Flags → Bool → ℕ
+reserve m n l s replay = S.extra m n l (path m n s) s.face s.suspect s.mixed replay
+
+abbrev pub miss : ℕ → ℕ → ℕ → Flags → Bool → ℕ
+miss m n l s replay = S.miss (reserve m n l s replay) s.face s.mixed replay s.blocks
+
+abbrev pub plan : ℕ → ℕ → ℕ → Flags → Bool → S.Plan
+plan m n l s r = S.plan m n l s.face s.supported s.zeroRhs s.suspect s.tiny
+    s.infeasible s.mixed s.peak r s.blocks
+
+pub active : (m n l : ℕ) (s : Flags) (r : Bool) → Range m n l →
+    let a = reserve m n l s r in let k = miss m n l s r in
+    plan m n l s r ≡ (path m n s,l - a,a,k,S.cost m n a k)
+active m n l s r h =
+    let a = reserve m n l s r in let k = miss m n l s r in
+    ap (λ v. cond v (path m n s,l - a,a,k,S.cost m n a k) (0,0,0,0,0)) ((valid m n l).1 h)
+
+pub invalid : (m n l : ℕ) (s : Flags) (r : Bool) → ¬ Range m n l →
+    plan m n l s r ≡ (0,0,0,0,0)
+invalid m n l s r h =
+    let a = reserve m n l s r in let k = miss m n l s r in
+    ap (λ v. cond v (path m n s,l - a,a,k,S.cost m n a k) (0,0,0,0,0))
+      (reject (S.valid m n l) (λ q. h ((valid m n l).0 q)))
+  where
+    reject : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+    reject false _ = refl
+    reject true deny = absurd (deny refl)
+
+abbrev pick : Bool → Bool → Bool → Bool → ℕ
+pick f b z x = cond (f && b && x) 1 (cond (not b && f && z) 2 3)
+
+pub dispatch : (m n l : ℕ) (s : Flags) (r : Bool) → Range m n l →
+    let a = (plan m n l s r).0 in
+    ((a ≡ 1) ↔ Wide m n s) ×
+    ((a ≡ 2) ↔ Chain s) ×
+    ((a ≡ 3) ↔ ((¬ Wide m n s) × (¬ Chain s))) ×
+    (1 ≤ a) × (a ≤ 3)
+dispatch m n l s r h =
+    let e = ap (λ (p : S.Plan). p.0) (active m n l s r h) in
+    let w = wide (plan m n l s r).0 s.face s.supported s.zeroRhs (signal m n s) e in
+    let c = chain (plan m n l s r).0 s.face s.supported s.zeroRhs (signal m n s) e in
+    let z = bounds (plan m n l s r).0 s.face s.supported s.zeroRhs (signal m n s) e in
+    (w,c,((λ p. (λ x. omega only (w.1 x,p),λ y. omega only (c.1 y,p))),
+          (λ p. let x : (plan m n l s r).0 ≢ 1 = λ t. p.0 (w.0 t) in
+                let y : (plan m n l s r).0 ≢ 2 = λ t. p.1 (c.0 t) in omega only (x,y,z.0,z.1))),
+     z.0,z.1)
+  where
+    wide : (a : ℕ) (f b z x : Bool) → a ≡ pick f b z x →
+        (a ≡ 1) ↔ ((f ≡ true) × (b ≡ true) × (x ≡ true))
+    wide a f b z x h = (λ _p. (grind,grind,grind),λ p. grind (p.0,p.1,p.2))
+    chain : (a : ℕ) (f b z x : Bool) → a ≡ pick f b z x →
+        (a ≡ 2) ↔ ((f ≡ true) × (b ≡ false) × (z ≡ true))
+    chain a f b z x h = (λ _p. (grind,grind,grind),λ p. grind (p.0,p.1,p.2))
+    bounds : (a : ℕ) (f b z x : Bool) → a ≡ pick f b z x → (1 ≤ a) × (a ≤ 3)
+    bounds a f b z x h = (grind,grind)
+
+
+abbrev pub Auxiliary : ℕ → ℕ → ℕ → Flags → Bool → Type 0
+Auxiliary m n l s r = (path m n s ≡ 3) × (s.face ≡ true) × (s.suspect ≡ true) ×
+    (r ≡ false) × (s.mixed ≡ false) × (n + m ≤ 20) × (2 ≤ l)
+
+-- A narrow suspected ray can leave a nonempty suffix only on the
+-- first try. Even with l=1 the primary proposal always has a pivot.
+pub allocation : (m n l : ℕ) (s : Flags) (r : Bool) → Range m n l →
+    let p = plan m n l s r in
+    (p.1 + p.2 ≡ l) × (0 < p.1) × (2 * p.2 ≤ l) × (p.2 ≤ m + 1) ×
+    ((0 < p.2) ↔ Auxiliary m n l s r) × (0 < p.2 → p.2 ≡ half m l)
+allocation m n l s r h =
+    let e = active m n l s r h in
+    let x = ap (λ (p : S.Plan). p.2) e in
+    let y = ap (λ (p : S.Plan). p.1) e in
+    let a = (plan m n l s r).2 in
+    let u = suffix m l in
+    let q = rule a (path m n s) (half m l) s.face s.suspect s.mixed r x in
+    let cap : 2 * a ≤ l = omega only (q.0,u.1) in
+    (omega only (x,y,cap),omega only (x,y,cap,h.4),cap,omega only (q.0,u.0),
+      ((λ nz. let z = q.1.0 nz in (z.0,z.1,z.2,z.3,z.4,z.5,u.2.0 z.6)),
+       λ z. q.1.1 (z.0,z.1,z.2,z.3,z.4,z.5,u.2.1 z.6)),q.2)
+  where
+    rule : (a path size : ℕ) (f t k b : Bool) →
+        a ≡ cond (eqb path 3 && f && t && not b && not k && leb (n + m) 20) size 0 →
+        (a ≤ size) × ((0 < a) ↔ ((path ≡ 3) × (f ≡ true) × (t ≡ true) × (b ≡ false)
+        × (k ≡ false) × (n + m ≤ 20) × (0 < size))) × (0 < a → a ≡ size)
+    rule a path size f t k b z =
+        (grind,((λ v. (grind,grind,grind,grind,grind,grind,grind)),
+                 λ v. grind (v.0,v.1,v.2,v.3,v.4,v.5,v.6)),λ v. grind)
+
+-- 1 runs the residual LP if its integer block is available.
+-- 2 proposes a modular basis for mixed input after a full refusal.
+-- Neither branch can take priority over a successful first proposal.
+pub refusal : (m n l : ℕ) (s : Flags) (r : Bool) → Range m n l →
+    let p = plan m n l s r in
+    ((p.3 ≡ 1) ↔ ((0 < p.2) × (s.blocks ≡ true))) ×
+    ((p.3 ≡ 2) ↔ ((s.face ≡ true) × (r ≡ false) × (s.mixed ≡ true))) ×
+    ((p.3 ≡ 0) ↔ ((p.3 ≢ 1) × (p.3 ≢ 2))) ×
+    (p.3 ≤ 2) × (p.3 ≡ 2 → p.1 ≡ l)
+refusal m n l s r h =
+    let p = plan m n l s r in
+    let a = allocation m n l s r h in
+    let e = active m n l s r h in
+    let k = ap (λ (p : S.Plan). p.3) e ∙
+        ap (λ x. S.miss x s.face s.mixed r s.blocks) (sym (ap (λ (p : S.Plan). p.2) e)) in
+    let z = rule p.3 p.2 s.face s.mixed r s.blocks k (λ pos. (a.4.0 pos).4) in
+    (z.0,z.1,z.2,z.3,λ j. omega only (a.0,z.4 j))
+  where
+    rule : (k a : ℕ) (f b t w : Bool) → k ≡ S.miss a f b t w →
+        (0 < a → b ≡ false) →
+        ((k ≡ 1) ↔ ((0 < a) × (w ≡ true))) ×
+        ((k ≡ 2) ↔ ((f ≡ true) × (t ≡ false) × (b ≡ true))) ×
+        ((k ≡ 0) ↔ ((k ≢ 1) × (k ≢ 2))) × (k ≤ 2) × (k ≡ 2 → a ≡ 0)
+    rule k a f b t w eq disjoint =
+        let guard : (b ≡ true → a ≡ 0) = λ mixed.
+             let none : ¬ (0 < a) = λ nz. false≢true (sym (disjoint nz) ∙ mixed) in omega only none in
+        (((λ z. (grind,grind)),λ z. grind (z.0,z.1)),
+         ((λ z. (grind,grind,grind)),λ z. grind (z.0,z.1,z.2,guard z.2)),
+         ((λ z. (omega,omega)),λ z. grind (z.0,z.1)),grind,λ z. guard grind)
+
+
+pub fallback-fee : (m n l : ℕ) (s : Flags) (r : Bool) → Range m n l →
+    let p = plan m n l s r in
+    (p.3 ≡ 1 → p.4 ≡ (n + 2 * m + 1) * m * (1 + 2 * p.2)) ×
+    (p.3 ≡ 2 → p.4 ≡ 4 * m * n * (m + n + 1)) ×
+    ((p.3 ≡ 0) ↔ (p.4 ≡ 0)) × (p.4 ≤ 175104)
+fallback-fee m n l s r h =
+    let p = plan m n l s r in
+    let e = active m n l s r h in
+    let a = ap (λ (q : S.Plan). q.2) e in let b = ap (λ (q : S.Plan). q.3) e in
+    let c = ap (λ (q : S.Plan). q.4) e ∙ sym (ap₂ (S.cost m n) a b) in
+    let t = alternate-bound m n l p.2 h (allocation m n l s r h).2 in
+    rule p.4 p.3 _ _ (refusal m n l s r h).3 c t.0 t.1 t.2 t.3
+  where
+    rule : (x k u v : ℕ) → k ≤ 2 → x ≡ cond (eqb k 1) u (cond (eqb k 2) v 0) →
+        0 < u → u ≤ 33048 → 0 < v → v ≤ 175104 →
+        (k ≡ 1 → x ≡ u) × (k ≡ 2 → x ≡ v) × ((k ≡ 0) ↔ (x ≡ 0)) × (x ≤ 175104)
+    rule x k u v small eq a b c d = (λ z. grind,λ z. grind,(λ z. grind,λ z. grind),grind)
+
+-- A recheck of the proposed basis may fail. On the single clean
+-- replay the scheduler cannot reserve another suffix or try a second
+-- modular basis. Its primary path is unchanged if the flags agree.
+pub replay : (m n l : ℕ) (s : Flags) → Range m n l →
+    plan m n l s true ≡ (path m n s,l,0,0,0)
+replay m n l s h =
+    let t = active m n l s true h in
+    let a = gate (path m n s) s.face s.suspect s.mixed in
+    let b = λ (v : ℕ). S.miss v s.face s.mixed true s.blocks in
+    t ∙ ap (λ v. (path m n s,l - v,v,b v,S.cost m n v (b v))) a
+      ∙ ap (λ v. (path m n s,l - 0,0,v,S.cost m n 0 v)) (zero-miss s.face s.mixed s.blocks)
+      ∙ ap (λ v. (path m n s,v,0,0,0)) (omega)
+  where
+    gate : (a : ℕ) (f t k : Bool) → S.extra m n l a f t k true ≡ 0
+    gate a f t k = grind
+    zero-miss : (f k u : Bool) → S.miss 0 f k true u ≡ 0
+    zero-miss f k u = grind
+
+pub stop-on-miss : (m n l : ℕ) (s : Flags) (r : Bool) → Range m n l →
+    let p = plan m n l s r in
+    ((p.3 ≢ 0) → r ≡ false) ×
+    ((p.3 ≡ 1) → (s.mixed ≡ false) × (n + m ≤ 20) × (0 < p.2) × (p.0 ≡ 3)) ×
+    ((p.3 ≡ 2) → (p.2 ≡ 0) × (s.mixed ≡ true))
+stop-on-miss m n l s r h =
+    let p = plan m n l s r in
+    let g = refusal m n l s r h in let a = allocation m n l s r h in
+    ((λ nz. not-again r nz),
+     (λ one. let x = (g.0.0 one).0 in let k = a.4.0 x in
+             (k.4,k.5,x,ap (λ (q : S.Plan). q.0) (active m n l s r h) ∙ k.0)),
+     λ two. (omega only (g.4 two,a.0),(g.1.0 two).2))
+  where
+    not-again : (b : Bool) → (plan m n l s b).3 ≢ 0 → b ≡ false
+    not-again false _ = refl
+    not-again true nz = absurd (nz (ap (λ (q : S.Plan). q.3) (replay m n l s h)))
+
+
+-- The host uses the original negated guards instead of the selected
+-- path code, and the original addition test instead of truncated cash.
+abbrev pub host : ℕ → ℕ → ℕ → Flags → Bool → S.Plan
+host m n l s r =
+    let wide = s.face && s.supported && signal m n s in
+    let chain = not s.supported && s.face && s.zeroRhs in
+    let a = cond wide 1 (cond chain 2 3) in
+    let v = cond (not wide && not chain && s.face && s.suspect && not r && not s.mixed &&
+                  leb (n + m) 20) (half m l) 0 in
+    let k = S.miss v s.face s.mixed r s.blocks in
+    (a,l - v,v,k,S.cost m n v k)
+
+pub original : (m n l : ℕ) (s : Flags) (r : Bool) → Range m n l →
+    host m n l s r ≡ plan m n l s r
+original m n l s r h =
+    let w = s.face && s.supported && signal m n s in let c = not s.supported && s.face && s.zeroRhs in
+    let next = λ (v : ℕ). S.miss v s.face s.mixed r s.blocks in
+    ap (λ v. (path m n s,l - v,v,next v,S.cost m n v (next v))) (rule w c s.face s.suspect r s.mixed)
+      ∙ sym (active m n l s r h)
+  where
+    rule : (w c f t b k : Bool) →
+        cond (not w && not c && f && t && not b && not k && leb (n + m) 20) (half m l) 0 ≡
+        S.extra m n l (cond w 1 (cond c 2 3)) f t k b
+    rule w c f t b k = grind
+
+abbrev pub equal : S.Plan → S.Plan → Bool
+equal p q = eqb p.0 q.0 && eqb p.1 q.1 && eqb p.2 q.2 && eqb p.3 q.3 && eqb p.4 q.4
+
+pub exact : (p q : S.Plan) → (equal p q ≡ true) ↔ (p ≡ q)
+exact (a,b,c,d,e) (f,g,h,i,j) = ((λ z.
+    let u : a ≡ f = grind in let v : b ≡ g = grind in let w : c ≡ h = grind in
+    let x : d ≡ i = grind in let y : e ≡ j = grind in
+    ap (λ t. (t,b,c,d,e)) u ∙ ap (λ t. (f,t,c,d,e)) v ∙ ap (λ t. (f,g,t,d,e)) w
+      ∙ ap (λ t. (f,g,h,t,e)) x ∙ ap (λ t. (f,g,h,i,t)) y),
+    λ z. grind (ap (λ (p : S.Plan). p.0) z,ap (λ (p : S.Plan). p.1) z,
+        ap (λ (p : S.Plan). p.2) z,ap (λ (p : S.Plan). p.3) z,ap (λ (p : S.Plan). p.4) z))
+
+-- Disabled, trapped or ill-shaped replies come through as none. No
+-- proposal runs until all five fields have been checked.
+abbrev pub checked : S.Plan → Option S.Plan → S.Plan
+checked p none = p
+checked p (some q) = cond (equal q p) q p
+
+pub decision : (m n l : ℕ) (s : Flags) (r : Bool) (raw : Option S.Plan) →
+    Range m n l → checked (host m n l s r) raw ≡ plan m n l s r
+decision m n l s r none h = original m n l s r h
+decision m n l s r (some q) h =
+    let p = host m n l s r in verify q p (equal q p) refl ∙ original m n l s r h
+  where
+    verify : (x y : S.Plan) (b : Bool) → equal x y ≡ b → cond b x y ≡ y
+    verify x y true e = (exact x y).0 e
+    verify x y false _ = refl
+
+abbrev pub start-host : ℕ → ℕ → ℕ → Flags → Bool → ℕ → ℕ → ℕ
+start-host m n l s stopped u b =
+    let w = S.work m n l in cond (room m n l s && not stopped && leb (u + w) b) w 0
+
+abbrev pub read-work : ℕ → Option ℕ → ℕ
+read-work fee none = fee
+read-work fee (some x) = cond (eqb x fee) x fee
+
+pub recovery-work : (m n l : ℕ) (s : Flags) (stop : Bool) (u b : ℕ) (raw : Option ℕ) →
+    Range m n l → read-work (start-host m n l s stop u b) raw ≡ Start m n l s stop u b
+recovery-work m n l s stop u b raw h =
+    let w = S.work m n l in
+    let t = work m n l h in
+    let k = fits w u b t.0 (omega only t.1) in
+    clean (start-host m n l s stop u b) raw ∙
+      rule (S.valid m n l) (room m n l s) stop w (left u b) ((valid m n l).1 h) k
+  where
+    clean : (x : ℕ) (r : Option ℕ) → read-work x r ≡ x
+    clean x none = refl
+    clean x (some y) = grind
+    rule : (v z t : Bool) (x rem : ℕ) → v ≡ true → (x ≤ rem ↔ u + x ≤ b) →
+        cond (z && not t && leb (u + x) b) x 0 ≡ cond (v && z && not t && leb x rem) x 0
+    rule v z t x rem e cash = grind (cash.0,cash.1)
+
+
+-- Effects of a recovery call, with no assumptions about whether a
+-- proposed basis will pass the independent exact checker. Only the
+-- incompleteness of that check may ask for a clean replay.
+pub data Status : Type 0 where
+  stopped : Status
+  optimal : Status
+  unbounded : Status
+  infeasible : Status
+  incomplete : Status
+
+-- Pivot charge, planner charge, verifier charge, observed outcome.
+-- solveIntegerSystem can debit before it detects exhaustion, so the
+-- verifier counter is separate, and is included in every later gate.
+abbrev pub Bill : Type 0
+Bill = ℕ × ℕ × ℕ × Status
+
+abbrev pub idle : Bill
+idle = (0,0,0,stopped)
+
+abbrev pub Proposal : ℕ → Type 0
+Proposal quota = (steps : ℕ) × (steps ≤ quota) × ℕ × Status
+
+abbrev pub Residual : ℕ → Type 0
+Residual quota = (steps : ℕ) × (steps ≤ quota) × ℕ × Bool
+
+-- ready is successful integer row and cost conversion, reduced is
+-- successful common scaling after charging work. A residual refusal
+-- or ray has no returned step count. Modular basis recovery has zero
+-- pivots and only calls the verifier after the two ranks match.
+pub record Attempt : Type 0 where
+  pub exhausted : Bool
+  pub ready : Bool
+  pub reduced : Bool
+  pub propose : (p : S.Plan) → Option (Proposal p.1)
+  pub safe : Bool
+  pub trial : (fuel : ℕ) → Option (Residual fuel)
+  pub rankEnabled : Bool
+  pub rankResult : Option (ℕ × Bool × Bool)
+
+abbrev pub residual : (p : S.Plan) → Option (Residual p.2) → Bill
+residual p none = (p.1,p.4,0,stopped)
+residual p (some t) = (p.1 + t.0,p.4,t.2,cond t.3 infeasible stopped)
+
+abbrev pub basis : S.Plan → Option (ℕ × Bool × Bool) → Bill
+basis p none = (p.1,p.4,0,stopped)
+basis p (some t) = (p.1,p.4,t.0,cond t.1 (cond t.2 optimal stopped) incomplete)
+
+abbrev pub declined : S.Plan → ℕ → ℕ → Attempt → Bill
+declined p u b t =
+    let affordable = leb (u + p.4) b in
+    cond (eqb p.3 1 && t.safe && affordable) (residual p (t.trial p.2))
+      (cond (eqb p.3 2 && t.rankEnabled && affordable) (basis p t.rankResult)
+            (p.1,0,0,stopped))
+
+abbrev pub settle : (p : S.Plan) → ℕ → ℕ → Attempt → Option (Proposal p.1) → Bill
+settle p u b t none = declined p u b t
+settle p u b t (some q) = (q.0,0,q.2,q.3)
+
+abbrev pub run : S.Plan → ℕ → ℕ → Attempt → Bill
+run p u b t = settle p u b t (t.propose p)
+
+-- Terminal events without a complete proposal never reuse its prefix.
+pub no-refund : (p : S.Plan) (u b : ℕ) (t : Attempt) → t.propose p ≡ none →
+    let z = run p u b t in
+    (p.1 ≤ z.0) × (z.0 ≤ p.1 + p.2) ×
+    (z.3 ≡ incomplete → (p.3 ≡ 2) × (z.0 ≡ p.1)) ×
+    (z.3 ≡ infeasible → (p.3 ≡ 1) × (t.safe ≡ true)) ×
+    (z.3 ≢ unbounded)
+no-refund p u b t skip =
+    subst facts (sym (ap (settle p u b t) skip))
+      (choose (eqb p.3 1 && t.safe && leb (u + p.4) b) (eqb p.3 2 && t.rankEnabled && leb (u + p.4) b)
+              refl refl)
+  where
+    facts : Bill → Type 0
+    facts z = (p.1 ≤ z.0) × (z.0 ≤ p.1 + p.2) ×
+      (z.3 ≡ incomplete → (p.3 ≡ 2) × (z.0 ≡ p.1)) ×
+      (z.3 ≡ infeasible → (p.3 ≡ 1) × (t.safe ≡ true)) ×
+      (z.3 ≢ unbounded)
+    aux : (v : Option (Residual p.2)) → p.3 ≡ 1 → t.safe ≡ true → facts (residual p v)
+    aux none a s = (omega,omega,λ h. absurd (grind_qf),λ _. (a,s),grind_qf)
+    aux (some v) a s = (omega,omega only v.1,λ h. absurd (grind_qf),λ _. (a,s),grind_qf)
+    rank : (v : Option (ℕ × Bool × Bool)) → p.3 ≡ 2 → facts (basis p v)
+    rank none a = (omega,omega,λ _. (a,refl),λ h. absurd (grind_qf),grind_qf)
+    rank (some v) a = (omega,omega,λ _. (a,refl),λ h. absurd (grind_qf),grind_qf)
+    choose : (a k : Bool) → eqb p.3 1 && t.safe && leb (u + p.4) b ≡ a →
+        eqb p.3 2 && t.rankEnabled && leb (u + p.4) b ≡ k →
+        facts (cond a (residual p (t.trial p.2)) (cond k (basis p t.rankResult) (p.1,0,0,stopped)))
+    choose true k x y = aux (t.trial p.2) grind grind
+    choose false true x y = rank t.rankResult grind
+    choose false false x y = (omega,omega,λ h. absurd (grind_qf),λ h. absurd (grind_qf),grind_qf)
+
+
+abbrev alternative : S.Plan → ℕ → ℕ → Attempt → Bool
+alternative p u b t = (eqb p.3 1 && t.safe && leb (u + p.4) b) ||
+                        (eqb p.3 2 && t.rankEnabled && leb (u + p.4) b)
+
+pub charged : (p : S.Plan) (u b : ℕ) (t : Attempt) →
+    (declined p u b t).1 ≡ cond (alternative p u b t) p.4 0
+charged p u b t =
+    choice (eqb p.3 1 && t.safe && leb (u + p.4) b) (eqb p.3 2 && t.rankEnabled && leb (u + p.4) b)
+           (t.trial p.2) t.rankResult
+  where
+    choice : (a k : Bool) (v : Option (Residual p.2)) (w : Option (ℕ × Bool × Bool)) →
+        (cond a (residual p v) (cond k (basis p w) (p.1,0,0,stopped))).1 ≡ cond (a || k) p.4 0
+    choice true k none _ = refl
+    choice true k (some z) _ = refl
+    choice false true _ none = refl
+    choice false true _ (some z) = refl
+    choice false false _ _ = refl
+
+pub ledger : (p : S.Plan) (u b : ℕ) (t : Attempt) → u ≤ b →
+    ((run p u b t).0 ≤ p.1 + p.2) × (u + (run p u b t).1 ≤ b)
+ledger p u b t fits-now = case-of (t.propose p) refl
+  where
+    case-of : (v : Option (Proposal p.1)) → t.propose p ≡ v →
+        ((run p u b t).0 ≤ p.1 + p.2) × (u + (run p u b t).1 ≤ b)
+    case-of none h =
+        let eq = ap (λ x. (settle p u b t x).1) h ∙ charged p u b t in
+        ((no-refund p u b t h).1,grind)
+    case-of (some z) h =
+        let eq = ap (settle p u b t) h in
+        (omega only (z.1,ap (λ (q : Bill). q.0) eq),
+         omega only (fits-now,ap (λ (q : Bill). q.1) eq))
+
+abbrev pub prepaid : ℕ → Bill → Bill
+prepaid w z = (z.0,w + z.1,z.2,z.3)
+
+abbrev pub begin : ℕ → S.Plan → ℕ → ℕ → Attempt → Bill
+begin w p u b t =
+    cond (ltb 0 w && t.ready)
+        (prepaid w (cond t.reduced (run p (u + w) b t) idle)) idle
+
+abbrev pub once : ℕ → ℕ → ℕ → Flags → Bool → ℕ → ℕ → Attempt → Bill
+once m n l s r u b t =
+    begin (Start m n l s t.exhausted u b) (plan m n l s r) u b t
+
+-- Replacing the independent host checks by arbitrary replies cannot
+-- change which callback is selected or its observed effects.
+pub protected : (m n l : ℕ) (s : Flags) (r : Bool) (u b : ℕ) (t : Attempt)
+    (a : Option ℕ) (q : Option S.Plan) → Range m n l →
+    begin (read-work (start-host m n l s t.exhausted u b) a)
+          (checked (host m n l s r) q) u b t ≡ once m n l s r u b t
+protected m n l s r u b t a q h =
+    ap₂ (λ w p. begin w p u b t)
+        (recovery-work m n l s t.exhausted u b a h) (decision m n l s r q h)
+
+pub halted : (m n l : ℕ) (s : Flags) (r : Bool) (u b : ℕ) (t : Attempt) →
+    ¬ Eligible m n l s t.exhausted u b → once m n l s r u b t ≡ idle
+halted m n l s r u b t deny =
+    ap (λ w. begin w (plan m n l s r) u b t) ((blocked m n l s t.exhausted u b).1 deny)
+
+-- The first debit is exactly at successful row conversion. Failing
+-- common scaling after this point does not refund the planner.
+pub scheduled : (m n l : ℕ) (s : Flags) (r : Bool) (u b : ℕ) (t : Attempt) →
+    let z = once m n l s r u b t in
+    (z.0 ≤ l) × ((z ≡ idle) ⊎
+      ((0 < z.1) × (u + z.1 ≤ b) × Eligible m n l s t.exhausted u b ×
+       (t.ready ≡ true) × (z.3 ≡ incomplete → t.reduced ≡ true)))
+scheduled m n l s r u b t =
+    let w = Start m n l s t.exhausted u b in
+    let p = plan m n l s r in
+    let live = opening m n l s t.exhausted u b in
+    let req : 0 < w → u + w ≤ b =
+        λ x. let ok = live.0 x in omega only (ok.3,debit m n l s t.exhausted u b ok) in
+    let split : 0 < w → p.1 + p.2 ≡ l = λ x. (allocation m n l s r (live.0 x).0).0 in
+    enter w p (ltb 0 w && t.ready) t.reduced (run p (u + w) b t) refl refl live.0 req split
+        (λ x. ledger p (u + w) b t (req x))
+  where
+    enter : (w : ℕ) (p : S.Plan) (on done : Bool) (v : Bill) →
+        ltb 0 w && t.ready ≡ on → t.reduced ≡ done →
+        (0 < w → Eligible m n l s t.exhausted u b) →
+        (0 < w → u + w ≤ b) → (0 < w → p.1 + p.2 ≡ l) →
+        (0 < w → (v.0 ≤ p.1 + p.2) × (u + w + v.1 ≤ b)) →
+        let z = cond on (prepaid w (cond done v idle)) idle in
+        (z.0 ≤ l) × ((z ≡ idle) ⊎
+          ((0 < z.1) × (u + z.1 ≤ b) × Eligible m n l s t.exhausted u b ×
+           (t.ready ≡ true) × (z.3 ≡ incomplete → t.reduced ≡ true)))
+    enter w p false done v g d a b c f = (omega,inl refl)
+    enter w p true false v g d a b c f =
+        let h : 0 < w = grind in
+        (omega,inr (omega,omega only (b h),a h,grind,λ e. absurd (grind_qf)))
+    enter w p true true v g d a b c f =
+        let h : 0 < w = grind in
+        (omega only (c h,(f h).0),inr (omega,omega only (f h).1,a h,grind,λ _. d))
+
+
+pub stamp : (m n l : ℕ) (s : Flags) (r : Bool) (u b : ℕ) (t : Attempt) →
+    (0 < (once m n l s r u b t).1) ↔
+    (Eligible m n l s t.exhausted u b × (t.ready ≡ true))
+stamp m n l s r u b t =
+    let h = opening m n l s t.exhausted u b in
+    let w = Start m n l s t.exhausted u b in
+    let x = cond t.reduced (run (plan m n l s r) (u + w) b t) idle in
+    let a = go w t.ready x (ltb 0 w && t.ready) refl in
+    ((λ p. (h.0 (a.0 p).0,(a.0 p).1)),λ k. a.1 (h.1 k.0,k.1))
+  where
+    go : (w : ℕ) (ready : Bool) (x : Bill) (v : Bool) → ltb 0 w && ready ≡ v →
+        (0 < (cond v (prepaid w x) idle).1) ↔ ((0 < w) × (ready ≡ true))
+    go w ready x true e = (λ _. (grind,grind),λ h. omega only h.0)
+    go w ready x false e = (λ z. absurd (omega),λ h. grind (h.0,h.1))
+
+-- A failed check after a modular rank hint can request another call,
+-- but cannot actually start it: the primary refusal spent all fuel.
+pub incomplete-source : (m n l : ℕ) (s : Flags) (r : Bool) (u b : ℕ) (t : Attempt) →
+    let a = once m n l s r u b t in let p = plan m n l s r in
+    a.3 ≡ incomplete → a.0 < l →
+    (q : Proposal p.1) × (t.propose p ≡ some q) × (q.3 ≡ incomplete) ×
+      (a.0 ≡ q.0) × (a.1 ≡ S.work m n l) × (a.2 ≡ q.2)
+incomplete-source m n l s r u b t e fuel =
+    let a = once m n l s r u b t in let p = plan m n l s r in
+    let k = launched a e (scheduled m n l s r u b t).1 in
+    let w = Start m n l s t.exhausted u b in
+    let v = run p (u + w) b t in
+    let c = actual w v (ltb 0 w && t.ready) t.reduced refl refl ((opening m n l s t.exhausted u b).1 k.0)
+                     k.1 k.2 in
+    inspect p w (t.propose p) refl k.0.0 (refusal m n l s r k.0.0).4 c
+       (debit m n l s t.exhausted u b k.0)
+  where
+    launched : (a : Bill) → a.3 ≡ incomplete →
+        (a ≡ idle) ⊎ ((0 < a.1) × (u + a.1 ≤ b) × Eligible m n l s t.exhausted u b ×
+          (t.ready ≡ true) × (a.3 ≡ incomplete → t.reduced ≡ true)) →
+        Eligible m n l s t.exhausted u b × (t.ready ≡ true) × (t.reduced ≡ true)
+    launched a z (inl h) = absurd (grind_qf (ap (λ (x : Bill). x.3) h))
+    launched a z (inr h) = (h.2,h.3,h.4 z)
+    actual : (w : ℕ) (v : Bill) (on done : Bool) → ltb 0 w && t.ready ≡ on → t.reduced ≡ done →
+        0 < w → t.ready ≡ true → t.reduced ≡ true →
+        cond on (prepaid w (cond done v idle)) idle ≡ prepaid w v
+    actual w v true true _ _ _ _ _ = refl
+    actual w v true false a c d e f = absurd (grind_qf)
+    actual w v false done a c d e f = absurd (grind)
+    inspect : (p : S.Plan) (w : ℕ) (v : Option (Proposal p.1)) → t.propose p ≡ v →
+        Range m n l → (p.3 ≡ 2 → p.1 ≡ l) →
+        once m n l s r u b t ≡ prepaid w (run p (u + w) b t) → w ≡ S.work m n l →
+        let a = once m n l s r u b t in
+        (q : Proposal p.1) × (t.propose p ≡ some q) × (q.3 ≡ incomplete) ×
+          (a.0 ≡ q.0) × (a.1 ≡ S.work m n l) × (a.2 ≡ q.2)
+    inspect p w none no-result _ rank h w-eq =
+        let x = no-refund p (u + w) b t no-result in
+        let y = x.2 (sym (ap (λ (a : Bill). a.3) h) ∙ e) in
+        absurd (omega only (fuel,ap (λ (a : Bill). a.0) h,y.1,rank y.0))
+    inspect p w (some z) hit _ _ h w-eq =
+        let c = h ∙ ap (λ v. prepaid w (settle p (u + w) b t v)) hit in
+        (z,hit,sym (ap (λ (a : Bill). a.3) c) ∙ e,
+         ap (λ (a : Bill). a.0) c,ap (λ (a : Bill). a.1) c ∙ omega only w-eq,
+         ap (λ (a : Bill). a.2) c)
+
+
+abbrev pub asked : Status → Bool
+asked incomplete = true
+asked stopped = false
+asked optimal = false
+asked unbounded = false
+asked infeasible = false
+
+abbrev pub remaining : ℕ → Bill → ℕ
+remaining used a = 16 - (used + a.0)
+
+abbrev pub spent : ℕ → Bill → ℕ
+spent u a = u + a.1 + a.2
+
+abbrev pub second : ℕ → ℕ → ℕ → Flags → ℕ → ℕ → Attempt → Bill → Bill
+second m n used s u b t a = cond (asked a.3)
+    (once m n (remaining used a) s true (spent u a) b t) idle
+
+abbrev pub resume : ℕ → ℕ → ℕ → Flags → ℕ → ℕ → Attempt → Bill → Type 0
+resume m n used s u b t a = (a.3 ≡ incomplete) ×
+    Eligible m n (remaining used a) s t.exhausted (spent u a) b × (t.ready ≡ true)
+
+pub request : (x : Status) → (asked x ≡ true) ↔ (x ≡ incomplete)
+request incomplete = (λ _. refl,λ _. refl)
+request optimal = (λ e. absurd (grind_qf),λ e. absurd (grind_qf))
+request infeasible = (λ e. absurd (grind_qf),λ e. absurd (grind_qf))
+request unbounded = (λ e. absurd (grind_qf),λ e. absurd (grind_qf))
+request stopped = (λ e. absurd (grind_qf),λ e. absurd (grind_qf))
+
+pub resumed : (m n used : ℕ) (s : Flags) (u b : ℕ) (t : Attempt) (a : Bill) →
+    (0 < (second m n used s u b t a).1) ↔ resume m n used s u b t a
+resumed m n used s u b t a =
+    let l = remaining used a in let v = spent u a in
+    let k = stamp m n l s true v b t in
+    let z = split (asked a.3) (once m n l s true v b t) in
+    ((λ h. let q = z.0 h in let w = k.0 q.1 in ((request a.3).0 q.0,w.0,w.1)),
+     λ h. z.1 ((request a.3).1 h.0,k.1 (h.1,h.2)))
+  where
+    split : (q : Bool) (x : Bill) → (0 < (cond q x idle).1) ↔ ((q ≡ true) × (0 < x.1))
+    split true x = (λ h. (refl,h),λ h. h.1)
+    split false x = (λ h. absurd (omega),λ h. absurd (false≢true h.0))
+
+-- Only a direct, incomplete candidate with pivots left can reach an
+-- active second call. A full-width refusal plus a rank hint never can.
+pub rechecked : (m n used : ℕ) (s : Flags) (u b : ℕ) (x y : Attempt) →
+    let l = 16 - used in let a = once m n l s false u b x in
+    let p = plan m n l s false in
+    0 < (second m n used s u b y a).1 →
+    (q : Proposal p.1) × (x.propose p ≡ some q) × (q.3 ≡ incomplete) ×
+       (used + q.0 < 16) × (u + S.work m n l + q.2 + S.work m n (remaining used a) ≤ b)
+rechecked m n used s u b x y live =
+    let a = once m n (16 - used) s false u b x in
+    let r = (resumed m n used s u b y a).0 live in
+    let k = incomplete-source m n (16 - used) s false u b x r.0 (omega only r.1.0.4) in
+    (k.0,k.1,k.2,omega only (r.1.0.4,k.3),omega only (r.1.3,k.4,k.5))
+
+abbrev pub close : Status → Status
+close x = cond (asked x) stopped x
+
+abbrev pub combine : Bill → Bill → Bill
+combine a d = (a.0 + d.0,a.1 + d.1,a.2 + d.2,close (cond (asked a.3) d.3 a.3))
+
+abbrev pub recover : ℕ → ℕ → ℕ → Flags → ℕ → ℕ → Attempt → Attempt → Bill
+recover m n used s u b x y =
+    let a = once m n (16 - used) s false u b x in
+    combine a (second m n used s u b y a)
+
+pub terminal : (m n used : ℕ) (s : Flags) (u b : ℕ) (x y : Attempt) →
+    let a = once m n (16 - used) s false u b x in let z = recover m n used s u b x y in
+    (z.3 ≢ incomplete) × (a.3 ≢ incomplete → z ≡ a) ×
+    (a.3 ≡ incomplete → (second m n used s u b y a).3 ≡ incomplete → z.3 ≡ stopped)
+terminal m n used s u b x y =
+    let a = once m n (16 - used) s false u b x in
+    let d = once m n (remaining used a) s true (spent u a) b y in
+    finish a d
+  where
+    closed : (v : Status) → close v ≢ incomplete
+    closed incomplete = grind_qf
+    closed optimal = grind_qf
+    closed stopped = grind_qf
+    closed unbounded = grind_qf
+    closed infeasible = grind_qf
+    same : (i j k : ℕ) (v : Status) → ◌≡◌ {A = Bill} (i + 0,j + 0,k + 0,v) (i,j,k,v)
+    same i j k v = ap (λ t. (t,j + 0,k + 0,v)) (N.add-zero i) ∙
+        ap (λ t. (i,t,k + 0,v)) (N.add-zero j) ∙ ap (λ t. (i,j,t,v)) (N.add-zero k)
+    finish : (a d : Bill) → let e = cond (asked a.3) d idle in let z = combine a e in
+        (z.3 ≢ incomplete) × (a.3 ≢ incomplete → z ≡ a) ×
+        (a.3 ≡ incomplete → e.3 ≡ incomplete → z.3 ≡ stopped)
+    finish (i,j,k,incomplete) d =
+        (closed d.3,λ deny. absurd (deny refl),λ _ h. ap close h)
+    finish (i,j,k,optimal) d = (grind_qf,λ _. same i j k optimal,λ h. absurd (grind_qf))
+    finish (i,j,k,unbounded) d = (grind_qf,λ _. same i j k unbounded,λ h. absurd (grind_qf))
+    finish (i,j,k,infeasible) d = (grind_qf,λ _. same i j k infeasible,λ h. absurd (grind_qf))
+    finish (i,j,k,stopped) d = (grind_qf,λ _. same i j k stopped,λ h. absurd (grind_qf))
+
+pub budget : (m n used : ℕ) (s : Flags) (u b : ℕ) (x y : Attempt) →
+    used ≤ 16 → u ≤ b →
+    let a = once m n (16 - used) s false u b x in let z = recover m n used s u b x y in
+    (used + z.0 ≤ 16) × (u + z.1 ≤ b) ×
+    ((second m n used s u b y a ≡ idle) ⊎
+      ((used + a.0 < 16) × (0 < (second m n used s u b y a).1) × (u + z.1 + a.2 ≤ b)))
+budget m n used s u b x y piv cash =
+    let a = once m n (16 - used) s false u b x in
+    let h = scheduled m n (16 - used) s false u b x in
+    let d = once m n (remaining used a) s true (spent u a) b y in
+    let g = scheduled m n (remaining used a) s true (spent u a) b y in
+    let first : u + a.1 ≤ b = elim h.1 [
+            inl e ↦ omega only (ap (λ (k : Bill). k.1) e,cash)
+          | inr q ↦ q.1 ] in
+    merge a d (asked a.3) (omega only (h.0,piv)) first g.0
+        (elim g.1 [ inl e ↦ inl e | inr k ↦ inr (k.2.0.4,k.0,k.1) ])
+  where
+    merge : (a d : Bill) (q : Bool) → used + a.0 ≤ 16 → u + a.1 ≤ b →
+        d.0 ≤ remaining used a →
+        (d ≡ idle) ⊎ ((0 < remaining used a) × (0 < d.1) × (spent u a + d.1 ≤ b)) →
+        let f = cond q d idle in let z = combine a f in
+        (used + z.0 ≤ 16) × (u + z.1 ≤ b) ×
+        ((f ≡ idle) ⊎ ((used + a.0 < 16) × (0 < f.1) × (u + z.1 + a.2 ≤ b)))
+    merge a d false first fee _ _ = (omega,omega,inl refl)
+    merge a d true first fee cap (inl e) =
+        (omega,omega only (fee,ap (λ (k : Bill). k.1) e),inl e)
+    merge a d true first fee cap (inr h) =
+        (omega,omega only h.2,inr (omega only h.0,h.1,omega only h.2))
+
+
+-- Boundary tests on an 8-pivot suffix of the shared allowance.
+abbrev sample : Bool → Flags
+sample mix = record { face = true; originalZero = false; supported = true; zeroRhs = false;
+    suspect = true; tiny = false; infeasible = false; mixed = mix; peak = false; blocks = true }
+
+abbrev decline : Attempt
+decline = record { exhausted = false; ready = true; reduced = true; propose = λ _. none;
+    safe = true; trial = λ _. none; rankEnabled = true; rankResult = some (9,false,false) }
+
+pub boundary :
+    (plan 2 2 8 (sample false) false ≡ (3,5,3,1,98)) ×
+    (plan 2 2 8 (sample false) true ≡ (3,8,0,0,0)) ×
+    (plan 2 2 8 (sample true) false ≡ (1,8,0,2,80)) ×
+    (recover 2 2 8 (sample false) 0 169 decline decline ≡ idle) ×
+    (recover 2 2 8 (sample false) 0 267 decline decline ≡ (5,170,0,stopped)) ×
+    (recover 2 2 8 (sample false) 0 268 decline decline ≡ (5,268,0,stopped)) ×
+    (recover 2 2 8 (sample true) 0 250 decline decline ≡ (8,250,9,stopped))
+boundary = (refl,refl,refl,refl,refl,refl,refl)

@@ -1,0 +1,162 @@
+ghost { use Rattle.discretebox.specs.Ledger as L };
+
+fn safe(x: i64) -> bool
+    ensures { result ≡ L.safe x }
+{
+    (x >= -9007199254740991) & (x <= 9007199254740991)
+}
+
+fn unsigned(x: i64) -> bool
+    ensures { result ≡ L.unsigned x }
+{
+    (x >= 0) & (x <= 9007199254740991)
+}
+
+fn gross(role: u32, r: i64, d: i64, m: i64, a: i64, b: i64, u: i64, v: i64) -> bool
+    ensures { result ≡ L.gross role r d m a b u v }
+{
+    let empty = (u == -1) & (v == -1);
+    if role == 1 || role == 2 {
+        if d == -1 {
+            return (a == m) & (b == 0) & (empty | ((u as i128 == 0 - r as i128) & (v == 0)));
+        }
+        return (a == 0) & (b == m) & (empty | ((u == 0) & (v == r)));
+    }
+    (a == -1) & (b == -1) & empty
+}
+
+// Sign extension precedes both negation and multiplication. This covers
+// malformed raw i64 packets as well as all pairs of safe JS integers.
+fn flow(d: i64, m: i64) -> i128
+    ensures value { result ≡ L.flow d m }
+    ensures range { pos 0 -ℤ pos (2 ^ 63) ≤ℤ result × result ≤ℤ pos (2 ^ 63) }
+{
+    if d == -1 { return 0 - m as i128; }
+    m as i128
+}
+
+fn edge(role: u32, r: i64, x: i64, d: i64, m: i64, a: i64, b: i64, u: i64, v: i64) -> bool
+    ensures { result ≡ L.edge role r x d m a b u v }
+{
+    let direction = ((r < 0) & (d == -1)) | ((r > 0) & (d == 1));
+    safe(r) & unsigned(x) & unsigned(m) & direction &
+        (r as i128 * x as i128 == flow(d, m)) & gross(role, r, d, m, a, b, u, v)
+}
+
+fn port(role: u32, actual: i64, delivery: i64) -> bool
+    ensures { result ≡ L.port role actual delivery }
+{
+    if role == 3 {
+        return unsigned(delivery) & (delivery > 0) & (actual as i128 == 0 - delivery as i128);
+    }
+    (delivery == 0) & ((((role == 0) | (role == 4)) & (actual == 0)) |
+        ((role == 1) & (actual <= 32767)) | ((role == 2) & (actual <= 0)))
+}
+
+// Edge slots are [rate, count, direction, magnitude, gross in, gross out,
+// unit in, unit out]. A projection has at most 192 drivers per material.
+pub fn order_material(edges: &[i64], role: u32, actual: i64, delivery: i64) -> i64
+    ensures { result ≡ L.material edges.now role actual delivery }
+{
+    if edges.len() > 1536 || edges.len() % 8 != 0 { return -1; }
+    if !safe(actual) || !port(role, actual, delivery) { return -1; }
+    let n = edges.len() / 8;
+    let mut i = 0usize;
+    let mut valid = true;
+    let mut net = 0i128;
+    while i < n {
+        let j = i * 8;
+        valid = valid & edge(role, edges[j], edges[j+1], edges[j+2], edges[j+3],
+                             edges[j+4], edges[j+5], edges[j+6], edges[j+7]);
+        net -= flow(edges[j+2], edges[j+3]);
+        i += 1;
+    }
+    if !valid || net != actual as i128 { return -1; }
+    if role == 1 && actual > 0 { return actual; }
+    0
+}
+
+// Review the signed balance before testing the policy and charging the port.
+pub fn review_order_material(edges: &[i64], role: u32, actual: i64, delivery: i64) -> i64
+    ensures { result ≡ L.material edges.now role actual delivery }
+{
+    if edges.len() % 8 != 0 || edges.len() > 1536 { return -1; }
+    let n = edges.len() / 8;
+    let mut i = 0usize;
+    let mut valid = true;
+    let mut net = 0i128;
+    while i < n {
+        let j = i * 8;
+        let d = edges[j+2];
+        let m = edges[j+3];
+        net -= flow(d, m);
+        valid = edge(role, edges[j], edges[j+1], d, m, edges[j+4], edges[j+5], edges[j+6], edges[j+7]) & valid;
+        i += 1;
+    }
+    if net != actual as i128 || !valid { return -1; }
+    if !port(role, actual, delivery) || !safe(actual) { return -1; }
+    if actual <= 0 || role != 1 { return 0; }
+    actual
+}
+
+fn entry(mode: u32, role: i64, fee: i64) -> bool
+    ensures { result ≡ L.entry mode role fee }
+{
+    let allowed = if mode == 2 { (role == 1) | (role == 4) } else { (role >= 0) & (role <= 3) };
+    (fee >= 0) & (fee <= 32767) & ((role == 1) | (fee == 0)) & allowed
+}
+
+fn stage(mode: u32, axes: u32, extra: bool, score: i64, sum: i64) -> bool
+    ensures { result ≡ L.stage mode axes extra score sum }
+{
+    if mode == 0 { return (axes >= 2) & (axes <= 4) & (score == 0); }
+    (score as i128 == sum as i128 * 10000) &
+        (((mode == 1) & (axes >= 1) & (axes <= 4)) | ((mode == 2) & (axes == 1) & extra))
+}
+
+// Each port contributes exactly one pair [role, checked fee]. Temporary
+// outlets are admissible only in the separate zero-spill budget call.
+pub fn order_total(ports: &[i64], score: i64, mode: u32, axes: u32) -> i64
+    ensures { result ≡ L.total ports.now score mode axes }
+{
+    if ports.len() > 4096 || ports.len() % 2 != 0 { return -1; }
+    let n = ports.len() / 2;
+    let mut i = 0usize;
+    let mut valid = true;
+    let mut extra = false;
+    let mut sum = 0i128;
+    while i < n {
+        let role = ports[i * 2];
+        let fee = ports[i * 2 + 1];
+        valid = valid & entry(mode, role, fee);
+        extra = extra | (role == 4);
+        sum += fee as i128;
+        i += 1;
+    }
+    if !valid || sum < 0 || sum > 32767 { return -1; }
+    let total = sum as i64;
+    if !stage(mode, axes, extra, score, total) { return -1; }
+    total
+}
+
+pub fn review_order_total(ports: &[i64], score: i64, mode: u32, axes: u32) -> i64
+    ensures { result ≡ L.total ports.now score mode axes }
+{
+    if ports.len() % 2 != 0 || ports.len() > 4096 { return -1; }
+    let n = ports.len() / 2;
+    let mut i = 0usize;
+    let mut valid = true;
+    let mut extra = false;
+    let mut sum = 0i128;
+    while i < n {
+        let j = i * 2;
+        sum += ports[j+1] as i128;
+        extra = (ports[j] == 4) | extra;
+        valid = entry(mode, ports[j], ports[j+1]) & valid;
+        i += 1;
+    }
+    if sum > 32767 || sum < 0 { return -1; }
+    let total = sum as i64;
+    if valid && stage(mode, axes, extra, score, total) { return total; }
+    -1
+}

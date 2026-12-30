@@ -1,0 +1,484 @@
+-- The unrefined tableau calls use 1 for stopped and 2 for a ray.
+-- This is a check on the returned binary64 tableau and basis, not on
+-- the pivot trace or on feasibility of the real source equations.
+use Rattle.tableau.specs as T
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Nat use mul-one, zero-mul, suc-mul
+from native.Bool use of_all_below, eqb, ltb, ltb-eq-true_iff, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-false_iff
+from native.List use get_or, length
+from RattleIeee.Compare use le, lt
+from RattleIeee.Arithmetic use mul, sub
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary64, neg, is_nan, up, down, fin, inf, nan
+from RattleIntegers.Integer use pos as plus, negsuc
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, not, cond, false≢true, ◌&&◌, ◌||◌, and-eq-true_iff
+from std.Option use Option, none, some, none-ne-some, some_inj
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌
+
+abbrev Values : Type 0
+Values = List Float
+
+abbrev Ids : Type 0
+Ids = List ℕ
+
+-- This fold includes zero weights and is not a fused multiply-add.
+abbrev pub reduced : Values → Ids → Values → ℕ → ℕ → Float
+reduced t b c j zero = T.entry c j
+reduced t b c j (suc i) =
+    let coeff = T.entry t (i * (length c + 1) + j) in
+    sub binary64 (reduced t b c j i)
+        (mul binary64 (T.entry c (get_or b i 0)) coeff)
+
+pub price : (t : Values) (b : Ids) (c : Values) (j m : ℕ) →
+    reduced t b c j m ≡ (T.price t b c j m).0
+price t b c j zero = refl
+price t b c j (suc i) =
+    let term = mul binary64 (T.entry c (get_or b i 0)) (T.entry t (i * (length c + 1) + j)) in
+    ap (λ x. sub binary64 x term) (price t b c j i)
+
+abbrev pub column : Values → ℕ → ℕ → ℕ → Bool
+column t w j zero = true
+column t w j (suc i) = column t w j i && le (T.entry t (i * w + j)) T.zero64
+
+pub signs : (t : Values) (w j m : ℕ) →
+    (column t w j m ≡ true) ↔
+    ((i : ℕ) → i < m → le (T.entry t (i * w + j)) T.zero64 ≡ true)
+signs t w j zero = ((λ _ i h. absurd (omega only h)),λ _. refl)
+signs t w j (suc m) =
+    let prev = signs t w j m in
+    let split = and-eq-true_iff (column t w j m) (le (T.entry t (m * w + j)) T.zero64) in
+    ((λ h i hi. let part : (i < m) ⊎ (i ≡ m) = omega only hi in
+       elim part [
+          inl lt ↦ prev.0 (split.0 h).0 i lt
+        | inr eq ↦ rw eq (split.0 h).1 ]),
+     λ h. split.1 (prev.1 (λ i hi. h i (omega only hi)),h m omega))
+
+-- Even a certified ratio test cannot select a nonpositive coefficient.
+-- For a nonnegative finite x the only such possibility is +0.
+pub ineligible : (x : Float) → le x T.zero64 ≡ true → lt T.pivot_tol x ≡ false
+ineligible (nan s q p) h = refl
+ineligible (inf false) h = absurd (false≢true h)
+ineligible (inf true) h = refl
+ineligible (fin true m e) h = refl
+ineligible (fin false m e) h =
+    let a = m * up e in
+    let z : 0 * down e ≡ 0 = zero-mul _ in
+    let no : ltb a 0 ≡ false = (ltb-eq-false_iff _ _).1 omega in
+    let e1 : (ltb (a * 1) (0 * down e) || (eqb (a * 1) (0 * down e) && true)) ≡ true = h in
+    let e2 : eqb a 0 && true ≡ true = rw (mul-one a,z,no) at e1 in
+    let eq = (eqb-eq-true_iff a 0).0 ((and-eq-true_iff _ _).0 e2).0 in
+    let v = down (negsuc 81) in
+    let zero : a * v ≡ 0 = rw eq (zero-mul v) in
+    (ltb-eq-false_iff _ _).1 (omega only zero)
+
+pub scanned : (t : Values) (b : Ids) (w j : ℕ) (cert : Bool) (m : ℕ) →
+    (T.scan t b w j cert m).1 ≡ column t w j m
+scanned t b w j cert zero = refl
+scanned t b w j cert (suc m) =
+    ap (◌&& le (T.entry t (m * w + j)) T.zero64) (scanned t b w j cert m)
+
+pub no-leave : (t : Values) (b : Ids) (w j : ℕ) (cert : Bool) (m : ℕ) →
+    column t w j m ≡ true → (T.leave t b w j cert m).0 ≡ 0
+no-leave t b w j cert zero h = refl
+no-leave t b w j cert (suc m) h =
+    let x = T.entry t (m * w + j) in
+    let both = (and-eq-true_iff (column t w j m) (le x T.zero64)).0 h in
+    rw (ineligible x both.1) (no-leave t b w j cert m both.0)
+
+-- IEEE ordered comparison, including NaN. In particular the host
+-- computes !(rc >= -1e-7), not rc < -1e-7. The RHS is never priced.
+abbrev pub threshold : Float
+threshold = of_bits binary64 13725520251343122248
+
+abbrev pub signal : Values → Ids → Values → ℕ → Bool
+signal t b c j =
+    column t (length c + 1) j (length b) &&
+        not (le threshold (reduced t b c j (length b)))
+
+abbrev pub Witness : Values → Ids → Values → ℕ → Type 0
+Witness t b c j =
+    (le threshold (reduced t b c j (length b)) ≡ false) ×
+    ((i : ℕ) → i < length b → le (T.entry t (i * (length c + 1) + j)) T.zero64 ≡ true)
+
+pub indicated : (t : Values) (b : Ids) (c : Values) (j : ℕ) →
+    (signal t b c j ≡ true) ↔ Witness t b c j
+indicated t b c j =
+    let all = column t (length c + 1) j (length b) in
+    let small = le threshold (reduced t b c j (length b)) in
+    let both = and-eq-true_iff all (not small) in
+    let signed = signs t (length c + 1) j (length b) in
+    ((λ h. (off small (both.0 h).1,signed.0 (both.0 h).0)),
+     λ h. both.1 (signed.1 h.1,rw h.0 refl))
+  where
+    off : (p : Bool) → not p ≡ true → p ≡ false
+    off true h = absurd (false≢true h)
+    off false h = refl
+
+abbrev code : Bool → ℕ → Bool → Bool → ℕ
+code skip i finish all = cond skip 0
+    (cond (not (eqb i 0)) (i + 1) (cond (not finish && all) 1 0))
+
+decode : (skip : Bool) (i : ℕ) (finish all : Bool) → code skip i finish all ≡ 1 →
+    (skip ≡ false) × (i ≡ 0) × (finish ≡ false) × (all ≡ true)
+decode true i finish all h = absurd (omega only h)
+decode false zero true all h = absurd (omega only h)
+decode false zero false true h = (refl,refl,refl,refl)
+decode false zero false false h = absurd (omega only h)
+decode false (suc i) finish all h =
+    let ne : suc i ≢ 0 = λ e. omega only e in
+    let eq : suc i + 1 ≡ 1 = rw ((eqb-eq-false_iff (suc i) 0).1 ne) at h in
+    absurd (omega only eq)
+
+-- A positive entry smaller than the pivot tolerance may have no leaving
+-- row. The full nonpositivity test is therefore essential in both directions.
+pub proposal : (t : Values) (b : Ids) (c : Values) (cert finish : Bool) (noise : Float)
+    (j : ℕ) → (T.propose t b c cert finish noise j ≡ 1) ↔
+        (finish ≡ false) × Witness t b c j
+proposal t b c cert finish noise j =
+    let w = length c + 1 in
+    let m = length b in
+    let p = T.price t b c j m in
+    let l = T.leave t b w j cert m in
+    let eq = price t b c j m in
+    let ok = scanned t b w j cert m in
+    let signed = signs t w j m in
+    ((λ h. let y = decode (T.skip p finish noise) l.0 finish l.1 h in
+        (y.2,(rw eq (rw y.2 at y.0),signed.0 (sym ok ∙ y.3)))),
+     λ h.
+        let all = signed.1 h.1.1 in
+        let no = no-leave t b w j cert m all in
+        let active : T.skip p finish noise ≡ false = rw h.0 (rw eq at h.1.0) in
+        let yes : l.1 ≡ true = ok ∙ all in
+        rw (active,no,h.0,yes) refl)
+
+-- The result bit checks every eligible entering column, including basics,
+-- not the artificial columns at or beyond end.
+abbrev pub detected : Values → Ids → Values → ℕ → Bool
+detected t b c zero = false
+detected t b c (suc k) = detected t b c k || signal t b c k
+
+abbrev pub Ray : Values → Ids → Values → ℕ → Type 0
+Ray t b c end = (j : ℕ) × (j < end) × Witness t b c j
+
+split : (a b : Bool) → (a || b ≡ true) ↔ ((a ≡ true) ⊎ (b ≡ true))
+split true b = ((λ _. inl refl),λ _. refl)
+split false b = ((λ h. inr h),λ h. elim h [ inl bad ↦ absurd (false≢true bad) | inr ok ↦ ok ])
+
+pub detection : (t : Values) (b : Ids) (c : Values) (end : ℕ) →
+    (detected t b c end ≡ true) ↔ Ray t b c end
+detection t b c zero = ((λ h. absurd (false≢true h)),λ h. absurd (omega only h.1))
+detection t b c (suc end) =
+    let prev = detection t b c end in
+    let parts = split (detected t b c end) (signal t b c end) in
+    let last = indicated t b c end in
+    ((λ h. elim (parts.0 h) [
+         inl old ↦ let e = prev.0 old in (e.0,omega only e.1,e.2)
+       | inr hit ↦ (end,omega,last.0 hit) ]),
+     λ h. let range : (h.0 < end) ⊎ (h.0 ≡ end) = omega only h.1 in
+        parts.1 (elim range [
+           inl lt ↦ inl (prev.1 (h.0,lt,h.2))
+         | inr eq ↦ inr (last.1 (rw eq at h.2)) ]))
+
+-- hasCoarseRay discards a column on > 0. The caller checks finite(out)
+-- first. Without that guard a NaN would not satisfy the converse.
+positive : (k : ℕ) → not (ltb 0 k) ≡ (ltb k 0 || (eqb k 0 && true))
+positive zero = refl
+positive (suc n) = rw ((ltb-eq-true_iff 0 (suc n)).1 omega,
+    (ltb-eq-false_iff (suc n) 0).1 omega,
+    (eqb-eq-false_iff (suc n) 0).1 (λ e. omega only e)) refl
+
+negative : (k : ℕ) → true ≡ (ltb 0 (k + 0) || (eqb k 0 && (false || eqb k 0)))
+negative zero = refl
+negative (suc n) = rw ((ltb-eq-true_iff 0 (suc n + 0)).1 omega) refl
+
+pub ordered : (x : Float) → T.finite x ≡ true →
+    not (lt T.zero64 x) ≡ le x T.zero64
+ordered (nan s q p) h = absurd (false≢true h)
+ordered (inf s) h = absurd (false≢true h)
+ordered (fin false m e) h =
+    rw (zero-mul (down e)) (positive (m * up e * 1))
+ordered (fin true m e) h =
+    rw (zero-mul (down e)) (negative (m * up e * 1))
+
+abbrev pub clear : Values → ℕ → ℕ → ℕ → Bool
+clear t w j zero = true
+clear t w j (suc i) = clear t w j i && not (lt T.zero64 (T.entry t (i * w + j)))
+
+pub cleared : (t : Values) (w j m : ℕ) → j < w → T.Finite t (m * w) →
+    clear t w j m ≡ column t w j m
+cleared t w j zero hj ok = refl
+cleared t w j (suc m) hj ok =
+    let len = suc-mul m w in
+    let e = ordered _ (ok (m * w + j) (omega only (len,hj))) in
+    let prev = cleared t w j m hj (λ i hi. ok i (omega only (hi,len))) in
+    rw (e,prev) refl
+
+abbrev pub host : Values → Ids → Values → ℕ → Bool
+host t b c zero = false
+host t b c (suc j) =
+    host t b c j ||
+      (clear t (length c + 1) j (length b) &&
+        not (le threshold (reduced t b c j (length b))))
+
+abbrev pub Shape : Values → Ids → Values → ℕ → Type 0
+Shape t b c end =
+    (length t ≡ length b * (length c + 1)) × T.Finite t (length t) × (end ≤ length c)
+
+pub measured : (t : Values) (b : Ids) (c : Values) (end : ℕ) → Shape t b c end →
+    host t b c end ≡ detected t b c end
+measured t b c zero h = refl
+measured t b c (suc j) h =
+    let eq = cleared t (length c + 1) j (length b) (omega only h.2) (rw h.0 at h.1) in
+    let prev = measured t b c j (h.0,h.1,omega only h.2) in
+    rw (eq,prev) refl
+
+pub observed : (t : Values) (b : Ids) (c : Values) (end : ℕ) → Shape t b c end →
+    (host t b c end ≡ true) ↔ Ray t b c end
+observed t b c end h = rw (measured t b c end h) (detection t b c end)
+
+pub absent : (t : Values) (b : Ids) (c : Values) (end : ℕ) → Shape t b c end →
+    (host t b c end ≡ false) ↔ (¬ Ray t b c end)
+absent t b c end h =
+    let test = observed t b c end h in
+    ((λ eq witness. false≢true (sym eq ∙ test.1 witness)),
+      λ no. off _ (λ hit. no (test.0 hit)))
+  where
+    off : (v : Bool) → v ≢ true → v ≡ false
+    off false h = refl
+    off true h = absurd (h refl)
+
+-- Missing, nonintegral and malformed returns decode to none. The coarse
+-- gate runs before any staged cells can be committed. The Phase I finish
+-- call cannot claim an unbounded exit, even if the coarse predicate holds.
+abbrev pub admit : Bool → Bool → Option ℕ → Option ℕ
+admit finish bit none = none
+admit finish bit (some zero) = none
+admit finish bit (some (suc zero)) = cond (finish || not bit) (some 1) none
+admit finish bit (some (suc (suc zero))) = cond (not finish && bit) (some 2) none
+admit finish bit (some (suc (suc (suc k)))) = none
+
+abbrev pub guarded : Values → Ids → Values → ℕ → Bool → Option ℕ → Option ℕ
+guarded t b c end finish code = admit finish (host t b c end) code
+
+pub optimal : (t : Values) (b : Ids) (c : Values) (end : ℕ) → Shape t b c end →
+    (guarded t b c end false (some 1) ≡ some 1) ↔ (¬ Ray t b c end)
+optimal t b c end h =
+    let eq = test (host t b c end) in
+    let no = absent t b c end h in
+    ((λ e. no.0 (eq.0 e)),λ x. eq.1 (no.1 x))
+  where
+    test : (v : Bool) → (admit false v (some 1) ≡ some 1) ↔ (v ≡ false)
+    test false = ((λ _. refl),λ _. refl)
+    test true = ((λ h. absurd (none-ne-some 1 h)),λ h. absurd (false≢true (sym h)))
+
+pub unbounded : (t : Values) (b : Ids) (c : Values) (end : ℕ) → Shape t b c end →
+    (guarded t b c end false (some 2) ≡ some 2) ↔ Ray t b c end
+unbounded t b c end h =
+    let eq = test (host t b c end) in
+    let yes = observed t b c end h in
+    ((λ e. yes.0 (eq.0 e)),λ x. eq.1 (yes.1 x))
+  where
+    test : (v : Bool) → (admit false v (some 2) ≡ some 2) ↔ (v ≡ true)
+    test false = ((λ h. absurd (none-ne-some 2 h)),λ h. absurd (false≢true h))
+    test true = ((λ _. refl),λ _. refl)
+
+pub missing : (finish bit : Bool) → admit finish bit none ≡ none
+missing finish bit = refl
+
+pub finish-only : (bit : Bool) → (admit true bit (some 1) ≡ some 1) ×
+    (admit true bit (some 2) ≡ none)
+finish-only bit = (refl,refl)
+
+pub reject-optimal : (t : Values) (b : Ids) (c : Values) (end : ℕ) →
+    Shape t b c end → Ray t b c end → guarded t b c end false (some 1) ≡ none
+reject-optimal t b c end h ray = rw ((observed t b c end h).1 ray) refl
+
+pub reject-ray : (t : Values) (b : Ids) (c : Values) (end : ℕ) →
+    Shape t b c end → ¬ Ray t b c end → guarded t b c end false (some 2) ≡ none
+reject-ray t b c end h missing-ray = rw ((absent t b c end h).1 missing-ray) refl
+
+-- The adapter can only keep the offered status or decline it. It never
+-- substitutes its own model verdict for a rejected kernel result.
+unchanged : (finish bit : Bool) (raw : Option ℕ) (z : ℕ) →
+    admit finish bit raw ≡ some z → (raw ≡ some z) × ((z ≡ 1) ⊎ (z ≡ 2))
+unchanged finish bit none z h = absurd (none-ne-some z h)
+unchanged finish bit (some zero) z h = absurd (none-ne-some z h)
+unchanged finish bit (some (suc zero)) z h =
+    let eq = keep (finish || not bit) h in (ap some eq,inl (sym eq))
+  where
+    keep : (v : Bool) → cond v (some 1) none ≡ some z → 1 ≡ z
+    keep true e = some_inj.0 e
+    keep false e = absurd (none-ne-some z e)
+unchanged finish bit (some (suc (suc zero))) z h =
+    let eq = keep (not finish && bit) h in (ap some eq,inr (sym eq))
+  where
+    keep : (v : Bool) → cond v (some 2) none ≡ some z → 2 ≡ z
+    keep true e = some_inj.0 e
+    keep false e = absurd (none-ne-some z e)
+unchanged finish bit (some (suc (suc (suc k)))) z h = absurd (none-ne-some z h)
+
+pub verified : (t : Values) (b : Ids) (c : Values) (end : ℕ) (raw : Option ℕ) (z : ℕ) →
+    Shape t b c end → guarded t b c end false raw ≡ some z →
+    (raw ≡ some z) ×
+    (((z ≡ 1) × (¬ Ray t b c end)) ⊎ ((z ≡ 2) × Ray t b c end))
+verified t b c end raw z h ok =
+    let e = unchanged false (host t b c end) raw z ok in
+    (e.0,elim e.1 [
+       inl one ↦ inl (one,(optimal t b c end h).0 (rw (e.0,one) at ok))
+     | inr two ↦ inr (two,(unbounded t b c end h).0 (rw (e.0,two) at ok)) ])
+
+-- A full terminal scan permits a stronger conclusion than a receipt
+-- alone. First skips only zeros. Allowed can also pass a blocked pivot,
+-- but it cannot pass a ray, since ray code 1 requests no exchange.
+abbrev pub Ended : (ℕ → ℕ) → ℕ → ℕ → Type 0
+Ended test end status =
+    ((status ≡ 1) × ((i : ℕ) → i < end → test i ≢ 1)) ⊎
+    ((status ≡ 2) × (j : ℕ) × (j < end) × (test j ≡ 1))
+
+pub first : (test : ℕ → ℕ) (end j status : ℕ) → 0 < status → status ≤ 2 →
+    T.First test end j (status - 1) → Ended test end status
+first test end j status pos hi pick = elim pick.1 [
+    inl stop ↦ inl (omega only (stop.1,pos),
+        λ i lt eq. omega only (eq,pick.0 i (omega only (lt,stop.0))))
+  | inr ray ↦ inr (omega only (ray.1,hi),j,ray.0,omega only (ray.2,ray.1,hi)) ]
+
+pub allowed : (test : ℕ → ℕ) (hist b : Ids) (used end j status : ℕ) →
+    0 < status → status ≤ 2 →
+    T.Allowed test hist b used end j (status - 1) → Ended test end status
+allowed test hist b used end j status pos hi pick = elim pick.1 [
+    inl stop ↦ inl (omega only (stop.1,pos),
+        λ i lt eq. elim (pick.0 i (omega only (lt,stop.0))) [
+            inl skip ↦ omega only (eq,skip)
+          | inr blocked ↦ omega only (eq,blocked.0) ])
+  | inr live ↦ elim live.2 [
+        inl ray ↦ inr (omega only ray,j,live.0,live.1 ∙ ray)
+      | inr pivot ↦ absurd (omega only (hi,pivot.0)) ] ]
+
+pub explained : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert finish : Bool)
+    (noise : Float) (status : ℕ) →
+    Ended (T.propose t b c cert finish noise) end status →
+    ((status ≡ 1) × (finish ≡ false → ¬ Ray t b c end)) ⊎
+    ((status ≡ 2) × (finish ≡ false) × Ray t b c end)
+explained t b c end cert finish noise status (inl stop) =
+    inl (stop.0,λ coarse ray. stop.1 ray.0 ray.1
+        ((proposal t b c cert finish noise ray.0).1 (coarse,ray.2)))
+explained t b c end cert finish noise status (inr ray) =
+    let e = (proposal t b c cert finish noise ray.1).0 ray.3 in
+    inr (ray.0,e.0,(ray.1,ray.2,e.1))
+
+-- For either real entry point the new test accepts the original
+-- terminal code, and changing only that code cannot publish a result.
+abbrev pub Safe : Values → Ids → Values → ℕ → Bool → ℕ → Type 0
+Safe t b c end finish status =
+    (guarded t b c end finish (some status) ≡ some status) ×
+    (guarded t b c end finish (some (3 - status)) ≡ none)
+
+pub honest : (t : Values) (b : Ids) (c : Values) (end : ℕ) (cert finish : Bool)
+    (noise : Float) (status : ℕ) → Shape t b c end →
+    Ended (T.propose t b c cert finish noise) end status →
+    Safe t b c end finish status
+honest t b c end cert false noise status h run =
+    elim (explained t b c end cert false noise status run) [
+      inl e ↦ rw e.0 ((optimal t b c end h).1 (e.1 refl),reject-ray t b c end h (e.1 refl))
+    | inr e ↦ rw e.0 ((unbounded t b c end h).1 e.2,reject-optimal t b c end h e.2) ]
+honest t b c end cert true noise status h run =
+    elim (explained t b c end cert true noise status run) [
+      inl e ↦ rw e.0 (finish-only (host t b c end))
+    | inr e ↦ absurd (false≢true (sym e.1)) ]
+
+pub run-tableau : (init : Values) (start original : Ids) (c : Values)
+    (end : ℕ) (cert finish : Bool) (noise : Float) (t : Values) (b : Ids)
+    (status budget : ℕ) → 0 < status → status ≤ 2 → Shape t b c end →
+    T.Finished init start original c end cert finish noise t b status budget →
+    Safe t b c end finish status
+run-tableau init start original c end cert finish noise t b status budget pos hi h proof =
+    honest t b c end cert finish noise status h
+        (first (T.propose t b c cert finish noise) end proof.1 status pos hi proof.6)
+
+pub run-distinct : (init : Values) (start original : Ids) (c : Values)
+    (end : ℕ) (cert finish : Bool) (noise : Float) (t : Values) (b : Ids)
+    (status budget credit : ℕ) → 0 < status → status ≤ 2 → Shape t b c end →
+    T.Completed init start original c end cert finish noise t b status budget credit →
+    Safe t b c end finish status
+run-distinct init start original c end cert finish noise t b status budget credit pos hi h proof =
+    let log = T.save proof.3 (proof.0 * length b) b (length b) in
+    honest t b c end cert finish noise status h
+        (allowed (T.propose t b c cert finish noise) log b (proof.0 + 1)
+            end proof.1 status pos hi proof.7)
+
+-- On a certified execution trace the optimum branch exhausted its scan.
+-- This is stronger than the host's no-ray test. A rejected pivot may have
+-- an improving binary64 price but must lead to a previously visited basis.
+pub terminal : (init : Values) (start original : Ids) (c : Values)
+    (end : ℕ) (cert : Bool) (noise : Float) (t : Values) (b : Ids)
+    (budget credit : ℕ) →
+    let propose = T.propose t b c cert false noise in
+    T.Completed init start original c end cert false noise t b 1 budget credit →
+    (k : ℕ) × (k < budget) × (tape : Ids) × T.Passed propose tape b (k + 1) end
+terminal init start original c end cert noise t b budget credit proof =
+    let log = T.save proof.3 (proof.0 * length b) b (length b) in
+    elim proof.7.1 [
+      inl done ↦ (proof.0,proof.2,log,rw done.0 at proof.7.0)
+    | inr active ↦ elim active.2 [
+        inl ray ↦ absurd (omega only ray)
+      | inr exchange ↦ absurd (omega only exchange.0) ] ]
+
+-- Concrete boundary receipts from coarse-ray-check.mjs.
+abbrev one : Float
+one = of_bits binary64 4607182418800017408
+
+abbrev line : Float → Values
+line x = [ x, one, neg one, neg T.zero64 ]
+
+pub tiny : (cert : Bool) →
+    let t = line T.pivot_tol in let b = [ 1 ] in
+    let c = [ neg one, T.zero64, of_bits binary64 13835058055282163712 ] in
+    ((T.leave t b 4 0 cert 1).0 ≡ 0) ×
+    (guarded t b c 1 false (some 2) ≡ none) ×
+    (guarded t b c 1 false (some 1) ≡ some 1) ×
+    (guarded (line (of_bits binary64 1)) b c 1 false (some 2) ≡ none) ×
+    (guarded (line T.zero64) b c 1 false (some 2) ≡ some 2) ×
+    (guarded (line (neg T.zero64)) b c 1 false (some 1) ≡ none)
+tiny cert = (refl,refl,refl,refl,refl,refl)
+
+pub endpoint :
+    let t = [ T.zero64, one, T.zero64 ] in let b = [ 1 ] in
+    let c = [ threshold, T.zero64 ] in
+    let below = [ sub binary64 threshold (fin false 1 (negsuc 51)), T.zero64 ] in
+    (guarded t b c 1 false (some 2) ≡ none) ×
+    (guarded t b below 1 false (some 1) ≡ none)
+endpoint = (refl,refl)
+
+-- A finite output table and finite costs do not imply a finite price.
+-- The two products overflow with opposite signs.
+pub overflow :
+    let z = T.zero64 in let x = of_bits binary64 13835058055282163712 in
+    let max = fin false 9007199254740991 (plus 971) in
+    let t = [ x, one, z, one, x, z, one, one ] in let b = [ 1, 2 ] in
+    let c = [ z, max, neg max ] in
+    Shape t b c 1 × T.Finite c 3 × (is_nan (reduced t b c 0 2) ≡ true) ×
+    (guarded t b c 1 false (some 1) ≡ none) ×
+    (guarded t b c 1 false (some 2) ≡ some 2)
+overflow =
+    let z = T.zero64 in let x = of_bits binary64 13835058055282163712 in
+    let max = fin false 9007199254740991 (plus 971) in
+    let t = [ x, one, z, one, x, z, one, one ] in let c = [ z, max, neg max ] in
+    ((refl,of_all_below 8 (λ i. T.finite (T.entry t i)) refl,omega),
+      of_all_below 3 (λ i. T.finite (T.entry c i)) refl,refl,refl,refl)
+
+-- The stopping test alone cannot certify that a pivot search ran.
+-- This tableau has an improving exchange with a leaving row. A bare
+-- no-ray check would still accept code 1. Hence the Finished/Completed
+-- hypotheses in run-tableau and run-distinct must not be dropped.
+pub scope :
+    let t = [ one, one, one ] in let b = [ 1 ] in
+    let c = [ neg one, T.zero64 ] in
+    (T.propose t b c false false T.zero64 0 ≡ 2) ×
+    (guarded t b c 1 false (some 1) ≡ some 1) ×
+    (¬ ((j : ℕ) × T.First (T.propose t b c false false T.zero64) 1 j 0))
+scope =
+    (refl,refl,λ h. elim h.1.1 [
+       inl done ↦ absurd (omega only (h.1.0 0 (omega only done.0)))
+     | inr active ↦ absurd (omega only active.1) ])

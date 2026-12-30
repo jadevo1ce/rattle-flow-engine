@@ -1,0 +1,376 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Matrix = [i64; 1024];
+
+fn narrow_update(v: i64, pivot: i64, eliminated: i64, u: i64, previous: i64) -> Option<i64>
+    ensures { (w : ℤ) → result ≡ Some w → specs.Exact v pivot eliminated u previous w }
+{
+    if previous == 0 { return None; }
+    let Some(a) = v.checked_mul(pivot) else { return None; };
+    let Some(b) = eliminated.checked_mul(u) else { return None; };
+    let Some(n) = a.checked_sub(b) else { return None; };
+    if previous == 1 { return Some(n); }
+    let Some(w) = n.checked_div(previous) else { return None; };
+    let Some(back) = w.checked_mul(previous) else { return None; };
+    if back != n { return None; }
+    Some(w)
+}
+
+// The numerator can exceed i64 even when the exact quotient fits.
+// Restart this cell in i128 and verify the signed quotient by replay.
+fn update(v: i64, pivot: i64, eliminated: i64, u: i64, previous: i64) -> Option<i64>
+    ensures { (w : ℤ) → result ≡ Some w → specs.Exact v pivot eliminated u previous w }
+{
+    if let Some(w) = narrow_update(v, pivot, eliminated, u, previous) { return Some(w); }
+    if previous == 0 { return None; }
+    let a = v as i128 * pivot as i128;
+    let b = eliminated as i128 * u as i128;
+    let Some(n) = a.checked_sub(b) else { return None; };
+    let Some(w) = n.checked_div(previous as i128) else { return None; };
+    if w < i64::MIN as i128 || w > i64::MAX as i128 { return None; }
+    let small = w as i64;
+    if small as i128 * previous as i128 != n { return None; }
+    Some(small)
+}
+
+// Pivot exchanges change the sign of a sample. A missing pivot instead
+// means a genuine zero sample, distinct from a checked arithmetic failure.
+fn determinant(a: &mut Matrix, size: usize) -> Option<i64>
+    requires { (0 < size) × (size ≤ 32) }
+{
+    let mut previous = 1i64;
+    let mut negative = false;
+    for k in 0..size {
+        let mut chosen = k;
+        while chosen < size {
+            if a[chosen * 32 + k] != 0 { break; }
+            chosen += 1;
+        }
+        if chosen == size { return Some(0); }
+        if chosen != k {
+            for j in k..size {
+                let v = a[k * 32 + j];
+                a[k * 32 + j] = a[chosen * 32 + j];
+                a[chosen * 32 + j] = v;
+            }
+            negative = !negative;
+        }
+        let pivot = a[k * 32 + k];
+        for i in (k + 1)..size {
+            let eliminated = a[i * 32 + k];
+            if eliminated == 0 && pivot == previous { continue; }
+            for j in (k + 1)..size {
+                let v = a[i * 32 + j];
+                let u = a[k * 32 + j];
+                if v == 0 && (eliminated == 0 || u == 0) { continue; }
+                let Some(w) = update(v, pivot, eliminated, u, previous)
+                    else { return None; };
+                a[i * 32 + j] = w;
+            }
+        }
+        previous = pivot;
+    }
+    if negative { 0i64.checked_sub(previous) } else { Some(previous) }
+}
+
+// One left polynomial of degree m and count right polynomials of degree n.
+// All coefficients are ascending. Right rows have fixed stride 25.
+// A failed batch invalidates the entire output prefix.
+pub fn sylvester(left: &[i64; 25], right: &[i64; 2425], m: usize, n: usize,
+                 count: usize, out: &mut [i64; 97], a: &mut Matrix) -> bool
+    ensures { result ≡ true → (0 < m) × (0 < n) × (m + n ≤ 24) × (0 < count) × (count ≤ 97) }
+{
+    if m == 0 || n == 0 || m > 24 || n > 24 || count == 0 || count > 97 { return false; }
+    let size = m + n;
+    if size > 24 { return false; }
+    for s in 0..count {
+        for i in 0..size {
+            for j in 0..size {
+                let mut v = 0i64;
+                if i < n {
+                    if i <= j && j <= i + m { v = left[j - i]; }
+                } else {
+                    let offset = i - n;
+                    if offset <= j && j <= offset + n { v = right[s * 25 + (j - offset)]; }
+                }
+                a[i * 32 + j] = v;
+            }
+        }
+        let Some(d) = determinant(a, size) else { return false; };
+        out[s] = d;
+    }
+    true
+}
+
+fn horner_step(a: i64, x: i64, c: i64) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → v ≡ a *ℤ x +ℤ c }
+{
+    let Some(product) = a.checked_mul(x) else { return None; };
+    product.checked_add(c)
+}
+
+// Matrix polynomial in descending powers, fixed row stride 32. A zero
+// determinant is a successful sample, including at a parameter where
+// the degree of an individual entry drops. Never publish a partial batch.
+pub fn matrix_samples(coefficients: &[i64; 25600], size: usize, terms: usize,
+                      start: i64, count: usize, out: &mut [i64; 97], a: &mut Matrix) -> bool
+    ensures {
+        result ≡ true → (0 < size) × (size ≤ 32) × (0 < terms) × (terms ≤ 25)
+          × (0 < count) × (count ≤ 97)
+    }
+{
+    if size == 0 || size > 32 || terms == 0 || terms > 25 || count == 0 || count > 97 {
+        return false;
+    }
+    for s in 0..count {
+        let Some(x) = start.checked_add(s as i64) else { return false; };
+        for i in 0..size {
+            for j in 0..size {
+                let offset = i * 32 + j;
+                let mut value = coefficients[offset];
+                for k in 1..terms {
+                    let Some(v) = horner_step(value, x, coefficients[k * 1024 + offset])
+                        else { return false; };
+                    value = v;
+                }
+                a[offset] = value;
+            }
+        }
+        let Some(d) = determinant(a, size) else { return false; };
+        out[s] = d;
+    }
+    true
+}
+
+// Consecutive integer abscissae give denominator 'order' at this
+// level. Replaying the multiplication rules out a rounded quotient.
+fn difference(right: i64, left: i64, order: i64) -> Option<i64>
+    requires { pos 0 <ℤ order }
+    ensures { (v : ℤ) → result ≡ Some v → v *ℤ order ≡ right -ℤ left }
+{
+    let Some(n) = right.checked_sub(left) else {
+        return update(right, 1, 1, left, order);
+    };
+    if order == 1 { return Some(n); }
+    let v = n / order;
+    let Some(back) = v.checked_mul(order) else { return None; };
+    if back != n { return None; }
+    Some(v)
+}
+
+fn newton_step(lower: i64, shift: i64, upper: i64) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → v ≡ lower -ℤ shift *ℤ upper }
+{
+    let Some(product) = shift.checked_mul(upper) else {
+        return update(lower, 1, shift, upper, 1);
+    };
+    lower.checked_sub(product)
+}
+
+// Samples at start,...,start+count-1. Reverse traversal preserves the
+// left neighbor from the previous order. After order k, samples[k] is
+// the kth Newton coefficient, with all factorial divisions applied.
+// Reject the whole batch on a nonintegral difference or overflow.
+pub fn interpolate(samples: &mut [i64; 97], start: i64, count: usize,
+                   out: &mut [i64; 97]) -> bool
+    ensures { result ≡ true → (0 < count) × (count ≤ 97) }
+{
+    if count == 0 || count > 97 { return false; }
+    for order in 1..count {
+        for offset in 0..(count - order) {
+            let j = count - 1 - offset;
+            let Some(v) = difference(samples[j], samples[j - 1], order as i64)
+                else { return false; };
+            samples[j] = v;
+        }
+    }
+    // P_k(X) = samples[k] + (X - (start+k)) * P_{k+1}(X).
+    out[0] = samples[count - 1];
+    for width in 1..count {
+        let k = count - 1 - width;
+        let Some(shift) = start.checked_add(k as i64) else { return false; };
+        out[width] = out[width - 1];
+        for i in 1..width {
+            let j = width - i;
+            let Some(v) = newton_step(out[j - 1], shift, out[j]) else { return false; };
+            out[j] = v;
+        }
+        let Some(v) = newton_step(samples[k], shift, out[0]) else { return false; };
+        out[0] = v;
+    }
+    true
+}
+
+// For a CAD fiber, every nonrational coefficient is a signed generator.
+// Row zero contains cleared rational coefficients, the next five rows
+// contain the signed occurrence polynomials. Each row is descending.
+fn weight(weights: &[i64; 150], row: usize, terms: usize, x: i64) -> Option<i64>
+    requires { (row ≤ 5) × (0 < terms) × (terms ≤ 25) }
+{
+    let mut value = weights[row * 25];
+    for k in 1..terms {
+        let Some(v) = horner_step(value, x, weights[row * 25 + k]) else { return None; };
+        value = v;
+    }
+    Some(value)
+}
+
+fn factor(scale: i64, leading: i64) -> Option<i64>
+    ensures {
+        (f : ℤ) → result ≡ Some f → (pos 0 <ℤ leading) × (f *ℤ leading ≡ scale)
+    }
+{
+    if leading <= 0 { return None; }
+    narrow_update(scale, 1, 0, 0, leading)
+}
+
+// Column c carries generator exponent (c / stride) % degree.
+// Raise a nonfinal digit directly. Reduce the last digit by the
+// defining polynomial in ascending order, including its constant term.
+fn add_generator(a: &mut Matrix, size: usize, moduli: &[i64; 90], g: usize,
+                 degree: usize, stride: usize, scale: i64, quotient: i64, w: i64) -> bool
+    requires { (size ≤ 32) × (g < 5) }
+{
+    if degree < 2 || degree > 16 || stride == 0 || stride > 32 { return false; }
+    if w == 0 { return true; }
+    let Some(next) = scale.checked_mul(w) else { return false; };
+    let Some(last) = quotient.checked_mul(w) else { return false; };
+    let offset = (degree - 1) * stride;
+    for c in 0..size {
+        let digit = (c / stride) % degree;
+        if digit < degree - 1 {
+            let row = c + stride;
+            if row >= size { return false; }
+            let index = row * 32 + c;
+            let Some(v) = a[index].checked_add(next) else { return false; };
+            a[index] = v;
+        } else {
+            if c < offset { return false; }
+            for i in 0..degree {
+                let p = moduli[g * 18 + 1 + i];
+                if p == 0 { continue; }
+                let row = c - offset + i * stride;
+                if row >= size { return false; }
+                let index = row * 32 + c;
+                let Some(v) = newton_step(a[index], last, p) else { return false; };
+                a[index] = v;
+            }
+        }
+    }
+    true
+}
+
+// For two or more generators, size = product of their degrees, at most
+// 32. Thus there are at most five generators, degree at most 16 each,
+// and total sample count 1 + size * (terms-1) <= 97. Build only one
+// numeric matrix at a time, never the dense matrix of polynomials.
+pub fn fiber_samples(weights: &[i64; 150], moduli: &[i64; 90], groups: usize,
+                     size: usize, terms: usize, scale: i64,
+                     out: &mut [i64; 97], a: &mut Matrix) -> bool
+    ensures {
+        result ≡ true → (2 ≤ groups) × (groups ≤ 5) × (4 ≤ size) × (size ≤ 32)
+            × (2 ≤ terms) × (terms ≤ 25) × (pos 0 <ℤ scale)
+            × ((terms - 1) * size ≤ 96)
+    }
+{
+    if groups < 2 || groups > 5 || size < 4 || size > 32 { return false; }
+    if terms < 2 || terms > 25 || scale <= 0 { return false; }
+    let bound = (terms - 1) * size;
+    if bound > 96 { return false; }
+    let mut strides = [0usize; 5];
+    let mut degrees = [0usize; 5];
+    let mut factors = [0i64; 5];
+    let mut width = 1usize;
+    for g in 0..groups {
+        let m = moduli[g * 18];
+        if m < 2 || m > 16 || width > size { return false; }
+        let degree = m as usize;
+        let Some(q) = factor(scale, moduli[g * 18 + 1 + degree]) else { return false; };
+        strides[g] = width;
+        degrees[g] = degree;
+        factors[g] = q;
+        width *= degree;
+    }
+    if width != size { return false; }
+    for s in 0..(bound + 1) {
+        let x = s as i64 - (bound / 2) as i64;
+        let Some(rational) = weight(weights, 0, terms, x) else { return false; };
+        for i in 0..size {
+            for j in 0..size {
+                a[i * 32 + j] = if i == j { rational } else { 0 };
+            }
+        }
+        for g in 0..groups {
+            let Some(w) = weight(weights, g + 1, terms, x) else { return false; };
+            if !add_generator(a, size, moduli, g, degrees[g], strides[g], scale, factors[g], w) {
+                return false;
+            }
+        }
+        let Some(d) = determinant(a, size) else { return false; };
+        out[s] = d;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut left = [0i64; 25];
+    let mut right = [0i64; 2425];
+    let mut out = [0i64; 97];
+    let mut a = [0i64; 1024];
+    left[1] = 1;
+    right[0] = 3;
+    right[1] = 1;
+    right[26] = 1;
+    if !sylvester(&left, &right, 1, 1, 2, &mut out, &mut a) { return 1; }
+    if out[0] != -3 || out[1] != 0 { return 2; }
+    left[0] = -1;
+    left[1] = 0;
+    left[2] = 2;
+    right[0] = -1;
+    right[1] = 3;
+    if !sylvester(&left, &right, 2, 1, 1, &mut out, &mut a) { return 3; }
+    if out[0] != -7 { return 4; }
+    if let Some(_) = update(1, 1, 0, 0, 2) { return 5; }
+    if let Some(_) = update(i64::MAX, 2, 0, 0, 1) { return 6; }
+    if sylvester(&left, &right, 24, 1, 1, &mut out, &mut a) { return 7; }
+    let mut coeff = [0i64; 25600];
+    coeff[0] = 1;
+    coeff[33] = 1;
+    coeff[1025] = 1;
+    coeff[1056] = 1;
+    coeff[1057] = 2;
+    if !matrix_samples(&coeff, 2, 2, -1, 3, &mut out, &mut a) { return 8; }
+    if out[0] != -2 || out[1] != -1 || out[2] != 2 { return 9; }
+    if matrix_samples(&coeff, 1, 1, i64::MAX, 2, &mut out, &mut a) { return 10; }
+    if let Some(_) = horner_step(i64::MAX, 1, 1) { return 11; }
+    let Some(wide) = update(i64::MAX, 2, 0, 0, 2) else { return 12; };
+    if wide != i64::MAX { return 13; }
+    let mut samples = [0i64; 97];
+    samples[0] = i64::MAX;
+    samples[2] = i64::MAX;
+    if !interpolate(&mut samples, -1, 3, &mut out) { return 14; }
+    if out[0] != 0 || out[1] != 0 || out[2] != i64::MAX { return 15; }
+    samples[0] = 0;
+    samples[1] = 0;
+    samples[2] = 1;
+    if interpolate(&mut samples, 0, 3, &mut out) { return 16; }
+    if interpolate(&mut samples, 0, 0, &mut out) { return 17; }
+    let mut weights = [0i64; 150];
+    let mut moduli = [0i64; 90];
+    weights[26] = 1;
+    weights[50] = 1;
+    moduli[0] = 2;
+    moduli[1] = -2;
+    moduli[3] = 1;
+    moduli[18] = 2;
+    moduli[19] = -3;
+    moduli[21] = 1;
+    if !fiber_samples(&weights, &moduli, 2, 4, 2, 1, &mut out, &mut a) { return 18; }
+    if out[0] != 100 || out[1] != 1 || out[2] != 4 || out[3] != 1 || out[4] != 100 {
+        return 19;
+    }
+    moduli[21] = 2;
+    if fiber_samples(&weights, &moduli, 2, 4, 2, 1, &mut out, &mut a) { return 20; }
+    0
+}

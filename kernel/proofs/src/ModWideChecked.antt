@@ -1,0 +1,571 @@
+-- The packed buffer starts with a denominator. The active numerator
+-- occupies slots 1 through t, in order of increasing polynomial degree.
+-- Keep slot t as a witness after cancelling the high term.
+use Flow.AffineWideWords as W
+use Flow.AffinePolynomial as A
+use Flow.AffineWideValue as V
+use Flow.ModWideWords as M
+use ModWideSpec as S
+use Flow.FieldOps as F
+use Flow.SturmChain as J
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, linear, nat_abs, ring_laws, ◌∣◌, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌, ◌<◌ as ◌<ᶻ◌
+from native.List use length, ext_get_or
+from native.Decide use dec_lt
+from native.Bits use two-pow-pos
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, true, false
+from std.Logic use inl, inr
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+use RattleIntegers.Integer as T
+
+abbrev pub poly : List T.ℤ → ℕ → ℕ → ℕ → J.Poly
+poly a zero w start = []
+poly a (suc n) w start = W.read a w start ∷ poly a n w (suc start)
+
+abbrev pub form : List T.ℤ → ℕ → ℕ → F.Form
+form p n w = (poly p n w 1,W.read p w 0)
+
+pub poly-size : (a : List T.ℤ) (n w start : ℕ) → length (poly a n w start) ≡ n
+poly-size a zero w start = refl
+poly-size a (suc n) w start = ap suc (poly-size a n w (suc start))
+
+pub poly-end : (a : List T.ℤ) (n w start : ℕ) →
+    poly a (suc n) w start ≡ poly a n w start ++ [ W.read a w (start + n) ]
+poly-end a zero w start = ap (λ i. [ W.read a w i ]) (sym (N.add-zero start))
+poly-end a (suc n) w start =
+    let e : suc start + n ≡ start + suc n = omega in
+    ap (W.read a w start ∷◌) (poly-end a n w (suc start)
+        ∙ ap (λ i. poly a n w (suc start) ++ [ W.read a w i ]) e)
+
+pub poly-at : (a : List T.ℤ) (n w start i : ℕ) → i < n →
+    F.coeff (poly a n w start) i ≡ W.read a w (start + i)
+poly-at a zero w start i hi = absurd (omega only hi)
+poly-at a (suc n) w start zero hi = ap (W.read a w) (sym (N.add-zero start))
+poly-at a (suc n) w start (suc i) hi =
+    poly-at a n w (suc start) i (omega only hi) ∙ ap (W.read a w) omega
+
+-- One transition removes one leading slot. A zero high coefficient
+-- still scales numerator and denominator by the same leading factor.
+pub data Chain (q : J.Poly) (a : ℤ) (f : F.Form) : ℕ → F.Form → Type 0 where
+  start : Chain q a f 0 f
+  step : {j h : ℕ} {d c : ℤ} {p : J.Poly} →
+      Chain q a f j (p ++ [ c ],d) → length p ≡ h + length q →
+      Chain q a f (suc j) (F.blend a c p (J.shift h q),a *ᶻ d)
+
+pub blend-size : (a c : ℤ) (p q : J.Poly) → length p ≡ length q →
+    length (F.blend a c p q) ≡ length p
+blend-size a c [] [] h = refl
+blend-size a c [] (y ∷ q) h = absurd (omega only h)
+blend-size a c (x ∷ p) [] h = absurd (omega only h)
+blend-size a c (x ∷ p) (y ∷ q) h = ap suc (blend-size a c p q (omega only h))
+
+pub blend-at : (a c : ℤ) (p q : J.Poly) → length p ≡ length q → (i : ℕ) → i < length p →
+    F.coeff (F.blend a c p q) i ≡ a *ᶻ F.coeff p i -ᶻ F.coeff q i *ᶻ c
+blend-at a c [] q size i hi = absurd (omega only hi)
+blend-at a c (x ∷ p) [] size i hi = absurd (omega only size)
+blend-at a c (x ∷ p) (y ∷ q) size zero hi =
+    ap (a *ᶻ x +ᶻ◌) (Z.neg-mul _ _ ∙ ap Z.neg (Z.mul_comm _ _))
+blend-at a c (x ∷ p) (y ∷ q) size (suc i) hi = blend-at a c p q (omega only size) i (omega only hi)
+
+pub shift-size : (k : ℕ) (q : J.Poly) → length (J.shift k q) ≡ k + length q
+shift-size zero q = sym (N.zero-add _)
+shift-size (suc k) q = ap suc (shift-size k q) ∙ sym (N.suc-add k _)
+
+-- The buffer index is the degree plus one. The test i >= t-m
+-- therefore selects exactly the shifted modulus, leaving slot 0
+-- (the denominator) to be multiplied by the leading scalar alone.
+offset : (a : S.Vec) (c : ℤ) (m h t i : ℕ) → m < t → i < t - 1 →
+    cond (leb (t - m) (1 + i)) (W.read a h (1 + i - (t - m)) *ᶻ c) Z.𝟘 ≡
+    F.coeff (J.shift (t - 1 - m) (poly a m h 0)) i *ᶻ c
+offset a c m h t i lt hi =
+    let q = poly a m h 0 in
+    let k = t - 1 - m in
+    elim (dec_lt i k) [
+        yes low ↦ let e : leb (t - m) (1 + i) ≡ false = grind in
+            rw (e,F.shift-low q k i low) (sym (Z.zero-mul _))
+      | no high ↦ let e : leb (t - m) (1 + i) ≡ true = grind in
+            let u : 1 + i - (t - m) ≡ 0 + (i - k) = omega only (lt,high) in
+            rw (e,u,F.shift-high q k i (omega only high),
+                poly-at a m h 0 (i - k) (omega only (lt,hi,high))) refl
+    ]
+
+abbrev pub reduced : S.Vec → S.Vec → ℕ → ℕ → ℕ → ℕ → J.Poly
+reduced p a m w h t = F.blend (W.read a h m) (W.read p w t) (poly p (t - 1) w 1)
+    (J.shift (t - 1 - m) (poly a m h 0))
+
+aligned : (p a : S.Vec) (m w h t : ℕ) → m < t →
+    length (poly p (t - 1) w 1) ≡ length (J.shift (t - 1 - m) (poly a m h 0))
+aligned p a m w h t lt = omega only (lt,poly-size p (t - 1) w 1,poly-size a m h 0,
+    shift-size (t - 1 - m) (poly a m h 0))
+
+pub target : (p a : S.Vec) (m w h t i : ℕ) → m < t → i < t - 1 →
+    M.target p a m w h t (1 + i) ≡ F.coeff (reduced p a m w h t) i
+target p a m w h t i lt hi =
+    let eq = blend-at (W.read a h m) (W.read p w t) (poly p (t - 1) w 1)
+        (J.shift (t - 1 - m) (poly a m h 0)) (aligned p a m w h t lt) i
+        (omega only (hi,poly-size p (t - 1) w 1)) in
+    ap₂ ◌-ᶻ◌ (ap (W.read a h m *ᶻ◌) (sym (poly-at p (t - 1) w 1 i hi)))
+        (offset a (W.read p w t) m h t i lt hi) ∙ sym eq
+
+pub positive : (p a : S.Vec) (n m w h : ℕ) (tmp : S.Vec) → S.Shape p a n m w h tmp →
+    F.Valid (form p n w) × (Z.𝟘 <ᶻ W.read a h m)
+positive p a n m w h tmp shape =
+    let len = shape.0 in
+    let d = M.positive p 0 w shape.1 (omega only (len.7,N.add-mul n 1 w,N.one-mul w)) shape.3 in
+    let t : (m + 1) * h ≡ m * h + h = omega only (N.add-mul m 1 h,N.one-mul h) in
+    (rw (N.zero-mul w) d,M.positive a (m * h) h shape.2 (omega only (len.8,t)) shape.4)
+
+-- A successful slot step writes the full mathematical coefficient.
+-- No zero-high shortcut is assumed, so the denominator is always scaled.
+den-target : (p a : S.Vec) (m w h t : ℕ) → m < t →
+    M.target p a m w h t 0 ≡ W.read a h m *ᶻ W.read p w 0
+den-target p a m w h t lt =
+    let off : leb (t - m) 0 ≡ false = grind in rw off (omega linear)
+
+pub last : (p : S.Vec) (w t : ℕ) → 0 < t →
+    poly p t w 1 ≡ poly p (t - 1) w 1 ++ [ W.read p w t ]
+last p w t pos =
+    let e : t ≡ suc (t - 1) = omega only pos in
+    let i : 1 + (t - 1) ≡ t = omega only pos in
+    ap (λ k. poly p k w 1) e ∙ poly-end p (t - 1) w 1
+        ∙ ap (λ j. poly p (t - 1) w 1 ++ [ W.read p w j ]) i
+
+abbrev pub next : S.Vec → S.Vec → ℕ → ℕ → ℕ → ℕ → F.Form
+next p a m w h t = (reduced p a m w h t,W.read a h m *ᶻ W.read p w 0)
+
+pub extend : (p a : S.Vec) (m w h t : ℕ) → m < t →
+    {f : F.Form} {j : ℕ} →
+    Chain (poly a m h 0) (W.read a h m) f j (form p t w) →
+    Chain (poly a m h 0) (W.read a h m) f (suc j) (next p a m w h t)
+extend p a m w h t lt {f} {j} prior =
+    let q = poly a m h 0 in
+    let l = W.read a h m in
+    let size : length (poly p (t - 1) w 1) ≡ t - 1 - m + length q =
+        omega only (poly-size p (t - 1) w 1,poly-size a m h 0,lt) in
+    step {h = t - 1 - m} {c = W.read p w t} {p = poly p (t - 1) w 1}
+        (subst (λ v. Chain q l f j (v,W.read p w 0)) (last p w t (omega only lt)) prior) size
+
+pub pass-size : (p a : S.Vec) (m w h t j : ℕ) →
+    length (S.pass p a m w h t j) ≡ length p
+pass-size p a m w h t zero = refl
+pass-size p a m w h t (suc j) =
+    M.tick-size (S.pass p a m w h t j) a m w h t j ∙ pass-size p a m w h t j
+
+pub run-size : (p a : S.Vec) (n m w h j : ℕ) → length (S.run p a n m w h j) ≡ length p
+run-size p a n m w h zero = refl
+run-size p a n m w h (suc j) =
+    pass-size (S.run p a n m w h j) a m w h (n - j) (n - j) ∙ run-size p a n m w h j
+
+-- In particular the cancellation multiplier in slot t remains fresh
+-- throughout the sweep. So does the slot about to be overwritten.
+pub fresh : (p a : S.Vec) (m w h t j i : ℕ) → j ≤ i →
+    W.read (S.pass p a m w h t j) w i ≡ W.read p w i
+fresh p a m w h t zero i le = refl
+fresh p a m w h t (suc j) i le =
+    M.tick-away (S.pass p a m w h t j) a m w h t j i (λ eq. omega only (le,eq))
+    ∙ fresh p a m w h t j i (omega only le)
+
+pub written : (p a : S.Vec) (m w h t j : ℕ) →
+    j ≤ t → t * w ≤ length p → S.exact p a m w h t j →
+    (i : ℕ) → i < j → W.read (S.pass p a m w h t j) w i ≡ M.target p a m w h t i
+written p a m w h t zero le size fit i hi = absurd (omega only hi)
+written p a m w h t (suc j) le size fit i hi =
+    let u = S.pass p a m w h t j in
+    elim (dec_lt i j) [
+      yes lt ↦ M.tick-away u a m w h t j i (λ eq. omega only (lt,eq))
+          ∙ written p a m w h t j (omega only le) size fit.0 i lt
+    | no ge ↦
+        let eq : i ≡ j = omega only (hi,ge) in
+        let space : j * w + w ≤ length u = omega only
+              (size,N.mul-le-mul_right w le,N.suc-mul j w,pass-size p a m w h t j) in
+        rw eq (M.tick u a m w h t j space fit.1
+            ∙ ap₂ (λ x y. W.read a h m *ᶻ x -ᶻ cond (leb (t - m) j)
+                 (W.read a h (j - (t - m)) *ᶻ y) Z.𝟘)
+                (fresh p a m w h t j j omega) (fresh p a m w h t j t (omega only le)))
+    ]
+
+pub row : (p a : S.Vec) (m w h t : ℕ) → m < t → t * w ≤ length p →
+    S.exact p a m w h t t →
+    form (S.pass p a m w h t t) (t - 1) w ≡ next p a m w h t
+row p a m w h t lt size fit =
+    let y = S.pass p a m w h t t in
+    let done = written p a m w h t t omega size fit in
+    let k = poly-size y (t - 1) w 1 in
+    let l = blend-size (W.read a h m) (W.read p w t) _ _ (aligned p a m w h t lt)
+        ∙ poly-size p (t - 1) w 1 in
+    let e = ext_get_or Z.𝟘 (poly y (t - 1) w 1) (reduced p a m w h t) (k ∙ sym l)
+        (λ i hi. let pos : i < t - 1 = omega only (hi,k) in
+            poly-at y (t - 1) w 1 i pos ∙ done (1 + i) (omega only pos)
+            ∙ target p a m w h t i lt pos) in
+    ap₂ (λ (x : J.Poly) (d : ℤ). (x,d)) e
+        (done 0 (omega only lt) ∙ den-target p a m w h t lt)
+
+pub prefix : (p a : S.Vec) (n m w h j : ℕ) → j ≤ n - m →
+    length p ≡ (n + 1) * w → S.complete p a n m w h j →
+    Chain (poly a m h 0) (W.read a h m) (form p n w) j
+        (form (S.run p a n m w h j) (n - j) w)
+prefix p a n m w h zero le size fit = rw (N.sub-zero n) start
+prefix p a n m w h (suc j) le size fit =
+    let u = S.run p a n m w h j in
+    let lt : m < n - j = omega only le in
+    let big : n - j ≤ n + 1 = omega in
+    let space : (n - j) * w ≤ length u =
+        omega only (size,run-size p a n m w h j,N.mul-le-mul_right w big) in
+    let sub : n - suc j ≡ n - j - 1 = omega in
+    rw (sub,row u a m w h (n - j) lt space fit.1)
+        (extend u a m w h (n - j) lt (prefix p a n m w h j (omega only le) size fit.0))
+
+pub complete : (p a : S.Vec) (n m w h : ℕ) (tmp y : S.Vec) →
+    S.Shape p a n m w h tmp → S.Accepted p a n m w h y →
+    Chain (poly a m h 0) (W.read a h m) (form p n w) (n - m) (form y m w)
+complete p a n m w h tmp y shape ok =
+    let same : n - (n - m) ≡ m = omega only shape.0.1 in
+    let stepwise = prefix p a n m w h (n - m) omega shape.0.7 ok.1 in
+    rw (ok.0) (rw (same) at stepwise)
+
+-- Later passes write only lower slots. This property holds even for
+-- the unnormalized zeros that a sparse numerator can leave at the top.
+pub retained : (p a : S.Vec) (n m w h j k i : ℕ) → j ≤ k → n - j ≤ i →
+    W.read (S.run p a n m w h k) w i ≡ W.read (S.run p a n m w h j) w i
+retained p a n m w h j zero i le hi =
+    let e : j ≡ 0 = omega only le in rw e refl
+retained p a n m w h j (suc k) i le hi = elim (dec_lt k j) [
+    yes ge ↦ let e : j ≡ suc k = omega only (le,ge) in rw e refl
+  | no lt ↦ fresh (S.run p a n m w h k) a m w h (n - k) (n - k) i (omega only (lt,hi))
+        ∙ retained p a n m w h j k i (omega only lt) hi ]
+
+pub witness : (p a : S.Vec) (n m w h j : ℕ) → j < n - m →
+    W.read (S.run p a n m w h (n - m)) w (n - j) ≡ W.read (S.run p a n m w h j) w (n - j)
+witness p a n m w h j hi = retained p a n m w h j (n - m) (n - j) (omega only hi) omega
+
+-- Evaluate the integer polynomial identity at 1 using the high slots
+-- from the final buffer, as in the independent exact host check.
+abbrev pub total : J.Poly → ℤ
+total [] = Z.𝟘
+total (x ∷ p) = x +ᶻ total p
+
+abbrev pub quotient : S.Vec → ℕ → ℕ → ℤ → ℕ → ℤ
+quotient y n w l zero = Z.𝟘
+quotient y n w l (suc j) = l *ᶻ quotient y n w l j +ᶻ W.read y w (n - j)
+
+total-shift : (q : J.Poly) (k : ℕ) → total (J.shift k q) ≡ total q
+total-shift q zero = refl
+total-shift q (suc k) = Z.zero-add _ ∙ total-shift q k
+
+total-last : (p : J.Poly) (c : ℤ) → total (p ++ [ c ]) ≡ total p +ᶻ c
+total-last [] c = Z.add-zero _ ∙ sym (Z.zero-add _)
+total-last (x ∷ p) c = ap (x +ᶻ◌) (total-last p c) ∙ sym (Z.add_assoc _ _ _)
+
+total-blend : (a c : ℤ) (p q : J.Poly) → length p ≡ length q →
+    total (F.blend a c p q) ≡ a *ᶻ total p -ᶻ c *ᶻ total q
+total-blend a c [] [] h = simp ring_laws
+total-blend a c [] (y ∷ q) h = absurd (omega only h)
+total-blend a c (x ∷ p) [] h = absurd (omega only h)
+total-blend a c (x ∷ p) (y ∷ q) h =
+    ap (a *ᶻ x +ᶻ Z.neg c *ᶻ y +ᶻ◌) (total-blend a c p q (omega only h))
+        ∙ distribute a c x y (total p) (total q)
+  where
+    distribute : (l t x y u v : ℤ) →
+        (l *ᶻ x +ᶻ Z.neg t *ᶻ y) +ᶻ (l *ᶻ u -ᶻ t *ᶻ v) ≡
+        l *ᶻ (x +ᶻ u) -ᶻ t *ᶻ (y +ᶻ v)
+    distribute l t x y u v = simp ring_laws (omega linear)
+
+total-row : (p a : S.Vec) (m w h t : ℕ) → m < t →
+    total (reduced p a m w h t) ≡
+        W.read a h m *ᶻ total (poly p t w 1) -ᶻ W.read p w t *ᶻ total (poly a (suc m) h 0)
+total-row p a m w h t lt =
+    let c = W.read p w t in
+    let l = W.read a h m in
+    let q = poly a m h 0 in
+    let u = poly p (t - 1) w 1 in
+    let full = ap total (last p w t (omega only lt)) ∙ total-last u c in
+    let end = ap total (poly-end a m h 0) ∙ total-last q (W.read a h (0 + m))
+        ∙ ap (λ i. total q +ᶻ W.read a h i) (N.zero-add m) in
+    total-blend l c u (J.shift (t - 1 - m) q) (aligned p a m w h t lt)
+        ∙ rw (total-shift q (t - 1 - m),full,end) (cross l c (total u) (total q))
+  where
+    cross : (l c x y : ℤ) → l *ᶻ x -ᶻ c *ᶻ y ≡
+        l *ᶻ (x +ᶻ c) -ᶻ c *ᶻ (y +ᶻ l)
+    cross l c x y = simp ring_laws (omega linear)
+
+carry-law : (o v l r q c k : ℤ) → o *ᶻ v ≡ k *ᶻ q +ᶻ r →
+    o *ᶻ (v *ᶻ l) ≡ k *ᶻ (l *ᶻ q +ᶻ c) +ᶻ (l *ᶻ r -ᶻ c *ᶻ k)
+carry-law o v l r q c k e =
+    sym (Z.mul_assoc _ _ _) ∙ ap (◌*ᶻ l) e ∙ balance l r q c k
+  where
+    balance : (l r q c k : ℤ) →
+        (k *ᶻ q +ᶻ r) *ᶻ l ≡ k *ᶻ (l *ᶻ q +ᶻ c) +ᶻ (l *ᶻ r -ᶻ c *ᶻ k)
+    balance l r q c k = simp ring_laws (omega linear)
+
+abbrev pub Replay : S.Vec → S.Vec → ℕ → ℕ → ℕ → ℕ → S.Vec → ℕ → Type 0
+Replay p a n m w h y j =
+    let out = S.run p a n m w h j in
+    let l = W.read a h m in
+    let v = A.power l j in
+    (W.read out w 0 ≡ W.read p w 0 *ᶻ v) ×
+    (total (poly p n w 1) *ᶻ v ≡ total (poly a (suc m) h 0) *ᶻ quotient y n w l j
+        +ᶻ total (poly out (n - j) w 1))
+
+pub replay : (p a : S.Vec) (n m w h j : ℕ) → j ≤ n - m →
+    length p ≡ (n + 1) * w → S.complete p a n m w h j →
+    Replay p a n m w h (S.run p a n m w h (n - m)) j
+replay p a n m w h zero le size ok =
+    (sym (Z.mul-one _),rw (N.sub-zero n) (Z.mul-one _ ∙ sym
+        (ap (◌+ᶻ total (poly p n w 1)) (Z.mul-zero _) ∙ Z.zero-add _)))
+replay p a n m w h (suc j) le size ok =
+    let y = S.run p a n m w h (n - m) in
+    let u = S.run p a n m w h j in
+    let t = n - j in
+    let lt : m < t = omega only le in
+    let l = W.read a h m in
+    let b = W.read p w 0 in
+    let big : t ≤ n + 1 = omega in
+    let space : t * w ≤ length u =
+        omega only (run-size p a n m w h j,size,N.mul-le-mul_right w big) in
+    let next-row = row u a m w h t lt space ok.1 in
+    let before = replay p a n m w h j (omega only le) size ok.0 in
+    let sub : n - suc j ≡ t - 1 = omega in
+    let numerator = ap (λ r. total (poly (S.pass u a m w h t t) r w 1)) sub
+        ∙ ap (λ (f : F.Form). total f.0) next-row ∙ total-row u a m w h t lt in
+    let denominator = ap (λ (f : F.Form). f.1) next-row ∙ ap (l *ᶻ◌) before.0
+        ∙ Z.mul_comm _ _ ∙ Z.mul_assoc _ _ _ in
+    let high = witness p a n m w h j le in
+    let carry = carry-law (total (poly p n w 1)) (A.power l j) l (total (poly u t w 1))
+        (quotient y n w l j) (W.read u w t) (total (poly a (suc m) h 0)) before.1 in
+    (denominator,rw (high,numerator) carry)
+
+-- The three exact checks on returned data: the denominator, the top
+-- witness and the identity at 1. The identity is a necessary check,
+-- separate from the full polynomial proof in complete.
+pub checksum : (p a : S.Vec) (n m w h : ℕ) (tmp y : S.Vec) →
+    S.Shape p a n m w h tmp → S.Accepted p a n m w h y →
+    let l = W.read a h m in
+    let v = A.power l (n - m) in
+    (W.read y w 0 ≡ W.read p w 0 *ᶻ v) × (W.read y w n ≡ W.read p w n) ×
+    (total (poly p n w 1) *ᶻ v ≡ total (poly a (suc m) h 0) *ᶻ quotient y n w l (n - m)
+        +ᶻ total (poly y m w 1))
+checksum p a n m w h tmp y shape ok =
+    let e : n - (n - m) ≡ m = omega only shape.0.1 in
+    let r = replay p a n m w h (n - m) omega shape.0.7 ok.1 in
+    let top = retained p a n m w h 0 (n - m) n omega omega in
+    rw (ok.0) (r.0,top,rw e at r.1)
+
+-- Resource safety follows from the physical word widths, without a
+-- tight prediction of coefficient growth. In particular cancellation
+-- cannot hide a product that exceeded the original host work limit.
+pub slot-bound : (p : S.Vec) (n w i : ℕ) → S.valid p (length p) →
+    length p ≡ (n + 1) * w → i ≤ n → nat_abs (W.read p w i) < 2 ^ (24 * w)
+slot-bound p n w i valid len le =
+    let room : i * w + w ≤ length p =
+        omega only (len,N.add-mul n 1 w,N.one-mul w,N.mul-le-mul_right w le) in
+    let bound = W.bound p (i * w) w (M.valid p (length p) valid) room in
+    rw (W.bits w) at bound
+
+pub product-bound : (x y : ℤ) (h w : ℕ) →
+    nat_abs x < 2 ^ (24 * h) → nat_abs y < 2 ^ (24 * w) →
+    nat_abs (x *ᶻ y) < 2 ^ (24 * h + 24 * w)
+product-bound x y h w hx hy =
+    let a = N.mul-le-mul_left (nat_abs x) (N.le_of_lt hy) in
+    let b = N.mul-lt-mul_of_pos_right hx (two-pow-pos (24 * w)) in
+    rw (Z.nat_abs-mul x y,N.pow-add 2 (24 * h) (24 * w)) (N.lt_of_le_of_lt a b)
+
+sub-bound : (x y : ℤ) (k : ℕ) → nat_abs x < 2 ^ k → nat_abs y < 2 ^ k →
+    nat_abs (x -ᶻ y) < 2 ^ suc k
+sub-bound x y k hx hy = omega only (hx,hy,Z.nat_abs-add-le x (Z.neg y),
+    Z.nat_abs-neg y,N.pow-suc 2 k)
+
+abbrev pub Bounded : S.Vec → S.Vec → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Bounded p a m w h t i =
+    let x = W.read a h m *ᶻ W.read p w i in
+    let y = W.read a h (i - (t - m)) *ᶻ W.read p w t in
+    (nat_abs x < 2 ^ 32768) × (nat_abs y < 2 ^ 32768) ×
+    (nat_abs (M.target p a m w h t i) < 2 ^ 32768)
+
+pub within : (p a : S.Vec) (n m w h t i : ℕ) → S.valid p (length p) → S.valid a (length a) →
+    length p ≡ (n + 1) * w → length a ≡ (m + 1) * h →
+    w ≤ 384 → h ≤ 171 → m < t → t ≤ n → i < t → Bounded p a m w h t i
+within p a n m w h t i vp va lp la pw ah mt tn it =
+    let j = i - (t - m) in
+    let x = W.read a h m *ᶻ W.read p w i in
+    let y = W.read a h j *ᶻ W.read p w t in
+    let k = 24 * h + 24 * w in
+    let left = product-bound _ _ h w (slot-bound a m h m va la omega)
+                    (slot-bound p n w i vp lp (omega only (it,tn))) in
+    let right = product-bound _ _ h w (slot-bound a m h j va la (omega only (mt,it)))
+                    (slot-bound p n w t vp lp tn) in
+    let cap : k ≤ 32768 = omega only (pw,ah) in
+    let big = N.pow-le-pow_right {n = 2} omega cap in
+    let lhs = N.lt_of_lt_of_le left big in
+    let diff = N.lt_of_lt_of_le (sub-bound x y k left right)
+                   (N.pow-le-pow_right {n = 2} omega {j = 32768} (omega only (pw,ah))) in
+    (lhs,N.lt_of_lt_of_le right big,elim (dec_lt i (t - m)) [
+         yes lt ↦ let e : leb (t - m) i ≡ false = grind in
+                  let z : x -ᶻ Z.𝟘 ≡ x = omega linear in rw (e,z) lhs
+       | no ge ↦ let e : leb (t - m) i ≡ true = grind in rw e diff ])
+
+pub guarded : (p a : S.Vec) (n m w h : ℕ) (tmp : S.Vec) → S.Shape p a n m w h tmp →
+    (j i : ℕ) → j < n - m → i < n - j →
+    let u = S.run p a n m w h j in
+    Bounded (S.pass u a m w h (n - j) i) a m w h (n - j) i
+guarded p a n m w h tmp shape j i lt hi =
+    let u = S.run p a n m w h j in
+    let t = n - j in
+    let vp = M.run-valid p a n m w h j shape.1 in
+    let fit = pass-size u a m w h t i ∙ run-size p a n m w h j ∙ shape.0.7 in
+    within _ a n m w h t i (M.pass-valid u a m w h t i vp) shape.2 fit shape.0.8
+        shape.0.4 shape.0.6 (omega only lt) omega hi
+
+-- Independent adapter replay uses signed remainders. Congruence proves
+-- that genuine outputs pass; residues alone do not identify integers.
+abbrev Match : ℤ → ℤ → Type 0
+Match x r = (V.modulus ∣ (x -ᶻ r)) × V.Small r
+
+remainder : (x : ℤ) → Match x (V.rem x)
+remainder x =
+    let m = V.modulus in
+    (elim (Z.≤-or-< Z.𝟘 x) [
+      inl pos ↦
+        let eq : x -ᶻ x Z.% m ≡ m *ᶻ (x Z./ m) = omega only (linear,Z.mul-div-add-mod x m) in
+        rw ((Z.ltb-eq-false_iff x Z.𝟘).1 pos,eq) (Z.dvd-mul_right _ _)
+    | inr neg ↦
+        let eq : x -ᶻ Z.neg (Z.neg x Z.% m) ≡ Z.neg (m *ᶻ (Z.neg x Z./ m)) =
+             omega only (linear,Z.mul-div-add-mod (Z.neg x) m) in
+        rw ((Z.ltb-eq-true_iff x Z.𝟘).1 neg,eq) (Z.dvd-neg _ (Z.dvd-mul_right _ _))
+    ],V.small x)
+
+product : {a b x y : ℤ} → Match a x → Match b y →
+    V.modulus ∣ (a *ᶻ b -ᶻ x *ᶻ y)
+product {a} {b} {x} {y} l r =
+    let m = V.modulus in
+    let f = Z.dvd_trans m l.0 (Z.dvd-mul_right _ b) in
+    let g = Z.dvd_trans m r.0 (Z.dvd-mul_right _ x) in
+    let e : a *ᶻ b -ᶻ x *ᶻ y ≡ (a -ᶻ x) *ᶻ b +ᶻ (b -ᶻ y) *ᶻ x =
+        simp ring_laws (omega linear) in
+    rw e (Z.dvd-add m f g)
+
+divisible-zero : (x : ℤ) → V.modulus ∣ x → V.rem x ≡ Z.𝟘
+divisible-zero x h = elim (Z.≤-or-< Z.𝟘 x) [
+    inl pos ↦ rw ((Z.ltb-eq-false_iff x Z.𝟘).1 pos) (Z.mod-eq-zero_of_dvd V.modulus h)
+  | inr neg ↦ rw ((Z.ltb-eq-true_iff x Z.𝟘).1 neg)
+        (ap Z.neg (Z.mod-eq-zero_of_dvd V.modulus (Z.dvd-neg _ h)) ∙ Z.neg-zero) ]
+
+accept : {x r : ℤ} → Match x r → V.rem (V.rem x -ᶻ r) ≡ Z.𝟘
+accept {x} {r} h =
+    let e : V.rem x -ᶻ r ≡ (x -ᶻ r) +ᶻ Z.neg (x -ᶻ V.rem x) = omega linear in
+    divisible-zero _ (rw e (Z.dvd-add _ h.0 (Z.dvd-neg _ (remainder x).0)))
+
+-- c is the high slot when a correction applies, zero otherwise.
+-- A monic residue and a vanishing c skip the entire update.
+abbrev pub mod-cell : ℤ → ℤ → ℤ → ℤ → ℤ
+mod-cell l x c y =
+    let v = V.rem (l *ᶻ x -ᶻ y *ᶻ c) in
+    cond (Z.eqb l Z.𝟙) (cond (Z.eqb c Z.𝟘) x v) v
+
+skip : (l x c y : ℤ) → V.Small x → Match (l *ᶻ x -ᶻ y *ᶻ c) (mod-cell l x c y)
+skip l x c y small = elim (Z.ℤ_discrete l Z.𝟙) [
+    no ne ↦ rw ((Z.eqb-eq-false_iff _ _).1 ne) (remainder _)
+  | yes e ↦ rw ((Z.eqb-eq-true_iff _ _).1 e) (elim (Z.ℤ_discrete c Z.𝟘) [
+        no nz ↦ rw ((Z.eqb-eq-false_iff _ _).1 nz) (remainder _)
+      | yes z ↦
+          let t : l *ᶻ x -ᶻ y *ᶻ c -ᶻ x ≡ Z.𝟘 = rw (e,z) (simp ring_laws (omega linear)) in
+          rw ((Z.eqb-eq-true_iff _ _).1 z) (rw t (Z.dvd-zero _),small) ]) ]
+
+abbrev pub mod-update : Bool → ℤ → ℤ → ℤ → ℤ → ℤ
+mod-update active l x c y = mod-cell l x (cond active c Z.𝟘) y
+
+mod-match : (l x c y u v r z : ℤ) → Match l u → Match x v → Match c r → Match y z →
+    Match (l *ᶻ x -ᶻ y *ᶻ c) (mod-cell u v r z)
+mod-match l x c y u v r z hl hx hc hy =
+    let a = product hl hx in
+    let b = product hy hc in
+    let d = skip u v r z hx.1 in
+    let e : l *ᶻ x -ᶻ y *ᶻ c -ᶻ mod-cell u v r z ≡
+          (l *ᶻ x -ᶻ u *ᶻ v) +ᶻ Z.neg (y *ᶻ c -ᶻ z *ᶻ r)
+          +ᶻ (u *ᶻ v -ᶻ z *ᶻ r -ᶻ mod-cell u v r z) = omega linear in
+    (rw e (Z.dvd-add _ (Z.dvd-add _ a (Z.dvd-neg _ b)) d.0),d.1)
+
+update-match : (active : Bool) (l x c y u v r z : ℤ) →
+    Match l u → Match x v → Match c r → Match y z →
+    Match (l *ᶻ x -ᶻ cond active (y *ᶻ c) Z.𝟘) (mod-update active u v r z)
+update-match true l x c y u v r z hl hx hc hy = mod-match l x c y u v r z hl hx hc hy
+update-match false l x c y u v r z hl hx hc hy =
+    let zero : Match Z.𝟘 Z.𝟘 =
+        (rw (show-zero Z.𝟘) (Z.dvd-zero _),omega linear) in
+    let part = mod-match l x Z.𝟘 y u v Z.𝟘 z hl hx zero hy in
+    rw (Z.mul-zero y) at part
+  where
+    show-zero : (a : ℤ) → a -ᶻ a ≡ Z.𝟘
+    show-zero a = omega linear
+
+-- Slot indices in the replay are one-based, matching the packed
+-- polynomial. The denominator is checked separately by checksum.
+abbrev pub residues : S.Vec → S.Vec → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℤ
+residues p a n m w h zero i = V.rem (W.read p w i)
+residues p a n m w h (suc j) i =
+    let t = n - j in
+    let old = residues p a n m w h j in
+    cond (ltb i t)
+        (mod-update (leb (t - m) i) (V.rem (W.read a h m)) (old i) (old t)
+            (V.rem (W.read a h (i - (t - m))))) (old i)
+
+matching : (p a : S.Vec) (n m w h j : ℕ) → j ≤ n - m →
+    length p ≡ (n + 1) * w → S.complete p a n m w h j →
+    (i : ℕ) → Match (W.read (S.run p a n m w h j) w i) (residues p a n m w h j i)
+matching p a n m w h zero le size ok i = remainder _
+matching p a n m w h (suc j) le size ok i =
+    let t = n - j in
+    let u = S.run p a n m w h j in
+    let prior = matching p a n m w h j (omega only le) size ok.0 in
+    elim (dec_lt i t) [
+      yes lt ↦
+          let within : t ≤ n + 1 = omega in
+          let space : t * w ≤ length u = omega only (size,run-size p a n m w h j,
+                   N.mul-le-mul_right w within) in
+          let check : ltb i t ≡ true = grind in
+          rw (check,written u a m w h t t omega space ok.1 i lt)
+              (update-match (leb (t - m) i) _ _ _ _ _ _ _ _
+                 (remainder (W.read a h m)) (prior i) (prior t)
+                 (remainder (W.read a h (i - (t - m)))))
+    | no ge ↦
+          let check : ltb i t ≡ false = grind in
+          rw (check,fresh u a m w h t t i (omega only ge)) (prior i) ]
+
+-- At each host update both products and their difference are exact
+-- integers in the binary64 range. This includes negative residues.
+pub safe-number : (p a : S.Vec) (n m w h j : ℕ) → j < n - m →
+    length p ≡ (n + 1) * w → S.complete p a n m w h j → (i : ℕ) →
+    let t = n - j in
+    let old = residues p a n m w h j in
+    let left = V.rem (W.read a h m) *ᶻ old i in
+    let right = V.rem (W.read a h (i - (t - m))) *ᶻ old t in
+    (nat_abs left < 4503599627370496) × (nat_abs right < 4503599627370496) ×
+    (nat_abs (left -ᶻ right) < 9007199254740992)
+safe-number p a n m w h j le size ok i =
+    let t = n - j in
+    let old = matching p a n m w h j (omega only le) size ok in
+    V.exact-integer _ _ _ _ (V.small (W.read a h m)) (old i).1
+        (V.small (W.read a h (i - (t - m)))) (old t).1
+
+pub residue : (p a : S.Vec) (n m w h : ℕ) (tmp y : S.Vec) →
+    S.Shape p a n m w h tmp → S.Accepted p a n m w h y →
+    (i : ℕ) → V.rem (V.rem (W.read y w i) -ᶻ residues p a n m w h (n - m) i) ≡ Z.𝟘
+residue p a n m w h tmp y shape ok i =
+    rw (ok.0) (accept (matching p a n m w h (n - m) omega shape.0.7 ok.1 i))
+
+-- Active coefficients and discarded witnesses are both read in signed
+-- pairs. The payload bound guarantees room even for a noncanonical sign.
+pub readback : (p a : S.Vec) (n m w h : ℕ) (tmp y : S.Vec) →
+    S.Shape p a n m w h tmp → S.Accepted p a n m w h y →
+    (i : ℕ) → i ≤ n →
+    let v = M.pairs y (i * w) w in
+    (v ≡ W.read y w i) × (nat_abs v < 2 ^ (24 * w)) ×
+    (V.rem (V.rem v -ᶻ residues p a n m w h (n - m) i) ≡ Z.𝟘)
+readback p a n m w h tmp y shape ok i hi =
+    let len = ap length ok.0 ∙ run-size p a n m w h (n - m) ∙ shape.0.7 in
+    let eq = M.paired p a n m w h tmp y shape ok len i hi in
+    let bound = (M.payload p a n m w h tmp y shape ok len i hi).1 in
+    (eq,rw eq bound,rw eq (residue p a n m w h tmp y shape ok i))

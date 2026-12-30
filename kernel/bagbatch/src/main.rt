@@ -1,0 +1,244 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Digit = (usize, usize, usize, usize);
+
+// Width, local row base, result row base, parent count, digit start, digit count.
+type Bag = (usize, usize, usize, usize, usize, usize);
+
+// The first live factor initializes the entire scratch vector. Do not
+// clear it and then add into zeros, or touch it for an invalid first row.
+fn load(t: &mut [u32], values: &[u32], base: usize) -> bool
+    ensures { result ≡ true → t.new ≡ specs.load t.old values.now base (length t.old) }
+{
+    if base > values.len() || t.len() > values.len() - base { return false; }
+    let mut i = 0usize;
+    while i < t.len() {
+        t[i] = values[base+i];
+        i += 1;
+    }
+    true
+}
+
+// Add the entire packed score, least significant word first. A spill
+// out of the final word invalidates the batch, never just a candidate.
+fn add(t: &mut [u32], values: &[u32], base: usize) -> bool
+    ensures {
+        result ≡ true → (t.new,0) ≡ specs.add t.old values.now base (length t.old)
+    }
+{
+    if base > values.len() || t.len() > values.len() - base { return false; }
+    let mut i = 0usize;
+    let mut carry = 0u64;
+    while i < t.len() {
+        let v = t[i] as u64 + values[base+i] as u64 + carry;
+        t[i] = (v % 4294967296) as u32;
+        carry = v / 4294967296;
+        i += 1;
+    }
+    carry == 0
+}
+
+// The local cost occupies the first vector. Only child projections use
+// digit instructions, and their inputs must precede this entire bag.
+fn score(flat: usize, b: Bag, ds: &[Digit], offsets: &[usize], values: &[u32],
+         choices: &[usize], out: &[u32], t: &mut [u32]) -> Option<bool>
+    ensures {
+        (ok : Bool) → result ≡ Some ok →
+          (ok,t.new) ≡ specs.score flat b ds.now offsets.now values.now choices.now out.now t.old
+    }
+{
+    let Some(slot) = b.1.checked_add(flat) else { return None; };
+    if slot >= offsets.len() { return None; }
+    let offset = offsets[slot];
+    if offset == 0 { return Some(false); }
+    if !load(t,values,offset-1) { return None; }
+    let mut index = 0usize;
+    for &d in ds {
+        if d.0 == 0 || d.1 == 0 { return None; }
+        let Some(term) = ((flat / d.0) % d.1).checked_mul(d.2) else { return None; };
+        let Some(pos) = index.checked_add(term) else { return None; };
+        index = pos;
+        if d.3 != 0 {
+            let Some(row) = (d.3 - 1).checked_add(index) else { return None; };
+            if row >= b.2 || row >= choices.len() { return None; }
+            if choices[row] == 8 { return Some(false); }
+            let Some(start) = row.checked_mul(t.len()) else { return None; };
+            if !add(t,out,start) { return None; }
+            index = 0;
+        }
+    }
+    Some(true)
+}
+
+// The highest unequal word wins. Equal scores preserve the first label.
+fn less(t: &[u32], out: &[u32], start: usize) -> bool
+    requires { start + length t.now ≤ length out.now }
+    ensures { result ≡ specs.less t.now out.now start (length t.now) }
+{
+    let mut i = t.len();
+    while i > 0 {
+        i -= 1;
+        let x = t[i];
+        let y = out[start+i];
+        if x != y { return x < y; }
+    }
+    false
+}
+
+fn store(t: &[u32], out: &mut [u32], start: usize)
+    requires { start + length t.now ≤ length out.old }
+    ensures { out.new ≡ specs.store t.now out.old start (length t.now) }
+{
+    let mut i = 0usize;
+    while i < t.len() {
+        out[start+i] = t[i];
+        i += 1;
+    }
+}
+
+fn choose(base: usize, b: Bag, ds: &[Digit], offsets: &[usize], values: &[u32],
+          choices: &[usize], t: &mut [u32], out: &mut [u32], start: usize) -> Option<usize>
+    requires { start + length t.old ≤ length out.old }
+    ensures {
+        (k : ℕ) → result ≡ Some k →
+        (k,t.new,out.new) ≡ specs.choose base b ds.now offsets.now values.now choices.now t.old out.old start b.0
+    }
+{
+    let mut best = 8usize;
+    let mut label = 0usize;
+    while label < b.0 {
+        let Some(flat) = base.checked_add(label) else { return None; };
+        let Some(ok) = score(flat,b,ds,offsets,values,choices,out,t) else { return None; };
+        if ok && (best == 8 || less(t,out,start)) {
+            store(t,out,start);
+            best = label;
+        }
+        label += 1;
+    }
+    Some(best)
+}
+
+fn table(b: Bag, ds: &[Digit], offsets: &[usize], values: &[u32], t: &mut [u32],
+         choices: &mut [usize], out: &mut [u32]) -> bool
+    ensures {
+        result ≡ true → (choices.new,t.new,out.new) ≡
+          specs.table b ds.now offsets.now values.now (choices.old,t.old,out.old) b.3
+    }
+{
+    let mut i = 0usize;
+    while i < b.3 {
+        let Some(base) = i.checked_mul(b.0) else { return false; };
+        let Some(row) = b.2.checked_add(i) else { return false; };
+        if row >= choices.len() { return false; }
+        let Some(start) = row.checked_mul(t.len()) else { return false; };
+        if start > out.len() || t.len() > out.len() - start { return false; }
+        let Some(k) = choose(base,b,ds,offsets,values,choices,t,out,start) else { return false; };
+        choices[row] = k;
+        i += 1;
+    }
+    true
+}
+
+// Count projected child vectors before filling any table. The host
+// establishes each projection's meaning, the kernel checks all reads.
+fn children(ds: &[Digit]) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → n ≡ specs.factors ds.now (length ds.now) }
+{
+    if ds.len() > 0 && ds[ds.len()-1].3 == 0 { return None; }
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < ds.len() {
+        if ds[i].3 != 0 { n += 1; }
+        i += 1;
+    }
+    if n > 63 { return None; }
+    Some(n)
+}
+
+type Size = (usize,usize,usize,usize); // nodes, decisions, digits, word visits
+
+fn extend(b: Bag, ds: &[Digit], words: usize, prior: Size) -> Option<Size>
+    ensures {
+        (s : specs.Size) → result ≡ Some s → s ≡ specs.extend b ds.now words prior
+    }
+{
+    if b.0 < 2 || b.0 > 8 || b.1 != prior.0 || b.2 != prior.1 || b.3 == 0 || b.4 != prior.2 {
+        return None;
+    }
+    let Some(end) = b.4.checked_add(b.5) else { return None; };
+    if end > ds.len() { return None; }
+    let Some(n) = children(&ds[b.4..end]) else { return None; };
+    let Some(count) = b.0.checked_mul(b.3) else { return None; };
+    let Some(nodes) = prior.0.checked_add(count) else { return None; };
+    let Some(parents) = prior.1.checked_add(b.3) else { return None; };
+    let Some(factors) = n.checked_add(1) else { return None; };
+    let Some(visits) = count.checked_mul(factors) else { return None; };
+    let Some(cost) = visits.checked_mul(words) else { return None; };
+    let Some(work) = prior.3.checked_add(cost) else { return None; };
+    Some((nodes,parents,end,work))
+}
+
+fn admitted(bags: &[Bag], ds: &[Digit], cells: usize, packed: usize, words: usize,
+            parents: usize, output: usize) -> bool
+    ensures {
+        result ≡ true → specs.Admitted bags.now ds.now cells packed words parents output
+    }
+{
+    if bags.len() == 0 || bags.len() > 64 || ds.len() > 1024 || cells > 65536 { return false; }
+    if words == 0 || words > 4112 || packed > 8388608 || output > 8388608 || parents > 32768 {
+        return false;
+    }
+    if 48*bags.len() + 32*ds.len() + 8*cells + 8*parents + 4*(words+packed+output) > 33554432 {
+        return false;
+    }
+    let Some(size) = parents.checked_mul(words) else { return false; };
+    if size != output { return false; }
+    let mut tally = (0usize,0usize,0usize,0usize);
+    let mut i = 0usize;
+    while i < bags.len() {
+        let Some(next) = extend(bags[i],ds,words,tally) else { return false; };
+        tally = next;
+        i += 1;
+    }
+    tally.0 == cells && tally.1 == parents && tally.2 == ds.len() && tally.3 <= 33554432
+}
+
+// One batch in elimination order. All winning vectors and labels stay
+// in their assigned row. A partial write is never a successful batch.
+pub fn bag_batch(bags: &[Bag], ds: &[Digit], offsets: &[usize], values: &[u32],
+                 t: &mut [u32], choices: &mut [usize], out: &mut [u32]) -> bool
+    ensures limits {
+        result ≡ true → specs.Admitted bags.now ds.now (length offsets.now) (length values.now)
+            (length t.old) (length choices.old) (length out.old)
+    }
+    ensures exact {
+        result ≡ true → (choices.new,t.new,out.new) ≡
+          specs.batch bags.now ds.now offsets.now values.now (choices.old,t.old,out.old)
+    }
+{
+    if !admitted(bags,ds,offsets.len(),values.len(),t.len(),choices.len(),out.len()) {
+        return false;
+    }
+    for &b in bags {
+        let Some(end) = b.4.checked_add(b.5) else { return false; };
+        if end > ds.len() { return false; }
+        if !table(b,&ds[b.4..end],offsets,values,t,choices,out) { return false; }
+    }
+    true
+}
+
+fn main() -> u8 {
+    // Two live child rows. At the root only label one wins, with carry.
+    let bags = [(2usize,0usize,0usize,2usize,0usize,0usize),(2,4,2,1,0,1)];
+    let ds = [(1usize,2usize,1usize,1usize)];
+    let offsets = [1usize,0,3,3,5,7];
+    let values = [3u32,0,4294967295,0,1,1,1,0];
+    let mut t = [7u32;2];
+    let mut choices = [8usize;3];
+    let mut out = [9u32;6];
+    if !bag_batch(&bags,&ds,&offsets,&values,&mut t,&mut choices,&mut out) { return 1; }
+    if choices[0] != 0 || choices[1] != 0 || choices[2] != 1 { return 2; }
+    if out[4] != 0 || out[5] != 1 { return 3; }
+    0
+}

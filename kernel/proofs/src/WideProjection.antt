@@ -1,0 +1,774 @@
+-- Internal display of an already certified optimum. Source represents
+-- a signed integer over a positive denominator, not a promise that
+-- rationalFromIntegers will accept it within its 4096-bit limits.
+use Flow.FlowReceipt as F
+use Flow.DyadicWords as W
+use Flow.QRoundNearest as G
+use Flow.QRoundWide as T
+use Flow.CertifiedProjection as H
+use Flow.CertifiedAnswer as A
+use Flow.WideObjective as V
+from Flow.FlowReceipt use Source, read, display
+from Flow.Certificates use On, dot, transpose_rows
+from Flow.MixedSearch use Best
+from Flow.Simplex use Equalities, Reduced, phase-two-cert
+use native.Rat as Q
+use native.Int as Z
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Rat use ℚ, 𝟘, nat, neg, sound, computes, ◌//◌
+from native.Int use ℤ, of_nat, nat_abs, ◌≤◌ as ◌≤ᶻ◌, ◌<◌ as ◌<ᶻ◌
+from native.Gcd use gcd
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length, get_or
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false
+from std.Logic.Dec use and
+from std.Option use Option, none, some, none-ne-some, some-injective
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr, ite, if_pos, if_neg
+from std.Path use ◌≡◌, refl, ap, ap₂, subst, sym, ◌∙◌
+
+-- In a successful call the raw pair is nonnegative with positive
+-- denominator. This characterizes the conversion without narrowing
+-- either operand, including when the accelerator refuses the input.
+abbrev pub Admissible : ℤ → ℤ → Type 0
+Admissible n d =
+    (Z.𝟘 ≤ᶻ n) × (Z.𝟘 <ᶻ d) × (nat_abs n < 2 ^ 16384) × (nat_abs d < 2 ^ 16384)
+
+abbrev pub raw : (n d : ℤ) → Admissible n d → Source
+raw n d h = (n,nat_abs d,omega (Z.linear,h.1))
+
+pub pair : (n d : ℤ) (h : Admissible n d) →
+    let s = raw n d h in
+    (s.0 ≡ n) × (of_nat s.1 ≡ d) × T.Guard s.0 s.1 × (𝟘 Q.≤ read s)
+pair n d h =
+    let s = raw n d h in
+    (refl,omega (Z.linear,h.1),(h.2,s.2,h.3),
+      subst (λ t. t Q.≤ read s) (Q.zero-fraction 1)
+       ((Q.fraction-≤_iff Z.𝟘 n (N.zero-lt-suc 0) s.2).1
+         (rw (Z.zero-mul _,Z.mul-one _) h.0)))
+
+abbrev pub Ready : Source → Type 0
+Ready s = T.Guard s.0 s.1 × (Z.𝟘 ≤ᶻ s.0) × H.Finite s
+
+abbrev pub Hit : Source → Option ℤ → ℕ → Type 0
+Hit s reply u = (Z.𝟘 ≤ᶻ s.0) × (T.guarded s.0 s.1 reply ≡ some u)
+
+pub nonnegative : (s : Source) → Z.𝟘 ≤ᶻ s.0 → 𝟘 Q.≤ read s
+nonnegative s h =
+    subst (λ t. t Q.≤ read s) (Q.zero-fraction 1)
+       ((Q.fraction-≤_iff Z.𝟘 s.0 (N.zero-lt-suc 0) s.2).1
+         (rw (Z.zero-mul _,Z.mul-one _) h))
+
+pub project : (s : Source) (reply : Option ℤ) (u : ℕ) →
+    Hit s reply u ↔ (Ready s × (u ≡ display s))
+project s reply u =
+    let a = nat_abs s.0 in
+    let n = G.complete a s.1 s.2 in
+    let accept = T.accepted s.0 s.1 reply u in
+    let eq : Z.𝟘 ≤ᶻ s.0 → display s ≡ H.magnitude s =
+       λ nn. rw (H.sign s (nonnegative s nn)) (N.zero-add _) in
+    ((λ h.
+        let ok = accept.0 h.1 in
+        let e = G.unique a s.1 u _ ok.2 n in
+        ((ok.0,h.0,rw (sym e) ok.1), e ∙ sym (eq h.0))),
+     λ h. let r = h.1 ∙ eq h.0.1 in
+        (h.0.1,accept.1 (h.0.0,rw r h.0.2,rw r n)))
+
+pub nearest : (s : Source) (reply : Option ℤ) (u : ℕ) → Hit s reply u →
+    G.Nearest (nat_abs s.0) s.1 u × F.Rounded s u × (H.visible s ≡ some u)
+nearest s reply u hit =
+    let h = (project s reply u).0 hit in
+    (((T.accepted s.0 s.1 reply u).0 hit.1).2,rw h.1 (F.once s),
+     (H.shown s u).1 (h.0.2,sym h.1))
+
+pub independent : (s : Source) (left right : Option ℤ) (u : ℕ) →
+    Hit s left u → Hit s right u
+independent s left right u h = (project s right u).1 ((project s left u).0 h)
+
+-- JavaScript visits j=0,...,cost.length-1 even if cost[j] is zero.
+-- A map is a partial function on these natural keys with finite support.
+-- size counts every key, including shadowed keys or out-of-range entries.
+abbrev pub Slots : Type 0
+Slots = ℕ → Option Source
+
+abbrev pub columns : ℕ → ℕ → List ℕ
+columns j zero = []
+columns j (suc k) = j ∷ columns (suc j) k
+
+pub order : (j k : ℕ) → (length (columns j k) ≡ k) ×
+    ((i : ℕ) → i < k → get_or (columns j k) i 0 ≡ j + i)
+order j zero = (refl,λ i bad. absurd (omega only bad))
+order j (suc k) = (ap suc (order (suc j) k).0,go (order (suc j) k).1)
+  where
+    go : ((i : ℕ) → i < k → get_or (columns (suc j) k) i 0 ≡ suc j + i) →
+         (i : ℕ) → i < suc k → get_or (columns j (suc k)) i 0 ≡ j + i
+    go b zero h = sym (N.add-zero j)
+    go b (suc i) h = b i omega ∙ (omega)
+
+pub exactly-once : (n i j : ℕ) → i < n → j < n →
+    (get_or (columns 0 n) i 0 ≡ get_or (columns 0 n) j 0) ↔ (i ≡ j)
+exactly-once n i j a b =
+    ((λ h. omega only ((order 0 n).1 i a,(order 0 n).1 j b,h)),
+     λ eq. ap (λ k. get_or (columns 0 n) k 0) eq)
+
+abbrev pub select : Option Source → Option Source → Option Source
+select none private = private
+select (some s) private = some s
+
+abbrev pub chosen : Slots → Slots → Slots
+chosen public private j = select (public j) (private j)
+
+abbrev pub Exclusive : Option Source → Option Source → Source → Type 0
+Exclusive a b x = ((a ≡ some x) × (b ≡ none)) ⊎ ((a ≡ none) × (b ≡ some x))
+
+abbrev occupied : Option Source → ℕ
+occupied none = 0
+occupied (some x) = 1
+
+abbrev billed : Option Source → ℕ
+billed none = 1
+billed (some x) = 0
+
+pub slot : (a b : Option Source) (x : Source) → select a b ≡ some x →
+    (billed a ≤ occupied b) × ((billed a ≡ occupied b) ↔ Exclusive a b x)
+slot none none x h = absurd (none-ne-some _ h)
+slot none (some t) x h = (omega,((λ _. inr (refl,h)),λ _. refl))
+slot (some s) none x h = (omega,((λ _. inl (h,refl)),λ _. refl))
+slot (some s) (some t) x h =
+    (omega,((λ eq. absurd (omega only eq)),λ bad. elim bad [
+       inl p ↦ absurd (none-ne-some _ (sym p.1))
+     | inr p ↦ absurd (none-ne-some _ (sym p.0)) ]))
+
+abbrev pub keys : Slots → List ℕ → ℕ
+keys m [] = 0
+keys m (j ∷ js) = occupied (m j) + keys m js
+
+abbrev pub used : Slots → List ℕ → ℕ
+used slots [] = 0
+used slots (j ∷ js) = billed (slots j) + used slots js
+
+pub counted : (is : List ℕ) (slots m : Slots) (x : ℕ → Source) →
+    On is (λ i. chosen slots m i ≡ some (x i)) →
+    (used slots is ≤ keys m is) ×
+    ((used slots is ≡ keys m is) ↔ On is (λ i. Exclusive (slots i) (m i) (x i)))
+counted [] slots m x present = (omega,((λ _. tt),λ _. refl))
+counted (i ∷ is) slots m x present =
+    let a = slot (slots i) (m i) (x i) present.0 in
+    let b = counted is slots m x present.1 in
+    (omega only (a.0,b.0),
+      ((λ eq. (a.1.0 (omega only (a.0,b.0,eq)),b.1.0 (omega only (a.0,b.0,eq)))),
+       λ ok. omega only (a.1.1 ok.0,b.1.1 ok.1)))
+
+pub split : (m : Slots) (j n k : ℕ) →
+    keys m (columns j (n + k)) ≡ keys m (columns j n) + keys m (columns (j + n) k)
+split m j zero k = rw (N.zero-add k,N.add-zero j) (sym (N.zero-add _))
+split m j (suc n) k =
+    let e : suc j + n ≡ j + suc n = omega in
+    let p = split m (suc j) n k in
+    rw (N.suc-add n k,sym e) (omega only p)
+
+pub empty : (m : Slots) (j k : ℕ) → keys m (columns j k) ≡ 0 →
+    (i : ℕ) → j ≤ i → i < j + k → m i ≡ none
+empty m j zero h i lo hi = absurd (omega only (lo,hi))
+empty m j (suc k) h i lo hi = elim (ℕ_discrete i j) [
+    yes e ↦ ap m e ∙ nil (m j) (omega only h)
+  | no ne ↦ empty m (suc j) k (omega only h) i (omega only (lo,ne)) (omega only hi) ]
+  where
+    nil : (a : Option Source) → occupied a ≡ 0 → a ≡ none
+    nil none _ = refl
+    nil (some t) z = absurd (omega only z)
+
+-- k only bounds the support beyond n. No premise restricts a key to
+-- its intended index range or presupposes the absence of overlap.
+abbrev pub Size : Slots → ℕ → ℕ → Type 0
+Size m n size = (k : ℕ) × (keys m (columns 0 (n + k)) ≡ size) ×
+    ((i : ℕ) → n + k ≤ i → m i ≡ none)
+
+pub coverage : (n size : ℕ) (slots m : Slots) (x : ℕ → Source) →
+    Size m n size → On (columns 0 n) (λ i. chosen slots m i ≡ some (x i)) →
+    used slots (columns 0 n) ≡ size →
+    On (columns 0 n) (λ i. Exclusive (slots i) (m i) (x i)) ×
+    ((i : ℕ) → n ≤ i → m i ≡ none)
+coverage n size slots m x bound present eq =
+    let k = bound.0 in
+    let h = counted (columns 0 n) slots m x present in
+    let total : size ≡ keys m (columns 0 n) + keys m (columns n k) =
+        sym bound.1 ∙ (rw (N.zero-add n) at (split m 0 n k)) in
+    let z = empty m n k (omega only (h.0,eq,total)) in
+    (h.1.0 (omega only (h.0,eq,total)),λ i lo. elim (dec_lt i (n + k)) [
+       yes lt ↦ z i lo lt
+     | no ge ↦ bound.2 i (omega only ge) ])
+
+-- A callback either supplies a present, nonnegative coordinate and
+-- its verified finite word, or refuses the entire reconstruction.
+abbrev pub Point : Type 0
+Point = ℕ → Source
+
+abbrev pub Replies : Type 0
+Replies = ℕ → Option ℤ
+
+abbrev resolve : Option Source → Source
+resolve none = F.origin
+resolve (some x) = x
+
+abbrev pub point : Slots → Slots → Point
+point slots m i = resolve (chosen slots m i)
+
+abbrev pub load : Option Source → Option ℤ → Option ℕ
+load none reply = none
+load (some s) reply =
+    ite (Z.dec_lt s.0 Z.𝟘) none (T.guarded s.0 s.1 reply)
+
+pub loaded : (v : Option Source) (reply : Option ℤ) (u : ℕ) →
+    load v reply ≡ some u → (v ≡ some (resolve v)) × Hit (resolve v) reply u
+loaded none reply u h = absurd (none-ne-some _ h)
+loaded (some s) reply u h =
+    let valid = T.guarded s.0 s.1 reply in
+    let d = Z.dec_lt s.0 Z.𝟘 in
+    elim (Z.dec_lt s.0 Z.𝟘) [
+      yes neg ↦ absurd (none-ne-some _ (sym (if_pos d neg none valid) ∙ h))
+    | no nn ↦ (refl,(omega (Z.linear,nn),sym (if_neg d nn none valid) ∙ h)) ]
+
+pub allowed : (s : Source) (reply : Option ℤ) → Ready s →
+    load (some s) reply ≡ some (display s)
+allowed s reply h =
+    let ok = (project s reply _).1 (h,refl) in
+    if_neg (Z.dec_lt s.0 Z.𝟘) (λ neg. omega (Z.linear,neg,ok.0)) none _ ∙ ok.1
+
+abbrev bind : {X Y : Type 0} → Option X → (X → Option Y) → Option Y
+bind none f = none
+bind (some x) f = f x
+
+unpack : {X Y : Type 0} (v : Option X) (f : X → Option Y) (y : Y) →
+    bind v f ≡ some y → (x : X) × (v ≡ some x) × (f x ≡ some y)
+unpack none f y h = absurd (none-ne-some _ h)
+unpack (some x) f y h = (x,refl,h)
+
+abbrev pub Work : Type 0
+Work = List ℕ × Source
+
+abbrev push : ℕ → Work → Option Work
+push u w = some (u ∷ w.0,w.1)
+
+-- This loop reads the coordinate before calling advance, including
+-- when a zero coefficient will skip the arithmetic packet. All costs
+-- have already been decoded as finite dyadic rationals.
+abbrev pub scan : List ℕ → Slots → Slots → Point → V.Feed ℕ → Replies →
+    Source → ℕ → Option Work
+scan [] slots m c feed replies a paid = some ([],a)
+scan (i ∷ is) slots m c feed replies a paid =
+    let v = chosen slots m i in
+    let x = resolve v in
+    bind (load v (replies i)) (λ u.
+      bind (V.advance a x (c i) paid (feed i a)) (λ b.
+        bind (scan is slots m c feed replies b (paid + V.fee x (c i))) (push u)))
+
+abbrev pub Read : List ℕ → Slots → Slots → Point → Type 0
+Read is slots m x = On is (λ i. chosen slots m i ≡ some (x i)) ×
+    On is (λ i. Ready (x i))
+
+pub decompose : (is : List ℕ) (slots m : Slots) (c : Point) (feed : V.Feed ℕ)
+    (replies : Replies) (a : Source) (paid : ℕ) (w : Work) →
+    scan is slots m c feed replies a paid ≡ some w →
+    let x = point slots m in
+    Read is slots m x × (w.0 ≡ H.packed is x) ×
+    (V.run is x c feed a paid ≡ some w.1)
+decompose [] slots m c feed replies a paid w h =
+    let e = some-injective ([],a) w h in
+    ((tt,tt),ap (λ z. z.0) (sym e),ap (λ z. some z.1) e)
+decompose (i ∷ is) slots m c feed replies a paid w h =
+    let x = point slots m in
+    let v = chosen slots m i in
+    let op = V.advance a (x i) (c i) paid (feed i a) in
+    let next = λ (b : Source). scan is slots m c feed replies b (paid + V.fee (x i) (c i)) in
+    let take = unpack (load v (replies i)) (λ u. bind op (λ b. bind (next b) (push u))) w h in
+    let u = take.0 in
+    let got = loaded v (replies i) u take.1 in
+    let cell = (project (x i) (replies i) u).0 got.1 in
+    let add = unpack op (λ b. bind (next b) (push u)) w take.2 in
+    let rest = unpack (next add.0) (push u) w add.2 in
+    let r = rest.0 in
+    let e = some-injective {A = Work} (u ∷ r.0,r.1) w rest.2 in
+    let ih = decompose is slots m c feed replies add.0 (paid + V.fee (x i) (c i)) r rest.1 in
+    let price = λ (b : Source). V.run is x c feed b (paid + V.fee (x i) (c i)) in
+    (((got.0,ih.0.0),(cell.0,ih.0.1)),
+     ap (λ z. z.0) (sym e) ∙ ap₂ ◌∷◌ cell.1 ih.1,
+     ap (λ z. V.follow z price) add.1 ∙ ih.2 ∙ ap (λ z. some z.1) e)
+
+pub compose : (is : List ℕ) (slots m : Slots) (x c : Point) (feed : V.Feed ℕ)
+    (replies : Replies) (a : Source) (paid : ℕ) (t : Source) →
+    Read is slots m x → V.run is x c feed a paid ≡ some t →
+    scan is slots m c feed replies a paid ≡ some (H.packed is x,t)
+compose [] slots m x c feed replies a paid t have h =
+    ap (λ b. some ([],b)) (some-injective a t h)
+compose (i ∷ is) slots m x c feed replies a paid t have h =
+    let op = V.advance a (x i) (c i) paid (feed i a) in
+    let next = paid + V.fee (x i) (c i) in
+    let q = V.previous op (λ b. V.run is x c feed b next) t h in
+    let ih = compose is slots m x c feed replies q.0 next t (have.0.1,have.1.1) q.2 in
+    let v = chosen slots m i in
+    let f = λ (w : Option Source).
+        bind (load w (replies i)) (λ u.
+          bind (V.advance a (resolve w) (c i) paid (feed i a)) (λ b.
+             bind (scan is slots m c feed replies b (paid + V.fee (resolve w) (c i))) (push u))) in
+    let tail = λ (u : ℕ) (b : Source). bind (scan is slots m c feed replies b next) (push u) in
+    ap f have.0.0
+      ∙ ap (λ z. bind z (λ u. bind op (tail u))) (allowed (x i) (replies i) have.1.0)
+      ∙ ap (λ z. bind z (tail (display (x i)))) q.1
+      ∙ ap (λ z. bind z (push (display (x i)))) ih
+
+pub record Job : Type 0 where
+    pub n : ℕ
+    pub len : ℕ
+    pub slots : Slots
+    pub m : Slots
+    pub size : ℕ
+    pub c : Point
+    pub feed : V.Feed ℕ
+    pub replies : Replies
+    pub last : Option ℤ
+
+abbrev pub Result : Type 0
+Result = List ℕ × ℕ
+
+abbrev pub finish : Job → Work → Option Result
+finish a w =
+    bind (V.round w.1 a.last) (λ v.
+      ite (ℕ_discrete (used a.slots (columns 0 a.n)) a.size) (some (w.0,v)) none)
+
+abbrev pub run : Job → Option Result
+run a =
+    ite (ℕ_discrete a.n a.len)
+       (ite (dec_lt 0 a.size)
+          (bind (scan (columns 0 a.n) a.slots a.m a.c a.feed a.replies F.origin 0)
+                (finish a)) none) none
+
+pass : {P X : Type 0} (test : Dec P) (v : Option X) (y : X) →
+    ite test v none ≡ some y → P × (v ≡ some y)
+pass (yes ok) v y h = (ok,h)
+pass (no bad) v y h = absurd (none-ne-some y h)
+
+abbrev pub Accepted : Job → Result → Type 0
+Accepted a out =
+    let is = columns 0 a.n in
+    let x = point a.slots a.m in
+    (a.n ≡ a.len) × (0 < a.size) × (used a.slots is ≡ a.size) ×
+    Read is a.slots a.m x × (out.0 ≡ H.packed is x) ×
+    ((t : Source) × (V.total is x a.c a.feed ≡ some t) × (H.visible t ≡ some out.1))
+
+pub result : (a : Job) (out : Result) → run a ≡ some out → Accepted a out
+result a out hit =
+    let is = columns 0 a.n in
+    let x = point a.slots a.m in
+    let rows = scan is a.slots a.m a.c a.feed a.replies F.origin 0 in
+    let call = bind rows (finish a) in
+    let same = pass (ℕ_discrete a.n a.len) (ite (dec_lt 0 a.size) call none) out hit in
+    let any = pass (dec_lt 0 a.size) call out same.1 in
+    let scanned = unpack rows (finish a) out any.1 in
+    let w = scanned.0 in
+    let test = ℕ_discrete (used a.slots is) a.size in
+    let last = unpack (V.round w.1 a.last) (λ v. ite test (some (w.0,v)) none) out scanned.2 in
+    let ok = pass test (some (w.0,last.0)) out last.2 in
+    let eq = sym (some-injective (w.0,last.0) out ok.1) in
+    let h = decompose is a.slots a.m a.c a.feed a.replies F.origin 0 w scanned.1 in
+    let sum = V.exact is x a.c a.feed w.1 h.2 in
+    (same.0,any.0,ok.0,h.0,ap (λ z. z.0) eq ∙ h.1,
+     (w.1,h.2,sym (V.same w.1 a.last sum.1) ∙ last.1 ∙ ap (λ z. some z.1) (sym eq)))
+
+-- The converse exposes every guard. No reconstruction can succeed
+-- by using a prefix, nor can a bad optional qround reply change a word.
+pub complete : (a : Job) (out : Result) → Accepted a out → run a ≡ some out
+complete a out h =
+    let is = columns 0 a.n in
+    let x = point a.slots a.m in
+    let t = h.5.0 in
+    let rows = scan is a.slots a.m a.c a.feed a.replies F.origin 0 in
+    let call = bind rows (finish a) in
+    let terms = compose is a.slots a.m x a.c a.feed a.replies F.origin 0 t h.3 h.5.1 in
+    let done = V.exact is x a.c a.feed t h.5.1 in
+    let eq = V.same t a.last done.1 ∙ h.5.2 in
+    let test = ℕ_discrete (used a.slots is) a.size in
+    let f = λ (v : ℕ). ite test (some (out.0,v)) none in
+    if_pos (ℕ_discrete a.n a.len) h.0 (ite (dec_lt 0 a.size) call none) none
+      ∙ if_pos (dec_lt 0 a.size) h.1 call none
+      ∙ ap (λ z. bind z (finish a)) (terms ∙ ap (λ us. some (us,t)) (sym h.4))
+      ∙ ap (λ z. bind z f) eq
+      ∙ if_pos test h.2 (some out) none
+
+pub exact : (a : Job) (out : Result) → run a ≡ some out →
+    let is = columns 0 a.n in
+    let x = point a.slots a.m in
+    let v = H.price is a.c (H.point x) in
+    (out.0 ≡ H.packed is x) × (out.1 ≡ display (H.canonical v)) ×
+    F.Rounded (H.canonical v) out.1 × (V.count is x a.c ≤ 4096)
+exact a out hit =
+    let h = result a out hit in
+    let is = columns 0 a.n in
+    let x = point a.slots a.m in
+    let v = H.price is a.c (H.point x) in
+    let t = h.5.0 in
+    let p = V.exact is x a.c a.feed t h.5.1 in
+    let r = (H.shown t out.1).0 h.5.2 in
+    let e = sym r.1 ∙ F.same-display t (H.canonical v) (p.0 ∙ sym (Q.fraction-num-den v)) in
+    (h.4,e,rw e (F.once (H.canonical v)),p.2)
+
+pub checked : (a : Job) (out : Result) (D : (ℕ → ℚ) → Type 0) →
+    Size a.m a.n a.size → run a ≡ some out →
+    let is = columns 0 a.n in
+    let x = point a.slots a.m in
+    let v = H.price is a.c (H.point x) in
+    Best (H.price is a.c) D (H.point x) →
+    A.Answer (H.price is a.c) D v (H.point x) ×
+    On is (λ i. Exclusive (a.slots i) (a.m i) (x i)) ×
+    ((i : ℕ) → a.n ≤ i → a.m i ≡ none) ×
+    On is (λ i. H.View (x i) (display (x i))) ×
+    (out.0 ≡ H.packed is x) × (out.1 ≡ display (H.canonical v)) ×
+    F.Rounded (H.canonical v) out.1
+checked a out D size hit best =
+    let is = columns 0 a.n in
+    let x = point a.slots a.m in
+    let h = result a out hit in
+    let p = coverage a.n a.size a.slots a.m x size h.3.0 h.2 in
+    let price = exact a out hit in
+    let answer = A.restrict (H.price is a.c) D (H.point x) best (λ z. z) D
+       (λ z h. h) (H.point x) best.0 (Q.≤_refl _) in
+    (answer,p.0,p.1,views is x h.3.1,price.0,price.1,price.2)
+  where
+    views : (js : List ℕ) (y : Point) → On js (λ i. Ready (y i)) →
+        On js (λ i. H.View (y i) (display (y i)))
+    views [] y h = tt
+    views (i ∷ js) y h =
+        ((H.independent (y i) (nonnegative (y i) h.0.1) h.0.2).0,views js y h.1)
+
+-- Every positive count of private uses leaves a hole in the original
+-- public array. Even a permissive projection cannot reconstruct it
+-- from public metadata. The mixed retry remains on that public path.
+pub missing : (slots : Slots) (is : List ℕ) (project : Source → Option ℕ) →
+    0 < used slots is → H.gather project is slots ≡ none
+missing slots [] project h = absurd (omega only h)
+missing slots (i ∷ is) project h =
+    elim (dec_lt 0 (used slots is)) [
+      yes pos ↦
+        let e = missing slots is project pos in
+        stop (H.pull project (slots i)) refl e
+    | no z ↦ nil (slots i) refl z ]
+  where
+    stop : (v : Option ℕ) → H.pull project (slots i) ≡ v → H.gather project is slots ≡ none →
+        H.gather project (i ∷ is) slots ≡ none
+    stop none eq tail = rw eq refl
+    stop (some u) eq tail = rw (eq,tail) refl
+    nil : (v : Option Source) → slots i ≡ v → ¬ (0 < used slots is) →
+        H.gather project (i ∷ is) slots ≡ none
+    nil none eq z = rw eq refl
+    nil (some s) eq z = absurd (omega only (h,ap billed eq,z))
+
+pub holes : (a : Job) (out : Result) → run a ≡ some out →
+    let is = columns 0 a.n in
+    (H.gather H.visible is a.slots ≡ none) × (H.gather H.mixed is a.slots ≡ none)
+holes a out hit =
+    let h = result a out hit in
+    let p : 0 < used a.slots (columns 0 a.n) = omega only (h.1,h.2) in
+    (missing a.slots _ H.visible p,missing a.slots _ H.mixed p)
+
+-- lpMinReduced admits only the original, complete branch. The private
+-- map is not a field of the result. E denotes all other state, including
+-- the selected basis, locks, eligibility and remaining solver budget.
+abbrev pub request : Bool → Bool → Job → Option Result
+request false true a = run a
+request _ _ a = none
+
+abbrev pub visible : {E : Type 0} → Bool → Bool → Job → Result → E → Result × Slots × E
+visible source done a old state =
+    (elim (request source done a) [ none ↦ old | some out ↦ out ],a.slots,state)
+
+pub isolated : {E : Type 0} (source done : Bool) (a : Job) (old : Result) (state : E) →
+    let v = visible source done a old state in
+    (v.1 ≡ a.slots) × (v.2 ≡ state) ×
+    ((i : ℕ) → a.slots i ≡ none → v.1 i ≡ none) ×
+    (request source done a ≡ none → v.0 ≡ old) ×
+    (source ≡ true → v.0 ≡ old) × (done ≡ false → v.0 ≡ old)
+isolated source done a old state =
+    (refl,refl,λ i eq. eq,λ e. rw e refl,λ e. rw e refl,λ e. rw e (off source))
+  where
+    off : (flag : Bool) → (visible flag false a old state).0 ≡ old
+    off true = refl
+    off false = refl
+
+-- Preserve the visible hole at every private key, even on success.
+pub private-only : (a : Job) (out : Result) → Size a.m a.n a.size →
+    run a ≡ some out → (i : ℕ) (s : Source) → a.m i ≡ some s →
+    (i < a.n) × (a.slots i ≡ none) × (point a.slots a.m i ≡ s)
+private-only a out size hit i s hs =
+    let h = result a out hit in
+    let x = point a.slots a.m in
+    let p = coverage a.n a.size a.slots a.m x size h.3.0 h.2 in
+    let outside : a.n ≤ i → ⊥ = λ ge. none-ne-some s (sym (p.1 i ge) ∙ hs) in
+    let lt : i < a.n = omega only outside in
+    let present = at 0 a.n p.0 omega (omega only lt) in
+    elim present [
+      inl dup ↦ absurd (none-ne-some s (sym dup.1 ∙ hs))
+    | inr sole ↦ (lt,sole.0,some-injective _ _ (sym sole.1 ∙ hs)) ]
+  where
+    valid : ℕ → Type 0
+    valid j = Exclusive (a.slots j) (a.m j) (point a.slots a.m j)
+    at : (j n : ℕ) → On (columns j n) valid → j ≤ i → i < j + n → valid i
+    at j zero nil lo hi = absurd (omega only (lo,hi))
+    at j (suc n) cells lo hi = elim (ℕ_discrete j i) [
+         yes e ↦ subst valid e cells.0
+       | no ne ↦ at (suc j) n cells.1 (omega only (lo,ne)) (omega only hi) ]
+
+-- Original certified coordinates and serialized coordinates need not
+-- have identical denominators. Any exact cancelling factor is enough.
+-- When serialization fails (for any reason), the original pair is
+-- copied to the private map without first being divided or rounded.
+abbrev pub Cancel : Source → Source → Type 0
+Cancel original saved =
+    V.Input saved × ((g : ℕ) × (original.0 ≡ saved.0 Z.* of_nat g) ×
+                              (original.1 ≡ saved.1 * g))
+
+pub cancel : (original saved : Source) → Cancel original saved →
+    read saved ≡ read original
+cancel original saved h =
+    let g = of_nat h.1.0 in
+    let e = ap of_nat h.1.2 ∙ Z.of_nat-mul saved.1 h.1.0 in
+    (F.matching saved original).0
+      (ap (λ v. saved.0 Z.* v) e ∙ sym (Z.mul_assoc saved.0 (of_nat saved.1) g)
+       ∙ Z.mul_right_comm saved.0 (of_nat saved.1) g
+       ∙ ap (λ v. v Z.* of_nat saved.1) (sym h.1.1))
+
+abbrev pub Store : Source → Option Source → Option Source → Type 0
+Store original none m = m ≡ some original
+Store original (some saved) m = Cancel original saved
+
+pub retrieve : (original : Source) (saved m : Option Source) → Store original saved m →
+    read (resolve (select saved m)) ≡ read original
+retrieve original none m h = ap (λ b. read (resolve b)) h
+retrieve original (some s) m h = cancel original s h
+
+pub restore : (is : List ℕ) (slots m : Slots) (original c : Point) →
+    On is (λ i. Store (original i) (slots i) (m i)) →
+    let x = point slots m in
+    (H.packed is x ≡ H.packed is original) ×
+    (H.price is c (H.point x) ≡ H.price is c (H.point original))
+unfolding dot
+restore [] slots m original c valid = (refl,refl)
+restore (i ∷ is) slots m original c valid =
+    let e = retrieve (original i) (slots i) (m i) valid.0 in
+    let ih = restore is slots m original c valid.1 in
+    (ap₂ ◌∷◌ (F.same-display (point slots m i) (original i) e) ih.0,
+     ap₂ Q.◌+◌ (ap (λ v. v Q.* read (c i)) e) ih.1)
+
+-- The final statement concerns the solver's original point and cost
+-- words. It does not require feasibility of any rounded point.
+pub publish : (a : Job) (out : Result) (original : Point) (bits : ℕ → ℕ)
+    (D : (ℕ → ℚ) → Type 0) →
+    let is = columns 0 a.n in
+    let price = λ (z : ℕ → ℚ). dot is z (λ i. W.word (bits i)) in
+    let v = price (H.point original) in
+    Size a.m a.n a.size →
+    On is (λ i. Store (original i) (a.slots i) (a.m i)) →
+    On is (λ i. V.Conversion (bits i) (a.c i)) →
+    Best price D (H.point original) →
+    run a ≡ some out →
+    A.Answer price D v (H.point original) ×
+    (out.0 ≡ H.packed is original) × (out.1 ≡ display (H.canonical v)) ×
+    F.Rounded (H.canonical v) out.1 ×
+    ((i : ℕ) (s : Source) → a.m i ≡ some s → a.slots i ≡ none) ×
+    (H.gather H.mixed is a.slots ≡ none)
+publish a out original bits D size stored costs best hit =
+    let is = columns 0 a.n in
+    let price = λ (z : ℕ → ℚ). dot is z (λ i. W.word (bits i)) in
+    let p = exact a out hit in
+    let r = restore is a.slots a.m original a.c stored in
+    let e = r.1 ∙ V.binary is original a.c bits costs in
+    let answer = A.restrict price D (H.point original) best (λ z. z) D
+              (λ z h. h) (H.point original) best.0 (Q.≤_refl _) in
+    (answer,p.0 ∙ r.0,p.1 ∙ ap (λ v. display (H.canonical v)) e,
+     subst (λ v. F.Rounded (H.canonical v) out.1) e p.2,
+     (λ i s hs. (private-only a out size hit i s hs).1),(holes a out hit).1)
+
+-- h = 2^974 and s = 2^-1074 are both exact binary64 inputs.
+-- [h,-s; 0,h] x = [0,s] gives x=(2^-4096,2^-2048).
+-- No fraction representing the first coordinate fits SourceRational,
+-- even after arbitrary cancellation. The second coordinate does fit.
+abbrev pub left : Source
+left = (Z.𝟙,2 ^ 4096,N.one-le-pow 4096 2 omega)
+
+abbrev pub right : Source
+right = (Z.𝟙,2 ^ 2048,N.one-le-pow 2048 2 omega)
+
+abbrev pub total : Source
+total = (of_nat (2 ^ 3022 + 1),2 ^ 4096,N.one-le-pow 4096 2 omega)
+
+abbrev pub metadata : Slots
+metadata zero = none
+metadata (suc j) = some right
+
+abbrev pub hidden : Slots
+hidden zero = some left
+hidden (suc j) = none
+
+abbrev pub cost : Point
+cost zero = H.unit
+cost (suc j) = (of_nat (2 ^ 974),1,omega)
+
+abbrev pub h : ℚ
+h = nat (2 ^ 974)
+
+abbrev pub s : ℚ
+s = read H.least
+
+abbrev pub matrix : ℕ → ℕ → ℚ
+matrix zero zero = h
+matrix zero (suc i) = neg s
+matrix (suc i) zero = 𝟘
+matrix (suc i) (suc j) = h
+
+abbrev pub rhs : ℕ → ℚ
+rhs zero = 𝟘
+rhs (suc i) = s
+
+abbrev pub dual : ℕ → ℚ
+dual zero = 1 // (2 ^ 974)
+dual (suc i) = (2 ^ 3022 + 1) // (2 ^ 3022)
+
+abbrev pub feasible : (ℕ → ℚ) → Type 0
+feasible = Equalities H.pair H.pair matrix rhs
+
+pub width : Ready left × Ready right × V.Input right × ¬ V.Input left ×
+    ((t : Source) → read t ≡ read left → 2 ^ 4096 ≤ t.1)
+unfolding Z.computes dec_lt
+width =
+    (((omega,left.2,omega),omega Z.linear,omega),
+     ((omega,right.2,omega),omega Z.linear,omega),
+     (omega,omega),λ bad. absurd (omega only bad.1),larger)
+  where
+    larger : (t : Source) → read t ≡ read left → 2 ^ 4096 ≤ t.1
+    larger t same =
+        let e = (Q.fraction-eq_iff t.0 Z.𝟙 t.2 left.2).0 same ∙ Z.one-mul (of_nat t.1) in
+        let p = of_nat (2 ^ 4096) in
+        let bad : t.0 Z.≤ Z.𝟘 → ⊥ = λ neg.
+            omega (Z.linear,t.2,e,Z.mul-le-mul_right {c = p} neg (omega Z.linear),Z.zero-mul p) in
+        let one : Z.𝟙 Z.≤ t.0 = omega (Z.linear,bad) in
+        omega (Z.linear,e,Z.mul-le-mul_right {c = p} one (omega Z.linear),Z.one-mul p)
+
+pub optimum :
+    let x = H.point (point metadata hidden) in
+    Best (H.price H.pair cost) feasible x ×
+    (H.price H.pair cost x ≡ read total) × (read total ≡ s Q.+ read left)
+unfolding dot computes
+optimum =
+    let x = H.point (point metadata hidden) in
+    let c = H.point cost in
+    let ok : feasible x =
+        ((nonnegative left width.0.1,(nonnegative right width.1.1,tt)),
+         (sound refl,(sound refl,tt))) in
+    let exact : Reduced H.pair H.pair matrix rhs c dual =
+        (Q.≤_of_≡ (transpose_rows H.pair matrix dual 0) (c 0) (sound refl),
+         (Q.≤_of_≡ (transpose_rows H.pair matrix dual 1) (c 1) (sound refl),tt)) in
+    (phase-two-cert H.pair H.pair matrix rhs c x dual ok exact (sound refl),sound refl,sound refl)
+
+-- Exact arithmetic receipts in the WideObjective order. Common
+-- denominator 2^4096, then the second g is 2^2048. The two point
+-- coordinates vanish on display but the total rounds to bit 1.
+abbrev pub packets : V.Feed ℕ
+packets zero a =
+    let d = of_nat (2 ^ 4096) in
+    some (Z.𝟙,d,Z.𝟙,d,Z.𝟙,Z.𝟘,Z.𝟙,d,Z.𝟙)
+packets (suc i) a =
+    let v = of_nat (2 ^ 2048) in
+    some (of_nat (2 ^ 974),v,v,Z.𝟙,v,Z.𝟙,of_nat (2 ^ 3022),
+          of_nat (2 ^ 4096),of_nat (2 ^ 3022 + 1))
+
+abbrev pub demo : Replies → Option ℤ → Job
+demo replies last = record {
+    n = 2; len = 2; slots = metadata; m = hidden; size = 1;
+    c = cost; feed = packets; replies = replies; last = last
+  }
+
+pub fits : Size hidden 2 1
+fits = (0,refl,tail)
+  where
+    tail : (i : ℕ) → 2 + 0 ≤ i → hidden i ≡ none
+    tail zero bad = absurd (omega only bad)
+    tail (suc i) ok = refl
+
+pub trace : V.total H.pair (point metadata hidden) cost packets ≢ none →
+    (replies : Replies) (last : Option ℤ) → run (demo replies last) ≡ some ([ 0, 0 ],1)
+unfolding Z.computes dec_lt
+trace good replies last =
+    let x = point metadata hidden in
+    let sum = fetched (V.total H.pair x cost packets) refl in
+    let t = sum.0 in
+    let h = V.exact H.pair x cost packets t sum.1 in
+    let e : display t ≡ 1 = F.same-display t total (h.0 ∙ optimum.1) in
+    let can : H.Finite t = omega only e in
+    complete (demo replies last) ([ 0, 0 ],1)
+       (refl,omega,refl,((refl,(refl,tt)),(width.0,(width.1,tt))),
+        refl,(t,sum.1,(H.shown t 1).1 (can,e)))
+  where
+    fetched : (v : Option Source) → V.total H.pair (point metadata hidden) cost packets ≡ v →
+        (t : Source) × (V.total H.pair (point metadata hidden) cost packets ≡ some t)
+    fetched none e = absurd (good e)
+    fetched (some t) e = (t,e)
+
+pub issued : V.total H.pair (point metadata hidden) cost packets ≢ none
+unfolding Z.computes dec_lt ℕ_discrete and V.inspect V.product V.skip
+issued bad = none-ne-some _ (sym bad)
+
+pub live : (replies : Replies) (last : Option ℤ) →
+    let a = demo replies last in
+    (run a ≡ some ([ 0, 0 ],1)) ×
+    (a.slots 0 ≡ none) × (a.slots 1 ≡ some right) ×
+    (H.gather H.mixed H.pair a.slots ≡ none) ×
+    (request true true a ≡ none) × (request false false a ≡ none) ×
+    F.Rounded (H.canonical (s Q.+ read left)) 1
+live replies last =
+    let a = demo replies last in
+    let ok = trace issued replies last in
+    let out : Result = ([ 0, 0 ],1) in
+    let price = (exact a out ok).2 in
+    (ok,refl,refl,(holes a out ok).1,refl,refl,
+      subst (λ v. F.Rounded (H.canonical v) 1) (optimum.1 ∙ optimum.2) price)
+
+-- Clearing both dyadic rows gives diagonal 2^2048, off-diagonal
+-- -1 and RHS (0,1). The raw determinant is 2^4096 for both basics.
+abbrev pub determinant : Point
+determinant zero = left
+determinant (suc i) = (of_nat (2 ^ 2048),2 ^ 4096,N.one-le-pow 4096 2 omega)
+
+abbrev pub coefficients : ℕ → ℕ
+coefficients zero = 1023 * G.width
+coefficients (suc i) = 1997 * G.width
+
+pub serial :
+    On H.pair (λ i. Store (determinant i) (metadata i) (hidden i)) ×
+    On H.pair (λ i. V.Conversion (coefficients i) (cost i))
+unfolding Z.computes gcd
+serial = ((refl,((width.2,(2 ^ 2048,refl,refl)),tt)),
+          (((omega,omega),inr refl),(((omega,omega),inr refl),tt)))
+
+pub regression : (replies : Replies) (last : Option ℤ) →
+    let score = λ (z : ℕ → ℚ). dot H.pair z (λ i. W.word (coefficients i)) in
+    A.Answer score feasible (s Q.+ read left) (H.point determinant) ×
+    (H.packed H.pair determinant ≡ [ 0, 0 ]) ×
+    (display (H.canonical (s Q.+ read left)) ≡ 1)
+unfolding dot computes
+regression replies last =
+    let a = demo replies last in
+    let x = H.point determinant in
+    let c = λ (i : ℕ). W.word (coefficients i) in
+    let score = λ (z : ℕ → ℚ). dot H.pair z c in
+    let good : feasible x =
+        ((nonnegative left width.0.1,(nonnegative (determinant 1) (omega Z.linear),tt)),
+          (sound refl,(sound refl,tt))) in
+    let dual-ok : Reduced H.pair H.pair matrix rhs c dual =
+        (Q.≤_of_≡ (transpose_rows H.pair matrix dual 0) (c 0) (sound refl),
+         (Q.≤_of_≡ (transpose_rows H.pair matrix dual 1) (c 1) (sound refl),tt)) in
+    let best = phase-two-cert H.pair H.pair matrix rhs c x dual good dual-ok (sound refl) in
+    let proof = publish a ([ 0, 0 ],1) determinant coefficients feasible fits serial.0 serial.1
+                  best (live replies last).0 in
+    let e : score x ≡ s Q.+ read left = sound refl in
+    (subst (λ v. A.Answer score feasible v x) e proof.0,sym proof.1,
+     ap (λ v. display (H.canonical v)) (sym e) ∙ sym proof.2)

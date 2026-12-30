@@ -1,0 +1,197 @@
+-- Control receipts for numerical refinement and direct certificate repairs.
+use LpControlSpec as S
+use Flow.PhaseSchedule as H
+use Flow.LpControlSchedule as C
+use Flow.Simplex as L
+use Flow.ExecutionScope as X
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, eqb
+from native.List use length
+from std.Bool use Bool, false, true, cond, ◌&&◌
+from std.Path use ◌≡◌, refl, ap
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+
+-- Decode exactly one response. Invalid types, absent exports or traps
+-- give none. A zero result is not permission to continue the caller.
+abbrev pub allow : Option ℕ → Option ℕ
+allow none = none
+allow (some code) = cond (eqb code 0) none (some code)
+
+abbrev pub checked : ℕ → ℕ → ℕ → ℕ → Option ℕ → Option ℕ
+checked phase state u n raw = allow (C.read eqb (S.refine phase state u n) true raw)
+
+pub rejected : (phase state u n : ℕ) (raw : Option ℕ) →
+    raw ≢ some (S.refine phase state u n) → checked phase state u n raw ≡ none
+rejected phase state u n raw bad =
+    ap allow (C.rejected eqb (S.refine phase state u n) (λ x h. grind) raw bad).0
+
+pub unavailable : {Y : Type 0} (phase state u n : ℕ) (raw : Option ℕ)
+    (outer : X.Stack) (before old bad after : X.Trace) (reason : ℕ) (v : X.Exit Y) →
+    raw ≢ some (S.refine phase state u n) → X.requests before ≡ [] →
+    X.scope true outer
+      (X.seq before (X.seq (C.guard (checked phase state u n raw) reason old bad) after)) v ≡
+      (X.denied reason,outer,X.charges before ++ (X.charges bad ++ X.charges after),[])
+unavailable phase state u n raw outer before old bad after reason v wrong =
+    C.denied _ outer before old bad after reason v (rejected phase state u n raw wrong)
+
+pub accepted : (phase state u n code : ℕ) (raw : Option ℕ) →
+    checked phase state u n raw ≡ some code →
+    (raw ≡ some code) × (S.refine phase state u n ≡ code) × (code ≢ 0) × (u ≤ n)
+accepted phase state u n code none ok = grind
+accepted phase state u n code (some x) ok =
+    let z = S.refine phase state u n in
+    let h : cond (eqb z x) (some x) none ≡ some x = grind in
+    let eq : z ≡ x = grind in
+    let clean : cond (eqb x 0) none (some x) ≡ some code = rw h at ok in
+    (grind,grind,grind,grind)
+
+-- Current code emitted by the post-visit step. For numerical and reduced
+-- pivots, a scan at the exact limit immediately resolves to a recheck.
+abbrev pub queue : H.Mode → ℕ
+queue H.numerical = 0
+queue H.primal = 1
+queue H.reduced = 2
+
+abbrev pub plan : H.Continuation → ℕ → ℕ → ℕ
+plan H.scan u n = S.budgeted u n
+plan H.recheck u n = 2
+plan H.retain_failure u n = 3
+plan H.numeric_ray u n = 4
+
+pub resume : (mode : H.Mode) (k u n : ℕ) → k ≤ 2 → u ≤ n →
+    S.refine (queue mode) k u n ≡ plan (H.resume mode k) u n
+unfolding H.resume
+resume H.numerical k u n hk room = grind
+resume H.primal k u n hk room = grind
+resume H.reduced k u n hk room = grind
+
+pub permit : (u n : ℕ) (ok : u ≤ n) →
+    (S.refine 3 0 u n ≡ 1 ↔ u < n) ×
+    (S.refine 4 0 u n ≡ 2) ×
+    (S.refine 4 1 u n ≡ 5 ↔ u < n) ×
+    (u ≡ n → S.refine 3 0 u n ≡ 2 × S.refine 4 1 u n ≡ 2)
+permit u n ok = ((λ h. grind,λ h. grind),grind,(λ h. grind,λ h. grind),λ h. (grind,grind))
+
+abbrev bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- A missing ordinary row causes exactly one inspection. Read the two
+-- flags separately; a negative subnormal may set both of them.
+pub inspect : (u n : ℕ) (hasRow exact : Bool) → u ≤ n →
+    let code = S.refine 5 (bit hasRow + bit exact + bit exact) u n in
+    ((code ≡ 6) ↔ ((hasRow ≡ false) × (exact ≡ false))) ×
+    ((code ≡ 7) ↔ ((hasRow ≡ true) ⊎ (exact ≡ true)))
+inspect u n hasRow exact room =
+    ((λ h. (grind,grind),λ h. grind (h.0,h.1)),
+    (λ h. elim hasRow as (λ b. S.refine 5 (bit b + bit exact + bit exact) u n ≡ 7 →
+                               (b ≡ true) ⊎ (exact ≡ true))
+      [ true ↦ λ _. inl refl | false ↦ λ ok. inr grind ] h,
+     λ h. elim h [ inl a ↦ grind | inr b ↦ grind ]))
+
+pub ray : (u n : ℕ) (hasRow nonpositive stable : Bool) → u ≤ n →
+    let k = H.refine_step u n false hasRow nonpositive stable in
+    (S.refine 0 k u n ≡ 4) ↔ ((u < n) ×
+      (S.refine 5 (bit hasRow) u n ≡ 6) × (nonpositive ≡ true))
+unfolding H.refine_step
+ray u n row sign stable room = (λ h. (grind,grind,grind), λ h. grind (h.0,h.1,h.2))
+
+-- Non-pivot responses (including a putative ray on a direct request)
+-- retain the current failure. They cannot launch another certificate.
+pub repairs : (u n k : ℕ) → u ≤ n → k < 2 →
+    (S.refine 1 k u n ≡ 3) × (S.refine 2 k u n ≡ 3)
+repairs u n k room fail = (grind,grind)
+
+-- The caller may finish a numerical scan before a direct proposal. Only
+-- the scan state licenses a numerical exchange; recheck requires one of
+-- the certificate queues. A successful exchange consumes one unit first.
+abbrev pub admits : ℕ → H.Mode → Type 0
+admits code m = (code ≡ 1) ⊎ ((code ≡ 2) × (m ≢ H.numerical))
+
+abbrev pub Run : ℕ → ℕ → ℕ → List (H.Request ℕ ℕ) → Type 0
+Run u n code [] = Unit
+Run u n code (a ∷ xs) =
+    admits code a.mode × Run (suc u) n (S.refine (queue a.mode) 2 (suc u) n) xs
+
+pub ordered : (u n : ℕ) (state : H.Continuation) (xs : List (H.Request ℕ ℕ)) →
+    u + length (H.pivots xs) ≤ n → Run u n (plan state u n) xs → H.Ordered state xs
+ordered u n state [] room steps = tt
+ordered u n state (a ∷ rest) room steps =
+    (allowed state steps.0,ordered (suc u) n (H.resume a.mode 2) rest (omega only room)
+      (rw (resume a.mode 2 (suc u) n omega (omega only room)) at steps.1))
+  where
+    allowed : (s : H.Continuation) → admits (plan s u n) a.mode → H.permits {R = ℕ} {C = ℕ} s a.mode
+    allowed H.scan _ = tt
+    allowed H.recheck step = elim step [ inl h ↦ grind | inr h ↦ h.1 ]
+    allowed H.numeric_ray step = elim step [ inl h ↦ grind | inr h ↦ grind (h.0) ]
+    allowed H.retain_failure step = elim step [ inl h ↦ grind | inr h ↦ grind (h.0) ]
+
+pub needs-check : (u n : ℕ) (prefix : List (H.Request ℕ ℕ)) (a b : H.Request ℕ ℕ)
+    (tail : List (H.Request ℕ ℕ)) →
+    let xs = prefix ++ (a ∷ b ∷ tail) in
+    u + length (H.pivots xs) ≤ n → Run u n 2 xs →
+    a.mode ≡ H.primal → b.mode ≢ H.numerical
+needs-check u n prefix a b tail room steps =
+    H.primal_recheck prefix H.recheck a b tail (ordered u n H.recheck _ room steps)
+
+-- start may already include settled resident or earlier component work.
+-- Reset the ordered history only at the mixed handoff, keeping the current
+-- basis. Neither the reset nor the first check grants an extra pivot.
+abbrev pub history : Bool → ℕ → ℕ → List ℕ → List (List ℕ) → List (List ℕ)
+history mixed u n b seen = cond (eqb (S.refine 6 (bit mixed) u n) 8) [ b ] seen
+
+pub reset : (mixed : Bool) (u n : ℕ) (b : List ℕ) (seen : List (List ℕ)) → u ≤ n →
+    history mixed u n b seen ≡ cond (mixed && ltb 0 u) [ b ] seen
+reset mixed u n b seen room =
+    let h : eqb (S.refine 6 (bit mixed) u n) 8 ≡ (mixed && ltb 0 u) = grind in
+    ap (λ flag. cond flag [ b ] seen) h
+
+abbrev legal : ℕ → List ℕ → List (List ℕ) → ℕ → List (H.Request ℕ ℕ) → Type 0
+legal cap = H.PathOK H.basisEq H.exchange cap
+
+abbrev end : ℕ → List ℕ → List (List ℕ) → List (H.Request ℕ ℕ) → List ℕ × List (List ℕ)
+end cap = H.finish H.basisEq H.exchange cap
+
+pub budget : (start cap : ℕ) (mixed : Bool) (b : List ℕ) (seen : List (List ℕ))
+    (xs ys : List (H.Request ℕ ℕ)) →
+    let coarse = end cap b seen xs in
+    let paid = start + length (H.pivots xs) in
+    let log = history mixed paid cap coarse.0 coarse.1 in
+    let next = end cap coarse.0 log ys in
+    start ≤ cap → L.Distinct seen → legal cap b seen start xs →
+    legal cap coarse.0 log paid ys → Run paid cap 2 ys →
+    L.Distinct coarse.1 × L.Distinct next.1 × (paid + length (H.pivots ys) ≤ cap) ×
+    (paid + suc (H.retries ys) ≤ suc cap) × H.Ordered H.recheck ys
+budget start cap mixed b seen xs ys room distinct before after steps =
+    let p = H.epoch H.basisEq H.exchange cap b seen start xs distinct room before in
+    let paid = start + length (H.pivots xs) in
+    let coarse = end cap b seen xs in
+    let log = history mixed paid cap coarse.0 coarse.1 in
+    let fresh : L.Distinct log = clean (eqb (S.refine 6 (bit mixed) paid cap) 8) p.0 in
+    let q = H.epoch H.basisEq H.exchange cap coarse.0 log paid ys fresh p.1 after in
+    (p.0,q.0,q.1,omega only (q.1,H.retry_count ys),ordered paid cap H.recheck ys q.1 steps)
+  where
+    clean : (flag : Bool) → L.Distinct (end cap b seen xs).1 →
+        L.Distinct (cond flag [ (end cap b seen xs).0 ] (end cap b seen xs).1)
+    clean true _ = (tt,tt)
+    clean false d = d
+
+-- At an actual ordered-basis admission the continuation reads the paid
+-- counter, including the final legal pivot. The next queue does not
+-- spend the pivot or inspect the same basis again.
+pub committed : (u n : ℕ) (b : List ℕ) (seen : List (List ℕ))
+    (a : H.Request ℕ ℕ) (raw : Option ℕ) (code : ℕ) →
+    let proposed = H.exchange b a.exchange in
+    let charge = H.paid H.basisEq H.exchange n b seen u a in
+    H.visit H.basisEq seen proposed (H.proposal a u n) ≡ 2 →
+    checked (queue a.mode) 2 charge n raw ≡ some code →
+    (charge ≡ suc u) × (charge ≤ n) × H.Fresh H.basisEq seen proposed ×
+    (code ≡ plan (H.resume a.mode 2) (suc u) n) ×
+    (code ≡ 1 → suc u < n) × (a.mode ≡ H.primal → code ≡ 2)
+committed u n b seen a raw code visit receipt =
+    let fee = H.debit H.basisEq H.exchange n b seen u a visit in
+    let actual = (accepted (queue a.mode) 2 _ n code raw receipt).1 in
+    let route : S.refine (queue a.mode) 2 (suc u) n ≡ code = rw fee.0 at actual in
+    (fee.0,fee.1,fee.2,grind only (route,resume a.mode 2 (suc u) n omega (omega only (fee.0,fee.1))),
+     λ h. grind,λ h. grind)

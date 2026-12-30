@@ -1,0 +1,191 @@
+ghost { from Rattle.wide.specs.Normalize use Source, Step, Final, Output, span, Window, triplet, Packed };
+ghost { from Rattle.wide.specs.Normalize use signed, Loaded };
+ghost { from native.List use get_or };
+
+// A positive offset divisible by the radix converts the signed Euclidean
+// division into two ordinary unsigned operations, also for negative carries.
+fn split(x: i64) -> Option<(i64, i64)>
+    ensures { (q r : ℤ) → result ≡ Some (q, r) → Step x q r }
+{
+    if x < -1152921504606846976 || x > 1152921504606846976 { return None; }
+    let value = (x + 1152921504606846976) as u64;
+    let q = (value / 16777216) as i64 - 68719476736;
+    let r = (value % 16777216) as i64;
+    Some((q, r))
+}
+
+fn source(coeff: &[i64; 1024], n: usize, neg: bool, i: usize) -> Option<i64>
+    requires { n ≤ 1024 }
+    ensures { (x : ℤ) → result ≡ Some x → x ≡ Source coeff.now n neg i }
+{
+    if i >= n { return Some(0); }
+    let x = coeff[i];
+    if neg { return 0i64.checked_sub(x); }
+    Some(x)
+}
+
+fn extent(last: usize, i: usize, r: i64) -> usize
+    requires { i < 1027 }
+    ensures cases { (r ≡ pos 0) ⊎ (r ≢ pos 0) }
+    ensures zero { r ≡ pos 0 → result ≡ last }
+    ensures nonzero { r ≢ pos 0 → result ≡ i + 1 }
+{
+    if r == 0 { last } else { i + 1 }
+}
+
+fn octet(bytes: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or bytes.now i 0 }
+{
+    if i >= bytes.len() { return 0; }
+    bytes[i]
+}
+
+fn digit(bytes: &[u8], neg: bool, i: usize) -> i32
+    requires { i < 512 }
+    ensures { result ≡ signed bytes.now neg i }
+{
+    let a = octet(bytes, 3 * i) as i32;
+    let b = octet(bytes, 3 * i + 1) as i32;
+    let c = octet(bytes, 3 * i + 2) as i32;
+    let x = a + b * 256 + c * 65536;
+    if neg { -x } else { x }
+}
+
+// Read a little-endian unsigned magnitude. Only an incomplete final
+// triplet is padded. The sign is attached to each convolution digit.
+pub fn load_words(bytes: &[u8], neg: bool, words: &mut [i32; 512]) -> usize
+    ensures accepted {
+        length bytes.now ≤ 1536 → Loaded bytes.now neg words.new ((length bytes.now + 2) / 3) result
+    }
+    ensures refused { 1536 < length bytes.now → (result ≡ 513) × (words.new ≡ words.old) }
+{
+    if bytes.len() > 1536 { return 513; }
+    let count = (bytes.len() + 2) / 3;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        let x = digit(bytes, neg, i);
+        words[i] = x;
+        last = extent(last, i, x as i64);
+        i += 1;
+    }
+    last
+}
+
+// Inspect at most three additional zero coefficients to flush the carry.
+// The last nonzero digit determines the exact extent of the magnitude.
+fn pass(coeff: &[i64; 1024], n: usize, neg: bool, words: &mut [i64; 1027]) -> Option<usize>
+    requires { n ≤ 1024 }
+    ensures { (len : ℕ) → result ≡ Some len → Final coeff.now n neg words.new len }
+{
+    let mut carry = 0i64;
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < n + 3 {
+        let Some(x) = source(coeff, n, neg, i) else { return None; };
+        let Some(v) = carry.checked_add(x) else { return None; };
+        let Some(pair) = split(v) else { return None; };
+        words[i] = pair.1;
+        last = extent(last, i, pair.1);
+        carry = pair.0;
+        i += 1;
+    }
+    if carry != 0 { return None; }
+    Some(last)
+}
+
+// Nonnegative lengths are encoded directly. Add 1027 for a strictly
+// negative result. Code 2055 discards the entire output on failure.
+pub fn normalize(coeff: &[i64; 1024], n: usize, words: &mut [i64; 1027]) -> u32
+    ensures { Output coeff.now n words.new result }
+{
+    if n > 1024 { return 2055; }
+    if let Some(len) = pass(coeff, n, false, words) { return len as u32; }
+    let Some(len) = pass(coeff, n, true, words) else { return 2055; };
+    if len == 0 { return 2055; }
+    1027 + len as u32
+}
+
+fn extent_product(a: usize, b: usize) -> usize
+    requires { (a ≤ 512) × (b ≤ 512) }
+    ensures { (result ≡ span a b) × (result ≤ 1023) }
+{
+    if a == 0 || b == 0 { return 0; }
+    a + b - 1
+}
+
+// A zero operand suppresses the whole convolution, even if the other
+// operand is full-width. The first omitted cell is outside both products.
+pub fn product_span(a: usize, b: usize, c: usize, d: usize) -> usize
+    ensures refused { result ≡ 1024 ↔ (512 < a) ⊎ (512 < b) ⊎ (512 < c) ⊎ (512 < d) }
+    ensures accepted { (result ≡ 1024) ⊎ Window a b c d result }
+{
+    if a > 512 || b > 512 || c > 512 || d > 512 { return 1024; }
+    let x = extent_product(a, b);
+    let y = extent_product(c, d);
+    if x > y { x } else { y }
+}
+
+// Independently solve x = carry * 2^24 + r from the proposed digit.
+// The positive bias is a multiple of 2^24. An inexact division cannot
+// supply the next carry, including on a negative input.
+fn uncarry(x: i64, r: i64) -> Option<i64>
+    ensures { (q : ℤ) → result ≡ Some q → Step x q r }
+{
+    if x < -1152921504606846976 || x > 1152921504606846976 { return None; }
+    if r < 0 || r >= 16777216 { return None; }
+    let v = x + 1152921504606846976;
+    if v < r { return None; }
+    let difference = (v - r) as u64;
+    if difference % 16777216 != 0 { return None; }
+    Some((difference / 16777216) as i64 - 68719476736)
+}
+
+fn emit(bytes: &mut [u8; 3084], i: usize, r: i64)
+    requires { (i < 1027) × (pos 0 ≤ℤ r) × (r <ℤ pos 16777216) }
+    ensures { (triplet bytes.new i ≡ r) × ((k : ℕ) → k < i → triplet bytes.new k ≡ triplet bytes.old k) }
+{
+    let v = r as u32;
+    let top = v / 256;
+    bytes[3 * i] = (v % 256) as u8;
+    bytes[3 * i + 1] = (top % 256) as u8;
+    bytes[3 * i + 2] = (top / 256) as u8;
+}
+
+fn replay(coeff: &[i64; 1024], n: usize, neg: bool,
+          words: &[i64; 1027], bytes: &mut [u8; 3084], len: usize) -> bool
+    requires { n ≤ 1024 }
+    ensures { result ≡ true → Final coeff.now n neg words.now len × Packed bytes.new words.now (n + 3) }
+{
+    let mut carry = 0i64;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < n + 3 {
+        let Some(x) = source(coeff, n, neg, i) else { return false; };
+        let Some(v) = carry.checked_add(x) else { return false; };
+        let r = words[i];
+        let Some(q) = uncarry(v, r) else { return false; };
+        emit(bytes, i, r);
+        last = extent(last, i, r);
+        carry = q;
+        i += 1;
+    }
+    carry == 0 && last == len
+}
+
+// Recheck the convolution extent and the entire signed expansion before
+// handing a contiguous little-endian magnitude to the limb codec.
+pub fn review_normalized(coeff: &[i64; 1024], words: &[i64; 1027], bytes: &mut [u8; 3084],
+                         a: usize, b: usize, c: usize, d: usize, n: usize, code: u32) -> bool
+    ensures {
+        result ≡ true → Window a b c d n × (code < 2055)
+          × Output coeff.now n words.now code × Packed bytes.new words.now (n + 3)
+    }
+{
+    if a > 512 || b > 512 || c > 512 || d > 512 || code > 2054 { return false; }
+    let x = extent_product(a, b);
+    let y = extent_product(c, d);
+    if n < x || n < y || (n != x && n != y) { return false; }
+    if code <= 1027 { return replay(coeff, n, false, words, bytes, code as usize); }
+    replay(coeff, n, true, words, bytes, (code - 1027) as usize)
+}

@@ -1,0 +1,514 @@
+-- Replay the nondegenerate branch of projectSignLevel. Only local
+-- polynomial certificates accompany a pop. Initial enqueue, merging
+-- with either pending or completed work, and stack exhaustion are
+-- computed here, not supplied as a CadTrimmed.Run by the caller.
+from Flow.CompactBase use ExcludedMiddle
+use Flow.CadSpecialization as S
+use Flow.CadBase as K
+use Flow.CadRank as R
+use Flow.CadSchedule as D
+use Flow.CadTrimmed as T
+use Flow.CadNormalization as N
+use Flow.CadActive as A
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Decide use ℕ_discrete, dec_lt, dec_le
+from native.Int use ℤ
+from native.List use length, length-append
+from reals.Dedekind use ℝ
+from std.List use List, [], ◌∷◌, ◌++◌, map, List-discrete
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, some, none-ne-some, some_inj
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+
+-- IDs need be unique only on interned rows. A registration witness is
+-- the same round trip checked against byId. Distinct row arrays are
+-- compared by their list of IDs, independent of object identity.
+pub record Index : Type 0 where
+  pub labels : D.Labels
+  pub byId : ℕ → S.Univariate
+
+abbrev pub ids : Index → K.Family → List ℕ
+ids i ps = map i.labels.id ps
+
+abbrev pub Registered : Index → K.Family → Type 0
+Registered i ps = map i.byId (ids i ps) ≡ ps
+
+pub key-injective : (i : Index) (ps qs : K.Family) →
+    Registered i ps → Registered i qs → ids i ps ≡ ids i qs → ps ≡ qs
+key-injective i ps qs a b eq = sym a ∙ ap (map i.byId) eq ∙ b
+
+abbrev pub Indexed : Index → D.Stack → Type 0
+Indexed i [] = Unit
+Indexed i (ps ∷ seen) = Registered i ps × Indexed i seen
+
+pub lookup : (i : Index) (ps : K.Family) (seen : D.Stack) →
+    Registered i ps → Indexed i seen → Dec (D.Seen ps seen)
+lookup i ps [] ok s = no (λ m. m)
+lookup i ps (qs ∷ seen) ok s = elim (List-discrete ℕ_discrete (ids i ps) (ids i qs)) [
+    yes eq ↦ yes (inl (key-injective i ps qs ok s.0 eq))
+  | no diff ↦ elim (lookup i ps seen ok s.1) [
+      yes h ↦ yes (inr h)
+    | no miss ↦ no λ m. elim m [
+        inl e ↦ diff (ap (ids i) e)
+      | inr old ↦ miss old ] ] ]
+
+-- Sequential enqueue is important: the high child can be precisely
+-- the table that was just pushed for a possible degree drop.
+pub sequence : {w s u t v r : D.Stack} →
+    D.Enqueue w s u t → D.Enqueue u t v r → D.Enqueue w s v r
+sequence first (D.start u t) = first
+sequence first (D.reuse op ps m) = D.reuse (sequence first op) ps m
+sequence first (D.push op ps m) = D.push (sequence first op) ps m
+
+abbrev pub Ticket : Index → ℕ → K.Family → Type 0
+Ticket i n ps = T.Pure n ps ⊎ Registered i ps
+
+abbrev pub Available : ℕ → K.Family → D.Stack → Type 0
+Available n ps s = D.Seen ps s ⊎ T.Pure n ps
+
+pub preserve : {w s u t : D.Stack} (n : ℕ) (ps : K.Family) →
+    D.Enqueue w s u t → Available n ps s → Available n ps t
+preserve n ps op (inl h) = inl ((D.retained op).1 ps h)
+preserve n ps op (inr h) = inr h
+
+pub record Queue (i : Index) : Type 0 where
+  pub pending : D.Stack
+  pub seen : D.Stack
+  pub index : Indexed i seen
+  pub work : ℕ
+  pub room : length seen ≤ 8192
+
+pub record Sent (i : Index) (n : ℕ) (ps : K.Family) (q : Queue i) : Type 0 where
+  pub after : Queue i
+  pub op : D.Enqueue q.pending q.seen after.pending after.seen
+  pub hit : Available n ps after.seen
+
+
+abbrev charge : (i : Index) → Queue i → ℕ → Queue i
+charge i q cost = record {
+  pending = q.pending; seen = q.seen; index = q.index;
+  work = q.work - cost; room = q.room
+}
+
+-- Check membership before capacity. Hitting exactly 8192 tables
+-- forbids a fresh insertion but leaves reuse possible.
+abbrev pub admit : (i : Index) (n : ℕ) (ps : K.Family) (q : Queue i) →
+    Registered i ps → Dec (D.Seen ps q.seen) → Dec (length q.seen < 8192) →
+    Option (Sent i n ps q)
+admit i n ps q ok (yes m) room = some (record {
+    after = charge i q (length ps + 1);
+    op = D.reuse (D.start q.pending q.seen) ps m;
+    hit = inl m })
+admit i n ps q ok (no miss) (no full) = none
+admit i n ps q ok (no miss) (yes space) = some (record {
+    after = record {
+      pending = ps ∷ q.pending; seen = ps ∷ q.seen; index = (ok, q.index);
+      work = q.work - (length ps + 1); room = omega };
+    op = D.push (D.start q.pending q.seen) ps miss;
+    hit = inl (inl refl) })
+
+abbrev pay : (i : Index) (n : ℕ) (ps : K.Family) (q : Queue i) →
+    Ticket i n ps → Dec (length ps + 1 ≤ q.work) → Option (Sent i n ps q)
+pay i n ps q ticket (no short) = none
+pay i n ps q (inl pure) (yes paid) = some (record {
+    after = charge i q (length ps + 1);
+    op = D.start q.pending q.seen; hit = inr pure })
+pay i n ps q (inr ok) (yes paid) =
+    admit i n ps q ok (lookup i ps q.seen ok q.index) (dec_lt (length q.seen) 8192)
+
+abbrev pub enqueue : (i : Index) (n : ℕ) (ps : K.Family) (q : Queue i) →
+    Ticket i n ps → Option (Sent i n ps q)
+enqueue i n ps q ticket = pay i n ps q ticket (dec_le (length ps + 1) q.work)
+
+pub no-work : (i : Index) (n : ℕ) (ps : K.Family) (q : Queue i) (ticket : Ticket i n ps) →
+    q.work ≤ length ps → enqueue i n ps q ticket ≡ none
+no-work i n ps q ticket short = go (dec_le (length ps + 1) q.work)
+  where
+    go : (test : Dec (length ps + 1 ≤ q.work)) → pay i n ps q ticket test ≡ none
+    go (yes ok) = absurd omega
+    go (no h) = refl
+
+pub no-room : (i : Index) (n : ℕ) (ps : K.Family) (q : Queue i) (ok : Registered i ps) →
+    ¬ D.Seen ps q.seen → length q.seen ≡ 8192 → enqueue i n ps q (inr ok) ≡ none
+no-room i n ps q ok miss full = paid (dec_le (length ps + 1) q.work)
+  where
+    new : (seen : Dec (D.Seen ps q.seen)) (room : Dec (length q.seen < 8192)) →
+        admit i n ps q ok seen room ≡ none
+    new (yes h) room = absurd (miss h)
+    new (no h) (yes space) = absurd omega
+    new (no h) (no bad) = refl
+    paid : (test : Dec (length ps + 1 ≤ q.work)) → pay i n ps q (inr ok) test ≡ none
+    paid (yes cost) = new (lookup i ps q.seen ok q.index) (dec_lt (length q.seen) 8192)
+    paid (no cost) = refl
+
+pub shared : (i : Index) (n : ℕ) (ps : K.Family) (q : Queue i) (ok : Registered i ps) →
+    D.Seen ps q.seen → length ps + 1 ≤ q.work →
+    (h : Sent i n ps q) × (enqueue i n ps q (inr ok) ≡ some h) ×
+      (h.after.pending ≡ q.pending) × (h.after.seen ≡ q.seen)
+shared i n ps q ok old enough = paid (dec_le (length ps + 1) q.work)
+  where
+    reused : (test : Dec (D.Seen ps q.seen)) →
+        (h : Sent i n ps q) × (admit i n ps q ok test (dec_lt (length q.seen) 8192) ≡ some h) ×
+          (h.after.pending ≡ q.pending) × (h.after.seen ≡ q.seen)
+    reused (no miss) = absurd (miss old)
+    reused (yes m) = (record {
+      after = charge i q (length ps + 1);
+      op = D.reuse (D.start q.pending q.seen) ps m;
+      hit = inl m }, refl, refl, refl)
+    paid : (test : Dec (length ps + 1 ≤ q.work)) →
+        (h : Sent i n ps q) × (pay i n ps q (inr ok) test ≡ some h) ×
+          (h.after.pending ≡ q.pending) × (h.after.seen ≡ q.seen)
+    paid (yes cost) = reused (lookup i ps q.seen ok q.index)
+    paid (no cost) = absurd (cost enough)
+
+pub record Request (i : Index) (n : ℕ) (out : N.Report) (old added : K.Family) : Type 0 where
+  pub rows : K.Family
+  pub entries : N.Intern n out (added ++ old) rows
+  pub origins : T.Origin old added rows
+  pub ticket : Ticket i n rows
+
+-- The planner supplies only the local arithmetic for the popped row.
+-- Neither current membership nor any child's correctness is an input.
+pub data Job (i : Index) (l u : ℤ) (n : ℕ) (out : N.Report) : K.Family → Type 0 where
+  job : (short : S.Univariate) (c : S.Sparse) (ps extra : K.Family) →
+      ¬ (short ≡ []) → D.Strict i.labels (ps ++ [ short ++ [ c ] ]) →
+      T.Prepare l u n out (short ++ [ c ]) →
+      (T.Fixed n c ⊎ Request i n out ps [ short ]) →
+      T.Batch n (short ++ [ c ]) (D.divisors (short ++ [ c ]) ps) extra →
+      Request i n out ps (extra ++ [ S.derive (short ++ [ c ]) ]) →
+      Job i l u n out (ps ++ [ short ++ [ c ] ])
+
+pub record Lower (i : Index) (n : ℕ) (out : N.Report)
+    (q : Queue i) (ps : K.Family) (short : S.Univariate) (c : S.Sparse) : Type 0 where
+  pub after : Queue i
+  pub op : D.Enqueue q.pending q.seen after.pending after.seen
+  pub low : T.Fixed n c ⊎ T.Child n out after.seen ps [ short ]
+
+abbrev pub lift-child : {n : ℕ} {out : N.Report} {ps rs : K.Family} {w s v t : D.Stack} →
+    D.Enqueue w s v t → T.Child n out s ps rs → T.Child n out t ps rs
+lift-child {n} op h = (h.0, h.1, h.2, preserve n h.0 op h.3)
+
+pub drop : (i : Index) (n : ℕ) (out : N.Report) (q : Queue i)
+    (ps : K.Family) (short : S.Univariate) (c : S.Sparse) →
+    T.Fixed n c ⊎ Request i n out ps [ short ] → Option (Lower i n out q ps short c)
+drop i n out q ps short c (inl fixed) =
+    some (record { after = q; op = D.start q.pending q.seen; low = inl fixed })
+drop i n out q ps short c (inr r) = elim (enqueue i n r.rows q r.ticket) [
+    none ↦ none
+  | some h ↦ some (record {
+      after = h.after; op = h.op; low = inr (r.rows, r.entries, r.origins, h.hit) }) ]
+
+pub record Done (i : Index) (l u : ℤ) (n : ℕ) (out : N.Report)
+    (q : Queue i) (ps : K.Family) : Type 0 where
+  pub after : Queue i
+  pub op : D.Enqueue q.pending q.seen after.pending after.seen
+  pub task : T.Task l u n out i.labels after.seen ps
+
+pub dispatch : {i : Index} {l u : ℤ} {n : ℕ} {out : N.Report} {rows : K.Family} →
+    (q : Queue i) → Job i l u n out rows → Option (Done i l u n out q rows)
+dispatch {i} {l} {u} {n} {out} q (job short c ps extra nz strict prep low batch high) =
+    elim (drop i n out q ps short c low) [
+      none ↦ none
+    | some a ↦ elim (enqueue i n high.rows a.after high.ticket) [
+        none ↦ none
+      | some b ↦ some (record {
+          after = b.after; op = sequence a.op b.op;
+          task = T.issue short c ps extra nz strict prep
+            (elim a.low [ inl fixed ↦ inl fixed | inr h ↦ inr (lift-child {out = out} {rs = [ short ]} b.op h) ])
+            batch (high.rows, high.entries, high.origins, b.hit) }) ] ]
+
+-- Classification and arithmetic can fail. The producer may decline
+-- any local job. The stack returns no partial report in that case.
+abbrev pub Planner : Index → ℤ → ℤ → ℕ → N.Report → Type 0
+Planner i l u n out = (ps : K.Family) → Option (Job i l u n out ps)
+
+pub record Complete (i : Index) (l u : ℤ) (n : ℕ) (out : N.Report) (root : K.Family) : Type 0 where
+  pub seen : D.Stack
+  pub room : length seen ≤ 8192
+  pub log : T.Run l u n out i.labels [] seen
+  pub available : Available n root seen
+
+abbrev pub empty : (i : Index) (work : ℕ) → Queue i
+empty i work = record { pending = []; seen = []; work = work; room = omega; index = tt }
+
+mod _ (i : Index) (l u : ℤ) (n : ℕ) (out : N.Report) (root : K.Family)
+    (plan : Planner i l u n out) where
+  pub run : ℕ → (pending seen : D.Stack) → Indexed i seen → ℕ → length seen ≤ 8192 →
+      T.Run l u n out i.labels pending seen → Available n root seen →
+      Option (Complete i l u n out root)
+  run fuel [] seen idx work room log top =
+      some (record { seen = seen; room = room; log = log; available = top })
+  run zero (ps ∷ tail) seen idx work room log top = none
+  run (suc fuel) (ps ∷ tail) seen idx work room log top =
+      let popped : Queue i = record {
+          pending = tail; seen = seen; index = idx; work = work; room = room } in
+      elim (plan ps) [
+        none ↦ none
+      | some jobInfo ↦ elim (dispatch popped jobInfo) [
+          none ↦ none
+        | some next ↦
+            let q = next.after in
+            run fuel q.pending q.seen q.index q.work q.room
+               (T.pop log next.op next.task) (preserve n root next.op top) ] ]
+
+  pub execute : (fuel work : ℕ) → Ticket i n root → Option (Complete i l u n out root)
+  execute fuel work input = elim (enqueue i n root (empty i work) input) [
+      none ↦ none
+    | some sent ↦
+        let q = sent.after in
+        run fuel q.pending q.seen q.index q.work q.room (T.start sent.op) sent.hit ]
+
+-- Only the some branch exposes the report, including a legitimate [].
+abbrev pub publish : {i : Index} {l u : ℤ} {n : ℕ} {out : N.Report} {root : K.Family} →
+    Option (Complete i l u n out root) → Option N.Report
+publish none = none
+publish {out = out} (some h) = some out
+
+pub failed : {i : Index} {l u : ℤ} {n : ℕ} {out : N.Report} {root : K.Family} →
+    (result : Option (Complete i l u n out root)) → result ≡ none →
+    (report : N.Report) → ¬ (publish result ≡ some report)
+failed none eq report h = none-ne-some report h
+failed (some completion) eq report h = none-ne-some completion (sym eq)
+
+-- No global run certificate is passed to this theorem. A successful
+-- return computes that witness from the arithmetic of individual jobs.
+pub projection : (em : ExcludedMiddle) (i : Index) (l u : ℤ) (n : ℕ) (out : N.Report)
+    (ps root : K.Family) → N.Intern n out ps root →
+    (plan : Planner i l u n out) (ticket : Ticket i n root) (fuel work : ℕ) →
+    (report : N.Report) → publish (execute i l u n out root plan fuel work ticket) ≡ some report →
+    (xs ys : List ℝ) → length xs ≡ n → length ys ≡ n → K.Equal report xs ys →
+    K.Grid (S.embed l) (S.embed u) (K.Rows ps xs ys)
+projection em i l u n out ps root raw plan ticket fuel work report =
+    read (execute i l u n out root plan fuel work ticket)
+  where
+    read : (r : Option (Complete i l u n out root)) → publish r ≡ some report →
+        (xs ys : List ℝ) → length xs ≡ n → length ys ≡ n → K.Equal report xs ys →
+        K.Grid (S.embed l) (S.embed u) (K.Rows ps xs ys)
+    read none e xs ys dx dy eq = absurd (none-ne-some report e)
+    read (some ok) e xs ys dx dy eq =
+        T.lift em l u n out i.labels ok.seen ps root ok.log raw ok.available xs ys dx dy
+          (subst (λ a. K.Equal a xs ys) (sym (some_inj.0 e)) eq)
+
+-- The planner may have given the same request twice, or a request
+-- already popped by another parent. Neither dependency can point
+-- back to its parent, even through a chain of equal-degree jobs.
+abbrev pub height : Index → K.Family → ℕ
+height i [] = 0
+height i (p ∷ []) = suc (D.key i.labels p)
+height i (p ∷ q ∷ ps) = height i (q ∷ ps)
+
+pub last-height : (i : Index) (ps : K.Family) (p : S.Univariate) →
+    height i (ps ++ [ p ]) ≡ suc (D.key i.labels p)
+last-height i [] p = refl
+last-height i (q ∷ []) p = refl
+last-height i (q ∷ r ∷ ps) p = last-height i (r ∷ ps) p
+
+height-bound : (i : Index) (n : ℕ) (ps : K.Family) →
+    D.Below i.labels n ps → height i ps ≤ n
+height-bound i n [] h = omega
+height-bound i n (p ∷ []) h = omega (h p (inl refl))
+height-bound i n (p ∷ q ∷ ps) h =
+    height-bound i n (q ∷ ps) (λ r m. h r (inr m))
+
+abbrev pub children : {i : Index} {l u : ℤ} {n : ℕ} {out : N.Report} {ps : K.Family} →
+    Job i l u n out ps → D.Stack
+children (job short c ps extra nz strict prep (inl fixed) batch high) = [ high.rows ]
+children (job short c ps extra nz strict prep (inr low) batch high) = low.rows ∷ [ high.rows ]
+
+child-smaller : {i : Index} {n : ℕ} {out : N.Report} {ps added : K.Family}
+    (p : S.Univariate) (r : Request i n out ps added) →
+    D.Strict i.labels (ps ++ [ p ]) → R.Smaller p added →
+    height i r.rows < height i (ps ++ [ p ])
+child-smaller {i} {n} {out} {ps} {added} p r strict less =
+    let k = i.labels in
+    let ord = D.last-largest k ps p strict in
+    let below = T.child-order k p ps added r.rows ord less r.origins in
+    omega (last-height i ps p, height-bound i (D.key k p) r.rows below)
+
+high-smaller : {i : Index} {n : ℕ} {out : N.Report} {ps extra : K.Family}
+    (p : S.Univariate) (h : Request i n out ps (extra ++ [ S.derive p ])) →
+    ¬ (p ≡ []) → D.Strict i.labels (ps ++ [ p ]) →
+    T.Batch n p (D.divisors p ps) extra → height i h.rows < height i (ps ++ [ p ])
+high-smaller {i} {n} {out} {ps} {extra} p h nz strict batch =
+    let k = i.labels in
+    let d = A.shorter p nz in
+    let old = D.ordered k p ps (D.last-largest k ps p strict) in
+    let rs = T.decrease batch (omega d, old) in
+    child-smaller p h strict (R.append (length p) extra [ S.derive p ] rs (d, tt))
+
+pub decreases : {i : Index} {l u : ℤ} {n : ℕ} {out : N.Report} {ps : K.Family}
+    (j : Job i l u n out ps) (qs : K.Family) → D.Seen qs (children j) → height i qs < height i ps
+decreases (job short c ps extra nz strict prep (inl fixed) batch high) qs (inl e) =
+    rw e (high-smaller (short ++ [ c ]) high
+      (λ eq. omega (length-append short [ c ], ap length eq)) strict batch)
+decreases (job short c ps extra nz strict prep (inl fixed) batch high) qs (inr bad) = absurd bad
+decreases (job short c ps extra nz strict prep (inr low) batch high) qs (inl e) =
+    rw e (child-smaller (short ++ [ c ]) low strict (omega (length-append short [ c ]), tt))
+decreases (job short c ps extra nz strict prep (inr low) batch high) qs (inr (inl e)) =
+    rw e (high-smaller (short ++ [ c ]) high
+      (λ eq. omega (length-append short [ c ], ap length eq)) strict batch)
+decreases (job short c ps extra nz strict prep (inr low) batch high) qs (inr (inr bad)) = absurd bad
+
+pub data Depends (i : Index) : K.Family → K.Family → Type 0 where
+  edge : {l u : ℤ} {n : ℕ} {out : N.Report} {ps qs : K.Family} →
+      (j : Job i l u n out ps) → D.Seen qs (children j) → Depends i ps qs
+  via : {p q r : K.Family} → Depends i p q → Depends i q r → Depends i p r
+
+pub descends : {i : Index} {ps qs : K.Family} → Depends i ps qs → height i qs < height i ps
+descends (edge {qs = qs} j m) = decreases j qs m
+descends (via a b) = omega (descends a, descends b)
+
+pub acyclic : (i : Index) (ps : K.Family) → ¬ Depends i ps ps
+acyclic i ps path = absurd (omega (descends path))
+
+
+-- The physical audit trail consists of exactly the popped tables,
+-- newest first. It is computed from the replay, not a second log.
+abbrev pub popped : {l u : ℤ} {n : ℕ} {out : N.Report} {k : D.Labels} {w s : D.Stack} →
+    T.Run l u n out k w s → D.Stack
+popped (T.start op) = []
+popped (T.pop {ps = ps} before op task) = ps ∷ popped before
+
+abbrev pub Unique : D.Stack → Type 0
+Unique [] = Unit
+Unique (ps ∷ rest) = (¬ D.Seen ps rest) × Unique rest
+
+pub record Partition (pending done seen : D.Stack) : Type 0 where
+  pub waiting : D.Keeps pending seen
+  pub finished : D.Keeps done seen
+  pub covered : (ps : K.Family) → D.Seen ps seen → D.Seen ps pending ⊎ D.Seen ps done
+  pub separate : (ps : K.Family) → D.Seen ps pending → ¬ D.Seen ps done
+  pub no-repeat : Unique seen
+  pub queued-once : Unique pending
+  pub processed-once : Unique done
+  pub count : length pending + length done ≡ length seen
+
+initial : Partition [] [] []
+initial = record {
+  waiting = λ p h. absurd h;
+  finished = λ p h. absurd h;
+  covered = λ p h. absurd h;
+  separate = λ p h. absurd h;
+  no-repeat = tt; queued-once = tt; processed-once = tt; count = refl
+}
+
+-- A reuse updates neither partition. Freshness is tested against
+-- *both* sides because both are included in seen.
+pub insert : {w s u t done : D.Stack} →
+    D.Enqueue w s u t → Partition w done s → Partition u done t
+insert (D.start w s) h = h
+insert (D.reuse op ps m) h = insert op h
+insert (D.push op ps miss) h =
+    let a = insert op h in
+    record {
+      waiting = λ q m. elim m [ inl e ↦ inl e | inr old ↦ inr (a.waiting q old) ];
+      finished = λ q m. inr (a.finished q m);
+      covered = λ q m. elim m [
+        inl e ↦ inl (inl e)
+      | inr old ↦ elim (a.covered q old) [
+          inl waiting ↦ inl (inr waiting)
+        | inr done ↦ inr done ] ];
+      separate = λ q m. elim m [
+          inl e ↦ λ old. miss (a.finished ps (rw e at old))
+        | inr old ↦ a.separate q old ];
+      no-repeat = (miss, a.no-repeat);
+      queued-once = ((λ m. miss (a.waiting ps m)), a.queued-once);
+      processed-once = a.processed-once;
+      count = omega a.count
+    }
+
+pub settle : {w s done : D.Stack} (ps : K.Family) →
+    Partition (ps ∷ w) done s → Partition w (ps ∷ done) s
+settle ps a = record {
+    waiting = λ q m. a.waiting q (inr m);
+    finished = λ q m. elim m [
+        inl e ↦ a.waiting q (inl e)
+      | inr old ↦ a.finished q old ];
+    covered = λ q m. elim (a.covered q m) [
+        inl waiting ↦ elim waiting [
+          inl e ↦ inr (inl e)
+        | inr rest ↦ inl rest ]
+      | inr old ↦ inr (inr old) ];
+    separate = λ q m f. elim f [
+        inl e ↦ a.queued-once.0 (rw e at m)
+      | inr h ↦ a.separate q (inr m) h ];
+    no-repeat = a.no-repeat;
+    queued-once = a.queued-once.1;
+    processed-once = (a.separate ps (inl refl), a.processed-once);
+    count = omega a.count
+  }
+
+pub audit : {l u : ℤ} {n : ℕ} {out : N.Report} {k : D.Labels} {w s : D.Stack}
+    (log : T.Run l u n out k w s) → Partition w (popped log) s
+audit (T.start op) = insert op initial
+audit (T.pop {ps = ps} before op task) = insert op (settle ps (audit before))
+
+pub exactly-once : {i : Index} {l u : ℤ} {n : ℕ} {out : N.Report} {root : K.Family}
+    (ok : Complete i l u n out root) →
+    let done = popped ok.log in
+    Unique done × Unique ok.seen × D.Keeps done ok.seen × D.Keeps ok.seen done ×
+      (length done ≡ length ok.seen) × (length done ≤ 8192)
+exactly-once ok =
+    let a = audit ok.log in
+    (a.processed-once, a.no-repeat, a.finished,
+     (λ ps m. elim (a.covered ps m) [ inl e ↦ absurd e | inr h ↦ h ]),
+     omega a.count, omega (a.count, ok.room))
+
+
+-- The loop guard of 8192 pops cannot truncate a capacity-respecting
+-- history. Once that many pops have occurred its stack must be empty.
+pub exhausted : {l u : ℤ} {n : ℕ} {out : N.Report} {k : D.Labels} {w s : D.Stack}
+    (log : T.Run l u n out k w s) → length s ≤ 8192 → 8192 ≤ length (popped log) → w ≡ []
+exhausted {w = []} log room spent = refl
+exhausted {w = ps ∷ rest} log room spent = absurd (omega (audit log).count)
+
+-- A completed local computation is required even when an earlier call
+-- had already accumulated some output. Non-queue charges are supplied
+-- as their total: all charges are nonnegative. The producer is still
+-- responsible for the arithmetic, width and storage guards inside a job.
+abbrev pub terms : N.Report → ℕ
+terms [] = 0
+terms (p ∷ ps) = length p + terms ps
+
+abbrev pub excess : ℕ → N.Report → ℕ → ℕ
+excess n out other =
+    (suc n - 80) + (length out - 4096) + (terms out - 32768) + (other - 3000000)
+
+abbrev pub Limits : ℕ → N.Report → ℕ → Type 0
+Limits n out other =
+    (suc n ≤ 80) × (length out ≤ 4096) × (terms out ≤ 32768) × (other ≤ 3000000)
+
+pub capacity : (n : ℕ) (out : N.Report) (other : ℕ) → excess n out other ≤ 0 → Limits n out other
+capacity n out other ok = (omega, omega, omega, omega)
+
+-- The guard contains the whole replay. There is no output branch for
+-- an incomplete execution. The empty report is encoded by some [].
+abbrev gate : (n : ℕ) (out : N.Report) (other : ℕ) →
+    Dec (excess n out other ≤ 0) → Option N.Report → Option N.Report
+gate n out other (no over) answer = none
+gate n out other (yes ok) answer = answer
+
+mod _ (i : Index) (l u : ℤ) (n : ℕ) (out : N.Report) (root : K.Family)
+    (plan : Planner i l u n out) (ticket : Ticket i n root) (other : ℕ) where
+  abbrev pub check : Option N.Report
+  check = gate n out other (dec_le (excess n out other) 0)
+      (publish (execute i l u n out root plan 8192 (3000000 - other) ticket))
+
+  pub accepted : (report : N.Report) → check ≡ some report → Limits n out other ×
+      (publish (execute i l u n out root plan 8192 (3000000 - other) ticket) ≡ some report)
+  accepted report = go (dec_le (excess n out other) 0) _
+    where
+      go : (test : Dec (excess n out other ≤ 0)) (answer : Option N.Report) →
+          gate n out other test answer ≡ some report → Limits n out other × (answer ≡ some report)
+      go (no h) a e = absurd (none-ne-some report e)
+      go (yes h) a e = (capacity n out other h, e)
+
+  pub overflow : ¬ Limits n out other → (report : N.Report) → ¬ (check ≡ some report)
+  overflow over report e = over (accepted report e).0
+
+  pub project-sign-level : (em : ExcludedMiddle) (ps : K.Family) → N.Intern n out ps root →
+      (report : N.Report) → check ≡ some report →
+      (xs ys : List ℝ) → length xs ≡ n → length ys ≡ n → K.Equal report xs ys →
+      K.Grid (S.embed l) (S.embed u) (K.Rows ps xs ys)
+  project-sign-level em ps raw report e =
+      projection em i l u n out ps root raw plan ticket 8192 (3000000 - other) report (accepted report e).1

@@ -1,0 +1,538 @@
+-- Strict publication across a Heat sidecar. A supplied decimal with
+-- no exact limit is an information gap even when no ordinary LP row
+-- exists for the Heat-only component.
+use Flow.ExecutionScope as E
+use Flow.PartialPublication as P
+use Flow.Partition as G
+use Flow.SourceEquationReceipt as R
+use Flow.HeatFeedbackRows as H
+use Flow.ThermalMix as T
+use Flow.SourceLift as L
+use native.Rat as Q
+from Flow.Certificates use dot, On
+from Prim.Native.Nat use ℕ, suc, ◌<◌ as ◌<ₙ◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Rat use ℚ, 𝟘, 𝟙, neg, ◌<◌, ◌+◌, ◌*◌, ◌-◌
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
+from std.Option use Option, some, none, some_inj, none-ne-some, some-ne-none
+from std.List use List, [], ◌∷◌
+from std.List.Memᴰ use Memᴰ, head, tail, not-nil
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, ◌∙◌
+
+pub record Boundary : Type 0 where
+  pub material : ℕ
+  pub authored : Bool
+  pub exact : Option ℚ
+
+-- thermalSidecarMaterials is built from nonpending process--Heat
+-- incidences. Input flags are those of this pass, even on cache hits.
+abbrev pub Hot : Type 0
+Hot = ℕ → Bool
+
+abbrev absent : Option ℚ → Bool
+absent none = true
+absent (some q) = false
+
+abbrev pub gap : Hot → Boundary → Bool
+gap heat b = b.authored && absent b.exact && heat b.material
+
+abbrev pub Gap : Hot → Boundary → Type 0
+Gap heat b = (b.authored ≡ true) × (b.exact ≡ none) × (heat b.material ≡ true)
+
+pub flag : (heat : Hot) (b : Boundary) → gap heat b ≡ true ↔ Gap heat b
+flag heat b = go b.exact
+  where
+    go : (q : Option ℚ) →
+        (b.authored && absent q && heat b.material ≡ true) ↔
+          ((b.authored ≡ true) × (q ≡ none) × (heat b.material ≡ true))
+    go none = grind_qf
+    go (some q) = (λ h. absurd (grind_qf only h),λ h. absurd (some-ne-none q h.1))
+
+-- Model Array.some by a reusable finite existential scan.
+abbrev any : {A : Type 0} → (A → Bool) → List A → Bool
+any p [] = false
+any p (x ∷ xs) = p x || any p xs
+
+occurs : {A : Type 0} (p : A → Bool) (xs : List A) (x : A) →
+    Memᴰ x xs → p x ≡ true → any p xs ≡ true
+occurs p [] x mem _ = absurd (not-nil mem)
+occurs p (b ∷ bs) x (head e) h = rw (sym e,h) refl
+occurs p (b ∷ bs) x (tail mem) h = grind_qf only (occurs p bs x mem h)
+
+find : {A : Type 0} (p : A → Bool) (xs : List A) →
+    any p xs ≡ true → (x : A) × Memᴰ x xs × (p x ≡ true)
+find p [] h = absurd (false≢true h)
+find {A} p (x ∷ xs) h = go (p x) refl (find p xs)
+  where
+    go : (b : Bool) → p x ≡ b → (any p xs ≡ true → (a : A) × Memᴰ a xs × (p a ≡ true)) →
+         (a : A) × Memᴰ a (x ∷ xs) × (p a ≡ true)
+    go true hit rec = (x,head refl,hit)
+    go false miss rec =
+       let got = rec (rw miss at h) in (got.0,tail got.1,got.2)
+
+abbrev pub trigger : Bool → Hot → List Boundary → Bool
+trigger strict heat bs = strict && any (gap heat) bs
+
+pub audit : (strict : Bool) (heat : Hot) (bs : List Boundary) →
+    trigger strict heat bs ≡ true ↔
+    ((strict ≡ true) × (b : Boundary) × Memᴰ b bs × Gap heat b)
+audit strict heat bs =
+    let gate = and-eq-true_iff strict (any (gap heat) bs) in
+    ((λ h. let ok = gate.0 h in let g = find (gap heat) bs ok.1 in
+          (ok.0,g.0,g.1,(flag heat g.0).0 g.2)),
+     λ h. gate.1 (h.0,occurs (gap heat) bs h.1 h.2 ((flag heat h.1).1 h.3)))
+
+-- An exact zero is present. An isolated Heat material or an unmarked
+-- numerical input cannot create a new refusal under this guard.
+pub exempt : (heat : Hot) (b : Boundary) →
+    ((heat b.material ≡ false) ⊎ (b.authored ≡ false) ⊎ ((q : ℚ) × (b.exact ≡ some q))) →
+    gap heat b ≡ false
+exempt heat b (inl h) = grind_qf only h
+exempt heat b (inr (inl h)) = grind_qf only h
+exempt heat b (inr (inr h)) = rw h.1 grind_qf
+
+-- A state is observed after the ordinary shared-budget linear pass
+-- reaches publication. Denials below are entries in the refusal set,
+-- not synthetic solves or additional charges to the linear ledger.
+mod _ {B : Type 0} (key : B → ℕ) (boundaries : B → List Boundary)
+      (strict : Bool) (heat : Hot) where
+
+  abbrev pub marked : ℕ → List B → Bool
+  marked k = any (λ b. eqb k (key b) && trigger strict heat (boundaries b))
+
+  pub keys : (k : ℕ) (groups : List B) →
+      marked k groups ≡ true ↔
+        ((b : B) × Memᴰ b groups × (k ≡ key b) × (trigger strict heat (boundaries b) ≡ true))
+  keys k groups =
+      let test = λ (b : B). eqb k (key b) && trigger strict heat (boundaries b) in
+      ((λ h. let g = find test groups h in
+          let pair = (and-eq-true_iff _ _).0 g.2 in
+          (g.0,g.1,(eqb-eq-true_iff k _).0 pair.0,pair.1)),
+       λ h. occurs test groups h.0 h.1
+          ((and-eq-true_iff _ _).1 ((eqb-eq-true_iff k _).1 h.2,h.3)))
+
+  mod _ {A : Type 0} where
+    abbrev pub recordAll : List B → E.Entries A → E.Entries A
+    recordAll [] entries = entries
+    recordAll (b ∷ bs) entries =
+        let rest = recordAll bs entries in
+        cond (trigger strict heat (boundaries b)) ((key b,E.denied 0) ∷ rest) rest
+
+    pub unchanged : (groups : List B) (entries : E.Entries A) → strict ≡ false →
+       recordAll groups entries ≡ entries
+    unchanged [] entries off = refl
+    unchanged (b ∷ bs) entries off =
+       let flag : trigger strict heat (boundaries b) ≡ false = rw off refl in
+       rw flag (unchanged bs entries off)
+
+    pub union : (k : ℕ) (groups : List B) (entries : E.Entries A) →
+        E.has E.blocked k (recordAll groups entries) ≡ (marked k groups || E.has E.blocked k entries)
+    union k [] entries = refl
+    union k (b ∷ bs) entries = emit (trigger strict heat (boundaries b)) refl (union k bs entries)
+      where
+        emit : (t : Bool) → trigger strict heat (boundaries b) ≡ t →
+            E.has E.blocked k (recordAll bs entries) ≡ (marked k bs || E.has E.blocked k entries) →
+            E.has E.blocked k (recordAll (b ∷ bs) entries) ≡
+             (marked k (b ∷ bs) || E.has E.blocked k entries)
+        emit true ok ih = rw ok (grind_qf only ih)
+        emit false ok ih = rw ok (grind_qf only ih)
+
+    pub conflict : (check : A → Bool) (k : ℕ) (groups : List B) (entries : E.Entries A) →
+        E.has (E.conflict check) k (recordAll groups entries) ≡ E.has (E.conflict check) k entries
+    conflict check k [] entries = refl
+    conflict check k (b ∷ bs) entries =
+        emit (trigger strict heat (boundaries b)) refl ∙ conflict check k bs entries
+      where
+        emit : (t : Bool) → trigger strict heat (boundaries b) ≡ t →
+            E.has (E.conflict check) k (recordAll (b ∷ bs) entries) ≡
+            E.has (E.conflict check) k (recordAll bs entries)
+        emit true ok = rw ok (E.no-conflict check k (key b) [] (recordAll bs entries) 0)
+        emit false ok = rw ok refl
+
+    pub gate : (check : A → Bool) (k : ℕ) (groups : List B) (entries : E.Entries A) (page : Option A) →
+        E.publish check k (recordAll groups entries) page ≡
+            cond (marked k groups) none (E.publish check k entries page)
+    gate check k groups entries page =
+        rw (union k groups entries,conflict check k groups entries) (pick (marked k groups))
+      where
+        pick : (b : Bool) →
+            cond ((b || E.has E.blocked k entries) || E.has (E.conflict check) k entries)
+               none page ≡ cond b none (E.publish check k entries page)
+        pick true = refl
+        pick false = refl
+
+    pub no-leak : (check : A → Bool) (k : ℕ) (groups : List B) (entries : E.Entries A) (page : Option A) →
+        marked k groups ≡ true →
+        let result = recordAll groups entries in
+        (E.has E.blocked k result ≡ true) ×
+        (E.has (E.conflict check) k result ≡ E.has (E.conflict check) k entries) ×
+        (E.publish check k result page ≡ none)
+    no-leak check k groups entries page hit =
+        (rw (union k groups entries,hit) refl,conflict check k groups entries,
+          rw (gate check k groups entries page,hit) refl)
+
+-- Node numbers are injective identifiers, including the driver/material
+-- distinction. Extra arcs include Heat ports and owner/maintenance pairs.
+-- No assumption that the ordinary LP components saw the sidecar.
+mod _ (old extra : ℕ → ℕ → Type 0) (symm : (a b : ℕ) → old a b → old b a)
+      (nodes : List ℕ) (groups : List (G.Block (P.enlarged old extra)))
+      (sweep : G.Sweep (P.enlarged old extra) nodes groups)
+      (key : G.Block (P.enlarged old extra) → ℕ)
+      (inject : (a b : G.Block (P.enlarged old extra)) →
+            Memᴰ a groups → Memᴰ b groups → key a ≡ key b → a ≡ b)
+      (bounds : G.Block (P.enlarged old extra) → List Boundary)
+      (owns : (a : G.Block (P.enlarged old extra)) → Memᴰ a groups →
+              (b : Boundary) → Memᴰ b (bounds a) → Memᴰ b.material a.members)
+      (heat : Hot) where
+
+  abbrev Group : Type 0
+  Group = G.Block (P.enlarged old extra)
+
+  abbrev pub Affected : ℕ → Type 0
+  Affected x = (b : Group) × Memᴰ b groups × (p : Boundary) ×
+      Memᴰ p (bounds b) × Gap heat p × G.Walk (P.enlarged old extra) x p.material
+
+  pub reached : (a : Group) → Memᴰ a groups → (x : ℕ) → Memᴰ x a.members →
+      (marked key bounds true heat (key a) groups ≡ true) ↔ Affected x
+  reached a member x loc =
+      let tested = keys key bounds true heat (key a) groups in
+      let linked = E.group _ (P.reverse old extra symm) nodes groups sweep key inject in
+      ((λ h.
+         let hit = tested.0 h in
+         let witness = (audit true heat (bounds hit.0)).0 hit.3 in
+         (hit.0,hit.1,witness.1,witness.2,witness.3,
+              (linked a hit.0 member hit.1 x witness.1.material loc
+                (owns hit.0 hit.1 witness.1 witness.2)).0 hit.2)),
+       λ w. tested.1 (w.0,w.1,
+            (linked a w.0 member w.1 x w.2.material loc (owns w.0 w.1 w.2 w.3)).1 w.5,
+            (audit true heat (bounds w.0)).1 (refl,w.2,w.3,w.4)))
+
+  -- The actual filter looks up a whole solve component via one of
+  -- its ids. Choose x as that representative and y as any other id.
+  -- Their publication keys agree even if the original LP was cached.
+  pub isolate : {A : Type 0} (a b : Group) → Memᴰ a groups → Memᴰ b groups →
+      (projected : G.Block old) (x y : ℕ) →
+      Memᴰ x projected.members → Memᴰ y projected.members →
+      Memᴰ x a.members → Memᴰ y b.members →
+      (check : A → Bool) (entries : E.Entries A) (page : Option A) →
+      let updated = recordAll key bounds true heat groups entries in
+      let actual = E.publish check (key a) updated page in
+      (E.has (E.conflict check) (key a) updated ≡ E.has (E.conflict check) (key a) entries) ×
+      (Affected y → (E.has E.blocked (key a) updated ≡ true) × (actual ≡ none)) ×
+      (¬ Affected y → actual ≡ E.publish check (key a) entries page)
+  isolate a b ia ib projected x y u v hx hy check entries page =
+      let eq = P.representative old extra symm nodes groups sweep key inject
+                      projected a b ia ib x y u v hx hy in
+      let iff = reached b ib y hy in
+      let act = marked key bounds true heat in
+      let same = ap (λ k. act k groups) eq in
+      (conflict key bounds true heat check (key a) groups entries,
+       (λ bad. let stopped = no-leak key bounds true heat check (key a)
+                            groups entries page (same ∙ iff.1 bad) in (stopped.0,stopped.2)),
+       λ ok.
+          let safe : act (key b) groups ≡ false = grind_qf only (λ (h : act (key b) groups ≡ true). ok (iff.0 h)) in
+          rw (gate key bounds true heat check (key a) groups entries page,same,safe) refl)
+
+  -- A boundary in a skipped Heat-only projection requires no LP
+  -- component or outcome. Its own key is still refused.
+  pub sidecar : {A : Type 0} (b : Group) → Memᴰ b groups →
+      (p : Boundary) → Memᴰ p (bounds b) → Gap heat p →
+      (check : A → Bool) (entries : E.Entries A) (page : Option A) →
+      let updated = recordAll key bounds true heat groups entries in
+      (E.has E.blocked (key b) updated ≡ true) ×
+      (E.publish check (key b) updated page ≡ none)
+  sidecar b ib p mem bad check entries page =
+      let covered = reached b ib p.material (owns b ib p mem) in
+      let hit = covered.1 (b,ib,p,mem,bad,G.stay refl) in
+      let stop = no-leak key bounds true heat check (key b) groups entries page hit in
+      (stop.0,stop.2)
+
+-- The stream prepass may replace a pin by a feedback row and remove
+-- that material's boundaries. "current" is the last-write map formed
+-- before the loop. A source-bearing grouped boundary must be its last
+-- entry for that material, as in store-bridge's per-material grouping.
+abbrev pub replace : Bool → Option Boundary → Bool → Bool
+replace strict none ready = ready
+replace strict (some b) ready = cond (strict && b.authored && absent b.exact) false ready
+
+abbrev pub reported : Option ℚ → ℚ → ℚ
+reported none hint = hint
+reported (some q) hint = neg q
+
+abbrev pub duty : Bool → Option Boundary → ℚ → Option ℚ
+duty strict none hint = some hint
+duty strict (some b) hint =
+    cond (replace strict (some b) true) (some (reported b.exact hint)) none
+
+pub skip : (b : Boundary) (heat : Hot) (ready : Bool) →
+    Gap heat b → replace true (some b) ready ≡ false
+skip b heat ready missing = rw (missing.0,missing.1) refl
+
+abbrev erase : ℕ → List Boundary → List Boundary
+erase i [] = []
+erase i (b ∷ bs) = cond (eqb i b.material) (erase i bs) (b ∷ erase i bs)
+
+abbrev pub Events : Type 0
+Events = List (ℕ × Bool)
+
+abbrev pub stream : Bool → (ℕ → Option Boundary) → Events → List Boundary → List Boundary
+stream strict current [] bs = bs
+stream strict current (e ∷ es) bs =
+    stream strict current es (cond (replace strict (current e.0) e.1) (erase e.0 bs) bs)
+
+kept : (i : ℕ) (p : Boundary) (bs : List Boundary) →
+    i ≢ p.material → Memᴰ p bs → Memᴰ p (erase i bs)
+kept i p [] ne mem = absurd (not-nil mem)
+kept i p (b ∷ bs) ne (head eq) = rw (sym eq,(eqb-eq-false_iff _ _).1 ne) (head refl)
+kept i p (b ∷ bs) ne (tail mem) = go (eqb i b.material) (kept i p bs ne mem)
+  where
+    go : (v : Bool) → Memᴰ p (erase i bs) →
+        Memᴰ p (cond v (erase i bs) (b ∷ erase i bs))
+    go true m = m
+    go false m = tail m
+
+pub retained : (heat : Hot) (p : Boundary) (current : ℕ → Option Boundary) (es : Events)
+    (bs : List Boundary) → current p.material ≡ some p →
+    Gap heat p → Memᴰ p bs → Memᴰ p (stream true current es bs)
+retained heat p current [] bs named missing mem = mem
+retained heat p current (e ∷ es) bs named missing mem =
+    retained heat p current es _ named missing
+       (go (replace true (current e.0) e.1) refl)
+  where
+    go : (t : Bool) → replace true (current e.0) e.1 ≡ t →
+        Memᴰ p (cond t (erase e.0 bs) bs)
+    go false ok = mem
+    go true ok =
+       let ne : e.0 ≢ p.material = λ same. false≢true
+             (sym (skip p heat e.1 missing) ∙ sym (ap (λ q. replace true q e.1)
+                (ap current same ∙ named)) ∙ ok) in
+       kept e.0 p bs ne mem
+
+pub prepass : (heat : Hot) (p : Boundary) (current : ℕ → Option Boundary) (es : Events)
+    (bs projected : List Boundary) → current p.material ≡ some p →
+    Gap heat p → Memᴰ p bs → (Memᴰ p (stream true current es bs) → Memᴰ p projected) →
+    trigger true heat projected ≡ true
+prepass heat p current es bs projected named missing mem listed =
+    (audit true heat projected).1 (refl,p,listed (retained heat p current es bs named missing mem),missing)
+
+-- Authored heat uses the negated signed boundary limit. The floating
+-- pin is only a hint. No choice of that hint rescues a missing source.
+pub origin : (b : Boundary) (hint q : ℚ) → b.authored ≡ true →
+    (duty true (some b) hint ≡ some q) ↔
+      ((z : ℚ) × (b.exact ≡ some z) × (q ≡ neg z))
+origin b hint q authored = go b.exact refl
+  where
+    go : (v : Option ℚ) → b.exact ≡ v →
+        (duty true (some b) hint ≡ some q) ↔
+          ((z : ℚ) × (b.exact ≡ some z) × (q ≡ neg z))
+    go none miss = rw (authored,miss)
+          ((λ h. absurd (none-ne-some _ h)), λ h. absurd (none-ne-some _ h.1))
+    go (some z) eq = rw (authored,eq)
+          ((λ h. (z,refl,sym (some_inj.0 h))),
+             λ h. ap some (ap neg (some_inj.0 h.1) ∙ sym h.2))
+
+-- Coordinates of the already combined row. In the exact heat path
+-- the inserted driver has scale 1 and contribution -rhs. It is
+-- omitted at zero. Ordinary zero rates need no synthetic term.
+abbrev pub Point : Type 0
+Point = ℕ → ℚ
+
+abbrev pub columns : Option ℕ → List ℕ → List ℕ
+columns none js = js
+columns (some i) js = i ∷ js
+
+abbrev pub Anchor : Option ℕ → Point → Point → ℚ → Type 0
+Anchor none x a q = q ≡ 𝟘
+Anchor (some i) x a q = (x i ≡ 𝟙) × (a i ≡ neg q)
+
+balanced : (s q : ℚ) → (neg q + s ≡ 𝟘) ↔ (s ≡ q)
+balanced s q =
+    let same = Q.add_comm (neg q) q ∙ Q.add-neg q in
+    ((λ h. sym (Q.add-zero s) ∙ ap (s +◌) (sym same)
+            ∙ sym (Q.add_assoc s (neg q) q)
+            ∙ ap (◌+ q) (Q.add_comm s (neg q) ∙ h)
+            ∙ Q.add_comm 𝟘 q ∙ Q.add-zero q),
+     λ h. ap (neg q +◌) h ∙ same)
+
+pub anchor : (k : Option ℕ) (js : List ℕ) (x a : Point) (q : ℚ) →
+    Anchor k x a q → (dot (columns k js) x a ≡ 𝟘) ↔ (dot js x a ≡ q)
+unfolding dot
+anchor none js x a q h = rw h (λ p. p,λ p. p)
+anchor (some i) js x a q h =
+    rw (h.0,h.1,Q.mul_comm 𝟙 (neg q),Q.mul-one _) (balanced (dot js x a) q)
+
+-- SourceEquationReceipt gives exact equivalence through denominator
+-- clearing and common-content reduction of every coefficient and RHS.
+pub record Compiled : Type 0 where
+  pub src : L.Source
+  pub n : ℕ
+  pub calls : R.Calls
+  pub fresh : Bool
+  pub allowed : Bool
+  pub emitted : L.Row
+
+abbrev pub Ready : Compiled → Type 0
+Ready c = R.Valid c.src (suc c.n) c.calls ×
+    (R.publish c.n c.calls c.fresh c.allowed ≡ some c.emitted) × (L.value c.src c.n ≡ 𝟘)
+
+abbrev pub Agrees : Compiled → List ℕ → Point → Type 0
+Agrees c js x = dot js x (L.emitted c.emitted) ≡ L.emitted c.emitted c.n
+
+pub unavailable : (c : Compiled) → R.Missing c.n c.calls c.fresh c.allowed → ¬ Ready c
+unavailable c bad ok =
+    none-ne-some _ (sym (R.blocked c.n c.calls c.fresh c.allowed bad) ∙ ok.1)
+
+pub equation : (c : Compiled) (k : Option ℕ) (js : List ℕ) (x : Point) (q : ℚ) →
+    Ready c → On (columns k js) (λ j. j <ₙ c.n) → Anchor k x (L.value c.src) q →
+    Agrees c (columns k js) x ↔ (dot js x (L.value c.src) ≡ q)
+equation c k js x q ok scope pin =
+    let rule = (R.accepted c.src c.n c.calls c.fresh c.allowed c.emitted ok.0 ok.1).6
+                 (columns k js) x scope in
+    let a = anchor k js x (L.value c.src) q pin in
+    (λ h. a.0 (rule.0.1 h ∙ ok.2),λ h. rule.0.0 (a.1 h ∙ sym ok.2))
+
+-- A feed has the actual dispatch amount, recipe coefficient and
+-- temperature. Check every source coefficient against this layout.
+abbrev pub Layout : List ℕ → List H.Feed → Point → Point → (ℚ → ℚ) → Type 0
+Layout [] [] x a f = Unit
+Layout [] (_ ∷ _) x a f = ⊥
+Layout (_ ∷ _) [] x a f = ⊥
+Layout (j ∷ js) (p ∷ ps) x a f =
+    (x j ≡ p.0) × (a j ≡ p.1 * f p.2) × Layout js ps x a f
+
+pub feeds : (js : List ℕ) (ps : List H.Feed) (x a : Point) (f : ℚ → ℚ) →
+    Layout js ps x a f → dot js x a ≡ H.row (H.flows ps) f
+unfolding dot
+feeds [] [] x a f h = refl
+feeds [] (_ ∷ _) x a f h = absurd h
+feeds (_ ∷ _) [] x a f h = absurd h
+feeds (i ∷ js) (p ∷ ps) x a f h =
+    ap₂ ◌+◌ (ap₂ ◌*◌ h.0 h.1 ∙ sym (Q.mul_assoc _ _ _)) (feeds js ps x a f h.2)
+
+-- For a known positive withdrawal, the declared duty enters *every*
+-- inlet coefficient; the synthetic row has RHS zero. Keep the material
+-- feasibility checks even when all terms disappear algebraically.
+pub fixed : (c : Compiled) (js : List ℕ) (x : Point) (ps : List H.Feed)
+    (heatCapacity outlet draw q : ℚ) →
+    Ready c → On js (λ j. j <ₙ c.n) → 𝟘 < draw →
+    Layout js ps x (L.value c.src) (λ t. draw * H.intensity heatCapacity outlet t - q) →
+    let fs = H.flows ps in
+    (H.Fits fs draw × Agrees c js x) ↔ (H.Fits fs draw × H.Duty fs heatCapacity outlet draw q)
+fixed c js x ps capacity outlet draw q ok scope pos layout =
+    let corr = equation c none js x 𝟘 ok scope refl in
+    let hit = feeds js ps x (L.value c.src) _ layout in
+    let law = H.with-surplus (H.flows ps) capacity outlet draw q pos in
+    (λ h. law.0 (h.0,sym hit ∙ corr.0 h.1),
+     λ h. (h.0,corr.1 (hit ∙ (law.1 h).1)))
+
+-- With a closed exclusive balance the draw is exactly the inflow.
+-- The same assertion would be unsound for arbitrary free withdrawals.
+pub full : (c : Compiled) (k : Option ℕ) (js : List ℕ) (x : Point) (ps : List H.Feed)
+    (capacity outlet draw q : ℚ) → Ready c → On (columns k js) (λ j. j <ₙ c.n) →
+    Anchor k x (L.value c.src) q → Layout js ps x (L.value c.src) (H.intensity capacity outlet) →
+    𝟘 < T.weight (H.flows ps) → draw ≡ T.weight (H.flows ps) →
+    Agrees c (columns k js) x ↔ H.Duty (H.flows ps) capacity outlet draw q
+full c k js x ps capacity outlet draw q ok scope pin layout pos closed =
+    let corr = equation c k js x q ok scope pin in
+    let hit = feeds js ps x (L.value c.src) _ layout in
+    let law = H.full-flow (H.flows ps) capacity outlet draw q pos closed in
+    (λ h. law.0 (sym hit ∙ corr.0 h), λ h. corr.1 (hit ∙ law.1 h))
+
+-- Several closed ports use one total duty. The equation is against
+-- the combined row, with driver terms already collected by insert.
+pub shared : (c : Compiled) (k : Option ℕ) (js : List ℕ) (x : Point) (legs : List H.Leg)
+    (q : ℚ) → Ready c → On (columns k js) (λ j. j <ₙ c.n) → Anchor k x (L.value c.src) q →
+    H.Closed legs → dot js x (L.value c.src) ≡ H.combined legs →
+    Agrees c (columns k js) x ↔ H.Shared legs q
+shared c k js x legs q ok scope pin closed sum =
+    let corr = equation c k js x q ok scope pin in
+    let law = H.shared-port legs closed q in
+    (λ h. law.0 (sym sum ∙ corr.0 h), λ h. corr.1 (sum ∙ law.1 h))
+
+-- A row satisfying the rounded pin is not evidence for a different
+-- authored value, even when the displayed temperatures coincide.
+pub mismatch : (ps : List T.Inlet) (capacity outlet draw q rounded : ℚ) →
+    H.Duty ps capacity outlet draw rounded → rounded ≢ q →
+    ¬ H.Duty ps capacity outlet draw q
+mismatch ps capacity outlet draw q rounded good different exact =
+    let checked = H.remove-temperature ps capacity outlet draw in
+    different (sym ((checked rounded good.1.0).0 good) ∙ (checked q good.1.0).0 exact)
+
+pub signed-heat : (b : Boundary) (hint q : ℚ) (c : Compiled) (js : List ℕ)
+    (x : Point) (ps : List H.Feed) (capacity outlet draw : ℚ) →
+    b.authored ≡ true → duty true (some b) hint ≡ some q →
+    Ready c → On js (λ j. j <ₙ c.n) → 𝟘 < draw →
+    Layout js ps x (L.value c.src) (λ t. draw * H.intensity capacity outlet t - q) →
+    H.Fits (H.flows ps) draw → Agrees c js x →
+    (z : ℚ) × (b.exact ≡ some z) × (q ≡ neg z) ×
+      H.Duty (H.flows ps) capacity outlet draw (neg z)
+signed-heat b hint q c js x ps capacity outlet draw authored got ok scope pos layout fits h =
+    let source = (origin b hint q authored).0 got in
+    let duty-ok = ((fixed c js x ps capacity outlet draw q ok scope pos layout).0 (fits,h)).1 in
+    (source.0,source.1,source.2,rw (sym source.2) duty-ok)
+
+-- End-to-end gate for the post-partition snapshot. In particular a
+-- completely cached result and even a pass with zero LP tasks are valid
+-- choices for entries. A trigger removes the page without creating any
+-- new conflict. For the direct path take events = [].
+pub guarded : {A B : Type 0} (heat : Hot) (p : Boundary) (current : ℕ → Option Boundary)
+    (events : Events) (inputs : List Boundary) (key : B → ℕ) (boundaries : B → List Boundary)
+    (groups : List B) (b : B) (entries : E.Entries A) (check : A → Bool) (page : Option A) →
+    current p.material ≡ some p → Gap heat p → Memᴰ p inputs → Memᴰ b groups →
+    (Memᴰ p (stream true current events inputs) → Memᴰ p (boundaries b)) →
+    let held = recordAll key boundaries true heat groups entries in
+    ((hint : ℚ) → duty true (current p.material) hint ≡ none) ×
+    (E.has E.blocked (key b) held ≡ true) ×
+    (E.has (E.conflict check) (key b) held ≡ E.has (E.conflict check) (key b) entries) ×
+    (E.publish check (key b) held page ≡ none)
+guarded heat p current events inputs key boundaries groups b entries check page
+    lookup gap-at present inside survives =
+    let trigger-at = prepass heat p current events inputs (boundaries b) lookup gap-at present survives in
+    let key-hit = (keys key boundaries true heat (key b) groups).1 (b,inside,refl,trigger-at) in
+    let stop = no-leak key boundaries true heat check (key b) groups entries page key-hit in
+    (λ hint. rw (lookup,skip p heat true gap-at) refl,stop.0,stop.1,stop.2)
+
+-- Each recursive pass carries the old unavailable ids that are still
+-- in the graph and adds newly held ids. Rebuilding folds can add more;
+-- the persistence statement only concerns identities present throughout.
+abbrev pub Pass : Type 0
+Pass = (ℕ → Bool) × (ℕ → Bool)
+
+abbrev pub next : Pass → (ℕ → Bool) → ℕ → Bool
+next f old v = (old v && f.0 v) || f.1 v
+
+abbrev pub passes : List Pass → (ℕ → Bool) → ℕ → Bool
+passes [] old = old
+passes (f ∷ fs) old = passes fs (next f old)
+
+abbrev pub replay : (ℕ → Bool) → List ℕ → Bool → Bool
+replay held components affordable = cond (any held components) false affordable
+
+pub persists : (fs : List Pass) (held : ℕ → Bool) (x : ℕ) →
+    held x ≡ true → On fs (λ f. f.0 x ≡ true) → passes fs held x ≡ true
+persists [] held x h seen = h
+persists (f ∷ fs) held x h seen =
+    persists fs (next f held) x (rw (h,seen.0) refl) seen.1
+
+pub recursive : (fs : List Pass) (held : ℕ → Bool) (x : ℕ) (component : List ℕ)
+    (affordable : Bool) → held x ≡ true → On fs (λ f. f.0 x ≡ true) → Memᴰ x component →
+    let kept = passes fs held in
+    (kept x ≡ true) × (any kept component ≡ true) × (replay kept component affordable ≡ false)
+recursive fs held x component affordable bad seen member =
+    let fg = persists fs held x bad seen in
+    let hit = occurs (passes fs held) component x member fg in
+    (fg,hit,rw hit refl)
+
+-- Actual unavailability takes precedence over a displayed numerical
+-- success. Existing, separately supported conflicts are left untouched.
+-- P.Observation uses none for absent verification metadata.
+abbrev pub report : Bool → P.Observation → P.Observation
+report true observed = (false,some false)
+report false observed = observed
+
+pub pending : {A : Type 0} (entries : E.Entries A) (k : ℕ) (observed : P.Observation) →
+    E.has E.blocked k entries ≡ true →
+    let state = report (E.has E.blocked k entries) observed in
+    (P.conflict state ≡ false) × (P.verification state ≡ some false)
+pending entries k observed held = rw held (refl,refl)

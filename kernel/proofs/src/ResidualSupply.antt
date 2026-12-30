@@ -1,0 +1,967 @@
+-- The public residual pass works in binary64 throughout. A supply
+-- is a proposal only. The original integer model must still certify
+-- any change of driver counts.
+use Flow.ResidualReceipt as R
+use Flow.SccValue as V
+use ResidualSpec as S
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, Ordering, compare
+from native.Bits use lt-two-pow_self, two-pow-pos, two-pow-le-two-pow, two-pow-lt-two-pow, mul-two-pow-lt-two-pow
+from native.Bool use eqb, leb, ltb, is_eq, is_le, ltb-eq-true_iff
+from native.List use get_or, length, length-map, get_or-map_of_lt, ext_get_or
+from RattleIeee.Float use Float, binary64, fin, inf, nan, up, down, with_sign, neg, canonical_nan
+from RattleIeee.Arithmetic use sum as raw-sum, to_whole, toward_zero, toward_positive, toward_negative, sub, mul, add
+from RattleIeee.Round use round, units, odd, nearest, count_trailing_zeros, span, size, climb, minus
+from RattleIeee.Compare use lt, le
+from RattleIntegers.Integer use ℤ, pos, negsuc
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+from std.Option use Option, some, none
+
+-- The caller supplies finite scales. No conversion of the tolerance
+-- to decimal, no assumed exact floating subtraction, and no equation
+-- identifying the two signs of zero.
+abbrev pub Value : Float → Bool → ℕ → ℕ → Type 0
+Value (fin t m e) s a d = (t ≡ s) × (m * up e * d ≡ a * down e)
+Value _ _ _ _ = ⊥
+
+-- A binary64 formatting step discards only trailing zero bits on
+-- this input. Bound the actual shift used by RattleIeee.Round.
+climbs : (d j n : ℕ) → n < 2 ^ (2 ^ (d + j)) →
+    n < 2 ^ (2 ^ (climb d (ltb n (2 ^ (2 ^ j))) j n))
+climbs zero j n h = subst (λ k. n < 2 ^ (2 ^ k)) (N.zero-add j) h
+climbs (suc d) j n h =
+    let a : suc d + j ≡ d + suc j = omega in
+    let next = climbs d (suc j) n (subst (λ k. n < 2 ^ (2 ^ k)) a h) in
+    go (ltb n (2 ^ (2 ^ j))) refl next
+  where
+    go : (b : Bool) → ltb n (2 ^ (2 ^ j)) ≡ b →
+        n < 2 ^ (2 ^ (climb d (ltb n (2 ^ (2 ^ suc j))) (suc j) n)) →
+        n < 2 ^ (2 ^ (climb (suc d) b j n))
+    go true e next = (ltb-eq-true_iff n (2 ^ (2 ^ j))).0 e
+    go false e next = next
+
+width : (k n w : ℕ) → n < 2 ^ (2 ^ k) → n < 2 ^ w → span k n ≤ w
+width zero n w h small =
+    let cases : (w ≡ 0) ⊎ (0 < w) = omega in
+    elim cases [ inl z ↦ omega only (h,small,z,ap (2 ^◌) z) | inr nz ↦ omega ]
+width (suc k) n w h small =
+    let s = cond (ltb n (2 ^ (2 ^ k))) 0 (2 ^ k) in
+    let b : n < 2 ^ (2 ^ k) * 2 ^ s = grind_qf only
+      (h,N.two-pow-succ k,N.pow-add 2 (2 ^ k) (2 ^ k),N.mul-one (2 ^ (2 ^ k))) in
+    let low : s ≤ w = grind_qf only
+      (small,λ (p : w < 2 ^ k). two-pow-lt-two-pow w (2 ^ k) p) in
+    let plus : w ≡ w - s + s = omega only low in
+    let whole : 2 ^ w ≡ 2 ^ (w - s) * 2 ^ s =
+        ap (2 ^◌) plus ∙ N.pow-add 2 (w - s) s in
+    let r = width k (n / 2 ^ s) (w - s) ((N.div-lt_iff_lt-mul (two-pow-pos s)).1 b)
+              ((N.div-lt_iff_lt-mul (two-pow-pos s)).1 (rw (← whole) small)) in
+    omega only (r,low)
+
+shift : (a k : ℕ) → a < 2 ^ 53 → size (a * 2 ^ k) - 53 ≤ k
+shift a k small =
+    let n = a * 2 ^ k in
+    let h = climbs n 0 n (rw (N.add-zero n) (N.lt_trans (lt-two-pow_self n) (lt-two-pow_self (2 ^ n)))) in
+    omega only (width (climb n (ltb n 2) 0 n) n (53 + k) h (mul-two-pow-lt-two-pow 53 k (53 + k) a small omega))
+
+strip : (k a : ℕ) → let t = count_trailing_zeros k a in a / 2 ^ t * 2 ^ t ≡ a
+strip zero a = omega
+strip (suc k) a =
+    let cases : (a % 2 ≡ 0) ⊎ (a % 2 ≡ 1) = omega in
+    elim cases [
+      inl even ↦
+        let t = count_trailing_zeros k (a / 2) in
+        let half = strip k (a / 2) in
+        let shift : a / 2 ^ suc t ≡ a / 2 / 2 ^ t =
+            ap (a /◌) (N.pow-succ' 2 t) ∙ sym (N.div-div-eq-div-mul a 2 (2 ^ t)) in
+        rw (even,shift,N.pow-suc 2 t) (omega only (half,even))
+    | inr odd-rem ↦ rw odd-rem omega ]
+
+power : (i j : ℕ) → up (minus i j) * 2 ^ j ≡ 2 ^ i * down (minus i j)
+power i j =
+    let cases : (j ≤ i) ⊎ (i < j) = omega in
+    elim cases [
+      inl left ↦
+        let e : minus i j ≡ pos (i - j) = grind_qf only left in
+        let sum : i - j + j ≡ i = omega only left in
+        rw e (sym (N.pow-add 2 (i - j) j) ∙ ap (2 ^◌) sum ∙ sym (N.mul-one (2 ^ i)))
+    | inr right ↦
+        let e : minus i j ≡ negsuc (j - suc i) = grind_qf only right in
+        let sum : j ≡ i + suc (j - suc i) = omega only right in
+        rw e (N.one-mul (2 ^ j) ∙ ap (2 ^◌) sum ∙ N.pow-add 2 i (suc (j - suc i))) ]
+
+normal : (s : Bool) (q k : ℕ) → Value (odd 54 s q k 1074) s (q * 2 ^ k) (2 ^ 1074)
+normal s zero k = (refl,omega only (N.zero-mul (2 ^ k)))
+normal s (suc q) k =
+    let t = count_trailing_zeros 54 (suc q) in
+    let e = minus (k + t) 1074 in
+    let a = ap ((suc q / 2 ^ t) *◌) (power (k + t) 1074) in
+    let b = ap (λ p. (suc q / 2 ^ t) * p * down e) (N.pow-add 2 k t) in
+    let c = ap (λ p. p * 2 ^ k * down e) (strip 54 (suc q)) in
+    (refl,omega only (a,b,c))
+
+zero-rem : (q u : ℕ) → 0 < u → nearest q (compare 0 u) ≡ q
+zero-rem q u h = let a : eqb 0 u ≡ false = grind_qf only h in
+    let b : leb 0 u ≡ true = grind_qf in result (compare 0 u) a b
+  where
+    result : (c : Ordering) → is_eq c ≡ false → is_le c ≡ true → nearest q c ≡ q
+    result Ordering.lt _ _ = refl
+    result Ordering.eq a _ = absurd (grind_qf only a)
+    result Ordering.gt _ b = absurd (grind_qf only b)
+
+
+-- An exact integer multiple of 2^k in subnormal units, with a
+-- mantissa under 2^53 and no overflow, survives the whole IEEE path.
+transport : (x : Float) (s : Bool) (a d n b : ℕ) → 0 < d → a * b ≡ n * d →
+    Value x s a d → Value x s n b
+transport (fin t m e) s a d n b posD law old =
+    (old.0,N.eq_of_mul-eq-mul_right d posD _ _
+      (omega only (ap (◌* b) old.1,ap (◌* down e) law)))
+transport (inf _) _ _ _ _ _ _ _ old = absurd old
+transport (nan _ _ _) _ _ _ _ _ _ _ old = absurd old
+
+formatted : (s : Bool) (x d k q : ℕ) → 0 < d →
+    x ≡ q * (d * 2 ^ k) → q * 2 ^ k < 2 ^ 2098 →
+    let u = d * 2 ^ k in
+    Value (units binary64 s (nearest (x / u) (compare (x % u * 2) u)) k) s (q * 2 ^ k) (2 ^ 1074)
+formatted s x d k q posD eq safe =
+    let u = d * 2 ^ k in
+    let positive = N.mul-pos posD (two-pow-pos k) in
+    let ok = (ltb-eq-true_iff (q * 2 ^ k) (2 ^ 2098)).1 safe in
+    rw (eq,N.mul-div_cancel q positive,N.mul-mod_left q u,zero-rem q u positive,ok) (normal s q k)
+
+pub exact : (s : Bool) (n d a j : ℕ) → 0 < d → a < 2 ^ 53 →
+    a * 2 ^ j < 2 ^ 2098 → n * 2 ^ 1074 ≡ a * 2 ^ j * d →
+    Value (round binary64 s n d) s n d
+exact s n d a j posD small safe unit =
+    let x = n * 2 ^ 1074 in
+    let k = size (x / d) - 53 in
+    let cut : k ≤ j = rw (unit,N.mul-div_cancel (a * 2 ^ j) posD) (shift a j small) in
+    let plus : j ≡ (j - k) + k = omega only cut in
+    let q = a * 2 ^ (j - k) in
+    let split : a * 2 ^ j ≡ q * 2 ^ k =
+        ap (λ i. a * 2 ^ i) plus ∙ ap (a *◌) (N.pow-add 2 (j - k) k)
+        ∙ sym (N.mul_assoc a (2 ^ (j - k)) (2 ^ k)) in
+    let eq : x ≡ q * (d * 2 ^ k) = omega only (unit,ap (◌* d) split) in
+    let val = formatted s x d k q posD eq (omega only (split,safe)) in
+    transport _ s _ _ n d (two-pow-pos 1074) (omega only eq) val
+
+abbrev pub Fits : ℕ → ℤ → Type 0
+Fits m e = (m < 2 ^ 53) × (down e ≤ 2 ^ 1074) × (m * up e < 2 ^ 1024 * down e)
+
+positive : (e : ℤ) → 0 < down e
+positive (pos _) = omega
+positive (negsuc k) = two-pow-pos (suc k)
+
+abbrev truncate : Float → Float
+truncate = to_whole toward_zero binary64
+
+abbrev outer : Bool → Float → Float
+outer false = to_whole toward_positive binary64
+outer true = to_whole toward_negative binary64
+
+-- The two integer options with the sign unchanged, including -0.
+options : (s : Bool) (m : ℕ) (e : ℤ) → Fits m e →
+    let x = fin s m e in let a = m * up e in let d = down e in
+    (Value (truncate x) s (a / d) 1) ×
+    (0 < a % d → Value (outer s x) s (suc (a / d)) 1) ×
+    (a % d < 2 ^ 53)
+options s m e fits = go s (lim e fits)
+  where
+    lim : (v : ℤ) → Fits m v →
+        let a = m * up v in let d = down v in
+        (Value (round binary64 s (a / d) 1) s (a / d) 1) ×
+        (0 < a % d → Value (round binary64 s ((a + d - 1) / d) 1) s (suc (a / d)) 1) ×
+        (a % d < 2 ^ 53)
+    lim (pos k) ok =
+        let p = ap (m *◌) (N.pow-add 2 k 1074) in
+        let exactN = exact s (m * 2 ^ k) 1 m (k + 1074) omega ok.0 (omega only (p,ok.2)) (omega only p) in
+        rw (N.div-one (m * 2 ^ k),N.mod-one (m * 2 ^ k)) (exactN,λ impossible. absurd omega,omega)
+    lim (negsuc k) ok =
+        let a = m * 1 in
+        let d = down (negsuc k) in
+        let p = positive (negsuc k) in
+        let one = two-pow-le-two-pow 1 (suc k) omega in
+        let b : suc (a / d) < 2 ^ 53 =
+             omega only (ok.0,N.div-mul-le_self a d,N.mul-le-mul_left (a / d) one) in
+        let whole : (i : ℕ) → i < 2 ^ 53 → Value (round binary64 s i 1) s i 1 = λ i h.
+            exact s i 1 i 1074 omega h (omega only h) (omega only) in
+        let ceil : 0 < a % d → (a + d - 1) / d ≡ suc (a / d) = λ nz.
+            N.div-eq_of_lt-le {k = suc (a / d)} d {m = a + d - 1}
+                (omega only (N.mod-add-div' a d,nz)) (omega only (N.mod-add-div' a d,N.mod-lt a p,p)) in
+        (whole (a / d) (omega only b),λ nz. rw (ceil nz) (whole _ b),omega only (N.mod-le a d,ok.0))
+    go : (s : Bool) → let a = m * up e in let d = down e in
+        ((Value (round binary64 s (a / d) 1) s (a / d) 1) ×
+        (0 < a % d → Value (round binary64 s ((a + d - 1) / d) 1) s (suc (a / d)) 1) ×
+        (a % d < 2 ^ 53)) →
+        (Value (truncate (fin s m e)) s (a / d) 1) ×
+        (0 < a % d → Value (outer s (fin s m e)) s (suc (a / d)) 1) ×
+        (a % d < 2 ^ 53)
+    go false h = h
+    go true h = h
+
+
+-- Exact distance between the scale and a proximate integer. This uses
+-- the actual subtraction kernel, whose denominator includes the integer's
+-- internal power of two, rather than an unrounded real subtraction.
+abbrev gap : ℕ → ℕ → ℕ
+gap a b = (a - b) + (b - a)
+abbrev orientation : Bool → ℕ → ℕ → Bool
+orientation s a b = cond (ltb a b) (not s) (s && ltb b a)
+
+dyadic : (s : Bool) (n c k : ℕ) → 0 < c → k ≤ 1074 → n < 2 ^ 53 →
+    Value (round binary64 s (n * c) (2 ^ k * c)) s n (2 ^ k)
+dyadic s n c k p hi low =
+    let t = 1074 - k in
+    let split : t + k ≡ 1074 = omega only hi in
+    let powers = ap (λ i. n * c * i) (sym (N.pow-add 2 t k) ∙ ap (2 ^◌) split) in
+    let safe = mul-two-pow-lt-two-pow 53 t 2098 n low omega in
+    let a = exact s (n * c) (2 ^ k * c) n t (N.mul-pos (two-pow-pos k) p)
+                  low safe (omega only powers) in
+    transport _ s _ _ n (2 ^ k) (N.mul-pos (two-pow-pos k) p) (omega only) a
+
+abbrev subtract : Bool → ℕ → ℕ → ℕ → Float
+subtract s a b d = round binary64 (orientation s a b) (gap a b) d
+
+cross : (s : Bool) (m : ℕ) (e : ℤ) (n : ℕ) (g : ℤ) →
+    S.net (fin s m e) (fin s n g) ≡
+    subtract s (m * up e * down g) (n * up g * down e) (down e * down g)
+cross s m e n g =
+    let a = m * up e * down g in let b = n * up g * down e in
+    let d = down e * down g in
+    equation s a b d
+  where
+    equation : (w : Bool) (a b d : ℕ) →
+      RattleIeee.Arithmetic.sum binary64 w a (not w) b d ≡ subtract w a b d
+    equation false a b d = grind_qf
+    equation true a b d = grind_qf
+
+scale : (a b c : ℕ) → 0 < c → ltb (a * c) (b * c) ≡ ltb a b
+scale a b c posC = grind_qf only
+    (λ (p : a < b). N.mul-lt-mul_of_pos_right p posC,
+     λ (p : a * c < b * c). N.lt_of_mul-lt-mul_right c p)
+
+gap-scale : (a b c : ℕ) → gap (a * c) (b * c) ≡ gap a b * c
+gap-scale a b c =
+    let t : (i j : ℕ) → i * c - j * c ≡ (i - j) * c = λ i j.
+        rw (N.mul_comm i c,N.mul_comm j c,← N.mul-sub c i j) (N.mul_comm c (i - j)) in
+    rw (t a b,t b a) (sym (N.add-mul (a - b) (b - a) c))
+
+distance : (s : Bool) (m : ℕ) (e : ℤ) (y : Float) (q : ℕ) →
+    down e ≤ 2 ^ 1074 → Value y s q 1 → gap (m * up e) (q * down e) < 2 ^ 53 →
+    Value (S.net (fin s m e) y) (orientation s (m * up e) (q * down e))
+      (gap (m * up e) (q * down e)) (down e)
+distance s m e (inf _) q small bad short = absurd bad
+distance s m e (nan _ _ _) q small bad short = absurd bad
+distance s m e (fin t n g) q small val short =
+    let a = m * up e in let b = q * down e in let c = down g in
+    let same : n * up g * down e ≡ b * c = omega only (ap (◌* down e) val.1) in
+    let posC = positive g in
+    let w = orientation s a b in
+    let shift : (z : ℤ) → down z ≤ 2 ^ 1074 → (k : ℕ) × (down z ≡ 2 ^ k) × (k ≤ 1074) =
+          λ z. elim z as (λ j. down j ≤ 2 ^ 1074 → (k : ℕ) × (down j ≡ 2 ^ k) × (k ≤ 1074))
+              [ pos l ↦ λ _. (0,refl,omega)
+              | negsuc l ↦ λ h. (suc l,refl,grind_qf only (h,λ (p : 1074 < suc l). two-pow-lt-two-pow 1074 (suc l) p)) ] in
+    let fact = shift e small in
+    let exactD : (d : ℕ) → d ≡ 2 ^ fact.0 →
+        Value (round binary64 w (gap a b * c) (d * c)) w (gap a b) d =
+        λ d u. rw u (dyadic w (gap a b) c fact.0 posC fact.2 short) in
+    rw (val.0,cross s m e n g,same,scale a b c posC,scale b a c posC,gap-scale a b c) (exactD (down e) fact.1)
+
+
+-- Unlike ties-to-even, the magnitude grows at a positive half but
+-- not at a negative half. No addition of 0.5 to a nearly-half input.
+abbrev pub up? : Bool → ℕ → ℕ → Bool
+up? false r d = leb d (2 * r)
+up? true r d = ltb d (2 * r)
+
+pub half : (x : Float) (s : Bool) (r d : ℕ) → 0 < d →
+    Value (S.net x (truncate x)) (s && ltb 0 r) r d →
+    S.nearest x ≡ cond (up? s r d) (outer s x) (truncate x)
+half x s r d posD h =
+    let tests = check (S.net x (truncate x)) h in
+    move s x r d tests.0 tests.1
+  where
+    check : (z : Float) → Value z (s && ltb 0 r) r d →
+        (le (S.half false) z ≡ (not s && leb d (2 * r))) ×
+        (lt z (S.half true) ≡ (s && ltb d (2 * r)))
+    check (inf _) bad = absurd bad
+    check (nan _ _ _) bad = absurd bad
+    check (fin t i e) good =
+        let a = i * up e * 2 in let b = down e in
+        let same : a * d ≡ 2 * r * b = omega only good.1 in
+        let less : ltb a b ≡ ltb (2 * r) d =
+            sym (scale a b d posD) ∙ ap₂ ltb same (N.mul_comm b d) ∙ scale (2 * r) d b (positive e) in
+        let more : ltb b a ≡ ltb d (2 * r) =
+            sym (scale b a d posD) ∙ ap₂ ltb (N.mul_comm b d) same ∙ scale d (2 * r) b (positive e) in
+        grind_qf only (good.0,posD,less,more,positive e)
+    move : (t : Bool) (v : Float) (a b : ℕ) →
+        le (S.half false) (S.net v (truncate v)) ≡ (not t && leb b (2 * a)) →
+        lt (S.net v (truncate v)) (S.half true) ≡ (t && ltb b (2 * a)) →
+        S.nearest v ≡ cond (up? t a b) (outer t v) (truncate v)
+    move false v a b p q = rw (p,q) refl
+    move true v a b p q = rw (p,q) refl
+
+abbrev pub integer : Bool → ℕ → ℕ → ℕ
+integer s a d = cond (up? s (a % d) d) (suc (a / d)) (a / d)
+
+abbrev pub JS : Float → Float → Type 0
+JS (fin s m e) y =
+    let a = m * up e in let d = down e in let q = integer s a d in
+    Value y s q 1 × Value (with_sign false (S.net (fin s m e) y)) false (gap a (q * d)) d
+JS _ _ = ⊥
+
+pub closest : (s : Bool) (a d : ℕ) → 0 < d →
+    let b = integer s a d * d in
+    (gap a b ≤ a % d) × (2 * gap a b ≤ d) ×
+    (2 * gap a b ≡ d → (s ≡ false → a < b) × (s ≡ true → b < a))
+closest s a d p =
+    let law = N.mod-add-div' a d in
+    let small = N.mod-lt a p in
+    let pick = up? s (a % d) d in
+    let l : pick ≡ true → (d ≤ 2 * (a % d)) × (d ≡ 2 * (a % d) → s ≡ false) = grind_qf in
+    let h : pick ≡ false → (2 * (a % d) ≤ d) × (d ≡ 2 * (a % d) → s ≡ true) = grind_qf in
+    let cases : (pick ≡ true) ⊎ (pick ≡ false) = grind_qf in
+    elim cases [
+      inl out ↦ rw out (grind_qf only (law,small,p,l out))
+    | inr stay ↦ rw stay (grind_qf only (law,small,p,h stay)) ]
+
+abs-read : (x : Float) (s : Bool) (a d : ℕ) → Value x s a d → Value (with_sign false x) false a d
+abs-read (fin _ _ _) s a d h = (refl,h.1)
+abs-read (inf _) _ _ _ bad = absurd bad
+abs-read (nan _ _ _) _ _ _ bad = absurd bad
+
+pub rounded : (s : Bool) (m : ℕ) (e : ℤ) → Fits m e →
+    JS (fin s m e) (S.nearest (fin s m e))
+rounded s m e fits =
+    let x = fin s m e in let a = m * up e in let d = down e in
+    let r = a % d in let f = a / d in
+    let opt = options s m e fits in
+    let split = N.mod-add-div' a d in
+    let rem = distance s m e (truncate x) f fits.1 opt.0 (omega only (opt.2,split)) in
+    let oriented : orientation s a (f * d) ≡ (s && ltb 0 r) = grind_qf only split in
+    let remainder : gap a (f * d) ≡ r = omega only split in
+    let choice = half x s r d (positive e) (rw (oriented,remainder) at rem) in
+    let q = integer s a d in
+    let grow = up? s r d in
+    let nonzero : grow ≡ true → 0 < r = grind_qf only (positive e) in
+    let cases : (grow ≡ true) ⊎ (grow ≡ false) = grind_qf in
+    let val : Value (S.nearest x) s q 1 = elim cases [
+          inl adv ↦ rw (choice,adv) (opt.1 (nonzero adv))
+        | inr stay ↦ rw (choice,stay) opt.0 ] in
+    let near = closest s a d (positive e) in
+    let dist = distance s m e (S.nearest x) q fits.1 val (omega only (near.0,opt.2)) in
+    (val,abs-read _ _ _ _ dist)
+
+pub signs : (s : Bool) → (S.nearest (fin s 0 (pos 0)) ≡ fin s 0 (pos 0)) ×
+    (S.nearest (inf s) ≡ inf s) × (S.nearest (nan s true 0) ≡ canonical_nan)
+signs false = (refl,refl,refl)
+signs true = (refl,refl,refl)
+
+
+-- The comparison is inclusive, against the binary64 literal
+-- 944473296573929 / 2^73, not the rational 1 / 10000000.
+abbrev pub close : Float → Bool
+close x = le (with_sign false (S.net x (S.nearest x))) S.tolerance
+
+test : (x : Float) (a d : ℕ) → 0 < d → Value x false a d →
+    le x S.tolerance ≡ leb (a * 2 ^ 73) (944473296573929 * d)
+test (inf _) a d posD h = absurd h
+test (nan _ _ _) a d posD h = absurd h
+test (fin t m e) a d posD h =
+    let b = m * up e * 2 ^ 73 in
+    let c = 944473296573929 * down e in
+    let left : b * d ≡ a * 2 ^ 73 * down e = omega only h.1 in
+    let right : c * d ≡ 944473296573929 * d * down e = omega only in
+    let larger : ltb c b ≡ ltb (944473296573929 * d) (a * 2 ^ 73) =
+        sym (scale c b d posD) ∙ ap₂ ltb right left ∙ scale _ _ _ (positive e) in
+    rw h.0 (grind_qf only larger)
+
+pub snap : (s : Bool) (m : ℕ) (e : ℤ) → Fits m e →
+    let a = m * up e in let d = down e in let q = integer s a d in
+    close (fin s m e) ≡ leb (gap a (q * d) * 2 ^ 73) (944473296573929 * d)
+snap s m e ok = test _ _ _ (positive e) (rounded s m e ok).1
+
+-- A tie is too far away to snap. More generally every weighted
+-- value actually replaced lies within the exact flow tolerance.
+pub tie : (s : Bool) (m : ℕ) (e : ℤ) → Fits m e →
+    let a = m * up e in let d = down e in 2 * (a % d) ≡ d →
+    Value (S.nearest (fin s m e)) s (cond s (a / d) (suc (a / d))) 1 ×
+      (close (fin s m e) ≡ false)
+tie s m e fits hit =
+    let a = m * up e in let d = down e in
+    let q = integer s a d in
+    let rate : q ≡ cond s (a / d) (suc (a / d)) = grind_qf only hit in
+    let pick = up? s (a % d) d in
+    let halfD : 2 * gap a (q * d) ≡ d =
+        let choices : (pick ≡ true) ⊎ (pick ≡ false) = grind_qf in
+        elim choices [
+          inl go ↦ rw go (omega only (hit,N.mod-add-div' a d))
+        | inr stay ↦ rw stay (omega only (hit,N.mod-add-div' a d)) ] in
+    (subst (λ i. Value (S.nearest (fin s m e)) s i 1) rate (rounded s m e fits).0,
+     rw (snap s m e fits) (grind_qf only (halfD,positive e)))
+
+abbrev pub Values : Type 0
+Values = List Float
+
+abbrev pub previous : Values → Bool → Values
+previous xs w = map (λ x. cond w (S.nearest x) S.zero64) xs
+
+pub scratch : (xs out : Values) (w : Bool) → length out ≡ length xs →
+    S.Rounded xs out w (length xs) ↔ out ≡ previous xs w
+scratch xs out w sizeOut =
+    let reads : S.Rounded xs (previous xs w) w (length xs) =
+          λ j h. get_or-map_of_lt xs S.zero64 S.zero64 j (λ x. S.snapped x w) h in
+    ((λ h. ext_get_or S.zero64 out (previous xs w)
+         (sizeOut ∙ sym (length-map xs (λ x. S.snapped x w)))
+         (λ j h'. let p : j < length xs = omega only (h',sizeOut) in h j p ∙ sym (reads j p))),
+     λ e. rw e reads)
+
+pub prefix : (xs out rates : Values) (w : Bool) (n : ℕ) → S.Rounded xs out w n →
+    S.sum xs rates w n ≡ S.total xs out rates w n
+prefix xs out rates w zero valid = refl
+prefix xs out rates w (suc n) valid =
+    rw (valid n omega,prefix xs out rates w n (λ j h. valid j (omega only h))) refl
+
+-- The old client supplied rounded inputs. The new kernel overwrites
+-- that slice. Equal buffers and every partial sum follow from its
+-- contract, without real associativity or changing the driver order.
+pub accumulate : (xs out rates : Values) (w : Bool) (total : Float) →
+    length out ≡ length xs → S.Rounded xs out w (length xs) →
+    total ≡ S.sum xs rates w (length xs) →
+    (out ≡ previous xs w) × (total ≡ S.total xs (previous xs w) rates w (length xs))
+accumulate xs out rates w total shape law exactSum =
+    let same = (scratch xs out w shape).0 law in
+    (same,exactSum ∙ prefix xs out rates w (length xs) law ∙
+          ap (λ ys. S.total xs ys rates w (length xs)) same)
+
+abbrev pub stable : Float → Float
+stable x = cond (close x) (S.nearest x) x
+
+pub term : (x rate : Float) →
+    (S.term x (S.snapped x true) rate true ≡ mul binary64 (stable x) rate) ×
+    (S.term x (S.snapped x false) rate false ≡ x)
+term x rate = (choose (close x),refl)
+  where
+    choose : (b : Bool) →
+      cond b (mul binary64 (S.nearest x) rate) (mul binary64 x rate) ≡
+      mul binary64 (cond b (S.nearest x) x) rate
+    choose false = refl
+    choose true = refl
+
+-- Eligible edges are never rounded. The provisional sum without a
+-- gross flow uses an incoming edge only, the final sum uses its value.
+abbrev pub Edge : Type 0
+Edge = Option Float × Bool × Float
+abbrev pub amount : Bool → Edge → Float
+amount end (some x,_,_) = x
+amount end (none,incoming,x) = cond (end || incoming) x S.zero64
+abbrev pub edges : Bool → List Edge → ℕ → Float
+edges end es zero = S.zero64
+edges end es (suc i) = add binary64 (edges end es i)
+    (amount end (get_or es i (none,false,S.zero64)))
+pub unweighted : (end : Bool) (es : List Edge) (rates : Values) (n : ℕ) → n ≤ length es →
+    S.sum (map (amount end) es) rates false n ≡ edges end es n
+unweighted end es rates zero h = refl
+unweighted end es rates (suc n) h =
+    rw (get_or-map_of_lt es (none,false,S.zero64) S.zero64 n (amount end) h,
+        unweighted end es rates n (omega only h)) refl
+
+abbrev pub gross : Values → Values → ℕ → Float
+gross xs rates zero = S.zero64
+gross xs rates (suc i) = add binary64 (gross xs rates i)
+    (mul binary64 (stable (get_or xs i S.zero64)) (get_or rates i S.zero64))
+
+pub weighted : (xs rates : Values) (n : ℕ) → S.sum xs rates true n ≡ gross xs rates n
+weighted xs rates zero = refl
+weighted xs rates (suc i) =
+    rw ((term (get_or xs i S.zero64) (get_or rates i S.zero64)).0,weighted xs rates i) refl
+
+
+-- There are two distinct maps for duplicate external observations.
+-- Keep the last accepted export, but the last determination flag
+-- whether or not that row contributed to the surplus map.
+abbrev pub eligible : Bool → Float → Bool
+eligible determined x = determined && lt x (neg S.tolerance)
+
+pub surplus : (known : Bool) (x : Float) →
+    S.surplus known x ≡ cond (eligible known x) (true,neg x) (false,S.zero64)
+surplus known (nan _ _ _) = grind_qf
+surplus known (inf false) = grind_qf
+surplus known (inf true) = refl
+surplus known (fin false m e) = grind_qf
+surplus known (fin true m e) = refl
+
+abbrev pub Observation : Type 0
+Observation = ℕ × Bool × Float
+abbrev pub State : Type 0
+State = Bool × Option Float
+
+abbrev pub mapped : ℕ → State → List Observation → State
+mapped i z [] = z
+mapped i z ((j,k,x) ∷ xs) =
+    let found = S.surplus k x in
+    mapped i (cond (eqb i j) (k,cond found.0 (some found.1) z.1) z) xs
+
+abbrev pub exports : ℕ → Option Float → List Observation → Option Float
+exports i z [] = z
+exports i z ((j,k,x) ∷ xs) =
+    exports i (cond (eqb i j && eligible k x) (some (neg x)) z) xs
+abbrev pub last : ℕ → Bool → List Observation → Bool
+last i z [] = z
+last i z ((j,k,_) ∷ xs) = last i (cond (eqb i j) k z) xs
+
+pub external : (i : ℕ) (z : State) (xs : List Observation) →
+    mapped i z xs ≡ (last i z.0 xs,exports i z.1 xs)
+external i z [] = refl
+external i z ((j,k,x) ∷ xs) =
+    let h = S.surplus k x in
+    let next = cond (eqb i j) (k,cond h.0 (some h.1) z.1) z in
+    let right : next ≡ (cond (eqb i j) k z.0,cond (eqb i j && eligible k x) (some (neg x)) z.1) =
+         grind_qf only (surplus k x) in
+    external i next xs ∙ ap (λ v. (last i v.0 xs,exports i v.1 xs)) right
+
+-- A duplicated row remains invalid, even if a later reading is good.
+abbrev pub finite : Float → Bool
+finite v = lt (with_sign false v) (inf false)
+abbrev pub Reading : Type 0
+Reading = Bool × Float
+abbrev pub write : Option Float → Reading → Option Float
+write none (known,x) = some (cond known x canonical_nan)
+write (some _) _ = some canonical_nan
+abbrev pub input : Option Float → List Reading → Option Float
+input value [] = value
+input value (r ∷ rs) = input (write value r) rs
+abbrev pub certified : Option Float → Bool
+certified none = false
+certified (some x) = finite x
+
+poison : (rs : List Reading) → input (some canonical_nan) rs ≡ some canonical_nan
+poison [] = refl
+poison (_ ∷ rs) = poison rs
+
+pub frozen : (rs : List Reading) →
+    (certified (input none rs) ≡ true ↔
+     ((x : Float) × (rs ≡ [ (true,x) ]) × (finite x ≡ true) × (input none rs ≡ some x)))
+frozen [] = ((λ bad. absurd (grind_qf only bad)),λ h. absurd (grind_qf only h.1))
+frozen ((false,v) ∷ rs) = rw (poison rs)
+    ((λ bad. absurd (grind_qf only bad)),λ h. absurd (grind_qf only h.1))
+frozen ((true,v) ∷ []) = ((λ good. (v,refl,good,refl)),λ h. grind_qf only (h.1,h.2))
+frozen ((true,v) ∷ u ∷ rs) = rw (poison rs)
+    ((λ bad. absurd (grind_qf only bad)),λ h. absurd (grind_qf only h.1))
+
+pub record Driver : Type 0 where
+  pub produces : Bool
+  pub consumes : Bool
+  pub recipes : ℕ
+  pub discrete : Bool
+  pub fixed : Bool
+  pub bySolver : Bool
+  pub scales : List Reading
+  pub edge : Bool
+
+abbrev pub pinned : Driver → Bool
+pinned d = d.discrete || (d.fixed && not d.bySolver)
+abbrev pub activity : Driver → Bool → ℕ
+activity d onPath =
+    S.role d.produces d.consumes onPath (eqb d.recipes 1) (pinned d)
+      (certified (input none d.scales)) d.edge
+abbrev pub Frozen : Driver → Type 0
+Frozen d = (d.recipes ≡ 1) × ((x : Float) × (d.scales ≡ [ (true,x) ]) ×
+           (finite x ≡ true) × (input none d.scales ≡ some x))
+abbrev pub Protected : Driver → Bool → Type 0
+Protected d onPath = (d.consumes ≡ true) × (onPath ≡ false)
+abbrev pub Assigned : Driver → Bool → Type 0
+Assigned d onPath = (d.consumes ≡ true) × (onPath ≡ true)
+
+-- Producer and consumer are independent bits. In particular a producer
+-- that also consumes on the path must pass *both* tests.
+abbrev pub Valid : Driver → Bool → Type 0
+Valid d p =
+    (d.produces ≡ true → (pinned d ≡ true) × Frozen d) ×
+    (Protected d p → Frozen d) × (Assigned d p → d.edge ≡ true)
+
+pub admit : (d : Driver) (p : Bool) → (activity d p ≢ 8 ↔ Valid d p)
+admit d p =
+    let check : (certified (input none d.scales) ≡ true × d.recipes ≡ 1) ↔ Frozen d =
+        (λ h. (h.1,(frozen d.scales).0 h.0),λ h. ((frozen d.scales).1 h.1,h.0)) in
+    ((λ yes. ((λ prod. (grind_qf only (yes,prod),check.0 (grind_qf only (yes,prod)))),
+            (λ prot. check.0 (grind_qf only (yes,prot))),
+             λ agent. grind_qf only (yes,agent))),
+     λ good. grind_qf only
+        ((λ (prod : d.produces ≡ true). (good.0 prod).0),
+         (λ (prod : d.produces ≡ true). check.1 (good.0 prod).1),
+         (λ (prot : Protected d p). check.1 (good.1 prot)),good.2))
+
+pub roles : (d : Driver) (p : Bool) → activity d p ≢ 8 →
+    ((activity d p % 2 ≡ 1) ↔ d.produces ≡ true) ×
+    ((activity d p / 2 % 2 ≡ 1) ↔ Protected d p) ×
+    ((activity d p / 4 % 2 ≡ 1) ↔ Assigned d p)
+roles d p ok = grind_qf only ok
+
+-- Recomputing scope after the union neither loses a producer nor
+-- double-charges a consumer formerly protected on a different path.
+pub merged : (d : Driver) (p q : Bool) → activity d p ≢ 8 → activity d q ≢ 8 →
+    let a = activity d p in let b = activity d q in let u = activity d (p || q) in
+    (u ≢ 8) × (u % 2 ≡ a % 2) ×
+    (u / 2 % 2 ≡ 1 ↔ (a / 2 % 2 ≡ 1 × b / 2 % 2 ≡ 1)) ×
+    (u / 4 % 2 ≡ 1 ↔ ((a / 4 % 2 ≡ 1) ⊎ (b / 4 % 2 ≡ 1)))
+merged d p q h k =
+    let valid : activity d (p || q) ≢ 8 = grind_qf only (h,k) in
+    let first = roles d p h in let second = roles d q k in let both = roles d (p || q) valid in
+    (valid,grind_qf only (first.0,both.0),grind_qf only (first.1,second.1,both.1),
+     grind_qf only (first.2,second.2,both.2))
+
+
+-- Retain full payloads. This sequence starts after the unchanged
+-- frontier, path and scope checks, and before the surplus test.
+pub record Proposal : Type 0 where
+  pub source : ℕ
+  pub walk : S.Stack
+  pub edgesIn : List Edge
+  pub extra : Float
+
+abbrev pub eligible-source : Proposal → Bool
+eligible-source p =
+    let current = edges false p.edgesIn (length p.edgesIn) in
+    let amount = add binary64 current p.extra in
+    finite amount && lt (add binary64 current S.tolerance) amount
+
+abbrev pub proposal : Proposal → Bool → ℕ
+proposal p seen =
+    let es = p.edgesIn in
+    let xs = map (amount false) es in
+    S.offer (S.sum xs (map (λ _. S.zero64) es) false (length xs)) p.extra seen
+
+pub offer : (p : Proposal) (seen : Bool) →
+    proposal p seen ≡ cond (eligible-source p) (cond seen 2 1) 0
+offer p seen =
+    let es = p.edgesIn in
+    rw (length-map es (amount false),unweighted false es (map (λ _. S.zero64) es) (length es) omega)
+       (commute (S.improves (edges false es (length es)) (add binary64 (edges false es (length es)) p.extra))
+          (finite (add binary64 (edges false es (length es)) p.extra)))
+  where
+    commute : (a b : Bool) → cond {A = ℕ} (a && b) (cond seen 2 1) 0 ≡ cond (b && a) (cond seen 2 1) 0
+    commute true true = refl
+    commute true false = refl
+    commute false true = refl
+    commute false false = refl
+
+abbrev pub admitted : List Proposal → List Proposal
+admitted [] = []
+admitted (p ∷ ps) = cond (eligible-source p) (p ∷ admitted ps) (admitted ps)
+
+abbrev pub only-one : List Proposal → Option Proposal
+only-one [] = none
+only-one (p ∷ []) = some p
+only-one (p ∷ q ∷ ps) = none
+
+abbrev pub seen : Option Proposal → Bool
+seen none = false
+seen (some p) = true
+abbrev pub prior : Option Proposal → List Proposal
+prior none = []
+prior (some p) = [ p ]
+
+-- The outer option distinguishes an invalid reply from a valid
+-- exclusion of the entire terminal. After code 2 no further reply
+-- is required, even if the rest of the list would pass individually.
+abbrev pub Reply : Type 0
+Reply = Proposal → Bool → Option ℕ
+
+abbrev pub visit : Reply → Option Proposal → List Proposal → Option (Option Proposal)
+visit f acc [] = some acc
+visit f acc (p ∷ ps) = step (f p (seen acc)) (visit f acc ps) (visit f (some p) ps)
+  where
+    step : Option ℕ → Option (Option Proposal) → Option (Option Proposal) → Option (Option Proposal)
+    step none _ _ = none
+    step (some code) old new =
+        cond (eqb code (cond (eligible-source p) (cond (seen acc) 2 1) 0))
+          (cond (eqb code 0) old (cond (eqb code 2) (some none) new)) none
+
+pub missing : (f : Reply) (a : Option Proposal) (p : Proposal) (ps : List Proposal) →
+    f p (seen a) ≢ some (proposal p (seen a)) → visit f a (p ∷ ps) ≡ none
+missing f a p ps bad = check (f p (seen a)) refl
+  where
+    check : (r : Option ℕ) → f p (seen a) ≡ r → visit f a (p ∷ ps) ≡ none
+    check none e = rw e refl
+    check (some c) e =
+        let expected : ℕ = cond (eligible-source p) (cond (seen a) 2 1) 0 in
+        let ne : c ≢ expected = λ eq. bad (e ∙ ap some (eq ∙ sym (offer p (seen a)))) in
+        let skip : eqb c expected ≡ false = grind_qf only ne in
+        rw (e,skip) refl
+
+abbrev pub kernel : Reply
+kernel p b = some (proposal p b)
+
+pub terminal : (a : Option Proposal) (ps : List Proposal) →
+    visit kernel a ps ≡ some (only-one (prior a ++ admitted ps))
+terminal none [] = refl
+terminal (some p) [] = refl
+terminal none (p ∷ ps) =
+    let choice : (eligible-source p ≡ false) ⊎ (eligible-source p ≡ true) = grind_qf in
+    rw (offer p false) (elim choice [
+        inl reject ↦ rw reject (terminal none ps)
+      | inr accept ↦ rw accept (terminal (some p) ps) ])
+terminal (some q) (p ∷ ps) =
+    let choice : (eligible-source p ≡ false) ⊎ (eligible-source p ≡ true) = grind_qf in
+    rw (offer p true) (elim choice [
+        inl reject ↦ rw reject (terminal (some q) ps)
+      | inr accept ↦ rw accept refl ])
+
+pub exclusive : (ps : List Proposal) (p : Proposal) →
+    visit kernel none ps ≡ some (some p) ↔ admitted ps ≡ [ p ]
+exclusive ps p = rw (terminal none ps) (one (admitted ps))
+  where
+    one : (xs : List Proposal) → some (only-one xs) ≡ some (some p) ↔ xs ≡ [ p ]
+    one [] = grind_qf
+    one (x ∷ []) = grind_qf
+    one (x ∷ y ∷ xs) = grind_qf
+
+pub multiple : (ps : List Proposal) (p q : Proposal) (tail : List Proposal) →
+    admitted ps ≡ p ∷ q ∷ tail → visit kernel none ps ≡ some none
+multiple ps p q tail extra = rw (terminal none ps,extra) refl
+
+
+-- Success on untrusted replies refines visit kernel. Slots after the
+-- second accepted source are unobserved, so only the inspected prefix
+-- needs to agree. Wrong code 0 is not permission to ignore a source.
+pub checked : (f : Reply) (a : Option Proposal) (ps : List Proposal) (out : Option Proposal) →
+    visit f a ps ≡ some out → visit kernel a ps ≡ some out
+checked f a [] out ok = ok
+checked f a (p ∷ ps) out ok =
+    let accepted = eligible-source p in
+    let seenBefore = seen a in
+    let code : ℕ = cond accepted (cond seenBefore 2 1) 0 in
+    let right : f p seenBefore ≡ some code =
+        let yesCode : f p seenBefore ≡ some (proposal p seenBefore) = read (f p seenBefore) refl in
+        yesCode ∙ ap some (offer p seenBefore) in
+    let exactKey : eqb code code ≡ true = grind_qf in
+    let step : (z : ℕ) →
+      cond (eqb z 0) (visit f a ps) (cond (eqb z 2) (some none) (visit f (some p) ps)) ≡ some out →
+      cond (eqb z 0) (visit kernel a ps) (cond (eqb z 2) (some none) (visit kernel (some p) ps)) ≡ some out =
+      λ z. let zeroCode : (z ≡ 0) ⊎ (z ≢ 0) = omega in
+           let stopCode : (z ≡ 2) ⊎ (z ≢ 2) = omega in
+           elim zeroCode [
+             inl stay ↦ rw stay (checked f a ps out)
+           | inr take ↦
+               let nz : eqb z 0 ≡ false = grind_qf only take in
+               rw nz (elim stopCode [
+                  inl stop ↦ rw stop (λ h. h)
+                | inr more ↦
+                    let ne : eqb z 2 ≡ false = grind_qf only more in
+                    rw ne (checked f (some p) ps out) ]) ] in
+    rw (offer p seenBefore,exactKey) (step code (rw (right,exactKey) at ok))
+  where
+    read : (u : Option ℕ) → f p (seen a) ≡ u → f p (seen a) ≡ some (proposal p (seen a))
+    read none e = absurd (grind_qf only (ok,missing f a p ps (λ bad. grind_qf only (e,bad))))
+    read (some z) e =
+        let cases : (z ≡ proposal p (seen a)) ⊎ (z ≢ proposal p (seen a)) = omega in
+        elim cases [
+           inl valid ↦ e ∙ ap some valid
+         | inr forged ↦ absurd (grind_qf only (ok,missing f a p ps (λ bad. grind_qf only (e,bad,forged)))) ]
+
+abbrev pub Passed : (Proposal → Type 0) → List Proposal → Type 0
+Passed check [] = Unit
+Passed check (p ∷ ps) = check p × Passed check ps
+
+unique : (check : Proposal → Type 0) (ps : List Proposal) (x : Proposal) →
+    Passed check ps → admitted ps ≡ [ x ] → check x × (eligible-source x ≡ true)
+unique check [] x ok eq = absurd (grind_qf only eq)
+unique check (p ∷ ps) x ok eq =
+    let choices : (eligible-source p ≡ true) ⊎ (eligible-source p ≡ false) = grind_qf in
+    elim choices [
+       inl active ↦
+         let same : p ≡ x = grind_qf only (active,eq) in
+         (subst check same ok.0,ap eligible-source (sym same) ∙ active)
+     | inr skip ↦ unique check ps x ok.1 (rw skip at eq) ]
+
+-- Neither a dropped source nor an invalid path becomes an alternative
+-- solution. Connect the surviving payload to the already checked DFS.
+abbrev pub Routed : V.Graph → List ℕ → List ℕ → ℕ → Proposal → Type 0
+Routed raw flags cone goal x =
+    let b = R.before flags cone x.source false (length cone) in
+    (x.source < length cone) × (S.at cone x.source ≡ 2) × (x.walk.0 ≡ 0) ×
+    ((rank : R.Vec) × R.Receipt raw x.source goal false b x.walk rank)
+
+pub path : (raw rev : V.Graph) (flags cone : List ℕ) (goal : ℕ) (initial parents ranks : R.Vec)
+    (f : Reply) (ps : List Proposal) (x : Proposal) → R.Reversal raw rev → R.Initial goal initial →
+    R.Done rev goal initial (S.at cone) parents ranks →
+    Passed (Routed raw flags cone goal) ps → visit f none ps ≡ some (some x) →
+    let b = R.before flags cone x.source false (length cone) in
+    let g = R.allowed raw b in
+    (admitted ps ≡ [ x ]) × (eligible-source x ≡ true) × V.Path g x.source goal ×
+    (R.Cycle g x.source → ⊥) ×
+    ((i : ℕ) → V.Has i (S.selected x.walk.1 x.source goal false (length x.walk.1)) →
+       V.Path raw x.source i × V.Path raw i goal)
+path raw rev flags cone goal initial parents ranks f ps x reversal seed done legal ok =
+    let only = (exclusive ps x).0 (checked f none ps (some x) ok) in
+    let safe = unique (Routed raw flags cone goal) ps x legal only in
+    let route = safe.0 in
+    let b = R.before flags cone x.source false (length cone) in
+    let init = R.prepared flags cone x.source false (length cone) route.0 in
+    let certified = R.sound raw x.source goal false b x.walk route.3.0 init route.3.1 in
+    elim certified [
+       inl fine ↦
+         let reaches : V.Path (R.allowed raw b) x.source goal = elim fine.0 [
+              inl good ↦ good.1
+            | inr bad ↦ absurd (omega only (bad.0,route.2)) ] in
+         (only,safe.1,reaches,fine.1 refl,λ i hit.
+            R.on-route raw rev flags cone x.source goal initial parents ranks reversal seed done
+                (inl route.1) i ((fine.2 i).0 hit).3)
+     | inr cycle ↦ absurd (omega only (cycle.0,route.2)) ]
+
+
+-- Sum the selected producers and only the off-path consumers. The
+-- final test deliberately does not inherit propose's finiteness test.
+pub record Allocation : Type 0 where
+  pub current : List Edge
+  pub producers : Values
+  pub output : Values
+  pub protected : Values
+  pub inputRates : Values
+
+abbrev pub result : Allocation → Option Float
+result a =
+    let c = map (amount true) a.current in
+    let current = S.sum c (map (λ _. S.zero64) a.current) false (length c) in
+    let made = S.sum a.producers a.output true (length a.producers) in
+    let held = S.sum a.protected a.inputRates true (length a.protected) in
+    let target = S.net made held in
+    cond (S.improves current target) (some target) none
+
+abbrev pub budget : Allocation → Float
+budget a = sub binary64 (gross a.producers a.output (length a.producers))
+                        (gross a.protected a.inputRates (length a.protected))
+
+abbrev pub better : Allocation → Bool
+better a = lt (add binary64 (edges true a.current (length a.current)) S.tolerance) (budget a)
+
+pub supply : (a : Allocation) → result a ≡ cond (better a) (some (budget a)) none
+supply a =
+    rw (length-map a.current (amount true),unweighted true a.current (map (λ _. S.zero64) a.current) (length a.current) omega,
+        weighted a.producers a.output (length a.producers),
+        weighted a.protected a.inputRates (length a.protected)) refl
+
+-- Signed halves, the predecessor of a half, values on both sides of
+-- the tolerance, and a duplicate observation with an unresolved tail.
+pub examples :
+    let x = fin false 1 (pos 0) in
+    let roundedDown = fin true 1 (pos 0) in
+    let half = S.half true in
+    let infinity = inf true in
+    (S.nearest half ≡ fin true 0 (pos 0)) ×
+    (S.nearest (fin true 3 (negsuc 0)) ≡ roundedDown) ×
+    (S.nearest (fin false 3 (negsuc 0)) ≡ fin false 1 (pos 1)) ×
+    (S.nearest (fin false 9007199254740991 (negsuc 53)) ≡ S.zero64) ×
+    (stable S.tolerance ≡ S.zero64) × (stable (fin false 1 (negsuc 22)) ≡ fin false 1 (negsuc 22)) ×
+    (mapped 0 (false,none) [ (0,true,roundedDown),(0,false,infinity) ] ≡ (false,some x)) ×
+    (S.surplus true infinity ≡ (true,inf false)) ×
+    (S.offer x (inf false) true ≡ 0) × (S.offer x x true ≡ 2)
+examples = (refl,refl,refl,refl,refl,refl,refl,refl,refl,refl)
+
+
+-- One row per driver participating in this material, already in the
+-- shared ID order. Reached is computed anew on the merged paths.
+-- Slots are (driver, reached, gross output, gross input, first edge).
+abbrev pub Row : Type 0
+Row = Driver × Bool × Float × Float × Edge
+abbrev pub Acceptable : List Row → Type 0
+Acceptable [] = Unit
+Acceptable (r ∷ rs) = Valid r.0 r.1 × Acceptable rs
+abbrev pub accepted : List Row → Bool
+accepted [] = true
+accepted (r ∷ rs) = not (eqb (activity r.0 r.1) 8) && accepted rs
+
+pub scope : (rs : List Row) → accepted rs ≡ true ↔ Acceptable rs
+scope [] = (λ _. tt,λ _. refl)
+scope (r ∷ rs) =
+    let here = admit r.0 r.1 in let later = scope rs in
+    ((λ h. (here.0 (grind_qf only h),later.0 (grind_qf only h))),
+      λ h. grind_qf only (here.1 h.0,later.1 h.1))
+
+abbrev pub first : List Reading → Float
+first [] = canonical_nan
+first (r ∷ _) = r.1
+abbrev pub stored : Option Float → Float
+stored none = canonical_nan
+stored (some x) = x
+
+pub freeze : (d : Driver) → Frozen d →
+    (stored (input none d.scales) ≡ first d.scales) ×
+    (finite (first d.scales) ≡ true) × (length d.scales ≡ 1)
+freeze d h = rw (h.1.3,h.1.1) (refl,h.1.2,refl)
+
+abbrev empty : Allocation
+empty = record { current = []; producers = []; output = []; protected = []; inputRates = [] }
+
+abbrev gather : Row → Float → Bool → Bool → Bool → Allocation → Allocation
+gather r scale made held assigned tail = record {
+    current = cond assigned (r.4 ∷ tail.current) tail.current;
+    producers = cond made (scale ∷ tail.producers) tail.producers;
+    output = cond made (r.2 ∷ tail.output) tail.output;
+    protected = cond held (scale ∷ tail.protected) tail.protected;
+    inputRates = cond held (r.3 ∷ tail.inputRates) tail.inputRates
+}
+
+abbrev pub packed : List Row → Allocation
+packed [] = empty
+packed (r ∷ rs) =
+    let code = activity r.0 r.1 in
+    gather r (stored (input none r.0.scales))
+       (eqb (code % 2) 1) (eqb (code / 2 % 2) 1) (eqb (code / 4 % 2) 1) (packed rs)
+
+abbrev pub legacy : List Row → Allocation
+legacy [] = empty
+legacy (r ∷ rs) =
+    let d = r.0 in
+    gather r (first d.scales) d.produces (d.consumes && not r.1) (d.consumes && r.1) (legacy rs)
+
+-- Each product uses a uniquely certified scale. A malformed or
+-- missing scale in a pure assigned edge cannot affect either sum.
+gather-value : (r : Row) (tail : Allocation) → Valid r.0 r.1 →
+    let d = r.0 in let put = d.produces in let keep = d.consumes && not r.1 in
+    let useEdge = d.consumes && r.1 in
+    gather r (stored (input none d.scales)) put keep useEdge tail ≡
+    gather r (first d.scales) put keep useEdge tail
+gather-value r tail ok =
+    let d = r.0 in
+    let send = d.produces in let keep = d.consumes && not r.1 in
+    let cases : (send ≡ true) ⊎ ((keep ≡ true) ⊎ (send ≡ false × keep ≡ false)) = grind_qf in
+    elim cases [
+       inl a ↦ rw (freeze d (ok.0 a).1).0 refl
+     | inr b ↦ elim b [
+          inl h ↦ rw (freeze d (ok.1 (grind_qf only h))).0 refl
+        | inr skip ↦ rw (skip.0,skip.1) refl ] ]
+
+pub order : (rs : List Row) → accepted rs ≡ true → packed rs ≡ legacy rs
+order [] ok = refl
+order (r ∷ rs) ok =
+    let d = r.0 in let code = activity d r.1 in
+    let bits = roles d r.1 (grind_qf only ok) in
+    let produce : eqb (code % 2) 1 ≡ d.produces = grind_qf only bits.0 in
+    let keep : eqb (code / 2 % 2) 1 ≡ (d.consumes && not r.1) = grind_qf only bits.1 in
+    let edge : eqb (code / 4 % 2) 1 ≡ (d.consumes && r.1) = grind_qf only bits.2 in
+    rw (produce,keep,edge,order rs (grind_qf only ok))
+       (gather-value r (legacy rs) ((scope (r ∷ rs)).0 ok).0)
+
+abbrev pub present : Allocation → Bool
+present a = ltb 0 (length a.current) && ltb 0 (length a.producers)
+abbrev pub commit : List Row → Option Float
+commit rs = cond (accepted rs && present (packed rs)) (result (packed rs)) none
+
+-- Without both a producer and an assigned consumer, no new
+-- supply can be published. Eligibility here is still only a
+-- proposal for the independent LP / integer verification pass.
+pub entry : (rs : List Row) (x : Float) →
+    commit rs ≡ some x ↔ (Acceptable rs × (0 < length (legacy rs).current) ×
+      (0 < length (legacy rs).producers) × (better (legacy rs) ≡ true) ×
+      (x ≡ budget (legacy rs)))
+entry rs x =
+    let cases : (accepted rs ≡ true) ⊎ (accepted rs ≡ false) = grind_qf in
+    elim cases [
+      inl yesScope ↦ rw (yesScope,order rs yesScope,supply (legacy rs))
+         (grind_qf only ((scope rs).0 yesScope))
+    | inr rejected ↦ rw rejected (grind_qf only (rejected,(scope rs).1)) ]

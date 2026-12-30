@@ -1,0 +1,395 @@
+#![total]
+mod review;
+mod admission;
+mod probe;
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+// Node markers: 0 excluded, 1 unseen open, 2 reached sink,
+// 3 unseen sink, 4 reached open. Reverse searches stop at cuts and surplus.
+// Forward searches stay inside the reverse cone and stop at other cuts.
+pub fn init(seed: bool, reverse: bool, in_cone: bool, cut: bool, surplus: bool) -> u32
+    ensures { result ≡ specs.initial seed reverse in_cone cut surplus }
+{
+    if seed { return 4; }
+    if !reverse && !in_cone { return 0; }
+    if cut || (reverse && surplus) { 3 } else { 1 }
+}
+
+// Input flags are 1 for cut, 2 for surplus, 3 for both. The reverse
+// cone is ignored while discovering it. In forward mode only a reached
+// reverse node can be opened, including a surplus with no cut.
+pub fn prepare(flags: &[u32], cone: &[u32], marks: &mut [u32], seed: usize, reverse: bool)
+    requires { length flags.now ≡ length marks.old × length cone.now ≡ length marks.old }
+    ensures {
+        length marks.new ≡ length flags.now ×
+        ((j : ℕ) → j < length flags.now →
+            specs.at marks.new j ≡ specs.start flags.now cone.now seed reverse j)
+    }
+{
+    let mut i = 0usize;
+    while i < marks.len() {
+        let flag = flags[i];
+        let c = cone[i];
+        let reached = (c == 2) | (c == 4);
+        let cut = (flag == 1) | (flag == 3);
+        marks[i] = init(i == seed, reverse, reached, cut, flag >= 2);
+        i += 1;
+    }
+}
+
+pub fn frontier(mark: u32, surplus: bool, closed: bool, certified: bool) -> bool
+    ensures { result ≡ true ↔ (mark ≡ 2 × surplus ≡ true × closed ≡ false × certified ≡ true) }
+{
+    mark == 2 && surplus && !closed && certified
+}
+
+// Adjacency lists have one-based edge indices. The cursor of every node
+// starts at its list head. Parents form the active DFS stack (mark 5).
+// A popped node is black (4), so a converging path is not a cycle.
+// Sentinels n, n+1 and n+2 mean finished, back edge and malformed graph.
+fn step(to: &[u32], link: &[u32], marks: &mut [u32], cursor: &mut [u32],
+        parents: &mut [u32], root: usize, node: usize, reverse: bool) -> usize
+    requires {
+        length to.now ≡ length link.now × length marks.old ≡ length cursor.old ×
+        length marks.old ≡ length parents.old × length marks.old < 4294967293 ×
+        node < length marks.old
+    }
+    ensures sizes {
+        length marks.new ≡ length marks.old × length cursor.new ≡ length cursor.old ×
+        length parents.new ≡ length parents.old
+    }
+    ensures state {
+        (result, marks.new, cursor.new, parents.new) ≡
+            specs.step to.now link.now root reverse (node, marks.old, cursor.old, parents.old)
+    }
+{
+    let n = marks.len();
+    let pos = cursor[node] as usize;
+    if pos == 0 {
+        marks[node] = 4;
+        if node == root { return n; }
+        return parents[node] as usize;
+    }
+    let edge = pos - 1;
+    if edge >= to.len() { return n + 2; }
+    let v = to[edge] as usize;
+    if v >= n { return n + 2; }
+    cursor[node] = link[edge];
+    let color = marks[v];
+    if color == 1 {
+        parents[v] = node as u32;
+        marks[v] = 5;
+        return v;
+    }
+    if color == 3 { marks[v] = 2; }
+    if color == 5 && !reverse { return n + 1; }
+    node
+}
+
+// One edge consumption or one completed node per step for valid lists.
+// The bound also guarantees termination on malformed input. Report 0 for
+// success, 1 for a forward cycle, 2 for an unreachable goal and 3 for error.
+pub fn walk(to: &[u32], link: &[u32], marks: &mut [u32], cursor: &mut [u32],
+            parents: &mut [u32], root: usize, goal: usize, reverse: bool) -> u32
+    requires {
+        length to.now ≡ length link.now × length marks.old ≡ length cursor.old ×
+        length marks.old ≡ length parents.old × length marks.old + length to.now < 4294967293 ×
+        root < length marks.old × goal < length marks.old
+    }
+    ensures sizes {
+        length marks.new ≡ length marks.old × length cursor.new ≡ length cursor.old ×
+        length parents.new ≡ length parents.old
+    }
+    ensures state {
+        (result, marks.new, cursor.new, parents.new) ≡
+            specs.walk to.now link.now marks.old cursor.old parents.old root goal reverse
+    }
+{
+    let n = marks.len();
+    let mut remaining = n + to.len();
+    let mut node = root;
+    marks[root] = 5;
+    while remaining > 0 && node < n {
+        node = step(to, link, marks, cursor, parents, root, node, reverse);
+        remaining -= 1;
+    }
+    if node == n + 1 { return 1; }
+    if node != n { return 3; }
+    if marks[goal] == 2 || marks[goal] == 4 { 0 } else { 2 }
+}
+
+// Project a reverse frontier or forward path in canonical node order.
+// Material and driver indices are sorted independently by the caller.
+pub fn select(marks: &[u32], out: &mut [u32], root: usize, goal: usize, reverse: bool) -> u32
+    requires { length marks.now ≡ length out.old × length marks.now < 4294967293 }
+    ensures size { result ≤ length marks.now × length out.new ≡ length out.old }
+    ensures exact {
+        take result out.new ≡ specs.selected marks.now root goal reverse (length marks.now)
+    }
+{
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < marks.len() {
+        let color = marks[i];
+        if i != root && i != goal && (color == 2 || (!reverse && color == 4)) {
+            out[count] = i as u32;
+            count += 1;
+        }
+        i += 1;
+    }
+    count as u32
+}
+
+// Bits 1, 2, 4 encode producer, protected consumer and eligible consumer.
+// Code 8 rejects the entire frontier, including an unresolved frozen scale.
+pub fn role(produces: bool, consumes: bool, reached: bool, single: bool, pinned: bool,
+            certified: bool, edge_ready: bool) -> u32
+    ensures { result ≡ specs.role produces consumes reached single pinned certified edge_ready }
+    ensures reject {
+        result ≡ 8 ↔
+            ((produces ≡ true × pinned ≡ false) ⊎
+             ((produces ≡ true ⊎ (consumes ≡ true × reached ≡ false)) ×
+                 (single ≡ false ⊎ certified ≡ false)) ⊎
+             (consumes ≡ true × reached ≡ true × edge_ready ≡ false))
+    }
+{
+    let mut code = 0u32;
+    if produces {
+        if !pinned || !single || !certified { return 8; }
+        code = 1;
+    }
+    if consumes {
+        if reached {
+            if !edge_ready { return 8; }
+            return code + 4;
+        }
+        if !single || !certified { return 8; }
+        return code + 2;
+    }
+    code
+}
+
+// Match the public order of operations and its binary64 comparison after
+// addition, including when adding the tolerance rounds back to the input.
+pub fn improves(current: Scalar, budget: Scalar) -> bool
+    ensures { result ≡ specs.improves current budget }
+{
+    budget > current + 1e-7
+}
+
+pub fn residual_surplus(determined: bool, value: Scalar) -> (bool, Scalar)
+    ensures { result ≡ specs.surplus determined value }
+{
+    if determined && value < -1e-7 { return (true, value.abs()); }
+    (false, 0.0)
+}
+
+// A second qualified source needs joint projection and excludes this
+// destination. An unsuccessful probe leaves the previous source alone.
+pub fn propose(current: Scalar, surplus: Scalar, seen: bool) -> u32
+    ensures { result ≡ specs.offer current surplus seen }
+    ensures duplicate { result ≡ 2 ↔ (seen ≡ true × specs.propose current surplus ≡ true) }
+{
+    let amount = current + surplus;
+    if improves(current, amount) & (amount.abs() < MaybeNan::new(f64::INFINITY)) {
+        if seen { return 2; }
+        return 1;
+    }
+    0
+}
+
+pub fn target(produced: Scalar, protected: Scalar) -> Scalar
+    ensures { result ≡ specs.net produced protected }
+{
+    produced - protected
+}
+
+// Truncation preserves -0. Ties go towards +infinity, without adding
+// 0.5 to a value which could itself be the predecessor of a half tie.
+fn snap(value: Scalar, weighted: bool) -> Scalar
+    ensures { result ≡ specs.snapped value weighted }
+{
+    if !weighted { return 0.0; }
+    let whole = value.trunc();
+    let fraction = value - whole;
+    if fraction >= 0.5 { return value.ceil(); }
+    if fraction < -0.5 { return value.floor(); }
+    whole
+}
+
+// Only weighted terms close enough to an integer use their nearest value.
+fn term(value: Scalar, nearest: Scalar, rate: Scalar, weighted: bool) -> Scalar
+    ensures { result ≡ specs.term value nearest rate weighted }
+{
+    if !weighted { return value; }
+    if (value - nearest).abs() <= 1e-7 { nearest * rate } else { value * rate }
+}
+
+pub fn accumulate(values: &[Scalar], rounded: &mut [Scalar], rates: &[Scalar], weighted: bool) -> Scalar
+    requires { length values.now ≡ length rounded.old × length values.now ≡ length rates.now }
+    ensures { result ≡ specs.sum values.now rates.now weighted (length values.now) }
+    ensures words { specs.Rounded values.now rounded.new weighted (length values.now) }
+{
+    let mut i = 0usize;
+    let mut sum: Scalar = 0.0;
+    while i < values.len() {
+        let x = values[i];
+        let integer = snap(x, weighted);
+        rounded[i] = integer;
+        sum = sum + term(x, integer, rates[i], weighted);
+        i += 1;
+    }
+    sum
+}
+
+
+// A provisional path with incomplete roles is a declined probe. Failure
+// after merging those paths cannot publish a partial residual plan.
+pub fn scope_plan(valid: bool, producers: usize, consumers: usize, merged: bool) -> u32
+    ensures {
+        result ≡ cond (valid && ltb 0 producers && ltb 0 consumers) 1 (cond merged 2 0)
+    }
+    ensures { result ≡ 1 ↔ (valid ≡ true × 0 < producers × 0 < consumers) }
+{
+    if valid && producers > 0 && consumers > 0 { return 1; }
+    if merged { 2 } else { 0 }
+}
+
+// Recheck the immutable packet through distinct exports. The traversal
+// itself is checked by review::audit_walk against all original edges.
+pub fn review_prepare(flags: &[u32], cone: &[u32], marks: &mut [u32], seed: usize, reverse: bool)
+    requires { length flags.now ≡ length marks.old × length cone.now ≡ length marks.old }
+    ensures {
+        length marks.new ≡ length flags.now ×
+        ((j : ℕ) → j < length flags.now →
+            specs.at marks.new j ≡ specs.start flags.now cone.now seed reverse j)
+    }
+{
+    prepare(flags, cone, marks, seed, reverse)
+}
+
+pub fn review_frontier(mark: u32, surplus: bool, closed: bool, certified: bool) -> bool
+    ensures { result ≡ true ↔ (mark ≡ 2 × surplus ≡ true × closed ≡ false × certified ≡ true) }
+{
+    frontier(mark, surplus, closed, certified)
+}
+
+pub fn review_select(marks: &[u32], out: &mut [u32], root: usize, goal: usize, reverse: bool) -> u32
+    requires { length marks.now ≡ length out.old × length marks.now < 4294967293 }
+    ensures size { result ≤ length marks.now × length out.new ≡ length out.old }
+    ensures exact {
+        take result out.new ≡ specs.selected marks.now root goal reverse (length marks.now)
+    }
+{
+    select(marks, out, root, goal, reverse)
+}
+
+pub fn review_role(produces: bool, consumes: bool, reached: bool, single: bool, pinned: bool,
+            certified: bool, edge_ready: bool) -> u32
+    ensures { result ≡ specs.role produces consumes reached single pinned certified edge_ready }
+    ensures reject {
+        result ≡ 8 ↔
+            ((produces ≡ true × pinned ≡ false) ⊎
+             ((produces ≡ true ⊎ (consumes ≡ true × reached ≡ false)) ×
+                 (single ≡ false ⊎ certified ≡ false)) ⊎
+             (consumes ≡ true × reached ≡ true × edge_ready ≡ false))
+    }
+{
+    role(produces, consumes, reached, single, pinned, certified, edge_ready)
+}
+
+pub fn review_propose(current: Scalar, surplus: Scalar, seen: bool) -> u32
+    ensures { result ≡ specs.offer current surplus seen }
+    ensures duplicate { result ≡ 2 ↔ (seen ≡ true × specs.propose current surplus ≡ true) }
+{
+    propose(current, surplus, seen)
+}
+
+pub fn review_accumulate(values: &[Scalar], rounded: &mut [Scalar], rates: &[Scalar], weighted: bool) -> Scalar
+    requires { length values.now ≡ length rounded.old × length values.now ≡ length rates.now }
+    ensures { result ≡ specs.sum values.now rates.now weighted (length values.now) }
+    ensures words { specs.Rounded values.now rounded.new weighted (length values.now) }
+{
+    accumulate(values, rounded, rates, weighted)
+}
+
+pub fn review_target(produced: Scalar, protected: Scalar) -> Scalar
+    ensures { result ≡ specs.net produced protected }
+{
+    target(produced, protected)
+}
+
+pub fn review_improves(current: Scalar, budget: Scalar) -> bool
+    ensures { result ≡ specs.improves current budget }
+{
+    improves(current, budget)
+}
+
+pub fn review_residual_surplus(determined: bool, value: Scalar) -> (bool, Scalar)
+    ensures { result ≡ specs.surplus determined value }
+{
+    residual_surplus(determined, value)
+}
+
+pub fn review_scope_plan(valid: bool, producers: usize, consumers: usize, merged: bool) -> u32
+    ensures {
+        result ≡ cond (valid && ltb 0 producers && ltb 0 consumers) 1 (cond merged 2 0)
+    }
+    ensures { result ≡ 1 ↔ (valid ≡ true × 0 < producers × 0 < consumers) }
+{
+    scope_plan(valid, producers, consumers, merged)
+}
+
+fn check_walk() {
+    let mut parents = [0u32; 4];
+    let mut marks = [4u32, 1, 3, 1];
+    let mut heads = [1u32, 2, 3, 0];
+    assert!(walk(&[1, 2, 3], &[0, 0, 0], &mut marks, &mut heads, &mut parents, 0, 2, false) == 0);
+    assert!(marks[0] == 4 && marks[1] == 4 && marks[2] == 2 && marks[3] == 1);
+    assert!(review_select(&marks, &mut heads, 0, 2, false) == 1);
+    assert!(heads[0] == 1);
+    let mut other = [4u32, 1, 1, 3];
+    let mut links = [1u32, 2, 3, 0];
+    assert!(walk(&[1, 2, 1], &[0, 0, 0], &mut other, &mut links, &mut parents, 0, 3, false) == 1);
+}
+
+fn main() -> u8 {
+    check_walk();
+    if !admission::smoke() { return 2; }
+    if !probe::smoke() { return 3; }
+    assert!(review_scope_plan(true, 1, 1, false) == 1);
+    assert!(scope_plan(false, 1, 1, true) == 2);
+    assert!(scope_plan(true, 1, 0, false) == 0);
+    let mut cursor = [1u32,2,0];
+    let mut rank = [0u32; 3];
+    let mut via = [2u32; 3];
+    let mut child = [3u32; 3];
+    if !review::audit_walk(&[0,1],&[1,2],&[0,0],&[4,1,3],&[4,4,2],&[3,0,3],
+                            &mut cursor,&mut rank,&mut via,&mut child,0,2,false,0) { return 1; }
+    assert!(review_role(true, true, false, true, true, true, false) == 3);
+    assert!(role(false, true, true, true, false, false, true) == 4);
+    assert!(role(true, false, false, true, false, true, true) == 8);
+    assert!(role(false, true, false, true, false, false, true) == 8);
+    assert!(role(false, true, true, true, true, true, false) == 8);
+    assert!(review_residual_surplus(true, -1.0).1 == 1.0);
+    assert!(!residual_surplus(true, -1e-7).0);
+    assert!(review_propose(2.0, 1.0, false) == 1);
+    assert!(propose(2.0, 1.0, true) == 2);
+    assert!(propose(0.0, 1e-7, true) == 0);
+    let mut rounded: [Scalar; 2] = [23.0, -4.0];
+    let produced = review_accumulate(&[1.00000001, 1.5], &mut rounded, &[3.0, 2.0], true);
+    assert!(rounded[0] == 1.0 && rounded[1] == 2.0);
+    assert!(snap(-1.5, true) == -1.0);
+    assert!(review_improves(4.0, review_target(produced, 1.0)));
+    assert!(!improves(5.0, target(produced, 1.0)));
+    assert!(init(false, false, true, true, false) == 3);
+    assert!(init(false, false, false, true, false) == 0);
+    let mut prepared = [0u32; 4];
+    review_prepare(&[0, 0, 1, 0], &[4, 4, 2, 2], &mut prepared, 0, false);
+    assert!(prepared[0] == 4 && prepared[1] == 1 && prepared[2] == 3 && prepared[3] == 1);
+    assert!(review_frontier(2, true, false, true));
+    assert!(!frontier(2, true, true, true));
+    0
+}

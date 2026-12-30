@@ -1,0 +1,184 @@
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+type Term = (Scalar, Scalar, Scalar);
+type State = (Scalar, Scalar, Scalar, Scalar, bool);
+type Report = (bool, bool, bool, bool, bool, bool);
+ghost { use Rattle.stagecontrol.specs.Audit as A };
+
+fn safe(x: Scalar) -> bool
+    ensures { result ≡ A.safe x }
+{
+    (x.abs() <= 9007199254740991.0) & (x == x.trunc())
+}
+
+fn step(s: State, t: Term) -> State
+    ensures { result ≡ A.step s t }
+{
+    let v = t.0 * t.1;
+    let scale = t.2 != 0.0;
+    let net = if scale { s.3 + v } else { s.3 };
+    let small = safe(t.0) & safe(t.1) & safe(v) & safe(net);
+    (s.0 + v, s.1 + v.abs(), s.2 + 1.0, net, s.4 & (!scale | (t.1 == 0.0) | small))
+}
+
+fn inspect(s: State, cap: Scalar, rate: Scalar, material: bool, port: bool,
+           capped: bool, constrained: bool, fixed: bool, dust: bool) -> Report
+    ensures { result ≡ A.inspect s cap rate material port capped constrained fixed dust }
+{
+    let target = cap * rate;
+    let margin = MaybeNan::new(2.220446049250313e-16) * s.2;
+    let limit = margin * s.1;
+    let radius = margin * (s.1 + target.abs());
+    let tight = capped & ((s.3 + target).abs() <= radius);
+    let exact = s.4 & safe(cap) & safe(rate) & safe(target);
+    (!super::finite(s.1) | (capped & (-s.3 > target)),
+     tight, tight & !exact, material & !port & !s.4,
+     port & constrained & !s.4 & (s.3.abs() <= limit),
+     (material & !port & fixed & (s.0 != 0.0)) | (!dust & (s.0.abs() > limit)))
+}
+
+pub fn audit(terms: &[Term], rhs: Scalar, cap: Scalar, rate: Scalar,
+             material: bool, port: bool, capped: bool, constrained: bool,
+             fixed: bool, dust: bool) -> Report
+    ensures {
+        result ≡ A.inspect (A.fold terms.now (A.initial rhs))
+                   cap rate material port capped constrained fixed dust
+    }
+{
+    let mut s: State = (-rhs, rhs.abs(), 5.0, 0.0, true);
+    for &t in terms {
+        s = step(s, t);
+    }
+    inspect(s, cap, rate, material, port, capped, constrained, fixed, dust)
+}
+
+fn agrees(cursor: u32, sign: u32) -> bool
+    ensures { result ≡ A.agrees cursor sign }
+{
+    (cursor == 0) | (((cursor == 1) | (cursor == 3)) & ((sign == 2) | (sign == 3)))
+        | ((cursor == 2) & (sign == 2)) | ((cursor == 4) & ((sign == 1) | (sign == 2)))
+}
+
+// Command 0 accepts this row. Command 5 requests full source replay.
+// Every other command advances the cursor and asks for one signed balance.
+pub fn confirm(restart: bool, tight: bool, check_cap: bool, internal: bool, direction: bool,
+               after: bool, cap: Scalar, constrained: bool, out: bool, into: bool, last: bool,
+               supply: bool, demand: bool, uncertain: bool, cursor: u32, sign: u32) -> (u32, bool, bool, bool)
+    ensures {
+        result ≡ A.confirm (restart,tight,check_cap,internal,direction,after)
+            cap constrained out into last supply demand uncertain cursor sign
+    }
+    ensures advance { (result.0 ≡ 0) ⊎ ((result.0 ≡ 5) ⊎ ((cursor < result.0) × (result.0 ≤ 4))) }
+{
+    let high = supply | (tight & (cap > 0.0));
+    let low = demand | (tight & (cap < 0.0));
+    let pending = uncertain | check_cap | internal;
+    let finish = after | (last & high & low & pending);
+    let cmd = if restart | !agrees(cursor, sign) { 5u32 }
+        else if (cursor < 1) & check_cap { 1 }
+        else if (cursor < 2) & internal & constrained { 2 }
+        else if (cursor < 3) & direction & out { 3 }
+        else if (cursor < 4) & direction & into { 4 }
+        else if finish { 5 } else { 0 };
+    (cmd, high, low, pending)
+}
+
+// Preserve the association of every binary64 addition. Reversing the
+// fold or distributing a scale would change decisions at a tight cap.
+fn review_step(s: State, t: Term) -> State
+    ensures { result ≡ A.step s t }
+{
+    let v = t.0 * t.1;
+    let residual = s.0 + v;
+    let norm = s.1 + v.abs();
+    let count = s.2 + 1.0;
+    if t.2 == 0.0 { return (residual, norm, count, s.3, s.4); }
+    let net = s.3 + v;
+    let exact = (t.1 == 0.0) | (safe(net) & safe(v) & safe(t.1) & safe(t.0));
+    (residual, norm, count, net, s.4 & exact)
+}
+
+pub fn review_audit(terms: &[Term], rhs: Scalar, cap: Scalar, rate: Scalar,
+             material: bool, port: bool, capped: bool, constrained: bool,
+             fixed: bool, dust: bool) -> Report
+    ensures {
+        result ≡ A.inspect (A.fold terms.now (A.initial rhs))
+                   cap rate material port capped constrained fixed dust
+    }
+{
+    let mut s: State = (-rhs, rhs.abs(), 5.0, 0.0, true);
+    for &t in terms {
+        s = review_step(s, t);
+    }
+    inspect(s, cap, rate, material, port, capped, constrained, fixed, dust)
+}
+
+pub fn review_confirm(restart: bool, tight: bool, check_cap: bool, internal: bool, direction: bool,
+               after: bool, cap: Scalar, constrained: bool, out: bool, into: bool, last: bool,
+               supply: bool, demand: bool, uncertain: bool, cursor: u32, sign: u32) -> (u32, bool, bool, bool)
+    ensures {
+        result ≡ A.confirm (restart,tight,check_cap,internal,direction,after)
+            cap constrained out into last supply demand uncertain cursor sign
+    }
+{
+    let high = (tight & (cap > 0.0)) | supply;
+    let low = (tight & (cap < 0.0)) | demand;
+    let pending = internal | check_cap | uncertain;
+    let finish = after | (last & high & low & pending);
+    let cmd = if !agrees(cursor, sign) | restart { 5u32 }
+        else if check_cap & (cursor < 1) { 1 }
+        else if constrained & internal & (cursor < 2) { 2 }
+        else if out & direction & (cursor < 3) { 3 }
+        else if into & direction & (cursor < 4) { 4 }
+        else if finish { 5 } else { 0 };
+    (cmd, high, low, pending)
+}
+
+ghost { use Rattle.stagecontrol.specs.Publication as P };
+type Owner = (Scalar, u32, u8, u8, u8, u8);
+type Flags = (bool, bool, bool);
+
+// A scale at zero still participates in the all-owners anchor test.
+// Only active amounts constrain the other two bits.
+fn classify(s: Flags, o: Owner) -> Flags
+    ensures { result ≡ P.step s o }
+{
+    let fixed = (o.1 == 1) & (o.2 != 0) & (o.3 == 0);
+    let tiny = (o.1 == 1) & (o.2 == 0) & (o.4 == 0) & (o.5 != 0)
+        & (o.0 > 0.0) & (o.0 < 1e-6);
+    (s.0 & ((o.0 == 0.0) | fixed), s.1 & fixed, s.2 & ((o.0 == 0.0) | tiny))
+}
+
+pub fn publication(owners: &[Owner], published: bool, pinned: bool, spill: bool, port: bool,
+                   plus: Scalar, minus: Scalar) -> (bool, bool, bool, bool)
+    ensures { result ≡ P.publish owners.now published pinned spill port plus minus }
+{
+    let mut s: Flags = (true, true, published);
+    for &o in owners {
+        s = classify(s, o);
+    }
+    (s.0, s.1, s.2, !pinned & !s.1 & s.2 & port & (plus == 0.0) & (minus == 0.0) & spill)
+}
+
+fn review_classify(s: Flags, o: Owner) -> Flags
+    ensures { result ≡ P.step s o }
+{
+    let fixed = (o.3 == 0) & (o.2 != 0) & (o.1 == 1);
+    let anchored = fixed & s.1;
+    if o.0 == 0.0 { return (s.0, anchored, s.2); }
+    let tiny = (o.0 < 1e-6) & (o.0 > 0.0) & (o.5 != 0)
+        & (o.4 == 0) & (o.2 == 0) & (o.1 == 1);
+    (fixed & s.0, anchored, tiny & s.2)
+}
+
+pub fn review_publication(owners: &[Owner], published: bool, pinned: bool, spill: bool, port: bool,
+                          plus: Scalar, minus: Scalar) -> (bool, bool, bool, bool)
+    ensures { result ≡ P.publish owners.now published pinned spill port plus minus }
+{
+    let mut s: Flags = (true, true, published);
+    for &o in owners {
+        s = review_classify(s, o);
+    }
+    let quiet = spill & port & (minus == 0.0) & (plus == 0.0);
+    (s.0, s.1, s.2, quiet & s.2 & !s.1 & !pinned)
+}

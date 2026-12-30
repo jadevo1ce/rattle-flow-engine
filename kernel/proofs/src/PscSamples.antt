@@ -1,0 +1,371 @@
+-- The two executables have different buffer formats. The resultant
+-- returns one residue and one CRT period per row. Interpolation reads
+-- the signed digits of the decoded integer, low word first.
+use Resultant as R
+use Flow.PscBatch as B
+use Flow.PscReconstruct as J
+use Flow.LimbPacked as L
+from native.Bits use lt-log2_self
+from native.Bool use leb-eq-true_iff, leb-eq-false_iff
+from std.Bool use Bool, true, false, cond
+use Flow.PscDetDegree as D
+use Flow.PscResultant as A
+use Flow.CadDeterminant as T
+use Flow.CadSpecialization as S
+use Flow.PscKernel as K
+from reals.Dedekind use ℝ
+use Flow.Interpolation as P
+use Flow.InterpolateWide as W
+use Flow.InterpolateChecked as C
+use InterpWide as I
+use RattleIntegers.Integer as M
+from Flow.MultiDivision use B as radix
+from Prim.Native.Nat use ℕ, zero, suc, log2, max, ◌-◌ as ◌-ₙ◌, ◌+◌ as ◌+ₙ◌, ◌*◌ as ◌*ₙ◌, ◌%◌, ◌/◌, ◌^◌,
+    ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, of_nat, ◌+◌, ◌*◌
+from native.List use length, length-append, ext_get_or
+from std.List use List, map, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, ◌∙◌, ap, ap₂, sym, subst, refl
+
+-- One of the two magnitudes is zero. Taking the digit difference
+-- therefore gives the chosen sign on every word, including padding.
+abbrev pub digits : ℕ → ℕ → ℕ → I.Vec
+digits zero u v = []
+digits (suc w) u v =
+    M.difference (u % radix) (v % radix) ∷ digits w (u / radix) (v / radix)
+
+width : (w u v : ℕ) → length (digits w u v) ≡ w
+width zero u v = refl
+width (suc w) u v = ap suc (width w (u / radix) (v / radix))
+
+shift : (a : M.ℤ) (p : I.Vec) (i n : ℕ) → C.read (a ∷ p) (suc i) n ≡ C.read p i n
+shift a p i zero = refl
+shift a p i (suc n) =
+    ap (λ z. C.value (I.at p i) + of_nat radix * z) (shift a p (suc i) n)
+
+skip : (p q : I.Vec) (i n : ℕ) → C.read (p ++ q) (length p +ₙ i) n ≡ C.read q i n
+skip [] q i n = ap (λ k. C.read q k n) (N.zero-add i)
+skip (a ∷ p) q i n =
+    ap (λ k. C.read (a ∷ p ++ q) k n) (N.suc-add (length p) i)
+      ∙ shift a (p ++ q) (length p +ₙ i) n ∙ skip p q i n
+
+smaller : (w t : ℕ) → t <ₙ radix ^ (suc w) → t / radix <ₙ radix ^ w
+smaller w t lt = (N.div-lt_iff_lt-mul {k = radix} omega).1
+    (subst (λ z. t <ₙ z) (N.pow-suc radix w) lt)
+
+restore : (t : ℕ) → t % radix +ₙ radix *ₙ (t / radix) ≡ t
+restore t = N.add_comm _ _ ∙ N.div-add-mod t radix
+
+rebuild : (w u v : ℕ) (tail : I.Vec) → u <ₙ radix ^ w → v <ₙ radix ^ w →
+    C.read (digits w u v ++ tail) 0 w ≡ Z.diff u v
+rebuild zero u v tail hu hv =
+    let eu : 0 ≡ u = omega hu in
+    let ev : 0 ≡ v = omega hv in
+    sym (Z.diff-eq-sub 0 0 ∙ (omega Z.linear)) ∙ ap₂ Z.diff eu ev
+rebuild (suc w) u v tail hu hv =
+    let a = u % radix in
+    let b = v % radix in
+    let x = u / radix in
+    let y = v / radix in
+    let h = shift (M.difference a b) (digits w x y ++ tail) 0 w
+          ∙ rebuild w x y tail (smaller w u hu) (smaller w v hv) in
+    ap₂ ◌+◌ (C.diff a b ∙ sym (Z.diff-eq-sub a b))
+      (ap (of_nat radix *◌) h ∙ Z.mul_comm _ _ ∙ Z.diff-mul-of_nat x y radix
+        ∙ ap₂ Z.diff (N.mul_comm x radix) (N.mul_comm y radix))
+      ∙ Z.diff-add-diff a b _ _ ∙ ap₂ Z.diff (restore u) (restore v)
+
+abbrev pub pack : ℕ → ℕ → (ℕ → ℤ) → I.Vec
+pack w zero f = []
+pack w (suc n) f =
+    digits w (Z.up (f 0)) (Z.down (f 0)) ++ pack w n (λ i. f (suc i))
+
+-- The adapter writes a magnitude into zero-filled storage and negates
+-- each used limb for a negative sample. In particular, an interior zero
+-- has the same representation as a high padding zero.
+abbrev pub emit : ℕ → ℕ → Bool → I.Vec
+emit zero t neg = []
+emit (suc w) t neg =
+    let d = t % radix in
+    cond neg (M.negative d) (M.pos d) ∷ emit w (t / radix) neg
+
+plus-word : (d : ℕ) → M.pos d ≡ M.difference d 0
+plus-word d = sym (ap (λ b. cond b (M.pos (d -ₙ 0)) (M.negsuc (0 -ₙ suc d)))
+    ((leb-eq-true_iff 0 d).1 omega) ∙ ap M.pos (N.sub-zero d))
+
+minus-word : (d : ℕ) → M.negative d ≡ M.difference 0 d
+minus-word zero = refl
+minus-word (suc d) =
+    sym (ap (λ b. cond b (M.pos (0 -ₙ suc d)) (M.negsuc (suc d -ₙ 1)))
+        ((leb-eq-false_iff (suc d) 0).1 omega) ∙ ap M.negsuc (omega))
+
+positive : (w t : ℕ) → emit w t false ≡ digits w t 0
+positive zero t = refl
+positive (suc w) t = ap₂ ◌∷◌ (plus-word _) (positive w (t / radix))
+
+negative : (w t : ℕ) → emit w t true ≡ digits w 0 t
+negative zero t = refl
+negative (suc w) t = ap₂ ◌∷◌ (minus-word _) (negative w (t / radix))
+
+pub signed : (w : ℕ) (z : ℤ) →
+    emit w (Z.nat_abs z) (Z.ltb z Z.𝟘) ≡ digits w (Z.up z) (Z.down z)
+signed w = Z.cases
+    (λ t.
+      let u = Z.up-of_nat t in
+      let v = Z.down-of_nat t in
+      let sign = Z.not-ltb_of_parts (Z.of_nat t) Z.𝟘
+            (omega only (u,v,Z.up-of_nat 0,Z.down-of_nat 0)) in
+      ap₂ (emit w) (Z.nat_abs-of_nat t) sign ∙ positive w t ∙ sym (ap₂ (digits w) u v))
+    (λ t.
+      let u = Z.up-neg_succ t in
+      let v = Z.down-neg_succ t in
+      let sign = Z.ltb_of_parts (Z.neg_succ t) Z.𝟘
+            (omega only (u,v,Z.up-of_nat 0,Z.down-of_nat 0)) in
+      ap₂ (emit w) (Z.nat_abs-neg_succ t) sign ∙ negative w (suc t) ∙ sym (ap₂ (digits w) u v))
+
+abbrev pub wire : ℕ → ℕ → (ℕ → ℤ) → I.Vec
+wire w zero f = []
+wire w (suc n) f =
+    emit w (Z.nat_abs (f 0)) (Z.ltb (f 0) Z.𝟘) ++ wire w n (λ i. f (suc i))
+
+pub encoding : (w n : ℕ) (f : ℕ → ℤ) → wire w n f ≡ pack w n f
+encoding w zero f = refl
+encoding w (suc n) f =
+    ap₂ ◌++◌ (signed w (f 0)) (encoding w n (λ i. f (suc i)))
+
+abbrev pub Fits : ℕ → ℕ → (ℕ → ℤ) → Type 0
+Fits w n f = (i : ℕ) → i <ₙ n → Z.nat_abs (f i) <ₙ radix ^ w
+
+pub size : (w n : ℕ) (f : ℕ → ℤ) → length (pack w n f) ≡ n *ₙ w
+size w zero f = sym (N.zero-mul w)
+size w (suc n) f = length-append (digits w (Z.up (f 0)) (Z.down (f 0))) _
+    ∙ ap₂ ◌+ₙ◌ (width w _ _) (size w n (λ i. f (suc i)))
+    ∙ (omega only (N.suc-mul n w))
+
+pub field : (w n : ℕ) (f : ℕ → ℤ) (j : ℕ) → j <ₙ n → Z.nat_abs (f j) <ₙ radix ^ w →
+    W.cell C.actual (pack w n f) w j ≡ f j
+field w zero f j h fit = absurd (omega h)
+field w (suc n) f zero h fit =
+    let x = f 0 in
+    let e = Z.nat_abs-eq-add x in
+    ap (λ i. C.read (pack w (suc n) f) i w) (N.zero-mul w)
+      ∙ rebuild w (Z.up x) (Z.down x) (pack w n (λ i. f (suc i)))
+          (omega only (fit,e)) (omega only (fit,e))
+      ∙ Z.diff-up-down x
+field w (suc n) f (suc j) h fit =
+    let p = digits w (Z.up (f 0)) (Z.down (f 0)) in
+    let g : ℕ → ℤ = λ i. f (suc i) in
+    let index : suc j *ₙ w ≡ length p +ₙ j *ₙ w =
+        omega only (width w (Z.up (f 0)) (Z.down (f 0)),N.suc-mul j w) in
+    ap (λ i. C.read (p ++ pack w n g) i w) index ∙ skip p (pack w n g) (j *ₙ w) w
+      ∙ field w n g j (omega h) fit
+
+sample-count : (n : ℕ) (s : ℤ) (f : ℤ → ℤ) → length (P.samples n s f) ≡ n
+sample-count zero s f = refl
+sample-count (suc n) s f = ap suc (sample-count n (s + Z.𝟙) f)
+
+pub transfer : (w n : ℕ) (f : ℕ → ℤ) → Fits w n f →
+    (s : ℤ) (g : ℤ → ℤ) → ((i : ℕ) → i <ₙ n → f i ≡ g (s + of_nat i)) →
+    C.unpack (pack w n f) n w ≡ P.samples n s g
+transfer w n f fits s g eq =
+    let p = pack w n f in
+    let e = W.slots C.actual p w 0 n in
+    ext_get_or Z.𝟘 _ _ (e ∙ sym (sample-count n s g)) λ i hi.
+      let lt : i <ₙ n = omega only (e,hi) in
+      W.lookup C.actual p w 0 n i lt ∙ ap (W.cell C.actual p w) (N.zero-add i)
+        ∙ field w n f i lt (fits i lt) ∙ eq i lt ∙ sym (P.sample-index n s g i lt)
+
+-- Start can be negative. The row family is evaluated with its original
+-- formal length, even at a sample where the leading coefficient vanishes.
+abbrev pub rows : List P.Poly → M.ℤ → ℕ → P.Poly
+rows b start i = D.row b (C.value start + of_nat i)
+
+abbrev pub handoff : R.Vec → R.Vec → R.Vec → ℕ → ℕ → I.Vec
+handoff ps counts raw n w = pack w n (B.read ps counts raw)
+
+mod _ (a : P.Poly) (b : List P.Poly) (start : M.ℤ)
+      (l r : R.Vec) (ls rs : ℕ) (ps : R.Vec) (na nb n : ℕ) (counts raw : R.Vec)
+      (input : B.Input a (rows b start) l r ls rs ps na nb n)
+      (shape : B.Counts a (rows b start) n counts)
+      (batch : R.BatchAccepted l r ls rs ps na nb counts raw)
+      (w : ℕ) (fits : Fits w n (B.read ps counts raw)) (out : I.Vec)
+      (ok : I.accepted (handoff ps counts raw n w) n w start out) where
+
+  cap : n *ₙ w ≤ₙ length (handoff ps counts raw n w)
+  cap = omega only (size w n (B.read ps counts raw))
+
+  pub layout : (length out ≡ n *ₙ w) × (length (C.unpack out n w) ≡ n)
+  layout =
+      let h = C.layout (handoff ps counts raw n w) n w start out cap ok in
+      (h.0 ∙ size w n (B.read ps counts raw), h.1)
+
+  -- This assertion holds even with too few samples for interpolation.
+  pub sample : (i : ℕ) → i <ₙ n →
+      P.at (C.unpack out n w) (C.value start + of_nat i) ≡ A.integer a (rows b start i)
+  sample i hi =
+      C.point (handoff ps counts raw n w) n w start out cap ok i hi
+        ∙ field w n (B.read ps counts raw) i hi (fits i hi)
+        ∙ B.decode a (rows b start) l r ls rs ps na nb n counts raw input shape batch i hi
+
+  -- The degree bound now comes from the determinant, with m rows
+  -- varying in the sampling parameter and all remaining rows constant.
+  mod _ (m d : ℕ) (ha : length a ≡ suc m) (hb : D.Bounded b d)
+        (enough : suc (m *ₙ d) ≤ₙ n) where
+
+    abbrev target : P.Poly
+    target = (D.resultant m d a b ha hb).0
+
+    short : length target ≤ₙ n
+    short = N.le_trans (D.resultant m d a b ha hb).1 enough
+
+    pub samples : C.unpack (handoff ps counts raw n w) n w ≡ P.samples n (C.value start) (P.at target)
+    samples =
+        transfer w n (B.read ps counts raw) fits (C.value start) (P.at target) λ i hi.
+          B.decode a (rows b start) l r ls rs ps na nb n counts raw input shape batch i hi
+            ∙ sym ((D.resultant m d a b ha hb).2 (C.value start + of_nat i))
+
+    pub coefficients :
+        C.unpack out n w ≡ P.pad n (D.resultant m d a b ha hb).0
+    coefficients =
+        C.recover (handoff ps counts raw n w) n w start out cap ok target short samples
+
+    pub integer : (x : ℤ) → P.at (C.unpack out n w) x ≡ A.integer a (D.row b x)
+    integer x =
+        ap (λ p. P.at p x) coefficients ∙ P.pad-at n target short x
+          ∙ (D.resultant m d a b ha hb).2 x
+
+    pub real : (x : ℝ) → P.real (C.unpack out n w) x ≡
+        T.principal K.real (D.real-row b x) (map S.embed a) 0
+    real x =
+        C.real (handoff ps counts raw n w) n w start out cap ok target short samples x
+          ∙ (D.resultant m d a b ha hb).3 x
+
+-- The interpolation adapter computes a maximum absolute sample, adds
+-- a nonnegative expansion allowance to its bit length, rounds up to
+-- whole words, and reserves one more word. The choice of allowance
+-- affects acceptance but is immaterial to loading the input faithfully.
+abbrev pub peak : ℕ → (ℕ → ℤ) → ℕ
+peak zero f = 0
+peak (suc n) f = max (Z.nat_abs (f 0)) (peak n (λ i. f (suc i)))
+
+largest : (n : ℕ) (f : ℕ → ℤ) (i : ℕ) → i <ₙ n → Z.nat_abs (f i) ≤ₙ peak n f
+largest zero f i h = absurd (omega h)
+largest (suc n) f zero h = N.le-max_left _ _
+largest (suc n) f (suc i) h =
+    N.le_trans (largest n (λ j. f (suc j)) i (omega h)) (N.le-max_right _ _)
+
+abbrev pub words : ℕ → (ℕ → ℤ) → ℕ → ℕ
+words n f extra = suc ((suc (log2 (peak n f)) +ₙ extra +ₙ 31) / 32)
+
+pub room : (n : ℕ) (f : ℕ → ℤ) (extra : ℕ) → Fits (words n f extra) n f
+room n f extra i hi =
+    let d = suc (log2 (peak n f)) in
+    let w = words n f extra in
+    let t = d +ₙ extra +ₙ 31 in
+    let h : t <ₙ w *ₙ 32 = (N.div-lt_iff_lt-mul {k = 32} omega).0 (N.le_refl _) in
+    let e : d ≤ₙ 32 *ₙ w = omega only (h,N.mul_comm w 32) in
+    let lt = N.lt_of_le_of_lt (largest n f i hi) (lt-log2_self (peak n f)) in
+    subst (Z.nat_abs (f i) <ₙ◌) (L.bits w)
+      (N.lt_of_lt_of_le lt (N.pow-le-pow_right {n = 2} omega e))
+
+-- The TS loop reads the residue at word 2*count*i and uses the cached
+-- modulus for that row's prefix. The unused words in the fixed-stride
+-- output are not part of the decoded integer. This agrees with the
+-- two-slice BatchAccepted decoder, without re-reading the second slice.
+abbrev pub cached : R.Vec → R.Vec → R.Vec → ℕ → ℤ
+cached ps counts raw i =
+    let k = length ps in
+    let t = R.at counts i in
+    J.signed (J.chunk raw (2 *ₙ k *ₙ i) t) (J.product ps t)
+
+repack : (w n : ℕ) (f g : ℕ → ℤ) → ((i : ℕ) → i <ₙ n → f i ≡ g i) →
+    pack w n f ≡ pack w n g
+repack w zero f g eq = refl
+repack w (suc n) f g eq =
+    ap₂ ◌++◌ (ap (λ z. digits w (Z.up z) (Z.down z)) (eq 0 omega))
+      (repack w n (λ i. f (suc i)) (λ i. g (suc i)) (λ i h. eq (suc i) (omega h)))
+
+abbrev pub center : ℕ → M.ℤ
+center bound = M.negative (bound / 2)
+
+-- End-to-end specialization for realAlgebraic.eliminate. Left and
+-- right buffers are described by signed limb writes and suffix copies.
+-- Peak CRT count determines the stride, while each row uses its own
+-- modulus prefix and its own active words. The input width of interpwide
+-- uses the decoded integers. No degree preservation at a sample,
+-- divisibility of differences, or determinant coefficients are assumed
+-- independently of the two checked executable postconditions.
+mod _ (a : P.Poly) (b : List P.Poly) (m d bound : ℕ)
+      (ha : length a ≡ suc m) (hb : D.Bounded b d) (enough : m *ₙ d ≤ₙ bound)
+      (l r ps counts raw : R.Vec)
+      (buffers : B.Raw a (rows b (center bound)) l r ps (length b) (suc bound))
+      (shape : B.Counts a (rows b (center bound)) (suc bound) counts)
+      (raw-size : length raw ≡ 2 *ₙ length ps *ₙ suc bound)
+      (batch : R.BatchAccepted l r (B.need a) (B.shared (rows b (center bound)) (suc bound))
+              ps (length a) (length b) counts raw) where
+
+  abbrev ls : ℕ
+  ls = B.need a
+
+  abbrev rs : ℕ
+  rs = B.shared (rows b (center bound)) (suc bound)
+
+  input : B.Input a (rows b (center bound)) l r ls rs ps (length a) (length b) (suc bound)
+  input = B.input a (rows b (center bound)) l r ps (length b) (suc bound) buffers
+
+  pub adapter : (i : ℕ) → i <ₙ suc bound → cached ps counts raw i ≡ B.read ps counts raw i
+  adapter i hi =
+      let k = length ps in
+      let h = B.checks a (rows b (center bound)) l r ls rs ps
+          (length a) (length b) (suc bound) counts raw input shape batch i hi in
+      let fit : i *ₙ (2 *ₙ k) +ₙ k ≤ₙ length raw =
+          omega only (N.mul-le-mul_right (2 *ₙ k) hi, N.suc-mul i (2 *ₙ k),
+                      N.mul_comm (suc bound) (2 *ₙ k),raw-size) in
+      let t = R.at counts i in
+      let small : t ≤ₙ k = omega only (shape.1 i hi,(input.4 i hi).2) in
+      let e = B.prefix-magnitude raw i k t small fit
+            ∙ ap (λ j. J.chunk raw j t) (N.mul_comm i (2 *ₙ k)) in
+      sym (ap₂ J.signed e h.0)
+
+  abbrev n : ℕ
+  n = suc bound
+
+  mod _ (extra : ℕ) (out : I.Vec)
+        (ok : let w = words n (cached ps counts raw) extra in
+           I.accepted (wire w n (cached ps counts raw)) n w (center bound) out) where
+
+    abbrev w : ℕ
+    w = words n (cached ps counts raw) extra
+
+    checked : I.accepted (handoff ps counts raw n w) n w (center bound) out
+    checked = subst (λ p. I.accepted p n w (center bound) out)
+        (encoding w n (cached ps counts raw)
+          ∙ repack w n (cached ps counts raw) (B.read ps counts raw) adapter) ok
+
+    fits : Fits w n (B.read ps counts raw)
+    fits i hi = subst (λ z. Z.nat_abs z <ₙ radix ^ w) (adapter i hi)
+        (room n (cached ps counts raw) extra i hi)
+
+    pub centered :
+        (length (C.unpack out n w) ≡ suc bound) ×
+        ((i : ℕ) → i <ₙ suc bound →
+          P.at (C.unpack out n w) (Z.neg (of_nat (bound / 2)) + of_nat i)
+            ≡ A.integer a (D.row b (Z.neg (of_nat (bound / 2)) + of_nat i))) ×
+        (C.unpack out n w ≡ P.pad n (D.resultant m d a b ha hb).0) ×
+        ((x : ℤ) → P.at (C.unpack out n w) x ≡ A.integer a (D.row b x)) ×
+        ((x : ℝ) → P.real (C.unpack out n w) x ≡
+            T.principal K.real (D.real-row b x) (map S.embed a) 0)
+    centered =
+        let h : suc (m *ₙ d) ≤ₙ n = omega only enough in
+        (W.slots C.actual out w 0 n,
+         (λ i hi. subst (λ s. P.at (C.unpack out n w) (s + of_nat i)
+              ≡ A.integer a (D.row b (s + of_nat i))) (C.minus (bound / 2))
+              (sample a b (center bound) l r ls rs ps (length a) (length b) n counts raw
+                 input shape batch w fits out checked i hi)),
+         coefficients a b (center bound) l r ls rs ps (length a) (length b) n counts raw
+              input shape batch w fits out checked m d ha hb h,
+         integer a b (center bound) l r ls rs ps (length a) (length b) n counts raw
+              input shape batch w fits out checked m d ha hb h,
+         real a b (center bound) l r ls rs ps (length a) (length b) n counts raw
+              input shape batch w fits out checked m d ha hb h)

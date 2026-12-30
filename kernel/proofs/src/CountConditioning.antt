@@ -1,0 +1,816 @@
+-- Fixed-count equality conditioning. All binary64 calculations below
+-- refer to the Rattle IEEE semantics, including normalization and overflow.
+use PresolveSpec.Recovery as S
+use Flow.UnitRows as U
+use Flow.SourceLift as L
+use Flow.SourceEquationReceipt as C
+use Flow.DyadicWords as W
+use Flow.DyadicUnits as D
+use Flow.QRoundNearest as G
+from Flow.Certificates use dot, On
+use native.Rat as Q
+use native.Nat as N
+use native.Int as Z
+use native.Bits as B
+from native.Rat use ℚ, 𝟘, 𝟙, nat, fraction, ◌*◌ as ◌*q◌, ◌+◌ as ◌+q◌, ◌<◌ as ◌<q◌
+from native.List use get_or, length, set, length-set, get_or-set-ne, get_or-set_same
+from native.Bool use eqb, leb, ltb, is_le, is_eq, ltb-eq-true_iff, ltb-eq-false_iff
+from native.Decide use ℕ_discrete, dec_lt
+from Prim.Native.Nat use ℕ, zero, suc, max, compare, Ordering, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIeee.Float use Float, fin, inf, nan, binary64, with_sign, up, down
+from RattleIeee.Round use span, climb, size, units, nearest, round, odd, minus, count_trailing_zeros
+from RattleIeee.Bits use of_bits, of_fields
+from RattleIeee.Compare use lt, le
+from RattleIeee.Arithmetic use unlike
+use RattleIntegers.Integer as I
+from RattleIntegers.Integer use pos, negsuc
+from std.Bool use Bool, true, false, cond, ◌&&◌, false≢true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, sym, refl, ap, ap₂, subst, ◌∙◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Option use some
+
+abbrev pub ticks : ℕ
+ticks = 2 ^ 1074
+
+abbrev pub limit : ℕ
+limit = 2 ^ 2098
+
+-- Signed magnitude in units of the smallest subnormal. No canonical
+-- representation assumption on fin is needed, even for negative zero.
+abbrev pub Realizes : Bool → ℕ → Float → Type 0
+Realizes s v x = (m : ℕ) × (e : I.ℤ) × (x ≡ fin s m e) × (m * up e * ticks ≡ v * down e)
+
+abbrev pub Fits : ℕ → Type 0
+Fits v = (m : ℕ) × (i : ℕ) × (m < 2 ^ 53) × (v ≡ m * 2 ^ i)
+
+abbrev pub Finite : Bool → ℕ → Float → Type 0
+Finite s v x = Realizes s v x × Fits v × (v < limit)
+
+-- The scanner chooses a large enough power-of-two block. In a block,
+-- halving the search range consumes exactly the upper half of the bits
+-- when the upper half is nonempty.
+enough : (d j n : ℕ) → n < 2 ^ (2 ^ (d + j)) →
+    n < 2 ^ (2 ^ (climb d (ltb n (2 ^ (2 ^ j))) j n))
+enough zero j n h = subst (λ k. n < 2 ^ (2 ^ k)) (N.zero-add j) h
+enough (suc d) j n h =
+    let a : suc d + j ≡ d + suc j = omega in
+    let next = enough d (suc j) n (subst (λ k. n < 2 ^ (2 ^ k)) a h) in
+    go (ltb n (2 ^ (2 ^ j))) refl next
+  where
+    go : (b : Bool) → ltb n (2 ^ (2 ^ j)) ≡ b →
+        n < 2 ^ (2 ^ (climb d (ltb n (2 ^ (2 ^ suc j))) (suc j) n)) →
+        n < 2 ^ (2 ^ (climb (suc d) b j n))
+    go true e next = (ltb-eq-true_iff _ _).0 e
+    go false e next = next
+
+span-cap : (k n h : ℕ) → n < 2 ^ (2 ^ k) → n < 2 ^ h → span k n ≤ h
+span-cap zero n zero room hi = omega
+span-cap zero n (suc h) room hi = omega
+span-cap (suc k) n h room hi = go (λ v w. span-cap k v w) (ltb n (2 ^ (2 ^ k))) refl
+  where
+    go : ((v w : ℕ) → v < 2 ^ (2 ^ k) → v < 2 ^ w → span k v ≤ w) → (b : Bool) → ltb n (2 ^ (2 ^ k)) ≡ b →
+        let s = cond b 0 (2 ^ k) in s + span k (n / 2 ^ s) ≤ h
+    go ih true eq =
+        let low = (ltb-eq-true_iff _ _).0 eq in
+        rw (N.div-one n) (omega only (ih n h low hi))
+    go ih false eq =
+        let a = 2 ^ k in
+        let big = (ltb-eq-false_iff _ _).0 eq in
+        let ha : a ≤ h = elim (dec_lt h a) [
+            no good ↦ omega only good
+          | yes bad ↦ absurd (omega only (hi,big,B.two-pow-le-two-pow h a (omega only bad))) ] in
+        let upper : n / 2 ^ a < 2 ^ a =
+            (N.div-lt_iff_lt-mul (B.two-pow-pos a)).1
+               (rw (sym (N.pow-add 2 a a),sym (N.two-pow-succ k)) room) in
+        let exact : h ≡ h - a + a = omega only ha in
+        let rest : n / 2 ^ a < 2 ^ (h - a) =
+            (N.div-lt_iff_lt-mul (B.two-pow-pos a)).1
+               (rw (sym (N.pow-add 2 (h - a) a)) (subst (λ z. n < 2 ^ z) exact hi)) in
+        omega only (ih (n / 2 ^ a) (h - a) upper rest,ha)
+
+
+pub size-bound : (n h : ℕ) → n < 2 ^ h → size n ≤ h
+size-bound n h hi =
+    let bound = enough n 0 n (rw (N.add-zero n)
+              (N.lt_trans (B.lt-two-pow_self n) (B.lt-two-pow_self (2 ^ n)))) in
+    span-cap _ n h bound hi
+
+-- Exact product division entails an exact nearest result, not merely
+-- an admissible rounding direction.
+nearest-exact : (q d : ℕ) → 0 < d → nearest q (compare 0 d) ≡ q
+nearest-exact q d gt =
+    let a : leb 0 d ≡ true = grind_qf in
+    let b : eqb 0 d ≡ false = grind_qf only gt in
+    choose (compare 0 d) a b
+  where
+    choose : (o : Ordering) → is_le o ≡ true → is_eq o ≡ false → nearest q o ≡ q
+    choose Ordering.lt a b = refl
+    choose Ordering.eq a b = absurd (false≢true (sym b))
+    choose Ordering.gt a b = absurd (false≢true a)
+
+pub rounded : (s : Bool) (n d t m i : ℕ) → 0 < d → n * ticks ≡ t * d →
+    m < 2 ^ 53 → t ≡ m * 2 ^ i →
+    let k = size t - 53 in round binary64 s n d ≡ units binary64 s (m * 2 ^ (i - k)) k
+rounded s n d t m i pd eq low parts =
+    let k = size t - 53 in
+    let size-fits = size-bound t (53 + i)
+          (subst (◌< 2 ^ (53 + i)) (sym parts)
+              (B.mul-two-pow-lt-two-pow 53 i (53 + i) m low omega)) in
+    let p : i - k + k ≡ i = omega only size-fits in
+    let q = m * 2 ^ (i - k) in let u = d * 2 ^ k in
+    let nz = N.mul-pos pd (B.two-pow-pos k) in
+    let divided : n * ticks / d ≡ t = N.div-eq_of_eq-mul_left pd eq in
+    let raw : n * ticks ≡ q * u = eq ∙ ap (◌* d)
+            (parts ∙ ap (m *◌) (ap (2 ^◌) (sym p) ∙ N.pow-add 2 _ _) ∙ sym (N.mul_assoc _ _ _))
+            ∙ N.mul_assoc _ _ _ ∙ ap (q *◌) (N.mul_comm _ _) in
+    let quotient = N.div-eq_of_eq-mul_left nz raw in
+    let rem = ap (◌% u) raw ∙ N.mul-mod_left _ _ in
+    rw (divided,quotient,rem,nearest-exact q u nz) refl
+
+trailing : (d q : ℕ) →
+    let t = count_trailing_zeros d q in q / 2 ^ t * 2 ^ t ≡ q
+trailing zero q = N.mul-one _ ∙ N.div-one q
+trailing (suc d) q =
+    let t = count_trailing_zeros d (q / 2) in
+    let p : (q % 2 ≡ 0) ⊎ (q % 2 ≡ 1) = omega in
+    elim p [
+      inl even ↦ let eq : q / 2 ^ suc t ≡ q / 2 / 2 ^ t =
+                    ap (q /◌) (N.pow-succ' 2 t) ∙ sym (N.div-div-eq-div-mul q 2 (2 ^ t)) in
+                 rw (even,eq,N.pow-suc 2 t,sym (N.mul_assoc _ _ _),trailing d (q / 2))
+                    (omega only even)
+    | inr part ↦ rw part (N.mul-one _ ∙ N.div-one q) ]
+
+alignment : (v : ℕ) → up (minus v 1074) * ticks ≡ 2 ^ v * down (minus v 1074)
+alignment v = elim (dec_lt v 1074) [
+    no large ↦ let e : leb 1074 v ≡ true = grind_qf only large in
+       rw (e,N.mul-one _) (sym (N.pow-add 2 (v - 1074) 1074) ∙ ap (2 ^◌) (omega only large))
+  | yes small ↦ let e : leb 1074 v ≡ false = grind_qf only small in
+       let align : v + suc (1074 - suc v) ≡ 1074 = omega only small in
+       rw (e,N.one-mul _) (ap (2 ^◌) (sym align) ∙ N.pow-add _ _ _) ]
+
+pub normalize : (s : Bool) (d q k : ℕ) → Realizes s (q * 2 ^ k) (odd d s q k 1074)
+normalize s d zero k = (0,pos 0,refl,omega only (N.zero-mul (2 ^ k)))
+normalize s d (suc q) k =
+    let t = count_trailing_zeros d (suc q) in
+    let m = suc q / 2 ^ t in let e = minus (k + t) 1074 in
+    let pack : m * 2 ^ (k + t) ≡ suc q * 2 ^ k =
+        ap (m *◌) (N.pow-add 2 _ _ ∙ N.mul_comm _ _) ∙ sym (N.mul_assoc _ _ _)
+           ∙ ap (◌* 2 ^ k) (trailing d (suc q)) in
+    (m,e,refl,N.mul_assoc m _ ticks ∙ ap (m *◌) (alignment (k + t))
+      ∙ sym (N.mul_assoc _ _ _) ∙ ap (◌* down e) pack)
+
+pub exact : (s : Bool) (n d t : ℕ) → 0 < d → n * ticks ≡ t * d → Fits t →
+    (t < limit → Realizes s t (round binary64 s n d)) ×
+    (limit ≤ t → round binary64 s n d ≡ inf s)
+exact s n d t pd eq (m,i,cap,shape) =
+    let k = size t - 53 in let q = m * 2 ^ (i - k) in
+    let bound = size-bound t (53 + i) (subst (◌< 2 ^ (53 + i)) (sym shape)
+              (B.mul-two-pow-lt-two-pow 53 i (53 + i) m cap omega)) in
+    let back : q * 2 ^ k ≡ t = N.mul_assoc _ _ _ ∙ ap (m *◌)
+           (sym (N.pow-add 2 _ _) ∙ ap (2 ^◌) (omega only bound)) ∙ sym shape in
+    let same : round binary64 s n d ≡ cond (ltb t limit) (odd 54 s q k 1074) (inf s) =
+        rounded s n d t m i pd eq cap shape ∙
+            ap (λ z. cond (ltb z limit) (odd 54 s q k 1074) (inf s)) back in
+    (λ ok. rw (same,(ltb-eq-true_iff _ _).1 ok)
+                (subst (λ z. Realizes s z (odd 54 s q k 1074)) back (normalize s 54 q k)),
+     λ bad. same ∙ ap (λ b. cond b (odd 54 s q k 1074) (inf s)) ((ltb-eq-false_iff _ _).1 bad))
+
+abbrev pub power : ℕ → ℕ
+power k = ticks * 2 ^ k
+
+pub one : Finite false ticks S.one64
+one = ((1,pos 0,refl,refl),(1,1074,omega,refl),omega)
+
+pub two : Realizes false (power 1) S.two64
+two = (2,pos 0,refl,refl)
+
+nonzero : (e : I.ℤ) → 0 < down e
+nonzero (pos i) = omega
+nonzero (negsuc i) = B.two-pow-pos _
+
+coefficient : (k m : ℕ) (e : I.ℤ) →
+    m * up e * ticks ≡ power k * down e → m * up e ≡ 2 ^ k * down e
+coefficient k m e h = N.eq_of_mul-eq-mul_right ticks omega _ _
+    (h ∙ ap (◌* down e) (N.mul_comm ticks (2 ^ k)) ∙ N.mul_right_comm _ _ _)
+
+pub product : (s : Bool) (t k : ℕ) (x y : Float) →
+    Finite s t x → Realizes false (power k) y →
+    (t * 2 ^ k < limit → Finite s (t * 2 ^ k) (S.times x y)) ×
+    (limit ≤ t * 2 ^ k → S.times x y ≡ inf s)
+product s t k x y xok yok =
+    let a = xok.0 in let m = a.0 in let e = a.1 in
+    let n = yok.0 in let f = yok.1 in
+    let left = m * up e in let right = n * up f in
+    let v = t * 2 ^ k in
+    let smaller : Fits v =
+          (xok.1.0,xok.1.1 + k,xok.1.2,ap (◌* 2 ^ k) xok.1.3 ∙ N.mul_assoc _ _ _
+             ∙ ap (xok.1.0 *◌) (sym (N.pow-add 2 _ _))) in
+    let numer : left * right * ticks ≡ v * (down e * down f) =
+          N.mul_right_comm _ _ _ ∙ ap₂ ◌*◌ a.3 (coefficient k n f yok.3)
+            ∙ N.mul-mul-mul_comm _ _ _ _ in
+    let sign : unlike s false ≡ s = elim s as (λ r. unlike r false ≡ r) [ true ↦ refl | false ↦ refl ] in
+    let hit = exact s (left * right) _ v (N.mul-pos (nonzero e) (nonzero f)) numer smaller in
+    let same : S.times x y ≡ round binary64 s (left * right) (down e * down f) =
+          ap₂ S.times a.2 yok.2 ∙ ap (λ z. round binary64 z (left * right) (down e * down f)) sign in
+    (λ low. (subst (Realizes s v) (sym same) (hit.0 low),smaller,low),
+     λ high. same ∙ hit.1 high)
+
+pub finite-test : (s : Bool) (t : ℕ) (x : Float) → Realizes s t x → lt x (inf false) ≡ true
+finite-test s t x h = rw h.2 refl
+
+pub guard : (t k : ℕ) (x y : Float) → Finite false t x → Realizes false (power k) y →
+    lt (S.times x y) (inf false) ≡ ltb (t * 2 ^ k) limit
+guard t k x y a b =
+    let e = product false t k x y a b in
+    elim (dec_lt (t * 2 ^ k) limit) [
+       yes p ↦ finite-test _ _ _ (e.0 p).0 ∙ sym ((ltb-eq-true_iff _ _).1 p)
+     | no q ↦ rw (e.1 (omega only q),(ltb-eq-false_iff _ _).1 (omega only q)) refl ]
+
+-- Comparisons of finite nonnegative values are exact comparisons
+-- of their integer ticks, independently of their internal exponents.
+oriented : (u v t w d f : ℕ) → 0 < d → 0 < f →
+    u * ticks ≡ t * d → v * ticks ≡ w * f →
+    ((u * f < v * d) ↔ (t < w)) × ((u * f ≡ v * d) ↔ (t ≡ w))
+oriented u v t w d f pd pf p q =
+    let a : u * f * ticks ≡ t * (d * f) =
+          N.mul_right_comm _ _ _ ∙ ap (◌* f) p ∙ N.mul_assoc _ _ _ in
+    let b : v * d * ticks ≡ w * (d * f) =
+          N.mul_right_comm _ _ _ ∙ ap (◌* d) q ∙ N.mul_assoc _ _ _ ∙ ap (w *◌) (N.mul_comm f d) in
+    let both = N.mul-pos pd pf in
+    ((λ h. N.lt_of_mul-lt-mul_right (d * f)
+          (rw (sym a,sym b) (N.mul-lt-mul_of_pos_right h (B.two-pow-pos 1074))),
+      λ h. N.lt_of_mul-lt-mul_right ticks (rw (a,b) (N.mul-lt-mul_of_pos_right h both))),
+     (λ h. N.eq_of_mul-eq-mul_right (d * f) both _ _ (sym a ∙ ap (◌* ticks) h ∙ b),
+      λ h. N.eq_of_mul-eq-mul_right ticks omega _ _ (a ∙ ap (◌* (d * f)) h ∙ sym b)))
+
+pub compare-values : (x y : Float) (t w : ℕ) → Realizes false t x → Realizes false w y →
+    (lt x y ≡ ltb t w) × (le x y ≡ leb t w)
+compare-values x y t w h r =
+    let f = oriented (h.0 * up h.1) (r.0 * up r.1) t w _ _
+           (nonzero h.1) (nonzero r.1) h.3 r.3 in
+    rw (h.2,r.2) (grind_qf only (f.0,f.1),grind_qf only (f.0,f.1))
+
+pub absolute : (x : Float) (s : Bool) (v : ℕ) → Finite s v x → Finite false v (with_sign false x)
+absolute x s v h =
+    ((h.0.0,h.0.1,ap (with_sign false) h.0.2,h.0.3),h.1,h.2)
+
+pub larger : (x y : Float) (s : Bool) (v w : ℕ) →
+    Finite false v x → Finite s w y → Finite false (max v w) (S.nextPeak x y)
+larger x y s v w a b =
+    let c = absolute _ _ _ b in
+    let f = finite-test _ _ _ c.0 in
+    let r = (compare-values _ _ _ _ a.0 c.0).0 in
+    elim (dec_lt v w) [
+      yes less ↦ let e : max v w ≡ w = omega only less in
+        rw (e,f,r,(ltb-eq-true_iff _ _).1 less) c
+    | no more ↦ let e : max v w ≡ v = omega only more in
+        rw (e,f,r,(ltb-eq-false_iff _ _).1 (omega only more)) a ]
+
+abbrev pub Row : List Float → List ℕ → Type 0
+Row [] [] = Unit
+Row [] (v ∷ vs) = ⊥
+Row (x ∷ xs) [] = ⊥
+Row (x ∷ xs) (v ∷ vs) = ((s : Bool) × Finite s v x) × Row xs vs
+
+abbrev pub largest : List ℕ → ℕ → ℕ
+largest [] a = a
+largest (v ∷ vs) a = largest vs (max a v)
+
+pub maximum : (row : List Float) (vs : List ℕ) (x : Float) (v : ℕ) →
+    Row row vs → Finite false v x → Finite false (largest vs v) (S.peak row x)
+maximum [] [] x v h a = a
+maximum [] (u ∷ us) x v h a = absurd h
+maximum (y ∷ ys) [] x v h a = absurd h
+maximum (y ∷ ys) (u ∷ us) x v h a =
+    maximum ys us _ _ h.1 (larger x y _ v u a h.0.1)
+
+pub dominates : (vs : List ℕ) (v : ℕ) →
+    (v ≤ largest vs v) × ((i : ℕ) → i < length vs → get_or vs i 0 ≤ largest vs v)
+dominates [] v = (omega,λ i bad. absurd (omega only bad))
+dominates (u ∷ vs) v =
+    let ih = dominates vs (max v u) in
+    (omega only ih.0,λ i. elim i as (λ j. j < length (u ∷ vs) → get_or (u ∷ vs) j 0 ≤ largest vs (max v u)) [
+         zero ↦ λ _. omega only ih.0
+       | suc j ↦ λ hit. ih.1 j (omega only hit) ])
+
+pub bound : (vs : List ℕ) (v m : ℕ) → v ≤ m →
+    ((i : ℕ) → i < length vs → get_or vs i 0 ≤ m) → largest vs v ≤ m
+bound [] v m init each = init
+bound (u ∷ vs) v m init each =
+    bound vs (max v u) m (omega only (init,each 0 omega))
+          (λ i hi. each (suc i) (omega only hi))
+
+pub grows : (i j : ℕ) → i ≤ j → power i ≤ power j
+grows i j h = N.mul-le-mul_left _ (B.two-pow-le-two-pow _ _ h)
+
+pub strict : (i j : ℕ) → i < j → power i < power j
+strict i j h = N.mul-lt-mul_of_pos_left (B.two-pow-lt-two-pow _ _ h) omega
+
+pub in-range : (i : ℕ) → i ≤ 1023 → power i < limit
+in-range i h = omega only (grows i 1023 h)
+
+pub doubled : (i : ℕ) (x : Float) → i < 1023 → Finite false (power i) x →
+    Finite false (power (suc i)) (S.times x S.two64)
+doubled i x small f =
+    let step : power i * 2 ^ 1 ≡ power (suc i) =
+          N.mul_assoc _ _ _ ∙ ap (ticks *◌) (sym (N.pow-suc 2 i)) in
+    let lt = in-range (suc i) (omega only small) in
+    subst (λ v. Finite false v (S.times x S.two64)) step
+          ((product false _ 1 x S.two64 f two).0 (omega only (step,lt)))
+
+-- Either the returned level is the first that reaches the target,
+-- or even the last available power of two falls short.
+abbrev pub Climb : ℕ → ℕ → ℕ → Float → Type 0
+Climb t i k x = (j : ℕ) × (i ≤ j) × (j ≤ i + k) × Finite false (power j) x ×
+    (j < i + k → t ≤ power j) × ((r : ℕ) → i ≤ r → r < j → power r < t)
+
+pub climb-exact : (k i t : ℕ) (target x : Float) → i + k ≤ 1023 →
+    Realizes false t target → Finite false (power i) x →
+    Climb t i k (S.rise k target x)
+climb-exact zero i t target x cap r f =
+    (i,omega,omega,f,λ h. absurd (omega only h),λ k lo hi. absurd (omega only (lo,hi)))
+climb-exact (suc k) i t target x cap r f =
+    let cmp = (compare-values _ _ _ _ r f.0).1 in
+    elim (dec_lt (power i) t) [
+      no hit ↦ let e : le target x ≡ true = cmp ∙ (grind_qf only hit) in
+         rw e (i,omega,omega,f,λ _. omega only hit,λ j l h. absurd (omega only (l,h)))
+    | yes short ↦
+       let e : le target x ≡ false = cmp ∙ (grind_qf only short) in
+       let ih = climb-exact k (suc i) t target (S.times x S.two64)
+            (omega only cap) r (doubled i x (omega only cap) f) in
+       rw e (ih.0,omega only ih.1,omega only ih.2,ih.3,λ h. ih.4 (omega only h),
+          λ j l h. elim (ℕ_discrete j i) [
+              yes same ↦ rw same short
+            | no later ↦ ih.5 j (omega only (later,l)) h ]) ]
+
+-- Coverage and safety are separate. An overflowing least covering
+-- power cannot be replaced by some larger covering power.
+abbrev pub Usable : ℕ → ℕ → ℕ → Type 0
+Usable t b i = (i ≤ 1023) × (t ≤ power i) × (b * 2 ^ i < limit)
+
+abbrev pub Blocked : ℕ → ℕ → Bool → Type 0
+Blocked t b disabled = (disabled ≡ true) ⊎ ((i : ℕ) → ¬ Usable t b i)
+
+abbrev pub Policy : ℕ → ℕ → Bool → ℕ → Float → Type 0
+Policy t b disabled i f =
+    ((i ≡ 0) × (f ≡ S.one64) × Blocked t b disabled) ⊎
+    ((disabled ≡ false) × Usable t b i × ((r : ℕ) → r < i → power r < t))
+
+abbrev pub Result : ℕ → ℕ → Bool → Float → Type 0
+Result t b disabled f = (i : ℕ) × Finite false (power i) f ×
+    (b * 2 ^ i < limit) × Policy t b disabled i f
+
+abbrev select : Float → Float → Bool → Float → Float
+select m p disabled y =
+    cond disabled S.one64 (cond (le m y && lt (S.times p y) (inf false)) y S.one64)
+
+stop : (t b : ℕ) (disabled : Bool) → b < limit → Blocked t b disabled →
+    Result t b disabled S.one64
+stop t b disabled small reason =
+    (0,one,omega only (small,N.mul-one b),inl (refl,refl,reason))
+
+pub choice : (t b : ℕ) (m p : Float) (disabled : Bool) →
+    Finite false t m → Finite false b p →
+    Result t b disabled (select m p disabled (S.rise 1023 m S.one64))
+choice t b m p true target ceiling = stop _ _ _ ceiling.2 (inl refl)
+choice t b m p false target ceiling =
+    let a = climb-exact 1023 0 t m S.one64 omega target.0 one in
+    let i = a.0 in let y = S.rise 1023 m S.one64 in
+    let c = (compare-values m y t (power i) target.0 a.3.0).1 in
+    let e = guard b i p y ceiling a.3.0 in
+    let cap : i ≤ 1023 = omega only a.2 in
+    let close : (r : ℕ) → r < i → power r < t = λ r h. a.5 r omega h in
+    elim (dec_lt (power i) t) [
+      yes short ↦
+          let low : le m y ≡ false = c ∙ (grind_qf only short) in
+          let late : i ≡ 1023 = elim (ℕ_discrete i 1023) [
+               yes same ↦ same
+             | no bad ↦ absurd (omega only (a.4 (omega only (bad,cap)),short)) ] in
+          rw low (stop _ _ _ ceiling.2 (inr (λ r h.
+               omega only (short,h.1,grows r i (omega only (late,h.0))))))
+    | no covered ↦
+          let hit : le m y ≡ true = c ∙ (grind_qf only covered) in
+          elim (dec_lt (b * 2 ^ i) limit) [
+            yes safe ↦
+                let test = e ∙ (ltb-eq-true_iff _ _).1 safe in
+                rw (hit,test) (i,a.3,safe,inr (refl,(cap,omega only covered,safe),close))
+          | no fail ↦
+                let test = e ∙ (ltb-eq-false_iff _ _).1 (omega only fail) in
+                let bad : (r : ℕ) → ¬ Usable t b r = λ r h.
+                    elim (dec_lt r i) [
+                      yes small ↦ omega only (close r small,h.1)
+                    | no big ↦ omega only (fail,h.2,N.mul-le-mul_left b
+                           (B.two-pow-le-two-pow i r (omega only big))) ] in
+                rw (hit,test) (stop _ _ _ ceiling.2 (inr bad)) ] ]
+
+pub decision : (rates row : List Float) (fixed : Float) (disabled : Bool)
+    (rs vs : List ℕ) (s : Bool) (v : ℕ) →
+    Row rates rs → Row row vs → Finite s v fixed →
+    Result (largest rs ticks) (largest vs (max ticks v)) disabled (S.condition rates row fixed disabled)
+decision rates row fixed disabled rs vs s v a b c =
+    choice _ _ _ _ disabled (maximum _ _ _ _ a one)
+                            (maximum _ _ _ _ b (larger _ _ _ _ _ one c))
+
+pub refuse : (t b : ℕ) (d : Bool) (f : Float) → Result t b d f → Blocked t b d →
+    (f ≡ S.one64) × ((xs : List Float) → S.conditioned xs f ≡ xs)
+refuse t b d f h block = elim h.3 [
+    inl miss ↦ (miss.1,λ xs. rw miss.1 refl)
+  | inr hit ↦ absurd (elim block [
+       inl off ↦ false≢true (sym hit.0 ∙ off)
+     | inr none ↦ none h.0 hit.1 ]) ]
+
+pub disabled : (rates row : List Float) (fixed : Float) →
+    (S.condition rates row fixed true ≡ S.one64) ×
+    (S.conditioned row (S.condition rates row fixed true) ≡ row)
+disabled rates row fixed = (refl,refl)
+
+pub too-large : (t b : ℕ) → power 1023 < t → Blocked t b false
+too-large t b large =
+    inr (λ k h. omega only (large,h.1,grows k 1023 h.0))
+
+pub overflow : (t b k : ℕ) → ((i : ℕ) → i < k → power i < t) →
+    limit ≤ b * 2 ^ k → Blocked t b false
+overflow t b k earlier too-much = inr (λ i h. elim (dec_lt i k) [
+    yes small ↦ omega only (earlier i small,h.1)
+  | no big ↦ omega only (h.2,too-much,N.mul-le-mul_left b
+                 (B.two-pow-le-two-pow k i (omega only big))) ])
+
+-- Every finite IEEE64 input meets the premise of the exact multiplication
+-- theorem. Recover the original (pre-normalization) exponent and mantissa.
+abbrev pub field-ticks : ℕ → ℕ → ℕ
+field-ticks zero t = t * 2 ^ 0
+field-ticks (suc e) t = (2 ^ 52 + t) * 2 ^ e
+
+pub finite-field : (s : Bool) (e t : ℕ) → e < 2047 → t < 2 ^ 52 →
+    Finite s (field-ticks e t) (of_fields binary64 s e t)
+finite-field s zero t small frac =
+    (normalize s 53 t 0,(t,0,omega only frac,refl),omega only (frac,N.mul-one t))
+finite-field s (suc e) t small frac =
+    let m = 2 ^ 52 + t in
+    let p : eqb (suc e) 2047 ≡ false = grind_qf only small in
+    let cap : m < 2 ^ 53 = omega only frac in
+    rw p (normalize s 53 m e,(m,e,cap,refl),
+           B.mul-two-pow-lt-two-pow 53 e 2098 m cap (omega only small))
+
+pub binary64-input : (w : ℕ) → W.field w < 2047 →
+    Finite (leb (2 ^ 63) w) (D.scaled w) (of_bits binary64 w)
+binary64-input w capped =
+    let eq : w % (2 ^ 63) / (2 ^ 52) ≡ W.field w = omega in
+    let value : D.scaled w ≡ field-ticks (W.field w) (W.tail w) =
+           law (W.field w) (W.tail w) w refl refl in
+    rw (eq,value) (finite-field _ _ _ capped omega)
+  where
+    law : (e t w : ℕ) → W.field w ≡ e → W.tail w ≡ t → D.scaled w ≡ field-ticks e t
+    law zero t w a b = rw (a,b,N.add-zero t) refl
+    law (suc e) t w a b =
+        let m : W.magnitude w ≡ 2 ^ 52 + t = rw (a,b) (N.add_comm _ _) in
+        ap₂ (λ q k. q * 2 ^ k) m (omega only a)
+
+-- Signed value for use after the finite check. Non-finite values
+-- never enter an equation through this projection.
+abbrev pub signed : Bool → ℕ → Z.ℤ
+signed false n = Z.of_nat n
+signed true n = Z.neg (Z.of_nat n)
+
+abbrev pub value : Float → ℚ
+value (fin s m e) = fraction (signed s (m * up e)) (down e)
+value (inf _) = 𝟘
+value (nan _ _ _) = 𝟘
+
+signed-product : (s : Bool) (x y : ℕ) → signed s (x * y) ≡ signed s x Z.* Z.of_nat y
+signed-product false x y = Z.of_nat-mul x y
+signed-product true x y = ap Z.neg (Z.of_nat-mul x y) ∙ sym (Z.neg-mul _ _)
+
+pub read : (s : Bool) (v : ℕ) (x : Float) → Realizes s v x → value x ≡ fraction (signed s v) ticks
+read s v x h =
+    rw h.2 ((Q.fraction-eq_iff _ _ (nonzero h.1) omega).1
+      (sym (signed-product s _ _) ∙ ap (signed s) h.3 ∙ signed-product s _ _))
+
+pub scaled : (s : Bool) (v k : ℕ) (x y : Float) → Realizes s v x →
+    Realizes s (v * 2 ^ k) y → value y ≡ nat (2 ^ k) *q value x
+scaled s v k x y a b =
+    read s _ y b ∙ ap (λ z. fraction z ticks) (signed-product s v (2 ^ k))
+       ∙ ap (fraction _) (sym (N.mul-one ticks))
+       ∙ sym (Q.mul-fraction (signed s v) (Z.of_nat (2 ^ k)) ticks 1)
+       ∙ ap₂ ◌*q◌ (sym (read s v x a)) (Q.of_int-of_nat (2 ^ k)) ∙ Q.mul_comm _ _
+
+pub positive : (k : ℕ) (scale : Float) → Realizes false (power k) scale →
+    (value scale ≡ nat (2 ^ k)) × (𝟘 <q value scale)
+positive k scale h =
+    let raw : value scale ≡ nat (2 ^ k) =
+         scaled false ticks k S.one64 scale one.0 h ∙ ap (nat (2 ^ k) *q◌) (Q.of_int-of_nat 1) ∙ Q.mul-one _ in
+    (raw,subst (𝟘 <q◌) (sym raw) (U.Dyadic.positive k))
+
+abbrev pub at : List Float → ℕ → Float
+at row i = get_or row i S.zero64
+
+pub cells : (xs : List Float) (ts : List ℕ) → Row xs ts →
+    (length xs ≡ length ts) × ((i : ℕ) → i < length xs → (s : Bool) × Finite s (get_or ts i 0) (at xs i))
+cells [] [] h = (refl,λ i hi. absurd (omega only hi))
+cells [] (t ∷ ts) h = absurd h
+cells (x ∷ xs) [] h = absurd h
+cells (x ∷ xs) (t ∷ ts) h =
+    let ih = cells xs ts h.1 in
+    (ap suc ih.0,λ i. elim i as (λ j. j < length (x ∷ xs) →
+       (s : Bool) × Finite s (get_or (t ∷ ts) j 0) (at (x ∷ xs) j)) [
+         zero ↦ λ _. h.0 | suc k ↦ λ hi. ih.1 k (omega only hi) ])
+
+-- The prefix of apply_factor has touched exactly the earlier indices,
+-- including all previous zero slots, but not the next input slot.
+pub prefix : (xs : List Float) (s : Float) (k : ℕ) → k ≤ length xs →
+    let ys = S.written xs s k in
+    (length ys ≡ length xs) ×
+    ((j : ℕ) → j < k → at ys j ≡ S.times (at xs j) s) ×
+    ((j : ℕ) → k ≤ j → at ys j ≡ at xs j)
+prefix xs s zero h = (refl,λ j bad. absurd (omega only bad),λ j lo. refl)
+prefix xs s (suc k) h =
+    let ys = S.written xs s k in let v = S.times (at ys k) s in
+    let ih = prefix xs s k (omega only h) in
+    let same : at (set ys k v) k ≡ S.times (at xs k) s =
+          get_or-set_same ys k v S.zero64 (omega only (ih.0,h))
+             ∙ ap (λ z. S.times z s) (ih.2 k omega) in
+    (length-set ys k v ∙ ih.0,
+     λ j hi. elim (ℕ_discrete k j) [
+       yes e ↦ rw (sym e) same
+     | no diff ↦ get_or-set-ne ys k j v S.zero64 diff ∙ ih.1 j (omega only (diff,hi)) ],
+     λ j lo. get_or-set-ne ys k j v S.zero64 (λ e. omega only (e,lo)) ∙ ih.2 j (omega only lo))
+
+pub write-test : (f : Float) (k : ℕ) → Realizes false (power k) f →
+    lt S.one64 f ≡ ltb 0 k
+write-test f k h =
+    let eq = (compare-values _ _ _ _ one.0 h).0 in
+    elim (dec_lt 0 k) [
+      yes gt ↦ eq ∙ (ltb-eq-true_iff _ _).1 (strict 0 k gt) ∙ sym ((ltb-eq-true_iff _ _).1 gt)
+    | no z ↦ let e : k ≡ 0 = omega only z in rw e (rw e at eq) ]
+
+pub written : (xs : List Float) (s y : Float) (v k j : ℕ) (sign : Bool) →
+    j < length xs → y ≡ at xs j → Finite sign v y → Finite false (power k) s →
+    v * 2 ^ k < limit →
+    let u = at (S.conditioned xs s) j in
+      Finite sign (v * 2 ^ k) u × (value u ≡ nat (2 ^ k) *q value y)
+written xs s y v k j sign lo same a b room =
+    let rep = write-test s k b.0 in
+    let result : Finite sign (v * 2 ^ k) (at (S.conditioned xs s) j) =
+        elim (dec_lt 0 k) [
+          yes p ↦ let replace = (prefix xs s (length xs) omega).1 j lo in
+              rw (rep,(ltb-eq-true_iff _ _).1 p,replace,sym same)
+                ((product sign v k y s a b.0).0 room)
+        | no z ↦ let e : k ≡ 0 = omega only z in
+              rw (rep,e,N.mul-one v,sym same) a ] in
+    (result,scaled sign v k _ _ a.0 result.0)
+
+-- A single witness for all coefficients and the RHS. It refers to the
+-- actual returned scalar and the entire augmented row in input order.
+abbrev pub Receipt : List Float → Float → List Float → Type 0
+Receipt xs f ys = (length ys ≡ length xs) × (𝟘 <q value f) ×
+    ((j : ℕ) → j < length xs → value (at ys j) ≡ value f *q value (at xs j))
+
+pub issued : (rates row : List Float) (fixed : Float) (disabled : Bool)
+    (rs vs : List ℕ) (s : Bool) (v : ℕ) (f : Float) (ys : List Float) →
+    Row rates rs → Row row vs → Finite s v fixed →
+    f ≡ S.condition rates row fixed disabled → ys ≡ S.conditioned row f →
+    Receipt row f ys × (lt (S.times fixed f) (inf false) ≡ true)
+issued rates row fixed disabled rs vs s v f ys a b c same after =
+    let t = largest rs ticks in let z = largest vs (max ticks v) in
+    let h : Result t z disabled f = subst (Result t z disabled) (sym same)
+         (decision rates row fixed disabled rs vs s v a b c) in
+    let k = h.0 in let scalar = positive k f h.1.0 in
+    let room = dominates vs (max ticks v) in
+    let items = cells row vs b in
+    let n = length row in
+    let count : length ys ≡ n = ap length after ∙ unchanged row f (lt S.one64 f) in
+    let ok : (i : ℕ) → i < n → value (at ys i) ≡ value f *q value (at row i) =
+        λ i hi.
+            let input = items.1 i hi in
+            let guard = room.1 i (omega only (items.0,hi)) in
+            let safe = N.lt_of_le_of_lt (N.mul-le-mul_right (2 ^ k) guard) h.2 in
+            let val = written row f (at row i) _ k i _ hi refl input.1 h.1 safe in
+            ap (λ us. value (at us i)) after ∙ val.1 ∙ ap (◌*q value (at row i)) (sym scalar.0) in
+    let original : v * 2 ^ k < limit = omega only
+         (h.2,N.mul-le-mul_right (2 ^ k) (show-bound v z room.0)) in
+    ((count,scalar.1,ok),finite-test s _ _ ((product s v k fixed f c h.1.0).0 original).0)
+  where
+    unchanged : (xs : List Float) (g : Float) (tag : Bool) →
+        length (cond tag (S.written xs g (length xs)) xs) ≡ length xs
+    unchanged xs g false = refl
+    unchanged xs g true = (prefix xs g (length xs) omega).0
+
+    show-bound : (v z : ℕ) → max ticks v ≤ z → v ≤ z
+    show-bound v z h = omega
+
+abbrev pub entry : List Float → ℕ → ℚ
+entry xs i = value (at xs i)
+
+positive-nz : (k : ℚ) → 𝟘 <q k → k ≢ 𝟘
+positive-nz k h e = h (Q.≤_of_≡ _ _ e)
+
+-- Only indices on the original row are inspected by the equation, so
+-- there is no implicit assumption about values beyond the last slot.
+pub left : (is : List ℕ) (x a b : ℕ → ℚ) (n : ℕ) → On is (λ i. i < n) →
+    ((i : ℕ) → i < n → a i ≡ b i) → dot is x a ≡ dot is x b
+unfolding dot
+left [] x a b n on eq = refl
+left (i ∷ is) x a b n on eq =
+    ap₂ ◌+q◌ (ap (x i *q◌) (eq i on.0)) (left is x a b n on.1 eq)
+
+pub original : (xs ys : List Float) (scale : Float) (n : ℕ) (is : List ℕ) (x : ℕ → ℚ) →
+    Receipt xs scale ys → length xs ≡ suc n → On is (λ i. i < n) →
+    (dot is x (entry xs) ≡ entry xs n) ↔ (dot is x (entry ys) ≡ entry ys n)
+original xs ys scale n is x receipt shape on =
+    let a = entry xs in let b = entry ys in let k = value scale in
+    let lhs = left is x b (λ i. k *q a i) n on (λ j hj. receipt.2 j (omega only (shape,hj))) in
+    let rhs = receipt.2 n (omega only shape) in
+    let scaled = U.equality-row is a x (a n) k (positive-nz k receipt.1) in
+    (λ h. lhs ∙ scaled.0 h ∙ sym rhs,λ h. scaled.1 (sym lhs ∙ h ∙ rhs))
+
+-- With no integerization the coefficients correspond to the driver's
+-- recipe variables. Other columns have coefficient zero.
+abbrev pub total : List ℕ → (ℕ → ℚ) → ℚ
+total [] x = 𝟘
+total (i ∷ is) x = x i +q total is x
+
+pub sum : (is : List ℕ) (x a : ℕ → ℚ) → On is (λ j. a j ≡ 𝟙) →
+    dot is x a ≡ total is x
+unfolding dot
+sum [] x a mask = refl
+sum (j ∷ is) x a mask =
+    ap₂ ◌+q◌ (ap (x j *q◌) mask.0 ∙ Q.mul-one _) (sum is x a mask.1)
+
+pub count : (xs ys : List Float) (scale : Float) (n : ℕ) (is : List ℕ) (x : ℕ → ℚ) →
+    Receipt xs scale ys → length xs ≡ suc n → On is (λ i. i < n) →
+    On is (λ i. entry xs i ≡ 𝟙) →
+    (total is x ≡ entry xs n) ↔ (dot is x (entry ys) ≡ entry ys n)
+count xs ys scale n is x valid shape on ones =
+    rw (sym (sum is x (entry xs) ones)) (original xs ys scale n is x valid shape on)
+
+-- If the decimal RHS was compiled, use the proof for the entire
+-- integerized equation (including content division), then condition.
+-- No proximity assumption on the displayed fixed count is used.
+pub integerized : (src : L.Source) (n : ℕ) (c : C.Calls) (r : L.Row)
+    (xs ys : List Float) (scale : Float) (is : List ℕ) (x : ℕ → ℚ) →
+    C.Valid src (suc n) c → C.publish n c true true ≡ some r →
+    ((j : ℕ) → j < suc n → entry xs j ≡ L.emitted r j) →
+    Receipt xs scale ys → length xs ≡ suc n → On is (λ i. i < n) →
+    (dot is x (L.value src) ≡ L.value src n) ↔ (dot is x (entry ys) ≡ entry ys n)
+integerized src n c r xs ys scale is x valid posted compiled receipt shape on =
+    let replay = (C.accepted src n c true true r valid posted).6 is x on in
+    let a = left is x (entry xs) (L.emitted r) n on (λ i hi. compiled i (omega only hi)) in
+    let b = compiled n omega in
+    let e = original xs ys scale n is x receipt shape on in
+    (λ h. e.0 (a ∙ replay.0.0 h ∙ sym b),λ h. replay.0.1 (sym a ∙ e.1 h ∙ b))
+
+-- If the source fraction stays separate, its checked multiplication
+-- supplies the RHS. The floating hint in slot n is not substituted.
+pub mixed : (xs ys : List Float) (scale : Float) (n : ℕ) (is : List ℕ) (x : ℕ → ℚ)
+    (p : Z.ℤ) (d : ℕ) (rhs : ℚ) →
+    Receipt xs scale ys → length xs ≡ suc n → On is (λ i. i < n) →
+    0 < d → rhs ≡ fraction p d *q value scale →
+    (dot is x (entry xs) ≡ fraction p d) ↔ (dot is x (entry ys) ≡ rhs)
+mixed xs ys scale n is x p d rhs receipt shape on pd booked =
+    let k = value scale in
+    let lhs = left is x (entry ys) (λ j. k *q entry xs j) n on
+          (λ j hj. receipt.2 j (omega only (shape,hj))) in
+    let e = U.equality-row is (entry xs) x (fraction p d) k (positive-nz k receipt.1) in
+    let lock = booked ∙ Q.mul_comm (fraction p d) k in
+    (λ h. lhs ∙ e.0 h ∙ sym lock,λ h. e.1 (sym lhs ∙ h ∙ lock))
+
+-- The binary64 word for 2^i, counted from one. Comparing actual ordered
+-- magnitude words avoids reliance on a rounded logarithm at powers of two.
+abbrev pub code : ℕ → ℕ
+code i = (1022 + i) * G.width + G.width
+
+pub emitted : (u : ℕ) → u < G.inf → D.scaled u ≡ G.value 1 u
+emitted u okay =
+    let a = D.digits u in
+    let e : D.abs u ≡ u = omega only okay in
+    let m = sym a.2 ∙ ap G.mantissa e in
+    let w = sym a.0 ∙ ap G.exponent e in
+    ap₂ ◌*◌ m (ap (λ j. 2 ^ (j - 1)) w ∙ sym (N.one-mul _))
+
+pub power-code : (i : ℕ) → i ≤ 1023 →
+    (code i < G.inf) × (G.value 1 (code i) ≡ power i)
+power-code i ok =
+    let a = G.unpack (1022 + i) G.width (omega only ok,omega,inr omega) in
+    let eq : 52 + (1022 + i) ≡ 1074 + i = omega in
+    (a.2,ap₂ ◌*◌ a.1 (N.one-mul _ ∙ ap (2 ^◌) a.0)
+       ∙ sym (N.pow-add 2 52 _) ∙ ap (2 ^◌) eq ∙ N.pow-add 2 1074 i)
+
+pub least : (t b i k : ℕ) (f : Float) →
+    Usable t b i → ((j : ℕ) → j < i → power j < t) →
+    Policy t b false k f → k ≡ i
+least t b i k f valid early (inl blocked) = absurd (elim blocked.2 [
+    inl off ↦ false≢true off | inr impossible ↦ impossible i valid ])
+least t b i k f valid early (inr success) =
+    elim (dec_lt k i) [
+       yes prev ↦ absurd (omega only (early k prev,success.1.1))
+     | no later ↦ elim (dec_lt i k) [
+          yes next ↦ absurd (omega only (success.2 i next,valid.1))
+        | no eq ↦ omega only (eq,later) ] ]
+
+pub band : (i u b k : ℕ) (f : Float) → i < 1023 →
+    code i < u → u ≤ code (suc i) → b * 2 ^ suc i < limit →
+    Policy (D.scaled u) b false k f → k ≡ suc i
+band i u b k f small left right room chosen =
+    let first = power-code i (omega only small) in
+    let last = power-code (suc i) (omega only small) in
+    let v = emitted u (omega only (right,last.0)) in
+    let low : power i < D.scaled u =
+          omega only (first.1,v,G.increasing 1 (code i) u omega left) in
+    let high : D.scaled u ≤ power (suc i) = elim (ℕ_discrete u (code (suc i))) [
+       yes at-end ↦ omega only (v,ap (G.value 1) at-end,last.1)
+     | no inside ↦ omega only (v,last.1,G.increasing 1 u (code (suc i)) omega
+                                      (omega only (inside,right))) ] in
+    least _ _ _ _ _ (omega only small,high,room)
+       (λ j h. omega only (grows j i (omega only h),low)) chosen
+
+pub neighbors : (i b k : ℕ) (f : Float) → i < 1023 → b * 2 ^ suc i < limit →
+    (Policy (D.scaled (suc (code i))) b false k f → k ≡ suc i) ×
+    (Policy (D.scaled (code (suc i) - 1)) b false k f → k ≡ suc i) ×
+    (Policy (D.scaled (code (suc i))) b false k f → k ≡ suc i)
+neighbors i b k f small fits =
+    (band i (suc (code i)) b k f small omega omega fits,
+     band i (code (suc i) - 1) b k f small omega omega fits,
+     band i (code (suc i)) b k f small omega omega fits)
+
+pub last-successor : (b : ℕ) → Blocked (D.scaled (suc (code 1023))) b false
+last-successor b = too-large _ _ (omega only (emitted (suc (code 1023)) omega,
+    (power-code 1023 omega).1,G.increasing 1 (code 1023) (suc (code 1023)) omega omega))
+
+-- Concrete check for count 1/4 represented by the integerized equation
+-- 4x + 4y = 1: the raw count fits but coefficient 4 overflows.
+pub quarter : ((2 ^ 1072) * 2 ^ 1022 < limit) ×
+    Blocked (power 1022) (largest (power 2 ∷ power 2 ∷ 0 ∷ ticks ∷ []) (max ticks (2 ^ 1072))) false
+quarter = (omega,overflow _ _ 1022 (λ j h. strict j 1022 h) omega)
+
+-- Defensive behavior of the raw export. NaN and either infinity veto
+-- the entire operation even if later terms would otherwise be usable.
+abbrev pub Bad : Float → Type 0
+Bad x = lt (with_sign false x) (inf false) ≡ false
+
+pub nonfinite : (s q : Bool) (p : ℕ) → Bad (inf s) × Bad (nan s q p)
+nonfinite s q p = (refl,refl)
+
+pub veto : (x y : Float) → Bad y → S.nextPeak x y ≡ inf false
+veto x y h = rw h refl
+
+sticky : (x : Float) → S.nextPeak (inf false) x ≡ inf false
+sticky (nan s q p) = refl
+sticky (fin s m e) = refl
+sticky (inf s) = refl
+
+pub poisoned : (xs : List Float) → S.peak xs (inf false) ≡ inf false
+poisoned [] = refl
+poisoned (x ∷ xs) = rw (sticky x) (poisoned xs)
+
+pub invalid : (xs : List Float) (i : ℕ) (seed : Float) →
+    i < length xs → Bad (at xs i) → S.peak xs seed ≡ inf false
+invalid [] i seed bad h = absurd (omega only bad)
+invalid (x ∷ xs) zero seed inside h = rw (veto seed x h) (poisoned xs)
+invalid (x ∷ xs) (suc i) seed inside h =
+    invalid xs i (S.nextPeak seed x) (omega only inside) h
+
+unreachable : (fuel i : ℕ) (x : Float) → i + fuel ≤ 1023 → Finite false (power i) x →
+    le (inf false) (S.rise fuel (inf false) x) ≡ false
+unreachable zero i x cap ok = rw ok.0.2 refl
+unreachable (suc fuel) i x cap ok =
+    let no-hit : le (inf false) x ≡ false = rw ok.0.2 refl in
+    rw no-hit (unreachable fuel (suc i) _ (omega only cap) (doubled i x (omega only cap) ok))
+
+finite-rise : (fuel i : ℕ) (t x : Float) → i + fuel ≤ 1023 → Finite false (power i) x →
+    (k : ℕ) × Finite false (power k) (S.rise fuel t x)
+finite-rise zero i t x cap ok = (i,ok)
+finite-rise (suc fuel) i t x cap ok =
+    choose (le t x) (finite-rise fuel (suc i) t _ (omega only cap)
+        (doubled i x (omega only cap) ok))
+  where
+    choose : (b : Bool) → ((k : ℕ) × Finite false (power k) (S.rise fuel t (S.times x S.two64))) →
+         (k : ℕ) × Finite false (power k) (cond b x (S.rise fuel t (S.times x S.two64)))
+    choose true next = (i,ok)
+    choose false next = next
+
+never : (y : Float) (v : ℕ) → Realizes false v y → lt (S.times (inf false) y) (inf false) ≡ false
+never y v ok = rw ok.2 (cases (eqb ok.0 0))
+  where
+    cases : (b : Bool) → lt (cond b (nan false true 0) (inf false)) (inf false) ≡ false
+    cases false = refl
+    cases true = refl
+
+pub bypass : (rates row : List Float) (fixed : Float) →
+    ((S.peak rates S.one64 ≡ inf false) ⊎
+       (S.peak row (S.nextPeak S.one64 fixed) ≡ inf false)) →
+    (S.condition rates row fixed false ≡ S.one64) ×
+    (S.conditioned row (S.condition rates row fixed false) ≡ row)
+bypass rates row fixed (inl h) =
+    let fail : S.condition rates row fixed false ≡ S.one64 =
+        rw (h,unreachable 1023 0 S.one64 omega one) refl in
+    (fail,rw fail refl)
+bypass rates row fixed (inr h) =
+    let t = S.peak rates S.one64 in let f = S.rise 1023 t S.one64 in
+    let fail : S.condition rates row fixed false ≡ S.one64 =
+        rw (h,never f _ (finite-rise 1023 0 t S.one64 omega one).1.0) (drop (le t f) f) in
+    (fail,rw fail refl)
+  where
+    drop : (b : Bool) (f : Float) → cond (b && false) f S.one64 ≡ S.one64
+    drop true f = refl
+    drop false f = refl

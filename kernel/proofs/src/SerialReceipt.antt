@@ -1,0 +1,510 @@
+-- SerialPorts.decode connects the reviewed gross-flow flags to this
+-- transport model before compacting rows with no active direction.
+use PhasePlanSpec.Serial as S
+use Flow.SerialGraph as G
+use Flow.SccValue as V
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌-◌
+from native.List use length, get_or, get_or-map_of_lt, length-map, ext_get_or
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌, true≢false, false≢true
+from std.List use List, [], ◌∷◌, map
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌, ◌↔◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌, ◌∙◌, sym, ap, ap₂
+
+-- Driver: recipe count, non-pool without recipe priority, and free to
+-- change (not discrete/fixed/capped, no explicit edge priorities).
+-- Slot: driver, recipe, material, consumes, produces, no local priority.
+abbrev pub Driver : Type 0
+Driver = ℕ × Bool × Bool
+abbrev pub Slot : Type 0
+Slot = ℕ × ℕ × ℕ × Bool × Bool × Bool
+abbrev pub owner : List Driver → ℕ → Driver
+owner ds i = get_or ds i (0,false,false)
+abbrev pub item : List Slot → ℕ → Slot
+item xs i = get_or xs i (0,0,0,false,false,false)
+abbrev pub normal : Driver → Bool
+normal d = eqb d.0 1 && d.1
+abbrev pub allowed : Driver → ℕ
+allowed d = cond (normal d && d.2) 1 0
+abbrev pub flags : Bool → Bool → Bool → ℕ
+flags a b c = cond a 1 0 + cond b 2 0 + cond c 4 0
+abbrev pub encode : List Driver → Slot → S.Edge
+encode ds x = (x.0,x.2,flags x.3 x.4 (normal (owner ds x.0) && x.5))
+abbrev pub edges : List Driver → List Slot → S.Edges
+edges ds xs = map (encode ds) xs
+
+pub bits : (a b c : Bool) → let e : S.Edge = (0,0,flags a b c) in
+    (S.consumes e ≡ a) × (S.produces e ≡ b) × (S.ordinary e ≡ c) × (e.2 ≤ 7)
+bits false false false = (refl,refl,refl,omega)
+bits false false true = (refl,refl,refl,omega)
+bits false true false = (refl,refl,refl,omega)
+bits false true true = (refl,refl,refl,omega)
+bits true false false = (refl,refl,refl,omega)
+bits true false true = (refl,refl,refl,omega)
+bits true true false = (refl,refl,refl,omega)
+bits true true true = (refl,refl,refl,omega)
+
+-- The Set union of rates and materialFlows enforces uniqueness within
+-- a recipe, not across recipes. Keep both directions on the same slot.
+abbrev pub Packed : List Driver → List Slot → Type 0
+Packed ds xs =
+    ((i : ℕ) → i < length xs → let x = item xs i in
+        (x.0 < length ds) × (x.1 < (owner ds x.0).0)) ×
+    ((i j : ℕ) → i < length xs → j < length xs →
+        let x = item xs i in let y = item xs j in
+        x.0 ≡ y.0 → x.1 ≡ y.1 → x.2 ≡ y.2 → i ≡ j)
+
+pub read : (ds : List Driver) (xs : List Slot) (i : ℕ) → i < length xs →
+    S.edge (edges ds xs) i ≡ encode ds (item xs i)
+read ds xs i h = get_or-map_of_lt xs _ _ i (encode ds) h
+
+pub direction : (ds : List Driver) (xs : List Slot) (i : ℕ) → i < length xs →
+    let x = item xs i in let e = S.edge (edges ds xs) i in
+    (S.consumes e ≡ x.3) × (S.produces e ≡ x.4) ×
+    (S.ordinary e ≡ (normal (owner ds x.0) && x.5)) × (e.2 ≤ 7)
+direction ds xs i h = rw (read ds xs i h) (bits (item xs i).3 (item xs i).4 (normal (owner ds (item xs i).0) && (item xs i).5))
+
+pub participants : (ds : List Driver) (xs : List Slot) → Packed ds xs →
+    G.Clean (edges ds xs) × G.Simple (edges ds xs) (map allowed ds)
+participants ds xs packed =
+    let match : (i j : ℕ) → i < length (edges ds xs) → j < length (edges ds xs) →
+          ((S.ordinary (S.edge (edges ds xs) i) ≡ true) ⊎
+           (S.at (map allowed ds) (S.edge (edges ds xs) i).0 ≡ 1)) →
+          (S.edge (edges ds xs) i).0 ≡ (S.edge (edges ds xs) j).0 →
+          (S.edge (edges ds xs) i).1 ≡ (S.edge (edges ds xs) j).1 → i ≡ j =
+        λ i j hi hj yes same mat.
+          let li = rw (length-map xs (encode ds)) at hi in
+          let lj = rw (length-map xs (encode ds)) at hj in
+          let ei = read ds xs i li in
+          let ej = read ds xs j lj in
+          let one : (owner ds (item xs i).0).0 ≡ 1 = elim yes [
+              inl h ↦ let v = direction ds xs i li in grind_qf only (h,v.2)
+            | inr h ↦
+              let v = rw (ei, get_or-map_of_lt ds (0,false,false) 0 (item xs i).0 allowed (packed.0 i li).0) at h in
+              grind_qf only v ] in
+          let driver = rw (ei,ej) at same in
+          let right = rw (← driver) at (packed.0 j lj).1 in
+          packed.1 i j li lj driver (omega only (one,(packed.0 i li).1,right)) (rw (ei,ej) at mat) in
+    (λ i j a b h. match i j a b (inl h),λ i j a b h. match i j a b (inr h))
+
+-- Each positive atom identifies a non-NaN host equality class (including
+-- a class for undefined and one shared by -0 and +0). Zero denotes NaN.
+-- The flag includes both automatic-spill eligibility and the pool test.
+abbrev pub Price : Type 0
+Price = Bool × ℕ × ℕ
+abbrev pub Boundaries : Type 0
+Boundaries = List (ℕ × Price)
+abbrev pub first : Boundaries → ℕ → Price
+first [] i = (false,0,0)
+first (b ∷ bs) i = cond (eqb b.0 i) b.1 (first bs i)
+
+pub wins : (xs : Boundaries) (m : ℕ) (p : Price) → first ((m,p) ∷ xs) m ≡ p
+wins xs m p = rw ((eqb-eq-true_iff m m).1 refl) refl
+
+abbrev pub Same : Price → Price → Type 0
+Same x y = (x.0 ≡ true) × (y.0 ≡ true) × (0 < x.1) × (0 < x.2) × (x.1 ≡ y.1) × (x.2 ≡ y.2)
+
+-- Insertion events of the nested penalty/penaltyIn maps. A NaN in
+-- either component always takes the fresh branch, never a map hit.
+abbrev pub Issued : (ℕ → Price) → S.Vec → ℕ → Type 0
+Issued q ps j =
+    ((q j).0 ≡ false) × (S.at ps j ≡ 0) ⊎
+    ((q j).0 ≡ true) × (0 < S.at ps j) ×
+    (((i : ℕ) → i < j → (¬ Same (q i) (q j)) × (S.at ps i ≢ S.at ps j)) ⊎
+      ((i : ℕ) × (i < j) × Same (q i) (q j) × (S.at ps i ≡ S.at ps j)))
+
+abbrev pub Tagged : Boundaries → S.Vec → Type 0
+Tagged bs ps = (j : ℕ) → j < length ps → Issued (first bs) ps j
+
+abbrev pub Key : S.Vec → ℕ → ℕ → Type 0
+Key ps i j = (0 < S.at ps i) × (S.at ps i ≡ S.at ps j)
+
+mirror : (x y : Price) → Same x y → Same y x
+mirror x y s = (s.1,s.0,omega s,omega s,sym s.4,sym s.5)
+
+before : (q : ℕ → Price) (ps : S.Vec) (k : ℕ) →
+    ((j : ℕ) → j < k → Issued q ps j) →
+    (i j : ℕ) → i < k → j < k → i ≢ j → Key ps i j ↔ Same (q i) (q j)
+before q ps zero _ i j small _ _ = absurd (omega only small)
+before q ps (suc k) all i j lo hi ne =
+    let old = before q ps k (λ j h. all j omega) in
+    let cross : (a : ℕ) → a < k → Key ps a k ↔ Same (q a) (q k) = λ a lt.
+      elim (all k omega) [
+        inl off ↦ ((λ h. absurd (omega only (h,off))),λ h. absurd (false≢true (sym off.0 ∙ h.1)))
+      | inr on ↦ elim on.2 [
+          inl fresh ↦ ((λ h. absurd ((fresh a lt).1 h.1)),λ h. absurd ((fresh a lt).0 h))
+        | inr hit ↦
+           let v = hit.0 in
+           let same = hit.2 in
+           let cost = hit.3 in
+           let cases : (a ≡ v) ⊎ (a ≢ v) = omega in
+           elim cases [
+             inl eq ↦ rw eq ((λ _. same),λ _. (omega only (on.1,cost),cost))
+           | inr diff ↦
+              let prev = old a v lt hit.1 diff in
+              ((λ h. let w = prev.0 (h.0,h.1 ∙ sym cost) in
+                   (w.0,same.1,w.2,w.3,w.4 ∙ same.4,w.5 ∙ same.5)),
+               λ h. let w = prev.1 (h.0,same.0,h.2,h.3,h.4 ∙ sym same.4,h.5 ∙ sym same.5) in
+                   (w.0,w.1 ∙ cost)) ] ] ] in
+    let cases : ((i < k) × (j < k)) ⊎ (((i ≡ k) × (j < k)) ⊎ ((i < k) × (j ≡ k))) = omega in
+    elim cases [
+      inl both ↦ old i j both.0 both.1 ne
+    | inr end ↦ elim end [
+        inl left ↦
+           let c = cross j left.1 in
+           rw left.0
+              ((λ h. mirror _ _ (c.0 (omega h,sym h.1))),
+               λ h. let w = c.1 (mirror _ _ h) in (omega w,sym w.1))
+      | inr right ↦ rw right.1 (cross i right.0) ] ]
+
+abbrev pub PairPrice : Boundaries → ℕ → ℕ → Type 0
+PairPrice bs u v = (u ≢ v) × Same (first bs u) (first bs v)
+
+pub price : (bs : Boundaries) (ps : S.Vec) (u v : ℕ) → Tagged bs ps →
+    u < length ps → v < length ps → G.PriceOK ps u v ↔ PairPrice bs u v
+price bs ps u v issued hu hv =
+    let checked = before (first bs) ps (length ps) issued u v hu hv in
+    ((λ t. (t.0,(checked t.0).0 (t.1,t.2))),
+     λ t. let h = (checked t.0).1 t.1 in (t.0,h.0,h.1))
+
+-- checkSerial uses a signed port (-1 here is none). At most 8192
+-- edges, so 8193 can never collide with an actual one-based index.
+abbrev pub port : ℕ → Option ℕ
+port n = cond (eqb n 8193) none (some n)
+abbrev pub push : Bool → Option ℕ → ℕ → Option ℕ
+push false v i = v
+push true none i = none
+push true (some n) i = cond (eqb n 0) (some (i + 1)) none
+
+pub counted : (on : Bool) (n i : ℕ) → i < 8192 →
+    push on (port n) i ≡ port (S.remember on n i)
+counted false n i h = refl
+counted true n i h =
+    let small : eqb (i + 1) 8193 ≡ false = grind_qf in
+    let many : (eqb n 8193 ≡ true) ⊎ (eqb n 8193 ≡ false) = grind_qf in
+    elim many [
+      inl seen ↦ rw (seen, (let v : eqb n 0 ≡ false = grind_qf in v)) refl
+    | inr maybe ↦ rw maybe (single n i small) ]
+  where
+    single : (n i : ℕ) → eqb (i + 1) 8193 ≡ false →
+        push true (some n) i ≡ port (S.remember true n i)
+    single n i small =
+        let cases : (eqb n 0 ≡ true) ⊎ (eqb n 0 ≡ false) = grind_qf in
+        elim cases [ inl h ↦ rw (h,small) refl | inr h ↦ rw h refl ]
+
+-- A returned hit has a last edge from a discovered vertex. On an
+-- exhausted stack, every visited vertex has had all successors visited.
+abbrev pub Search : V.Graph → ℕ → ℕ → Bool → Type 0
+Search g s t true = (v : ℕ) × V.Path g s v × V.Edge g v t
+Search g s t false =
+    (seen : ℕ → Bool) × (seen s ≡ true) × (seen t ≡ false) ×
+    ((u v : ℕ) → seen u ≡ true → V.Edge g u v → seen v ≡ true)
+
+propagate : (g : V.Graph) (seen : ℕ → Bool) →
+    ((u v : ℕ) → seen u ≡ true → V.Edge g u v → seen v ≡ true) →
+    (s t : ℕ) → V.Path g s t → seen s ≡ true → seen t ≡ true
+propagate g seen closed s _ V.stay h = h
+propagate g seen closed s t (V.hop {v = v} head tail) h =
+    propagate g seen closed v t tail (closed s v h head)
+
+pub reach : (g : V.Graph) (s t : ℕ) (hit : Bool) → Search g s t hit →
+    (hit ≡ false) ↔ (¬ V.Path g s t)
+reach g s t true found =
+    ((λ h. absurd (true≢false h)),λ absent. absurd (absent (V.compose g s found.0 t found.1 (V.hop found.2 V.stay))))
+reach g s t false exhausted =
+    ((λ _ h. false≢true (sym exhausted.2 ∙ propagate g exhausted.0 exhausted.3 s t h exhausted.1)),λ _. refl)
+
+pub record Plan : Type 0 where
+    pub drivers : List Driver
+    pub slots : List Slot
+    pub prices : S.Vec
+    pub boundaries : Boundaries
+
+abbrev pub free : Plan → S.Vec
+free p = map allowed p.drivers
+abbrev pub graph : Plan → S.Edges
+graph p = edges p.drivers p.slots
+abbrev pub d : Plan → ℕ
+d p = length (free p)
+abbrev pub net : Plan → V.Graph
+net p = G.graph (graph p) (d p)
+abbrev pub key : Plan → ℕ → ℕ
+key p j = (S.edge (graph p) j).1
+abbrev pub ticket : Plan → ℕ → S.Pair
+ticket p = G.issued (free p) p.prices (graph p)
+abbrev pub Candidate : Plan → ℕ → ℕ → ℕ → Type 0
+Candidate p = G.Candidate (free p) p.prices (graph p)
+abbrev pub Local : Plan → ℕ → ℕ → ℕ → Type 0
+Local p = G.Local (free p) p.prices (graph p)
+
+pub record Valid (p : Plan) : Type 0 where
+    pub small : (d p ≤ 192) × (length p.prices ≤ 512) × (length (graph p) ≤ 8192)
+    pub packed : Packed p.drivers p.slots
+    pub tagged : Tagged p.boundaries p.prices
+    pub valid : S.Valid (graph p) (d p) (length p.prices) (length (graph p))
+
+pub local : (p : Plan) → Valid p → (i j k : ℕ) → i < d p →
+    (ticket p i ≡ (j + 1,k + 1)) ↔ Local p i j k
+local p h i j k lt =
+    let pair = participants _ _ h.packed in
+    G.ticket _ _ _ i j k h.small.0 h.small.1 h.small.2 h.valid pair.0 pair.1 lt
+
+abbrev pub Audit : Plan → ℕ → S.Pair → Type 0
+Audit p i z = ((ticket p i ≡ (0,0)) × (z ≡ (0,0))) ⊎
+    ((j k : ℕ) × (ticket p i ≡ (j + 1,k + 1)) × (hit : Bool) ×
+      Search (net p) (d p + key p k) (d p + key p j) hit ×
+      (z ≡ cond hit (0,0) (j + 1,k + 1)))
+
+abbrev pub Decision : (ℕ → ℕ → Type 0) → S.Pair → Type 0
+Decision P z = ((z ≡ (0,0)) × ((j k : ℕ) → ¬ P j k)) ⊎
+    ((j k : ℕ) × (z ≡ (j + 1,k + 1)) × P j k)
+
+different : (j k : ℕ) → let x : S.Pair = (0,0) in x ≢ (j + 1,k + 1)
+different j k e = omega only (ap (λ t. t.0) e)
+
+pub checked : (p : Plan) → Valid p → (i : ℕ) (z : S.Pair) → i < d p →
+    Audit p i z → Decision (Candidate p i) z
+checked p valid i z lt (inl off) =
+    inl (off.1,λ j k h. different j k (sym off.0 ∙ (local p valid i j k lt).1 h.0))
+checked p valid i z lt (inr row) =
+    let j = row.0 in let k = row.1 in
+    let rule = reach (net p) (d p + key p k) (d p + key p j) row.3 row.4 in
+    let cases : (row.3 ≡ true) ⊎ (row.3 ≡ false) = grind_qf in
+    elim cases [
+      inl loop ↦ inl (rw loop at row.5,λ a b h.
+        let equal = sym row.2 ∙ (local p valid i a b lt).1 h.0 in
+        let e : j ≡ a = omega only (ap (λ t. t.0) equal) in
+        let f : k ≡ b = omega only (ap (λ t. t.1) equal) in
+        true≢false (sym loop ∙ rule.1 (rw (← e,← f) at h.1)))
+    | inr fine ↦ inr (j,k,rw fine at row.5,((local p valid i j k lt).0 row.2,rule.0 fine)) ]
+
+pub kernel : (p : Plan) (out : S.Pairs) → Packed p.drivers p.slots →
+    S.Result (free p) p.prices (graph p) out → (i : ℕ) → i < d p →
+    Decision (Candidate p i) (S.pair out i)
+kernel p out packed result i lt =
+    let c = participants _ _ packed in
+    elim (G.total _ _ _ _ i result c.0 c.1 lt) [
+      inl off ↦ inl (off,λ j k h. different j k
+        (sym off ∙ (G.chosen _ _ _ _ i j k result c.0 c.1 lt).1 h))
+    | inr on ↦ inr on ]
+
+-- Compare with the original candidate test on the first boundary and SCC
+-- labels. The LP still independently checks direction and joint feasibility.
+abbrev pub Original : Plan → V.Marks → ℕ → ℕ → ℕ → Type 0
+Original p m i j k =
+    let u = key p j in let v = key p k in let es = graph p in
+    (S.at (free p) i ≡ 1) × G.Sole es i false j × G.Sole es i true k ×
+    PairPrice p.boundaries u v × G.Ends es u × G.Ends es v ×
+    (m.group (d p + u) ≢ m.group (d p + v))
+
+pub same : (p : Plan) (m : V.Marks) → Valid p →
+    V.Audit (d p + length p.prices) (net p) m → (i j k : ℕ) →
+    Candidate p i j k ↔ Original p m i j k
+same p m valid audit i j k =
+    let cost = λ (a : j < length (graph p)) (b : k < length (graph p)).
+        price p.boundaries p.prices (key p j) (key p k) valid.tagged (valid.valid j a).1 (valid.valid k b).1 in
+    let scc = λ (a : j < length (graph p)) (b : k < length (graph p)).
+        G.scc (free p) p.prices (graph p) i j k _ m audit
+          (omega only (valid.valid j a).1) (omega only (valid.valid k b).1) in
+    ((λ h. let c = h.0 in let a = c.1.0 in let b = c.2.0 in
+        (c.0,c.1,c.2,(cost a b).0 c.3,c.4,c.5,((scc a b).0 h).1)),
+      λ h. let a = h.1.0 in let b = h.2.0 in
+        (scc a b).1 ((h.0,h.1,h.2,(cost a b).1 h.3,h.4,h.5),h.6))
+
+pub equal : (p : Plan) → Valid p → (i : ℕ) → i < d p → (x y : S.Pair) →
+    Decision (Candidate p i) x → Decision (Candidate p i) y → x ≡ y
+equal p valid i lt x y (inl a) (inl b) = a.0 ∙ sym b.0
+equal p valid i lt x y (inl a) (inr b) = absurd (a.1 b.0 b.1 b.3)
+equal p valid i lt x y (inr a) (inl b) = absurd (b.1 a.0 a.1 a.3)
+equal p valid i lt x y (inr a) (inr b) =
+    a.2 ∙ sym ((local p valid i a.0 a.1 lt).1 a.3.0) ∙
+    (local p valid i b.0 b.1 lt).1 b.3.0 ∙ sym b.2
+
+-- Every row must match, including zero replies. A compatible envelope
+-- contains exactly one response for each original driver in input order.
+abbrev pub Table : Plan → S.Pairs → Type 0
+Table p zs = (length zs ≡ d p) ×
+    ((i : ℕ) → i < d p → Decision (Candidate p i) (S.pair zs i))
+
+abbrev pub Previous : Plan → V.Marks → S.Pairs → Type 0
+Previous p m old = (length old ≡ d p) ×
+    ((i : ℕ) → i < d p → Decision (Original p m i) (S.pair old i))
+
+pub legacy : (p : Plan) (m : V.Marks) (old : S.Pairs) → Valid p →
+    V.Audit (d p + length p.prices) (net p) m → Previous p m old → Table p old
+legacy p m old valid audit previous =
+    (previous.0,λ i lt.
+        let law = same p m valid audit i in
+        elim (previous.1 i lt) [
+          inl skip ↦ inl (skip.0,λ j k h. skip.1 j k ((law j k).0 h))
+        | inr got ↦ inr (got.0,got.1,got.2,(law got.0 got.1).1 got.3) ])
+
+pub unique : (p : Plan) → Valid p → (a b : S.Pairs) → Table p a → Table p b → a ≡ b
+unique p valid a b left right =
+    ext_get_or (0,0) a b (left.0 ∙ sym right.0) λ i lt.
+        let h = rw left.0 at lt in
+        equal p valid i h _ _ (left.1 i h) (right.1 i h)
+
+pub serial : (p : Plan) (m : V.Marks) (old out : S.Pairs) →
+    Packed p.drivers p.slots → Tagged p.boundaries p.prices →
+    V.Audit (d p + length p.prices) (net p) m → Previous p m old →
+    S.Result (free p) p.prices (graph p) out → out ≡ old
+serial p m old out packed tagged audit prev sent =
+    let valid : Valid p = record {
+        small = (sent.0,sent.1,sent.2); packed = packed; tagged = tagged; valid = sent.4;
+    } in
+    unique p valid out old (sent.3,kernel p out packed sent) (legacy p m old valid audit prev)
+
+-- Host memory contains two consecutive words for every driver. Compare
+-- both words even for a skipped row. No partial prefix is publishable.
+abbrev pub flatten : S.Pairs → S.Vec
+flatten [] = []
+flatten (z ∷ zs) = z.0 ∷ z.1 ∷ flatten zs
+abbrev pub slot : S.Vec → ℕ → S.Pair
+slot words i = (S.at words (2 * i),S.at words (2 * i + 1))
+pub width : (zs : S.Pairs) → length (flatten zs) ≡ 2 * length zs
+width [] = refl
+width (z ∷ zs) =
+    let len : length (flatten (z ∷ zs)) ≡ suc (suc (length (flatten zs))) = refl in
+    let count : length (z ∷ zs) ≡ suc (length zs) = refl in
+    omega only (len,count,width zs)
+
+pub address : (zs : S.Pairs) (i : ℕ) → i < length zs → slot (flatten zs) i ≡ S.pair zs i
+address [] i lt = absurd (omega only lt)
+address (z ∷ zs) zero lt = refl
+address (z ∷ zs) (suc i) lt =
+    let a : 2 * suc i ≡ suc (suc (2 * i)) = omega in
+    let b : 2 * suc i + 1 ≡ suc (suc (2 * i + 1)) = omega in
+    rw (b,a) (address zs i (omega only lt))
+
+abbrev pub Checked : Plan → S.Vec → Type 0
+Checked p words = (length words ≡ 2 * d p) × ((i : ℕ) → i < d p → Audit p i (slot words i))
+
+agrees : (p : Plan) (old : S.Pairs) (words : S.Vec) → Valid p →
+    Table p old → Checked p words → words ≡ flatten old
+agrees p old words valid expected ok =
+    let size = width old ∙ ap (2 *◌) expected.0 in
+    ext_get_or 0 words (flatten old) (ok.0 ∙ sym size) λ k small.
+        let i = k / 2 in
+        let lt : i < d p = omega only (ok.0,small) in
+        let pair = equal p valid i lt (slot words i) (S.pair old i)
+            (checked p valid i _ lt (ok.1 i lt)) (expected.1 i lt) ∙
+            sym (address old i (omega only (expected.0,lt))) in
+        let cases : (k ≡ 2 * i) ⊎ (k ≡ 2 * i + 1) = omega in
+        elim cases [
+          inl left ↦ rw left (ap (λ t. t.0) pair)
+        | inr right ↦ rw right (ap (λ t. t.1) pair) ]
+
+pub receipt : (p : Plan) (m : V.Marks) (old : S.Pairs) (words : S.Vec) → Valid p →
+    V.Audit (d p + length p.prices) (net p) m → Previous p m old →
+    Checked p words → words ≡ flatten old
+receipt p m old words valid audit prev =
+    agrees p old words valid (legacy p m old valid audit prev)
+
+-- Missing kernel, bad input witness, exhausted work and a failed receipt
+-- all give none. Only a complete copy may replace the original traversal.
+abbrev pub replace : S.Pairs → Option S.Vec → S.Vec
+replace old none = flatten old
+replace old (some words) = words
+
+pub fallback : (p : Plan) (m : V.Marks) (old : S.Pairs) (reply : Option S.Vec) → Valid p →
+    V.Audit (d p + length p.prices) (net p) m → Previous p m old →
+    ((words : S.Vec) → reply ≡ some words → Checked p words) → replace old reply ≡ flatten old
+fallback p m old none valid audit prev check = refl
+fallback p m old (some words) valid audit prev check =
+    receipt p m old words valid audit prev (check words refl)
+
+-- An empty or singleton set of eligible automatic materials already
+-- rules out every preference, independently of all rates and paths.
+abbrev pub Scarce : Boundaries → Type 0
+Scarce bs = (u v : ℕ) → (first bs u).0 ≡ true → (first bs v).0 ≡ true → u ≡ v
+
+pub insufficient : (p : Plan) (m : V.Marks) (old : S.Pairs) →
+    Previous p m old → Scarce p.boundaries →
+    (i : ℕ) → i < d p → S.pair old i ≡ (0,0)
+insufficient p m old prev scarce i lt =
+    elim (prev.1 i lt) [
+      inl off ↦ off.0
+    | inr h ↦ let fees = h.3.3 in absurd (fees.0 (scarce _ _ fees.1.0 fees.1.1)) ]
+
+mod _ {Id Rate : Type 0} (p : Plan) (driver material : ℕ → Id)
+      (input output : ℕ → Rate) (inverse : Rate → Rate) where
+    -- Host observations are carried verbatim. Inverse is the very same
+    -- rounded 1 / inputRate operation, with no real-arithmetic hypothesis.
+    abbrev pub objectives : S.Pairs → ℕ → List (Id × Id × Id × Rate × Rate × (Id × Rate))
+    objectives [] i = []
+    objectives (z ∷ zs) i =
+        let a = z.0 - 1 in let b = z.1 - 1 in
+        let u = material (key p a) in let v = material (key p b) in
+        let tail = objectives zs (suc i) in
+        cond (eqb z.0 0) tail
+            ((driver i,u,v,input a,output b,(u,inverse (input a))) ∷ tail)
+
+    pub replay : (m : V.Marks) (old out : S.Pairs) →
+        Packed p.drivers p.slots → Tagged p.boundaries p.prices →
+        V.Audit (d p + length p.prices) (net p) m → Previous p m old →
+        S.Result (free p) p.prices (graph p) out → objectives out 0 ≡ objectives old 0
+    replay m old out packed tagged audit prev done =
+        ap (λ zs. objectives zs 0) (serial p m old out packed tagged audit prev done)
+
+    pub empty : (m : V.Marks) (old : S.Pairs) → Previous p m old →
+        Scarce p.boundaries → objectives old 0 ≡ []
+    empty m old prev scarce = skip old 0 λ i lt.
+        insufficient p m old prev scarce i (omega only (prev.0,lt))
+      where
+        skip : (zs : S.Pairs) (i : ℕ) →
+            ((j : ℕ) → j < length zs → S.pair zs j ≡ (0,0)) → objectives zs i ≡ []
+        skip [] i h = refl
+        skip (z ∷ zs) i h =
+            let one : z ≡ (0,0) = h 0 omega in
+            rw one (skip zs (suc i) (λ j lt. h (suc j) (omega only lt)))
+
+-- Conversely, every genuine result survives the independent audit. The
+-- host only needs to traverse the graph for a nonempty local ticket.
+abbrev pub Traversed : Plan → Type 0
+Traversed p = (i : ℕ) → i < d p → let z = ticket p i in 0 < z.0 →
+    (hit : Bool) × Search (net p) (d p + key p (z.1 - 1)) (d p + key p (z.0 - 1)) hit
+
+pub genuine : (p : Plan) (out : S.Pairs) → S.Result (free p) p.prices (graph p) out →
+    Traversed p → Checked p (flatten out)
+genuine p out sent dfs =
+    (width out ∙ ap (2 *◌) sent.3,λ i bound.
+        let z = ticket p i in
+        let row = G.result _ _ _ _ i sent bound in
+        let eq = address out i (omega only (sent.3,bound)) in
+        rw eq
+          elim (G.entries (free p) p.prices (graph p) i) [
+            inl skipped ↦ elim row [
+              inl off ↦ inl (skipped,off.0)
+            | inr on ↦ absurd (omega only (on.1,ap (λ t. t.0) skipped)) ]
+          | inr active ↦
+             let j = z.0 - 1 in let k = z.1 - 1 in
+             let named : z ≡ (j + 1,k + 1) =
+                  ap₂ (λ x y. (x,y)) {x = z.0} {y = j + 1} (omega only active.2) (omega only active.3) in
+             let got = dfs i bound active.2 in
+             let valid = reach (net p) (d p + key p k) (d p + key p j) got.0 got.1 in
+             inr (j,k,named,got.0,got.1,
+                elim row [
+                  inl off ↦ elim off.1 [
+                    inl none' ↦ absurd (different j k (sym none' ∙ named))
+                  | inr back ↦
+                       let impossible : got.0 ≢ false = λ e. valid.0 e back in
+                       let yes' : got.0 ≡ true = grind_qf only impossible in
+                       rw yes' off.0 ]
+                | inr on ↦ rw (valid.1 on.3) (on.0 ∙ named) ]) ])
+
+pub exact : (p : Plan) (out : S.Pairs) (words : S.Vec) →
+    Valid p → S.Result (free p) p.prices (graph p) out → Traversed p →
+    Checked p words ↔ (words ≡ flatten out)
+exact p out words valid sent dfs =
+    (agrees p out words valid (sent.3,kernel p out valid.packed sent),
+     λ e. rw e (genuine p out sent dfs))
+
+pub closed : (p : Plan) (m : V.Marks) (old out : S.Pairs) (words : S.Vec) →
+    Valid p → V.Audit (d p + length p.prices) (net p) m → Previous p m old →
+    S.Result (free p) p.prices (graph p) out → Traversed p →
+    Checked p words ↔ (words ≡ flatten old)
+closed p m old out words valid audit prev sent dfs =
+    let same' = serial p m old out valid.packed valid.tagged audit prev sent in
+    rw same' at (exact p out words valid sent dfs)

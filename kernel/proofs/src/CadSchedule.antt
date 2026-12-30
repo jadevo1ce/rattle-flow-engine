@@ -1,0 +1,461 @@
+-- cadSignProjection.ts marks a table as seen on enqueue, not on
+-- completion. Parents may share a child that is still pending. The
+-- worklist invariant below discharges this obligation only at drain.
+from Flow.CompactBase use ExcludedMiddle
+use Flow.CadBase as K
+use Flow.CadRank as R
+use Flow.CadSpecialization as S
+use Flow.CadEliminate as E
+use Flow.CadActive as A
+use Flow.CadLinks as L
+use Flow.CadTransport as T
+use Flow.CadSigns as U
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Int use ℤ
+from native.List use length, length-append
+from reals.Field.FieldLaws use one-mul, mul-zero, add-zero
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘, 𝟙, In, ◌#◌, ◌+◌ as ◌+ᵣ◌, ◌*◌ as ◌*ᵣ◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, ap₂, subst, refl, sym, ◌≡◌, ◌∙◌
+
+-- Add a common offset 65536 to the runtime label. This extends its
+-- degree order to the empty and constant rows removed by intern().
+pub record Labels : Type 0 where
+  pub id : S.Univariate → ℕ
+  pub tag : S.Univariate → ℕ
+  pub ids : (p : S.Univariate) → id p < 8192
+  pub tags : (p : S.Univariate) → tag p ≤ 2
+
+abbrev pub key : Labels → S.Univariate → ℕ
+key k p = 4 * (length p * 8192 + k.id p) + k.tag p
+
+pub packed : (k : Labels) (p : S.Univariate) → 2 ≤ length p →
+    key k p ≡ 65536 + (4 * ((length p - 2) * 8192 + k.id p) + k.tag p)
+packed k p h = omega
+
+pub shorter : (k : Labels) (q p : S.Univariate) →
+    length q < length p → key k q < key k p
+shorter k q p lt = omega (k.ids q, k.tags q)
+
+abbrev pub Below : Labels → ℕ → K.Family → Type 0
+Below k n ps = (p : S.Univariate) → R.Has p ps → key k p < n
+
+pub ordered : (k : Labels) (p : S.Univariate) (ps : K.Family) →
+    Below k (key k p) ps → R.Small (suc (length p)) ps
+ordered k p [] order = tt
+ordered k p (q ∷ ps) order =
+    (omega (order q (inl refl), k.ids p, k.tags p), ordered k p ps (λ r h. order r (inr h)))
+
+pub bounded : (k : Labels) (ps : K.Family) → (n : ℕ) × Below k n ps
+bounded k [] = (0, λ p h. absurd h)
+bounded k (p ∷ ps) =
+    let h = bounded k ps in
+    (suc (key k p + h.0), λ q m. elim m [
+        inl e ↦ rw e omega
+      | inr a ↦ omega (h.1 q a) ])
+
+abbrev pub Stack : Type 0
+Stack = List K.Family
+
+abbrev pub Seen : K.Family → Stack → Type 0
+Seen ps [] = ⊥
+Seen ps (qs ∷ work) = (ps ≡ qs) ⊎ Seen ps work
+
+abbrev pub Keeps : Stack → Stack → Type 0
+Keeps old new = (ps : K.Family) → Seen ps old → Seen ps new
+
+-- A batch is either reused by key, or put on top of pending and added
+-- to seen simultaneously. Reuse never requires a completed result.
+pub data Enqueue : Stack → Stack → Stack → Stack → Type 0 where
+  start : (work seen : Stack) → Enqueue work seen work seen
+  reuse : {w s u t : Stack} → Enqueue w s u t → (ps : K.Family) →
+      Seen ps t → Enqueue w s u t
+  push : {w s u t : Stack} → Enqueue w s u t → (ps : K.Family) →
+      ¬ Seen ps t → Enqueue w s (ps ∷ u) (ps ∷ t)
+
+pub retained : {w s u t : Stack} → Enqueue w s u t → Keeps w u × Keeps s t
+retained (start w s) = ((λ p h. h), λ p h. h)
+retained (reuse op p h) = retained op
+retained (push op p h) =
+    let prev = retained op in
+    ((λ q m. inr (prev.0 q m)), λ q m. inr (prev.1 q m))
+
+pub fresh : {w s u t : Stack} → Enqueue w s u t →
+    (ps : K.Family) → Seen ps t → Seen ps u ⊎ Seen ps s
+fresh (start w s) ps h = inr h
+fresh (reuse op p h) ps m = fresh op ps m
+fresh (push op p h) ps (inl e) = inl (inl e)
+fresh (push op p h) ps (inr m) = elim (fresh op ps m) [
+    inl i ↦ inl (inr i)
+  | inr i ↦ inr i ]
+
+mod _ (k : Labels) (P : K.Family → Type 2) where
+  -- The stored branch may demand only strictly lower keys already
+  -- entered in seen. A branch need not demand every such table.
+  abbrev pub Children : Stack → S.Univariate → Type 2
+  Children seen p =
+      (qs : K.Family) → Seen qs seen → Below k (key k p) qs → P qs
+
+  abbrev pub Issued : Stack → K.Family → Type 2
+  Issued seen ps = (p : S.Univariate) × R.Has p ps × (Children seen p → P ps)
+
+  abbrev pub Valid : Stack → Stack → Type 2
+  Valid pending seen =
+      (ps : K.Family) → Seen ps seen → Seen ps pending ⊎ Issued seen ps
+
+  pub initial : (pending seen : Stack) → Enqueue [] [] pending seen → Valid pending seen
+  initial pending seen op ps m = elim (fresh op ps m) [
+      inl h ↦ inl h
+    | inr h ↦ absurd h ]
+
+  pub pop : {w s u t : Stack} (ps : K.Family) → Valid (ps ∷ w) s →
+      Enqueue w s u t → Issued t ps → Valid u t
+  pop {w} {s} {u} {t} ps valid op issued qs m =
+      let keep = retained op in
+      elim (fresh op qs m) [
+        inl now ↦ inl now
+      | inr old ↦ elim (valid qs old) [
+          inl waiting ↦ elim waiting [
+            inl eq ↦ inr (subst (Issued t) (sym eq) issued)
+          | inr rest ↦ inl (keep.0 qs rest) ]
+        | inr done ↦ inr (done.0, done.1, λ supply.
+            done.2 λ rs mem below. supply rs (keep.1 rs mem) below) ] ]
+
+  -- Stack order is irrelevant. In particular the previous pop could
+  -- have depended on a table that was already pending below it.
+  pub discharge : (seen : Stack) → Valid [] seen →
+      (n : ℕ) (ps : K.Family) → Seen ps seen → Below k n ps → P ps
+  discharge seen valid zero ps m b = elim (valid ps m) [
+      inl h ↦ absurd h
+    | inr h ↦ absurd (omega (b h.0 h.1)) ]
+  discharge seen valid (suc n) ps m b = elim (valid ps m) [
+      inl h ↦ absurd h
+    | inr h ↦ h.2 λ qs mem small.
+        discharge seen valid n qs mem
+          (λ q hit. omega (small q hit, b h.0 h.1)) ]
+
+  pub drain : (seen : Stack) → Valid [] seen → (ps : K.Family) → Seen ps seen → P ps
+  drain seen valid ps m =
+      let b = bounded k ps in
+      discharge seen valid b.0 ps m b.1
+
+
+-- A numeric table may contain nonconstant polynomials in the eliminated
+-- variable. It is the coefficient keys on the base that must be zero.
+abbrev pub Scalar : S.Sparse → List ℝ → Type 0
+Scalar [] xs = Unit
+Scalar (m ∷ ms) xs = (m.1 ≡ S.zero-key xs) × Scalar ms xs
+
+abbrev pub Numeric : S.Univariate → List ℝ → Type 0
+Numeric [] xs = Unit
+Numeric (c ∷ p) xs = Scalar c xs × Numeric p xs
+
+abbrev pub Pure : K.Family → List ℝ → Type 0
+Pure [] xs = Unit
+Pure (p ∷ ps) xs = Numeric p xs × Pure ps xs
+
+zero-key : (xs : List ℝ) → S.monomial (S.zero-key xs) xs ≡ 𝟙
+zero-key [] = refl
+zero-key (x ∷ xs) = one-mul _ ∙ zero-key xs
+
+pub scalar : (c : S.Sparse) (xs ys : List ℝ) → Scalar c xs → Scalar c ys →
+    S.value c xs ≡ S.value c ys
+scalar [] xs ys h g = refl
+scalar (m ∷ ms) xs ys h g =
+    let same = ap (λ d. S.monomial d xs) h.0 ∙ zero-key xs
+          ∙ sym (ap (λ d. S.monomial d ys) g.0 ∙ zero-key ys) in
+    ap₂ ◌+ᵣ◌ (ap (S.embed m.0 *ᵣ◌) same) (scalar ms xs ys h.1 g.1)
+
+same : (x : ℝ) → K.Same x x
+same x = (((λ h. h), λ h. h), ((λ h. h), λ h. h), ((λ h. h), λ h. h))
+
+pub numeric : (p : S.Univariate) (xs ys : List ℝ) → Numeric p xs → Numeric p ys →
+    K.Equal p xs ys × (S.specialize p xs ≡ S.specialize p ys)
+numeric [] xs ys h g = (tt, refl)
+numeric (c ∷ p) xs ys h g =
+    let eq = scalar c xs ys h.0 g.0 in
+    let rest = numeric p xs ys h.1 g.1 in
+    ((subst (K.Same (S.value c xs)) eq (same _), rest.0), ap₂ ◌∷◌ eq rest.1)
+
+abbrev Diagonal : K.Table → Type 1
+Diagonal rs = (r : K.Row) → K.Has r rs → r.0 ≡ r.1
+
+diagonal : (ps : K.Family) (xs ys : List ℝ) → Pure ps xs → Pure ps ys →
+    Diagonal (K.Rows ps xs ys)
+diagonal [] xs ys h g r m = absurd m.1
+diagonal (p ∷ ps) xs ys h g r (inl e) =
+    subst (λ s. s.0 ≡ s.1) (sym e) (numeric p xs ys h.0 g.0).1
+diagonal (p ∷ ps) xs ys h g r (inr m) = diagonal ps xs ys h.1 g.1 r m
+
+pub diagonal-grid : (a b : ℝ) (rs : K.Table) → Diagonal rs → K.Grid a b rs
+diagonal-grid a b rs d =
+    let rel : ℝ → ℝ → Type 1 = λ x y. In a b x × (x ≡ y) in
+    (rel, record {
+      forth = λ x h. (x, (h, refl));
+      back = λ y h. (y, (h, refl));
+      inside = λ x y h. (h.0, subst (In a b) h.1 h.0);
+      signs = λ x y h r m. subst (K.Same (U.at r.0 x)) (ap₂ U.at (d r m) h.1) (same _);
+      live = λ r m. (subst K.Active (d r m), subst K.Active (sym (d r m)));
+      marks = λ x y h.
+        ((λ u. subst (K.Right a b rs) h.1 (right x u)),
+          λ u. subst (K.Left a b rs) (sym h.1) (left y u));
+      rigid = λ x y u v f g mark. rw (← f.1, ← g.1)
+          (((λ h. h), λ h. h), ((λ h. h), λ h. h), ((λ h. h), λ h. h));
+      low = λ x y h e. sym h.1 ∙ e;
+      high = λ x y h e. sym h.1 ∙ e
+    })
+  where
+    right : (x : ℝ) → K.Left a b rs x → K.Right a b rs x
+    right x (inl h) = inl h
+    right x (inr h) = inr (h.0, h.1, subst (λ p. K.Root p x) (d h.0 h.1) h.2)
+    left : (x : ℝ) → K.Right a b rs x → K.Left a b rs x
+    left x (inl h) = inl h
+    left x (inr h) = inr (h.0, h.1, subst (λ p. K.Root p x) (sym (d h.0 h.1)) h.2)
+
+-- Remember the coefficient tests together with the grid. A caller
+-- needs them to determine the effective heads of its divisors.
+abbrev pub Tested : List ℝ → List ℝ → K.Family → Type 1
+Tested xs ys ps = (p : S.Univariate) → R.Has p ps → K.Equal p xs ys
+
+pub tested : (ps : K.Family) (xs ys : List ℝ) →
+    Pure ps xs → Pure ps ys → Tested xs ys ps
+tested [] xs ys a b p h = absurd h
+tested (q ∷ qs) xs ys a b p (inl e) = rw e (numeric q xs ys a.0 b.0).0
+tested (q ∷ qs) xs ys a b p (inr h) = tested qs xs ys a.1 b.1 p h
+
+pub join : (p q : S.Univariate) (xs ys : List ℝ) →
+    K.Equal p xs ys → K.Equal q xs ys → K.Equal (p ++ q) xs ys
+join [] q xs ys h b = b
+join (c ∷ p) q xs ys h b = (h.0, join p q xs ys h.1 b)
+
+pub coefficients : (ps : K.Family) (xs ys : List ℝ) →
+    Tested xs ys ps → K.Equal (E.coefficients ps) xs ys
+coefficients [] xs ys h = tt
+coefficients (p ∷ ps) xs ys h =
+    join p (E.coefficients ps) xs ys (h p (inl refl))
+      (coefficients ps xs ys (λ q m. h q (inr m)))
+
+abbrev pub Result : ℤ → ℤ → List ℝ → List ℝ → K.Family → Type 2
+Result l u xs ys ps = Tested xs ys ps × K.Grid (S.embed l) (S.embed u) (K.Rows ps xs ys)
+
+pub early-stop : (l u : ℤ) (ps : K.Family) (xs ys : List ℝ) →
+    Pure ps xs → Pure ps ys → Result l u xs ys ps
+early-stop l u ps xs ys h g =
+    (tested ps xs ys h g, diagonal-grid _ _ _ (diagonal ps xs ys h g))
+
+pub inherit : (k : Labels) (p : S.Univariate) (ps : K.Family) →
+    R.Smaller p ps → Below k (key k p) ps
+inherit k p ps small q h = shorter k q p (R.bound (length p) ps q small h)
+
+concat : (k : Labels) (n : ℕ) (ps qs : K.Family) →
+    Below k n ps → Below k n qs → Below k n (ps ++ qs)
+concat k n [] qs l r t h = r t h
+concat k n (p ∷ ps) qs l r t (inl e) = l t (inl e)
+concat k n (p ∷ ps) qs l r t (inr m) =
+    concat k n ps qs (λ q h. l q (inr h)) r t m
+
+cons : (k : Labels) (n : ℕ) (q : S.Univariate) (qs : K.Family) →
+    key k q < n → Below k n qs → Below k n (q ∷ qs)
+cons k n q qs lt h r (inl e) = rw e lt
+cons k n q qs lt h r (inr m) = h r m
+
+abbrev pub divisors : S.Univariate → K.Family → K.Family
+divisors p ps = S.derive p ∷ ps
+
+abbrev pub next : S.Univariate → K.Family → K.Family
+next p ps = E.auxiliary p (divisors p ps) ++ divisors p ps
+
+-- Freeze divisors before adding any remainders. Every new row has
+-- strictly smaller degree. Equal-degree rows were already below p in
+-- the sorted table, so neither branch needs a multiset-sized fuel.
+pub next-lower : (k : Labels) (p : S.Univariate) (ps : K.Family) →
+    ¬ (p ≡ []) → Below k (key k p) ps → Below k (key k p) (next p ps)
+next-lower k p ps nz ord =
+    let ds = divisors p ps in
+    let d = A.shorter p nz in
+    let h = E.decrease p ds (omega d, ordered k p ps ord) in
+    concat k (key k p) (E.auxiliary p ds) ds
+      (inherit k p _ h) (cons k (key k p) (S.derive p) ps (shorter k _ _ d) ord)
+
+pub drop-lower : (k : Labels) (short : S.Univariate) (c : S.Sparse) (ps : K.Family) →
+    Below k (key k (short ++ [ c ])) ps → Below k (key k (short ++ [ c ])) (short ∷ ps)
+drop-lower k short c ps ord =
+    cons k _ short ps (shorter k short (short ++ [ c ]) (omega (length-append short [ c ]))) ord
+
+-- Constant rows can be emitted directly by intern. Their sign test
+-- must still be available. A duplicate may instead use the original
+-- table entry, no matter where that entry occurs.
+abbrev pub Omitted : List ℝ → List ℝ → S.Univariate → Type 1
+Omitted xs ys p = K.Equal p xs ys × T.Fixed (K.Spec p xs ys)
+
+pub empty-row : (xs ys : List ℝ) → Omitted xs ys []
+empty-row xs ys = (tt, λ x y. same 𝟘)
+
+pub emitted : (c : S.Sparse) (xs ys : List ℝ) →
+    K.Same (S.value c xs) (S.value c ys) → Omitted xs ys [ c ]
+emitted c xs ys h = ((h, tt), λ x y. rw (mul-zero, mul-zero, add-zero, add-zero) h)
+
+abbrev pub Covers : List ℝ → List ℝ → K.Family → K.Family → Type 1
+Covers xs ys ps qs = (p : S.Univariate) → R.Has p ps → R.Has p qs ⊎ Omitted xs ys p
+
+mod _ (l u : ℤ) (xs ys : List ℝ) where
+  pub restrict : (ps qs : K.Family) → R.Incl qs ps →
+      Result l u xs ys ps → Result l u xs ys qs
+  restrict ps qs inc h =
+      ((λ p m. h.0 p (inc p m)),
+       L.restrict-grid (S.embed l) (S.embed u) (K.Rows ps xs ys) (K.Rows qs xs ys)
+         (R.rows qs ps inc xs ys) h.1)
+
+  pub insert-omitted : (p : S.Univariate) (ps : K.Family) → Omitted xs ys p →
+      Result l u xs ys ps → Result l u xs ys (p ∷ ps)
+  insert-omitted p ps omit h =
+      ((λ q m. elim m [
+          inl e ↦ rw e omit.0
+        | inr t ↦ h.0 q t ]),
+       T.insert-fixed (S.embed l) (S.embed u) (K.Rows ps xs ys) (K.Spec p xs ys) omit.1 h.1)
+
+  restore : (ps qs : K.Family) → Covers xs ys ps qs → Result l u xs ys qs →
+      Result l u xs ys (ps ++ qs)
+  restore [] qs c h = h
+  restore (p ∷ ps) qs c h =
+      let tail = restore ps qs (λ q m. c q (inr m)) h in
+      elim (c p (inl refl)) [
+        inl dup ↦ restrict (ps ++ qs) (p ∷ (ps ++ qs))
+          (λ r m. elim m [
+              inl e ↦ rw e (E.suffix ps qs p dup)
+            | inr k ↦ k ]) tail
+      | inr omit ↦ insert-omitted p (ps ++ qs) omit tail ]
+
+  pub deduplicate : (ps qs : K.Family) → Covers xs ys ps qs →
+      Result l u xs ys qs → Result l u xs ys ps
+  deduplicate ps qs c h =
+      restrict (ps ++ qs) ps (E.prefix ps qs) (restore ps qs c h)
+
+  -- A requested child can be permuted and deduplicated. The table
+  -- passed to the scheduler must be a subset of the original request.
+  abbrev pub Request : Stack → K.Family → Type 1
+  Request seen ps = (qs : K.Family) × R.Incl qs ps × Covers xs ys ps qs ×
+      (Seen qs seen ⊎ (Pure qs xs × Pure qs ys))
+
+  pub resolve : (k : Labels) (seen : Stack) (p : S.Univariate) (ps : K.Family) →
+      Request seen ps → Below k (key k p) ps →
+      Children k (Result l u xs ys) seen p → Result l u xs ys ps
+  resolve k seen p ps req below rec =
+      deduplicate ps req.0 req.2 (elim req.3 [
+        inl mem ↦ rec req.0 mem (λ r h. below r (req.1 r h))
+      | inr pure ↦ early-stop l u req.0 xs ys pure.0 pure.1 ])
+
+  pub finished : (k : Labels) (seen : Stack) (ps : K.Family) →
+      Valid k (Result l u xs ys) [] seen → Request seen ps →
+      K.Grid (S.embed l) (S.embed u) (K.Rows ps xs ys)
+  finished k seen ps valid req =
+      (deduplicate ps req.0 req.2 (elim req.3 [
+        inl mem ↦ drain k (Result l u xs ys) seen valid req.0 mem
+      | inr pure ↦ early-stop l u req.0 xs ys pure.0 pure.1 ])).1
+
+  -- prepare(p) is local. Other rows' coefficient tests come from
+  -- whichever child is used, including a numeric child with no output.
+  abbrev pub Prepared : S.Univariate → Type 1
+  Prepared p = K.Equal p xs ys ×
+      K.Same (S.value (E.endpoint l p) xs) (S.value (E.endpoint l p) ys) ×
+      K.Same (S.value (E.endpoint u p) xs) (S.value (E.endpoint u p) ys)
+
+  pub prepare-tail : (p : S.Univariate) (ps qs : K.Family) →
+      K.Equal p xs ys → R.Incl ps qs → Tested xs ys qs → Tested xs ys (p ∷ ps)
+  prepare-tail p ps qs eq inc tests r (inl e) = rw e eq
+  prepare-tail p ps qs eq inc tests r (inr h) = tests r (inc r h)
+
+  -- The low branch is only needed if the leading coefficient can
+  -- vanish. An invertible scalar lead discharges it by contradiction.
+  pub split : (em : ExcludedMiddle) (k : Labels) (seen : Stack)
+      (short : S.Univariate) (c : S.Sparse) (ps : K.Family) →
+      let p = short ++ [ c ] in
+      ¬ (short ≡ []) → Below k (key k p) ps → Prepared p →
+      (S.value c xs ≡ 𝟘 → Request seen (short ∷ ps)) →
+      Request seen (next p ps) →
+      Issued k (Result l u xs ys) seen (p ∷ ps)
+  split em k seen short c ps nz order prep low high =
+      let p = short ++ [ c ] in
+      let ds = divisors p ps in
+      let extra = E.auxiliary p ds in
+      let head = (E.split short [ c ] xs ys prep.0).1.0 in
+      let nonempty : ¬ (p ≡ []) = λ eq. omega (ap length eq, length-append short [ c ]) in
+      (p, inl refl, λ rec. elim (E.is-zero em l u (S.value c xs)) [
+        yes e ↦
+          let h = resolve k seen p (short ∷ ps) (low e) (drop-lower k short c ps order) rec in
+          (prepare-tail p ps (short ∷ ps) prep.0 (λ q m. inr m) h.0,
+           T.restore-zero (S.embed l) (S.embed u) (K.Rows ps xs ys)
+             short c xs ys e (head.2.0 e) h.1)
+      | no n ↦
+          let m : ¬ (S.value c ys ≡ 𝟘) = λ e. n (head.2.1 e) in
+          let h = resolve k seen p (next p ps) high (next-lower k p ps nonempty order) rec in
+          let tests : Tested xs ys ds = λ q hit. h.0 q (E.suffix extra ds q hit) in
+          (prepare-tail p ps ds prep.0 (λ q hit. inr hit) tests,
+           E.insert-row em l u p ps xs ys
+             (A.active-diff em short c xs nz n) (A.active-diff em short c ys nz m)
+             (A.active em short c xs n) (A.active em short c ys m)
+             (prep.1, (prep.2, coefficients ds xs ys tests)) h.1) ])
+
+  -- Move the maximal row back to the physical end of the sorted array,
+  -- after deriving the branch with its convenient logical head.
+  pub schedule : (k : Labels) (seen : Stack) (p : S.Univariate) (ps : K.Family) →
+      Issued k (Result l u xs ys) seen (p ∷ ps) →
+      Issued k (Result l u xs ys) seen (ps ++ [ p ])
+  schedule k seen p ps h =
+      let front = R.front p ps [] in
+      let back = R.unfront p ps [] in
+      let lift = λ (q : S.Univariate) (m : R.Has q (p ∷ ps)).
+            back q (subst (λ rs. R.Has q (p ∷ rs)) (sym (append-nil ps)) m) in
+      (h.0, lift h.0 h.1, λ rec. restrict (p ∷ ps) (ps ++ [ p ])
+        (λ q m. subst (λ rs. R.Has q (p ∷ rs)) (append-nil ps) (front q m)) (h.2 rec))
+
+-- Strict adjacent order is the postcondition checked by schedule().
+-- A sorted proper prefix is bounded by its final element.
+abbrev pub Strict : Labels → K.Family → Type 0
+Strict k [] = Unit
+Strict k (p ∷ []) = Unit
+Strict k (p ∷ q ∷ ps) = (key k p < key k q) × Strict k (q ∷ ps)
+
+pub last-largest : (k : Labels) (ps : K.Family) (p : S.Univariate) →
+    Strict k (ps ++ [ p ]) → Below k (key k p) ps
+last-largest k [] p h q m = absurd m
+last-largest k (q ∷ []) p h r (inl e) = rw e h.0
+last-largest k (q ∷ []) p h r (inr m) = absurd m
+last-largest k (q ∷ v ∷ ps) p h r (inl e) =
+    let lt = last-largest k (v ∷ ps) p h.1 v (inl refl) in
+    rw e (omega h.0)
+last-largest k (q ∷ v ∷ ps) p h r (inr m) =
+    last-largest k (v ∷ ps) p h.1 r m
+
+pub scalar-head : (z : ℤ) (xs : List ℝ) → S.embed z # 𝟘 →
+    ¬ (S.value [ (z, S.zero-key xs) ] xs ≡ 𝟘)
+scalar-head z xs nz e = S.constant-stop z nz xs [] (e, tt)
+
+pub numeric-prepared : (l u : ℤ) (xs ys : List ℝ) (p : S.Univariate) →
+    Numeric p xs → Numeric p ys → Prepared l u xs ys p
+numeric-prepared l u xs ys p a b =
+    let h = numeric p xs ys a b in
+    (h.0, edge l h.1, edge u h.1)
+  where
+    edge : (z : ℤ) → S.specialize p xs ≡ S.specialize p ys →
+        K.Same (S.value (E.endpoint z p) xs) (S.value (E.endpoint z p) ys)
+    edge z h =
+        rw (E.endpoint-at z p xs, E.endpoint-at z p ys, h) (same _)
+
+-- For an interned row, a leading scalar is nonzero. No request for
+-- the reductum is made, even when the other coefficients vary.
+pub regular : (em : ExcludedMiddle) (l u : ℤ) (xs ys : List ℝ) (k : Labels)
+    (seen : Stack) (short : S.Univariate) (z : ℤ) (ps : K.Family) →
+    let p = short ++ [ [ (z, S.zero-key xs) ] ] in
+    ¬ (short ≡ []) → S.embed z # 𝟘 → Strict k (ps ++ [ p ]) →
+    Prepared l u xs ys p → Request l u xs ys seen (next p ps) →
+    Issued k (Result l u xs ys) seen (ps ++ [ p ])
+regular em l u xs ys k seen short z ps nz pos strict prep high =
+    let c = [ (z, S.zero-key xs) ] in
+    let p = short ++ [ c ] in
+    schedule l u xs ys k seen p ps
+      (split l u xs ys em k seen short c ps nz (last-largest k ps p strict) prep
+        (λ e. absurd (scalar-head z xs pos e)) high)

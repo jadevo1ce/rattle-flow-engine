@@ -1,0 +1,315 @@
+#![total]
+#![targets("x86_64-linux")]
+
+// A binary64 significand contains at most 53 bits. Powers of two
+// are common in a basis matrix, in particular 1 and -1.
+fn reduce(x: u64) -> (u64, u32)
+    requires { x < 9007199254740992 }
+    ensures reduced { specs.Reduced x result.0 result.1 }
+    ensures zero { x ≡ 0 → result.1 ≡ 0 }
+{
+    if x == 0 { return (0, 0); }
+    if x == 4503599627370496 { return (1, 52); }
+    let mut y = x;
+    let mut k = 0u32;
+    while k < 52 {
+        if y % 2 == 1 { break; }
+        y /= 2;
+        k += 1;
+    }
+    (y, k)
+}
+
+// Unsigned magnitude and a sign/exponent tag. 8192 records a NaN or
+// infinity. For a finite word, use exponent (tag % 4096) - 1074.
+fn split(x: u64) -> (u64, u32)
+    ensures entry { specs.Entry x result.0 result.1 }
+    ensures zero { specs.Zero x result.1 }
+{
+    let head = x / 4503599627370496;
+    let sign = (head / 2048) as u32;
+    let field = (head % 2048) as u32;
+    if field == 2047 { return (0, 8192); }
+    let frac = x % 4503599627370496;
+    if field == 0 {
+        let (m, k) = reduce(frac);
+        return (m, 4096 * sign + k);
+    }
+    let (a, b) = reduce(frac + 4503599627370496);
+    (a, 4096 * sign + (field - 1) + b)
+}
+
+pub fn decode(words: &[u64], mant: &mut [u64], tags: &mut [u32]) -> bool
+    ensures full { length words.now ≡ length mant.old → length words.now ≡ length tags.old → result ≡ true }
+    ensures valid { result ≡ true → specs.Batch words.now mant.new tags.new (length words.now) }
+{
+    if words.len() != mant.len() || words.len() != tags.len() { return false; }
+    let mut i = 0usize;
+    while i < words.len() {
+        let (m, t) = split(words[i]);
+        mant[i] = m;
+        tags[i] = t;
+        i += 1;
+    }
+    true
+}
+
+// The original decode exposes the non-finite sentinel. Packed rows
+// require successful conversion of *every* word before publication.
+fn checked(words: &[u64], mant: &mut [u64], tags: &mut [u32]) -> bool
+    requires { length mant.old ≡ length words.now }
+    requires { length tags.old ≡ length words.now }
+    ensures finite { result ≡ true ↔ specs.Finite words.now (length words.now) }
+    ensures entries { result ≡ true → specs.Batch words.now mant.new tags.new (length words.now) }
+    ensures zeros { result ≡ true → specs.Zeros words.now tags.new (length words.now) }
+{
+    let mut i = 0usize;
+    while i < words.len() {
+        let (m, t) = split(words[i]);
+        if t == 8192 { return false; }
+        mant[i] = m;
+        tags[i] = t;
+        i += 1;
+    }
+    true
+}
+
+fn minimum(mant: &[u64], tags: &[u32], base: usize, size: usize) -> u32
+    requires { base + size ≤ length mant.now }
+    requires { length tags.now ≡ length mant.now }
+    ensures { result ≡ specs.minimum mant.now tags.now base size }
+{
+    let mut r = 1074u32;
+    let mut j = 0usize;
+    while j < size {
+        let i = base + j;
+        if mant[i] != 0 {
+            let index = tags[i] % 4096;
+            if index < r { r = index; }
+        }
+        j += 1;
+    }
+    r
+}
+
+fn scales(ends: &[u32], mant: &[u64], tags: &[u32], units: &mut [u32]) -> bool
+    requires { length tags.now ≡ length mant.now }
+    requires { length units.old ≡ length ends.now }
+    ensures ranges {
+        result ≡ true ↔ (specs.Ranges ends.now (length mant.now) (length ends.now) ×
+            specs.start ends.now (length ends.now) ≡ length mant.now)
+    }
+    ensures exact { result ≡ true → specs.Units ends.now mant.now tags.now units.new (length ends.now) }
+{
+    let mut i = 0usize;
+    let mut base = 0usize;
+    let mut ok = true;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end < base || end > mant.len() {
+            ok = false;
+        } else if ok {
+            units[i] = minimum(mant, tags, base, end - base);
+        }
+        base = end;
+        i += 1;
+    }
+    ok && base == mant.len()
+}
+
+// A repeated end denotes an empty row. The omitted artificial column
+// contributes exactly 1, so each output is capped at the index 1074.
+pub fn decode_units(ends: &[u32], words: &[u64], mant: &mut [u64],
+                    tags: &mut [u32], units: &mut [u32]) -> bool
+    ensures shape { result ≡ true ↔ specs.Shape ends.now words.now mant.old tags.old units.old }
+    ensures exact { result ≡ true → specs.Accepted ends.now words.now mant.new tags.new units.new }
+{
+    if ends.len() == 0 || ends.len() > 192 || words.len() > 100000 { return false; }
+    if words.len() != mant.len() || words.len() != tags.len() || ends.len() != units.len() {
+        return false;
+    }
+    if !checked(words, mant, tags) { return false; }
+    scales(ends, mant, tags, units)
+}
+
+// Replay the proposal in the opposite direction. The producer strips
+// low zero bits. This check recovers the original integer significand
+// with a checked product. No rounded floating-point equality is used.
+fn restore(significand: u64, mantissa: u64, shift: u32) -> bool
+    ensures reduced { result ≡ true → specs.Reduced significand mantissa shift }
+    ensures zero { result ≡ true → significand ≡ 0 → shift ≡ 0 }
+    ensures accepts {
+        specs.Reduced significand mantissa shift → (significand ≡ 0 → shift ≡ 0) → result ≡ true
+    }
+{
+    if significand == 0 { return mantissa == 0 && shift == 0; }
+    if shift > 52 || mantissa > significand || mantissa % 2 != 1 { return false; }
+    let power = 1u64 << (shift as usize);
+    let Some(value) = mantissa.checked_mul(power) else { return false; };
+    value == significand
+}
+
+fn replay(word: u64, mantissa: u64, tag: u32) -> bool
+    ensures entry { result ≡ true → specs.Entry word mantissa tag }
+    ensures zero { result ≡ true → specs.Zero word tag }
+    ensures finite { result ≡ true → word / 4503599627370496 % 2048 < 2047 }
+    ensures accepts {
+        specs.Entry word mantissa tag → specs.Zero word tag →
+            word / 4503599627370496 % 2048 < 2047 → result ≡ true
+    }
+{
+    let head = word / 4503599627370496;
+    let field = (head % 2048) as u32;
+    if field == 2047 || tag >= 8192 { return false; }
+    let sign = ((head / 2048) as u32) * 4096;
+    let fraction = word % 4503599627370496;
+    if field == 0 {
+        if tag < sign { return false; }
+        return restore(fraction, mantissa, tag - sign);
+    }
+    let base = sign + (field - 1);
+    if tag < base { return false; }
+    restore(fraction + 4503599627370496, mantissa, tag - base)
+}
+
+// A reader never uses split, reduce or a mutable output of the writer.
+fn replay_entries(words: &[u64], mant: &[u64], tags: &[u32]) -> bool
+    requires { length mant.now ≡ length words.now }
+    requires { length tags.now ≡ length words.now }
+    ensures entries { result ≡ true → specs.Batch words.now mant.now tags.now (length words.now) }
+    ensures zeros { result ≡ true → specs.Zeros words.now tags.now (length words.now) }
+    ensures finite { result ≡ true → specs.Finite words.now (length words.now) }
+    ensures accepts {
+        specs.Batch words.now mant.now tags.now (length words.now) →
+            specs.Zeros words.now tags.now (length words.now) →
+            specs.Finite words.now (length words.now) → result ≡ true
+    }
+{
+    let mut i = 0usize;
+    while i < words.len() {
+        if !replay(words[i], mant[i], tags[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Check the exact claimed row scale, including the implicit unit.
+// Empty rows and repeated endpoints must have scale 1074.
+fn replay_unit(mant: &[u64], tags: &[u32], base: usize, size: usize, claim: u32) -> bool
+    requires { base + size ≤ length mant.now }
+    requires { length tags.now ≡ length mant.now }
+    ensures { result ≡ true ↔ claim ≡ specs.minimum mant.now tags.now base size }
+{
+    // A lower bound which is attained must be the minimum. The upper
+    // bound also supplies a witness for an empty row or a row of zeros.
+    let mut lower = claim <= 1074;
+    let mut attained = claim == 1074;
+    let mut j = 0usize;
+    while j < size {
+        let at = base + j;
+        if mant[at] != 0 {
+            let exponent = tags[at] % 4096;
+            if exponent < claim { lower = false; }
+            if exponent == claim { attained = true; }
+        }
+        j += 1;
+    }
+    lower && attained
+}
+
+// With no row descriptors this is plain binary64 decoding. A nonempty
+// descriptor block binds the entire sequence and all its row minima.
+pub fn review_dyads(ends: &[u32], words: &[u64], mant: &[u64], tags: &[u32], units: &[u32]) -> bool
+    ensures entries { result ≡ true → specs.Batch words.now mant.now tags.now (length words.now) }
+    ensures zeros { result ≡ true → specs.Zeros words.now tags.now (length words.now) }
+    ensures finite { result ≡ true → specs.Finite words.now (length words.now) }
+    ensures lengths {
+        result ≡ true → (length mant.now ≡ length words.now) ×
+            (length tags.now ≡ length words.now) × (length units.now ≡ length ends.now)
+    }
+    ensures rows {
+        result ≡ true → 0 < length ends.now →
+            specs.Accepted ends.now words.now mant.now tags.now units.now
+    }
+    ensures accepts {
+        specs.Accepted ends.now words.now mant.now tags.now units.now → result ≡ true
+    }
+    ensures batch {
+        length ends.now ≡ 0 → length units.now ≡ 0 → length mant.now ≡ length words.now →
+        length tags.now ≡ length words.now → specs.Batch words.now mant.now tags.now (length words.now) →
+        specs.Zeros words.now tags.now (length words.now) →
+        specs.Finite words.now (length words.now) → result ≡ true
+    }
+{
+    if mant.len() != words.len() || tags.len() != words.len() || units.len() != ends.len() { return false; }
+    if ends.len() > 192 || (ends.len() != 0 && words.len() > 100000) { return false; }
+    if !replay_entries(words, mant, tags) { return false; }
+    if ends.len() == 0 { return true; }
+    let mut i = 0usize;
+    let mut base = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end < base || end > words.len() { return false; }
+        if !replay_unit(mant, tags, base, end - base, units[i]) { return false; }
+        base = end;
+        i += 1;
+    }
+    base == words.len()
+}
+
+fn unit_checks() -> u8 {
+    // Empty rows, both zeros, -1/2, the smallest positive normal,
+    // two subnormals, and the largest finite binary64 value.
+    let words: [u64; 7] = [0, 9223372036854775808, 13826050856027422720,
+        4503599627370496, 8, 1, 9218868437227405311];
+    let mut m = [99u64; 7];
+    let mut t = [99u32; 7];
+    let mut units = [99u32; 7];
+    assert!(decode_units(&[0, 2, 3, 4, 6, 7, 7], &words, &mut m, &mut t, &mut units));
+    if !review_dyads(&[0, 2, 3, 4, 6, 7, 7], &words, &m, &t, &units) { return 10; }
+    if !review_dyads(&[], &words, &m, &t, &[]) { return 11; }
+    assert!(!review_dyads(&[], &[1], &[1], &[1], &[]));
+    assert!(!review_dyads(&[], &[0], &[0], &[4096], &[]));
+    assert!(!review_dyads(&[], &[4], &[2], &[1], &[]));
+    assert!(!review_dyads(&[], &[u64::MAX], &[0], &[8192], &[]));
+    assert!(!review_dyads(&[0], &[], &[], &[], &[0]));
+    assert!(!review_dyads(&[1], &[8], &[1], &[3], &[2]));
+    assert!(!review_dyads(&[0], &[8], &[1], &[3], &[1074]));
+    assert!(!review_dyads(&[2, 1], &[8, 8], &[1, 1], &[3, 3], &[3, 3]));
+    assert!(!review_dyads(&[], &[8], &[1], &[], &[]));
+    if review_dyads(&[], &[4503599627370496], &[4503599627370495], &[52], &[]) { return 21; }
+    assert!(m[0] == 0 && m[1] == 0 && t[0] == 0 && t[1] == 4096);
+    if m[2] != 1 || t[2] != 5169 || m[3] != 1 || t[3] != 52 { return 5; }
+    if m[4] != 1 || t[4] != 3 || m[5] != 1 || t[5] != 0 { return 6; }
+    if m[6] != 9007199254740991 || t[6] != 2045 { return 7; }
+    assert!(units[0] == 1074 && units[1] == 1074 && units[2] == 1073);
+    assert!(units[3] == 52 && units[4] == 0 && units[5] == 1074 && units[6] == 1074);
+    assert!(!decode_units(&[1, 0, 3, 4, 6, 7, 7], &words, &mut m, &mut t, &mut units));
+    assert!(!decode_units(&[0, 2, 3, 4, 6, 6, 6], &words, &mut m, &mut t, &mut units));
+    assert!(!decode_units(&[0, 2, 3, 4, 6, 7, 8], &words, &mut m, &mut t, &mut units));
+    assert!(!decode_units(&[7], &words, &mut m, &mut t, &mut units));
+
+    let mut one = [0u32; 1];
+    let mut small = [0u64; 1];
+    let mut tag = [0u32; 1];
+    assert!(decode_units(&[0], &[], &mut [], &mut [], &mut one) && one[0] == 1074);
+    assert!(!decode_units(&[], &[], &mut [], &mut [], &mut []));
+    assert!(!decode_units(&[1], &[1], &mut small, &mut [], &mut one));
+    assert!(!decode_units(&[1], &[1], &mut [], &mut tag, &mut one));
+    assert!(!decode_units(&[1], &[9218868437227405312], &mut small, &mut tag, &mut one));
+    assert!(!decode_units(&[1], &[u64::MAX], &mut small, &mut tag, &mut one));
+    0
+}
+
+fn main() -> u8 {
+    let code = unit_checks();
+    if code != 0 { return code; }
+    let words: [u64; 4] = [0, 1, 4607182418800017408, 18442240474082181120];
+    let mut m = [0u64; 4];
+    let mut t = [0u32; 4];
+    if !decode(&words, &mut m, &mut t) { return 1; }
+    if m[0] != 0 || m[1] != 1 || t[1] != 0 { return 2; }
+    if m[2] != 1 || t[2] != 1074 { return 3; }
+    if t[3] != 8192 { return 4; }
+    0
+}

@@ -1,0 +1,234 @@
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+// Boundary rows preserve duplicates. The first declaration owns a material
+// even if it cannot be a residual destination.
+fn terminal(rows: &[u32], determined: bool, verified: bool, i: usize) -> u32
+    requires { 4 * i + 3 < length rows.now }
+    ensures { result ≡ specs.terminalAt rows.now determined verified i }
+{
+    let p = 4 * i;
+    if !determined || !verified || rows[p] != 0 || rows[p + 1] != 1 { return 0; }
+    if rows[p + 2] == 1 || rows[p + 3] == 1 { 1 } else { 0 }
+}
+
+pub fn residual_terminals(rows: &[u32], masks: &mut [u32], determined: bool, verified: bool) -> bool
+    ensures { result ≡ eqb (length rows.now) (4 * length masks.old) }
+    ensures written {
+        result ≡ true → masks.new ≡
+            specs.writeRows masks.old (specs.terminalAt rows.now determined verified) (length masks.old)
+    }
+{
+    if rows.len() % 4 != 0 || rows.len() / 4 != masks.len() { return false; }
+    let mut i = 0usize;
+    while i < masks.len() {
+        masks[i] = terminal(rows, determined, verified, i);
+        i += 1;
+    }
+    true
+}
+
+pub fn review_residual_terminals(rows: &[u32], masks: &[u32], determined: bool, verified: bool) -> bool
+    ensures {
+        result ≡ (eqb (length rows.now) (4 * length masks.now) &&
+            specs.reviewRows masks.now (specs.terminalAt rows.now determined verified) (length masks.now))
+    }
+{
+    if rows.len() % 4 != 0 || rows.len() / 4 != masks.len() { return false; }
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < masks.len() {
+        let p = 4 * i;
+        let cut = (rows[p + 2] == 1) | (rows[p + 3] == 1);
+        let take = cut & (rows[p + 1] == 1) & (rows[p] == 0) & determined & verified;
+        ok = ok & (masks[i] == if take { 1 } else { 0 });
+        i += 1;
+    }
+    ok
+}
+
+// Role bits 1/2 apply to every consumer/producer. Bits 4/8 are the
+// corresponding arcs in the scalar topology. A gross pair may supply both.
+// This is the residual replan threshold, independent of import ambiguity.
+fn port(x: Scalar, kind: u32, recipes: u32, pool: u32) -> u32
+    ensures { result ≡ specs.port x kind recipes pool }
+{
+    let scalar = recipes == 1 && pool == 0;
+    if (kind == 0 && x < -1e-7) || (kind == 1 && x > 1e-7) {
+        if scalar { return 5; }
+        return 1;
+    }
+    if (kind == 0 || kind == 2) && x > 1e-7 {
+        if scalar { return 10; }
+        return 2;
+    }
+    0
+}
+
+pub fn residual_ports(raw: &[Scalar], rows: &[u32], masks: &mut [u32], rates: &mut [Scalar]) -> bool
+    ensures {
+        result ≡ (eqb (length rows.now) (3 * length raw.now) &&
+            eqb (length masks.old) (length raw.now) && eqb (length rates.old) (length raw.now))
+    }
+    ensures written {
+        result ≡ true →
+            (masks.new ≡ specs.writeRows masks.old (specs.portAt raw.now rows.now) (length raw.now)) ×
+            (rates.new ≡ specs.writeRows rates.old (specs.magnitudeAt raw.now) (length raw.now))
+    }
+{
+    if rows.len() % 3 != 0 || rows.len() / 3 != raw.len() { return false; }
+    if masks.len() != raw.len() || rates.len() != raw.len() { return false; }
+    let mut i = 0usize;
+    while i < raw.len() {
+        let p = 3 * i;
+        let x = raw[i];
+        masks[i] = port(x, rows[p], rows[p + 1], rows[p + 2]);
+        rates[i] = x.abs();
+        i += 1;
+    }
+    true
+}
+
+fn check_port(x: Scalar, kind: u32, recipes: u32, pool: u32, mask: u32) -> bool
+    ensures { result ≡ eqb mask (specs.port x kind recipes pool) }
+{
+    let hidden = recipes != 1 || pool != 0;
+    let incoming = ((x < -1e-7) & (kind == 0)) | ((x > 1e-7) & (kind == 1));
+    if incoming { return mask == if hidden { 1 } else { 5 }; }
+    if !(x > 1e-7) || (kind != 0 && kind != 2) { return mask == 0; }
+    mask == if hidden { 2 } else { 10 }
+}
+
+// The masks are read-only. Recreate all rate words separately, including
+// inactive NaNs and signed zero, so the caller can compare binary64 values.
+pub fn review_residual_ports(raw: &[Scalar], rows: &[u32], masks: &[u32], rates: &mut [Scalar]) -> bool
+    ensures {
+        result ≡ (eqb (length rows.now) (3 * length raw.now) &&
+            eqb (length masks.now) (length raw.now) && eqb (length rates.old) (length raw.now) &&
+            specs.reviewRows masks.now (specs.portAt raw.now rows.now) (length raw.now))
+    }
+    ensures written {
+        result ≡ true →
+            rates.new ≡ specs.writeRows rates.old (specs.magnitudeAt raw.now) (length raw.now)
+    }
+{
+    if rows.len() % 3 != 0 || rows.len() / 3 != raw.len() { return false; }
+    if masks.len() != raw.len() || rates.len() != raw.len() { return false; }
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < raw.len() {
+        let p = 3 * i;
+        let x = raw[i];
+        ok = ok & check_port(x, rows[p], rows[p + 1], rows[p + 2], masks[i]);
+        rates[i] = x.abs();
+        i += 1;
+    }
+    ok
+}
+
+// One row per (source, driver), in canonical order. The path is supplied
+// later to role(), because a previously protected consumer can be reached
+// by a second terminal. A fixed count of solver origin never pins a source.
+fn evidence(rows: &[u32], scales: &[Scalar], i: usize) -> u32
+    requires { 10 * i + 9 < length rows.now × i < length scales.now }
+    ensures { result ≡ specs.evidenceAt scales.now rows.now i }
+{
+    let p = 10 * i;
+    let single = rows[p] == 1;
+    let pinned = (rows[p + 1] == 1) | ((rows[p + 2] == 1) & (rows[p + 3] == 0));
+    let certified = (rows[p + 4] == 1) & (rows[p + 5] == 1) &
+        (scales[i].abs() < MaybeNan::new(f64::INFINITY));
+    let ready = (rows[p + 6] == 1) & ((rows[p + 7] == 0) | (rows[p + 8] == 1));
+    let provisional = (rows[p + 7] == 1) | (rows[p + 9] == 1);
+    (if single { 1u32 } else { 0 }) + (if pinned { 2 } else { 0 }) +
+        (if certified { 4 } else { 0 }) + (if ready { 8 } else { 0 }) +
+        (if provisional { 16 } else { 0 })
+}
+
+pub fn residual_evidence(scales: &[Scalar], rows: &[u32], masks: &mut [u32]) -> bool
+    ensures {
+        result ≡ (eqb (length rows.now) (10 * length scales.now) &&
+            eqb (length masks.old) (length scales.now))
+    }
+    ensures written {
+        result ≡ true → masks.new ≡
+            specs.writeRows masks.old (specs.evidenceAt scales.now rows.now) (length scales.now)
+    }
+{
+    if rows.len() % 10 != 0 || rows.len() / 10 != scales.len() || masks.len() != scales.len() { return false; }
+    let mut i = 0usize;
+    while i < scales.len() {
+        masks[i] = evidence(rows, scales, i);
+        i += 1;
+    }
+    true
+}
+
+// Inspect the five bits separately against the input columns. Extra bits
+// must fail review, including a stale high sentinel in a skipped row.
+fn check_bits(mask: u32, single: bool, pinned: bool, certified: bool,
+              ready: bool, provisional: bool) -> bool
+    ensures {
+        result ≡ eqb mask (cond single 1 0 + cond pinned 2 0 + cond certified 4 0 +
+            cond ready 8 0 + cond provisional 16 0)
+    }
+{
+    if mask >= 32 { return false; }
+    if (mask % 2 == 1) != single { return false; }
+    if (mask / 2 % 2 == 1) != pinned { return false; }
+    if (mask / 4 % 2 == 1) != certified { return false; }
+    if (mask / 8 % 2 == 1) != ready { return false; }
+    (mask / 16 == 1) == provisional
+}
+
+fn check_evidence(rows: &[u32], scales: &[Scalar], i: usize, mask: u32) -> bool
+    requires { 10 * i + 9 < length rows.now × i < length scales.now }
+    ensures { result ≡ eqb mask (specs.evidenceAt scales.now rows.now i) }
+{
+    let p = 10 * i;
+    let single = rows[p] == 1;
+    let pinned = (rows[p + 1] == 1) | ((rows[p + 2] == 1) & (rows[p + 3] == 0));
+    let certified = (rows[p + 4] == 1) & (rows[p + 5] == 1) &
+        (scales[i].abs() < MaybeNan::new(f64::INFINITY));
+    let ready = (rows[p + 6] == 1) & ((rows[p + 7] == 0) | (rows[p + 8] == 1));
+    let provisional = (rows[p + 7] == 1) | (rows[p + 9] == 1);
+    check_bits(mask, single, pinned, certified, ready, provisional)
+}
+
+pub fn review_residual_evidence(scales: &[Scalar], rows: &[u32], masks: &[u32]) -> bool
+    ensures {
+        result ≡ (eqb (length rows.now) (10 * length scales.now) &&
+            eqb (length masks.now) (length scales.now) &&
+            specs.reviewRows masks.now (specs.evidenceAt scales.now rows.now) (length scales.now))
+    }
+{
+    if rows.len() % 10 != 0 || rows.len() / 10 != scales.len() || masks.len() != scales.len() { return false; }
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < scales.len() {
+        ok = ok & check_evidence(rows, scales, i, masks[i]);
+        i += 1;
+    }
+    ok
+}
+
+pub fn smoke() -> bool {
+    let mut masks = [99u32; 3];
+    let cuts = [0u32,1,1,0, 1,1,0,1, 0,1,0,1];
+    if !residual_terminals(&cuts, &mut masks, true, true) ||
+       !review_residual_terminals(&cuts, &masks, true, true) { return false; }
+    if masks[0] != 1 || masks[1] != 0 || masks[2] != 1 { return false; }
+    let fields = [0u32,1,0, 1,1,1, 2,2,0];
+    let raw: [Scalar; 3] = [-1e-7, 1.0, 2.0];
+    let mut rates: [Scalar; 3] = [0.0; 3];
+    if !residual_ports(&raw, &fields, &mut masks, &mut rates) ||
+       !review_residual_ports(&raw, &fields, &masks, &mut rates) { return false; }
+    if masks[0] != 0 || masks[1] != 1 || masks[2] != 2 { return false; }
+    masks[1] = 5;
+    if review_residual_ports(&raw, &fields, &masks, &mut rates) { return false; }
+    let facts = [1u32,0,1,0,1,1,1,1,0,0];
+    let mut codes = [99u32];
+    if !residual_evidence(&[1.0], &facts, &mut codes) ||
+       !review_residual_evidence(&[1.0], &facts, &codes) { return false; }
+    codes[0] == 23
+}

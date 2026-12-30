@@ -1,0 +1,209 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌, bit_or
+from native.Bits use test_bit, test_bit-div-two-pow, test_bit-mod-two-pow, zero-test_bit
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_or, set
+from native.Nat use mul-le-mul_right, mul-le-mul, suc-mul, mul-add
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl
+
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+abbrev pub at : Vec → ℕ → ℕ
+at xs i = get_or xs i 0
+
+-- The last bit in the domain, n, represents the right-hand side.
+abbrev pub words : ℕ → ℕ
+words n = n / 32 + 1
+
+abbrev pub stride : ℕ → ℕ
+stride n = words n + 1
+
+abbrev pub start : ℕ → ℕ → ℕ
+start n count = 2 + count * stride n
+
+abbrev pub word : ℕ → Vec → ℕ → ℕ → ℕ
+word n masks i k = at masks (i * words n + k)
+
+abbrev pub live : ℕ → ℕ → Vec → ℕ → Bool
+live j n masks i = test_bit (word n masks i (j / 32)) (j % 32)
+
+abbrev pub Valid : Vec → ℕ → Type 0
+Valid widths zero = zero ≡ zero
+Valid widths (suc i) = Valid widths i × (at widths i ≤ length widths + 1)
+
+abbrev pub shape : ℕ → Vec → Vec → Vec → Type 0
+shape j widths masks out =
+    let n = length widths in
+    (j < n) × (n ≤ 512) × (length masks ≡ n * words n) ×
+    (length out ≡ start n n) × Valid widths n
+
+-- A tie retains the earlier row. The sentinel n denotes no pivot.
+abbrev pub select : ℕ → Vec → Vec → ℕ → ℕ
+select j widths masks zero = length widths
+select j widths masks (suc i) =
+    let n = length widths in
+    let p = select j widths masks i in
+    cond (leb j i && live j n masks i &&
+        (eqb p n || ltb (at widths i) (at widths p))) i p
+
+abbrev pub pivot : ℕ → Vec → Vec → ℕ
+pivot j widths masks = select j widths masks (length widths)
+
+-- Output row IDs refer to positions after exchanging j and p.
+abbrev pub source : ℕ → ℕ → ℕ → ℕ
+source j p i = cond (eqb i p) j i
+
+abbrev pub merge : ℕ → Vec → ℕ → ℕ → Vec → ℕ → ℕ → Vec
+merge n masks p row out base zero = out
+merge n masks p row out base (suc k) =
+    set (merge n masks p row out base k) (base + k)
+        (bit_or (word n masks p k) (word n masks row k))
+
+abbrev pub State : Type 0
+State = ℕ × Vec
+
+abbrev pub record-row : ℕ → ℕ → Vec → ℕ → ℕ → State → State
+record-row j n masks p i s =
+    let base = start n s.0 in
+    (suc s.0,merge n masks p (source j p i) (set s.1 base i) (base + 1) (words n))
+
+abbrev pub run : ℕ → ℕ → Vec → ℕ → Vec → ℕ → State
+run j n masks p out zero = (0,out)
+run j n masks p out (suc i) =
+    let s = run j n masks p out i in
+    cond (ltb j i && live j n masks (source j p i)) (record-row j n masks p i s) s
+
+abbrev pub publish : ℕ → State → Vec
+publish p s = set (set s.1 0 p) 1 s.0
+
+abbrev pub answer : ℕ → Vec → Vec → Vec → ℕ × Vec
+answer j widths masks out =
+    let n = length widths in let p = pivot j widths masks in
+    let s = run j n masks p out n in
+    cond (eqb p n) (1,out) (s.0 + 2,publish p s)
+
+pub entry : (xs : Vec) (n i : ℕ) → Valid xs n → i < n → at xs i ≤ length xs + 1
+entry xs zero i ok lt = absurd (omega only lt)
+entry xs (suc n) i ok lt =
+    let sub : (i < n) ⊎ (i ≡ n) = omega only lt in
+    elim sub [ inl before ↦ entry xs n i ok.0 before | inr end ↦ rw end ok.1 ]
+
+-- The scan can start at the first active row, without walking the
+-- eliminated prefix. Selection includes j, updates strictly follow j.
+pub skip-select : (j : ℕ) (widths masks : Vec) (i : ℕ) →
+    i ≤ j → select j widths masks i ≡ length widths
+skip-select j widths masks zero le = refl
+skip-select j widths masks (suc i) le =
+    let h = skip-select j widths masks i (omega only le) in
+    grind_qf only (h,le)
+
+pub skip-run : (j n : ℕ) (masks : Vec) (p : ℕ) (out : Vec) (i : ℕ) →
+    i ≤ j + 1 → run j n masks p out i ≡ (0,out)
+skip-run j n masks p out zero le = refl
+skip-run j n masks p out (suc i) le =
+    let h = skip-run j n masks p out i (omega only le) in
+    grind_qf only (h,le)
+
+-- The accumulator pairs a write cursor with the full backing buffer.
+-- Each integer instruction is a multiple of 1024 plus a row or column.
+abbrev pub emit : State → ℕ → State
+emit s op = (suc s.0,set s.1 s.0 op)
+
+abbrev pub touched : Vec → ℕ → ℕ → Bool
+touched bits base k = test_bit (at bits (base + k / 32)) (k % 32)
+
+-- The pivot column itself must never be read as an ordinary entry.
+-- Forward includes the RHS. Backward first brings each live coordinate
+-- to the current denominator, then subtracts its signed product.
+abbrev pub scan : Vec → ℕ → ℕ → Bool → State → ℕ → State
+scan bits base lo back s zero = s
+scan bits base lo back s (suc k) =
+    let t = scan bits base lo back s k in
+    cond (ltb lo k && touched bits base k)
+      (cond back (emit (emit t (5120 + k)) (6144 + k)) (emit t (3072 + k))) t
+
+abbrev pub forward : ℕ → ℕ → Vec → Vec → ℕ → State
+forward n j plan out zero = emit (0,out) (1024 + at plan 0)
+forward n j plan out (suc k) =
+    let t = forward n j plan out k in let pos = start n k in
+    scan plan (pos + 1) j false (emit t (2048 + at plan pos)) (n + 1)
+
+abbrev pub triangular : ℕ → Vec → Vec → ℕ → State
+triangular n masks out zero = (0,out)
+triangular n masks out (suc k) =
+    let t = triangular n masks out k in let i = n - k - 1 in
+    let s = scan masks (i * words n) i true (emit t (4096 + i)) n in
+    emit (emit (emit (emit s (7168 + i)) 8192) 9216) (10240 + i)
+
+abbrev pub settle : State → ℕ → State
+settle s zero = s
+settle s (suc i) = emit (settle s i) (5120 + i)
+
+abbrev pub tape : ℕ → ℕ → Vec → Vec → State
+tape n j bits out = cond (ltb j n)
+    (emit (forward n j bits out (at bits 1)) (11265 + j))
+    (emit (settle (triangular n bits out n) n) 12288)
+
+-- Capacity of the host lease, in instruction words. Only the pivot,
+-- row count and row IDs affect admission. Arbitrary union bits fit.
+abbrev pub capacity : ℕ → ℕ
+capacity n = n * (n + 6) + 2
+
+abbrev pub Fits : ℕ → ℕ → Vec → Type 0
+Fits n j plan =
+    (at plan 0 < n) × (j + at plan 1 < n) ×
+    ((k : ℕ) → k < at plan 1 →
+        (j < at plan (start n k)) × (at plan (start n k) < n))
+
+pub forward-room : (n k : ℕ) → k < n →
+    1 + k * (n + 2) + 2 + 2 * (n + 1) ≤ capacity n
+forward-room n k lt =
+    omega only (lt,mul-le-mul_right (n + 2) lt,suc-mul k (n + 2),mul-add n (n + 2) 4)
+
+pub back-step : (k : ℕ) → suc k * (suc k + 4) ≡ k * (k + 4) + 5 + 2 * k
+back-step k =
+    let eq : suc k + 4 ≡ k + 4 + 1 = omega in
+    omega only (suc-mul k (suc k + 4),eq,mul-add k (k + 4) 1)
+
+pub back-room : (n k : ℕ) → k < n →
+    k * (k + 4) + 5 + 2 * n ≤ capacity n
+back-room n k lt =
+    let bound : suc k + 4 ≤ n + 4 = omega only lt in
+    omega only (mul-le-mul lt bound,back-step k,mul-add n (n + 4) 2)
+
+pub settle-room : (n : ℕ) → n * (n + 4) + n + 1 ≤ capacity n
+settle-room n = omega only (mul-add n (n + 4) 2)
+
+pub skip-scan : (bits : Vec) (base lo : ℕ) (back : Bool) (s : State) (k : ℕ) →
+    k ≤ lo + 1 → scan bits base lo back s k ≡ s
+skip-scan bits base lo back s zero le = refl
+skip-scan bits base lo back s (suc k) le =
+    let h = skip-scan bits base lo back s k (omega only le) in
+    grind_qf only (h,le)
+
+-- Every trailing zero in the shifted word denotes a dead column. The
+-- half-open interval ends before the next support word or at the
+-- scan limit, so this also holds in the last (possibly partial) word.
+pub skip-empty : (bits : Vec) (base lo : ℕ) (back : Bool) (s : State) (k gap stop : ℕ) →
+    k ≤ stop → stop ≤ (k / 32 + 1) * 32 → stop ≤ k + gap →
+    at bits (base + k / 32) / 2 ^ (k % 32) % 2 ^ gap ≡ 0 →
+    scan bits base lo back s stop ≡ scan bits base lo back s k
+skip-empty bits base lo back s k gap zero le _ _ _ =
+    let eq : k ≡ 0 = omega only le in rw eq refl
+skip-empty bits base lo back s k gap (suc i) le cap inside empty =
+    let cases : (k ≡ suc i) ⊎ (k ≤ i) = omega only le in
+    elim cases [
+      inl eq ↦ rw eq refl
+    | inr before ↦
+        let h = skip-empty bits base lo back s k gap i before (omega only cap) (omega only inside) empty in
+        let same : i / 32 ≡ k / 32 = omega only (before,cap) in
+        let offset : i % 32 ≡ k % 32 + (i - k) = omega only (before,same) in
+        let tail = at bits (base + k / 32) / 2 ^ (k % 32) in
+        let zero : test_bit tail (i - k) ≡ false =
+            grind_qf only (empty,inside,before,test_bit-mod-two-pow gap tail (i - k),zero-test_bit (i - k)) in
+        let miss : touched bits base i ≡ false =
+            rw (same,offset,← test_bit-div-two-pow) zero in
+        grind_qf only (h,miss) ]

@@ -1,0 +1,509 @@
+-- Exact reconstruction used by kernel/resultant. The inverse is a
+-- proposal. Its checked product, not a primality assertion, is the
+-- cancellation witness. The target integer may have either sign.
+pub from Resultant use Vec, at, residue, lift, load, loaded, correction as digit-step,
+    merged, exact, clear, initial, Frame, round, correct, batch, verified, Accepted
+use Flow.LimbDigit as L
+use Flow.PscResultant as A
+from Flow.MultiDivision use B, value
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, of_nat, 𝟘, 𝟙, neg, linear, ring_laws,
+    ◌+◌ as ◌+ᶻ◌, ◌-◌ as ◌-ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌/◌ as ◌/ᶻ◌,
+    ◌%◌ as ◌%ᶻ◌, ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌
+from native.Decide use dec_lt
+from native.List use length, get_or, set, length-set, get_or-set_same,
+    get_or-set-ne, take-length, take-set_of_le, length-map, get_or-map_of_lt, ext_get_or
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌, map
+from native.Decide use ℕ_discrete
+from std.Path use ap, ap₂, sym, refl, subst, subst₂, ◌≡◌, ◌∙◌
+
+abbrev pub Residue : ℤ → ℕ → ℕ → Type 0
+Residue z p r = of_nat r ≡ z %ᶻ of_nat p
+
+abbrev pub State : ℤ → ℕ → ℕ → Type 0
+State z x m = (x < m) × ((k : ℤ) × (z ≡ of_nat x +ᶻ of_nat m *ᶻ k))
+
+pub origin : (z : ℤ) → State z 0 1
+origin z = (omega, (z, omega (linear, Z.one-mul z)))
+
+abbrev pub correction : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+correction x m p r i = (r + p - x % p) * i % p
+
+abbrev pub Inverse : ℕ → ℕ → ℕ → Type 0
+Inverse m p i = i * (m % p) % p ≡ 1
+
+abbrev pub Check : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Check x m p r t = (t * (m % p) + x % p) % p ≡ r
+
+factor : (a b c p : ℕ) → (a * b + c) % p ≡ (a % p * b + c) % p
+factor a b c p =
+    let e : a * b + c ≡ p * (a / p * b) + (a % p * b + c) =
+        omega only (ap (◌* b) (N.div-add-mod a p), N.add-mul (p * (a / p)) (a % p) b,
+                    N.mul_assoc p (a / p) b) in
+    ap (◌% p) e ∙ N.mul-add-mod_self_left _ _ _
+
+replace : (a b p : ℕ) → (a + b) % p ≡ (a + b % p) % p
+replace a b p =
+    let e : a + b ≡ p * (b / p) + (a + b % p) = omega only (N.div-add-mod b p) in
+    ap (◌% p) e ∙ N.mul-add-mod_self_left _ _ _
+
+-- For a validated inverse the computed correction always passes the
+-- second multiply-back test. No subtraction has wrapped at r+p-u.
+pub multiply-back : (x m p r i : ℕ) → 0 < p → r < p → Inverse m p i →
+    Check x m p r (correction x m p r i)
+multiply-back x m p r i hp hr inv =
+    let u = x % p in
+    let v = m % p in
+    let a = r + p - u in
+    let e : a * i * v ≡ i * v * a = N.mul_assoc _ _ _ ∙ N.mul_comm _ _ in
+    sym (factor (a * i) v u p) ∙ ap (λ k. (k + u) % p) e ∙ factor (i * v) a u p
+       ∙ ap (λ k. (k * a + u) % p) inv
+       ∙ ap (◌% p) {y = r + p} (omega only (N.one-mul a, N.mod-lt x hp))
+       ∙ N.add-mod_right r p ∙ N.mod-eq_of_lt hr
+
+checked : (x m p r t : ℕ) → Check x m p r t → (x + m * t) % p ≡ r
+checked x m p r t h =
+    ap (◌% p) (N.add_comm _ _) ∙ factor m t x p
+        ∙ ap (λ a. (a + x) % p) (N.mul_comm _ _) ∙ replace _ x p ∙ h
+
+unit : (m p i : ℕ) → Inverse m p i →
+    (w : ℤ) × (of_nat i *ᶻ of_nat m ≡ of_nat p *ᶻ w +ᶻ 𝟙)
+unit m p i h =
+    let e : (i * m) % p ≡ 1 =
+        ap (◌% p) (N.mul_comm _ _ ∙ sym (N.add-zero _)) ∙ factor m i 0 p
+           ∙ ap (◌% p) (N.add-zero _ ∙ N.mul_comm _ _) ∙ h in
+    let a = i * m / p in
+    let k = sym (N.div-add-mod (i * m) p) ∙ ap (p * a +◌) e in
+    (of_nat a, sym (Z.of_nat-mul i m) ∙ ap of_nat k ∙ Z.of_nat-add _ _
+       ∙ ap (◌+ᶻ 𝟙) (Z.of_nat-mul _ _))
+
+-- Multiplying M*(k-t)=p*d by i and using i*M=1+p*w proves
+-- k-t=p*(i*d-w*(k-t)), even for negative k and composite p.
+cancel : (m p i w y d : ℤ) → i *ᶻ m ≡ p *ᶻ w +ᶻ 𝟙 → m *ᶻ y ≡ p *ᶻ d →
+    y ≡ p *ᶻ (i *ᶻ d -ᶻ w *ᶻ y)
+cancel m p i w y d u h =
+    let e = sym (Z.mul_assoc i m y) ∙ ap (◌*ᶻ y) u in
+    let k = sym e ∙ ap (i *ᶻ◌) h in
+    let a : y ≡ (p *ᶻ w +ᶻ 𝟙) *ᶻ y -ᶻ p *ᶻ w *ᶻ y = simp ring_laws (omega linear) in
+    a ∙ ap (λ z. z -ᶻ (p *ᶻ w) *ᶻ y) k ∙ simp ring_laws (omega linear)
+
+
+difference : (z a d : ℤ) → a %ᶻ d ≡ z %ᶻ d →
+    z -ᶻ a ≡ d *ᶻ (z /ᶻ d -ᶻ a /ᶻ d)
+difference z a d h =
+    omega (linear, h, Z.mul-div-add-mod z d, Z.mul-div-add-mod a d, Z.mul-sub d (z /ᶻ d) (a /ᶻ d))
+
+pub combine : (z : ℤ) (x m p r i t : ℕ) →
+    State z x m → t < p → Residue z p r → Inverse m p i → Check x m p r t →
+    State z (x + m * t) (m * p)
+combine z x m p r i t old lt correct inv back =
+    let fit : x + m * t < m * p = omega only (old.0, N.mul-le-mul_left m lt, N.mul-suc m t) in
+    let a = x + m * t in
+    let u = unit m p i inv in
+    let k = old.1.0 in
+    let e = sym (Z.of_nat-mod a p) ∙ ap of_nat (checked x m p r t back) ∙ correct in
+    let d = z /ᶻ of_nat p -ᶻ of_nat a /ᶻ of_nat p in
+    let shift : of_nat a ≡ of_nat x +ᶻ of_nat m *ᶻ of_nat t =
+         Z.of_nat-add x (m * t) ∙ ap (of_nat x +ᶻ◌) (Z.of_nat-mul m t) in
+    let h : of_nat m *ᶻ (k -ᶻ of_nat t) ≡ z -ᶻ of_nat a =
+         omega (linear, old.1.1, shift, Z.mul-sub (of_nat m) k (of_nat t)) in
+    let dk = cancel _ _ _ _ _ d u.1 (h ∙ difference z (of_nat a) (of_nat p) e) in
+    let w = of_nat i *ᶻ d -ᶻ u.0 *ᶻ (k -ᶻ of_nat t) in
+    let final = sym h ∙ ap (of_nat m *ᶻ◌) dk ∙ sym (Z.mul_assoc _ _ _)
+        ∙ ap (◌*ᶻ w) (sym (Z.of_nat-mul m p)) in
+    (fit, (w, omega (linear, final)))
+
+pub step : (z : ℤ) (x m p r i : ℕ) → State z x m → 0 < p → Residue z p r →
+    Inverse m p i → Check x m p r (correction x m p r i) →
+    State z (x + m * correction x m p r i) (m * p)
+step z x m p r i old hp correct inv back =
+    combine z x m p r i _ old (N.mod-lt _ hp) correct inv back
+
+-- The multiplication check on t is also derivable, so the inverse
+-- check alone suffices when the supplied residue is in range.
+pub garner : (z : ℤ) (x m p r i : ℕ) → State z x m → 0 < p → r < p →
+    Residue z p r → Inverse m p i → State z (x + m * correction x m p r i) (m * p)
+garner z x m p r i old hp hr correct inv =
+    step z x m p r i old hp correct inv (multiply-back x m p r i hp hr inv)
+
+abbrev pub signed : ℕ → ℕ → ℤ
+signed x m = elim (dec_lt m (2 * x)) [ yes _ ↦ of_nat x -ᶻ of_nat m | no _ ↦ of_nat x ]
+
+-- The upper midpoint belongs to the chosen half-open interval. The
+-- target is strictly inside, eliminating ambiguity even at even moduli.
+abbrev pub Centered : ℤ → ℤ → Type 0
+Centered a m = (neg m <ᶻ a +ᶻ a) × (a +ᶻ a ≤ᶻ m)
+
+pub unique : (a b m k : ℤ) → 𝟘 <ᶻ m → Centered a m → Centered b m →
+    b ≡ a +ᶻ m *ᶻ k → a ≡ b
+unique a b m k pos ha hb h =
+    let high : 𝟙 ≤ᶻ k → ⊥ = λ e.
+        omega (linear, ha.0, hb.1, h, Z.mul-le-mul_left e (Z.≤_of_< pos), Z.mul-one m) in
+    let low : k ≤ᶻ neg 𝟙 → ⊥ = λ e.
+        omega (linear, ha.1, hb.0, h, Z.mul-le-mul_left e (Z.≤_of_< pos),
+               Z.mul-neg m 𝟙, Z.mul-one m) in
+    let e : k ≡ 𝟘 = omega (linear, high, low) in
+    omega (linear, h, ap (m *ᶻ◌) e, Z.mul-zero m)
+
+pub representative : (z : ℤ) (x m : ℕ) → State z x m →
+    Centered (signed x m) (of_nat m) ×
+    ((k : ℤ) × (z ≡ signed x m +ᶻ of_nat m *ᶻ k))
+representative z x m h = split (dec_lt m (2 * x))
+  where
+    split : (q : Dec (m < 2 * x)) →
+        let a : ℤ = elim q [ yes _ ↦ of_nat x -ᶻ of_nat m | no _ ↦ of_nat x ] in
+        Centered a (of_nat m) × ((k : ℤ) × (z ≡ a +ᶻ of_nat m *ᶻ k))
+    split (yes e) =
+        let k = h.1.0 in
+        let d = Z.mul-add (of_nat m) k 𝟙 in
+        ((omega (linear, e), omega (linear, h.0)),
+         (k +ᶻ 𝟙, omega (linear, h.1.1, d, Z.mul-one (of_nat m))))
+    split (no e) = ((omega (linear, h.0), omega (linear, e)), h.1)
+
+pub finish : (z : ℤ) (x m bound : ℕ) → State z x m → Z.nat_abs z ≤ bound →
+    2 * bound < m → signed x m ≡ z
+finish z x m bound h magnitude cover =
+    let r = representative z x m h in
+    let b : Z.abs z ≤ᶻ of_nat bound = Z.of_nat-≤.1 magnitude in
+    let range : Centered z (of_nat m) =
+        (omega (linear, b, cover, Z.neg-le-abs z), omega (linear, b, cover, Z.≤-abs z)) in
+    unique _ _ _ _ (Z.of_nat-<.1 (omega only cover)) r.0 range r.1.1
+
+-- Word-level contracts from kernel/resultant/specs/Lib.antt. The
+-- high-to-low fold decodes even a padded slice at a nonzero offset.
+abbrev pub chunk : Vec → ℕ → ℕ → ℕ
+chunk words base zero = 0
+chunk words base (suc n) = at words base + B * chunk words (suc base) n
+
+pub horner : (words : Vec) (base size p n : ℕ) → n ≤ size → 0 < p →
+    residue words base size p n ≡ chunk words (base + (size - n)) n % p
+horner words base size p zero h hp = sym (N.mod-eq_of_lt hp)
+horner words base size p (suc n) h hp =
+    let a = base + (size - (n + 1)) in
+    let v = chunk words (suc a) n in
+    let e = horner words base size p n (omega only h) hp
+       ∙ ap (λ i. chunk words i n % p) {y = suc a} (omega only h) in
+    ap (λ k. (k * B + at words a) % p) e
+       ∙ sym (factor v B (at words a) p)
+       ∙ ap (◌% p) (ap (◌+ at words a) (N.mul_comm _ _) ∙ N.add_comm _ _)
+       ∙ ap (λ i. chunk words i (suc n) % p) {x = a} omega
+
+chunk-tail : (x : ℕ) (xs : Vec) (i n : ℕ) →
+    chunk (x ∷ xs) (suc i) n ≡ chunk xs i n
+chunk-tail x xs i zero = refl
+chunk-tail x xs i (suc n) = ap (λ k. at xs i + B * k) (chunk-tail x xs (suc i) n)
+
+whole : (xs : Vec) → chunk xs 0 (length xs) ≡ value xs
+whole [] = refl
+whole (x ∷ xs) = ap (λ a. x + B * a) (chunk-tail x xs 0 (length xs) ∙ whole xs)
+
+pub read : (xs : Vec) (p : ℕ) → 0 < p →
+    residue xs 0 (length xs) p (length xs) ≡ value xs % p
+read xs p hp =
+    horner xs 0 (length xs) p (length xs) omega hp
+      ∙ ap (◌% p) (ap (λ i. chunk xs i (length xs)) {y = 0} omega ∙ whole xs)
+
+-- Both limb expressions fit a u64 and both quotient carries fit a u32.
+pub digit : (q t x c : ℕ) → q < B → t < B → x < B → c < B →
+    let u = q * t + x + c in
+    (u < 18446744073709551616) × (u % B < B) × (u / B < B)
+digit q t x c hq ht hx hc =
+    let left : q ≤ 4294967295 = omega only hq in
+    let right : t ≤ 4294967295 = omega only ht in
+    let prod = N.mul-le-mul left right in
+    let u = q * t + x + c in
+    (omega only (prod, hx, hc), N.mod-lt u omega,
+     omega only (prod, hx, hc, N.div-add-mod u B))
+
+write : (xs : Vec) (i w : ℕ) → i < length xs →
+    L.low (set xs i w) (suc i) ≡ L.low xs i + L.power i * w
+write xs i w size =
+    let h = L.low-take (set xs i w) i (omega only (size, length-set xs i w))
+          ∙ ap value (take-set_of_le i xs i w omega)
+          ∙ sym (L.low-take xs i (omega only size)) in
+    ap₂ ◌+◌ h (ap (L.power i *◌) (get_or-set_same xs i w 0 size))
+
+decode : (xs : Vec) (n : ℕ) → length xs ≡ n → L.low xs n ≡ value xs
+decode xs n h = ap (L.low xs) (sym h) ∙ L.low-take xs _ omega ∙ ap value (take-length xs)
+
+carry : (xs : Vec) (i u : ℕ) → i < length xs →
+    L.low (set xs i (u % B)) (suc i) + L.power (suc i) * (u / B)
+       ≡ L.low xs i + L.power i * u
+carry xs i u h =
+    let a = L.power i in
+    let w = u / B in
+    let r = u % B in
+    let e = ap (a *◌) (N.div-add-mod u B) in
+    omega only (write xs i r h, N.mul_assoc a B w, N.mul-add a (B * w) r, e)
+
+abbrev Lifted : Vec → Vec → ℕ → ℕ → ℕ → Vec × Vec × ℕ × ℕ → Type 0
+Lifted x m t p i z =
+    (length z.0 ≡ length x) × (length z.1 ≡ length m) ×
+    ((j : ℕ) → i ≤ j → at z.0 j ≡ at x j) × ((j : ℕ) → i ≤ j → at z.1 j ≡ at m j) ×
+    (L.low z.0 i + L.power i * z.2 ≡ L.low x i + L.low m i * t) ×
+    (L.low z.1 i + L.power i * z.3 ≡ L.low m i * p)
+
+advance : (a b c d w q t u : ℕ) → a + w * c ≡ b + d * t →
+    a + w * (q * t + u + c) ≡ b + w * u + (d + w * q) * t
+advance a b c d w q t u h =
+    omega only (h, N.mul-add w (q * t + u) c, N.mul-add w (q * t) u,
+                N.add-mul d (w * q) t, N.mul_assoc w q t)
+
+pub lift-prefix : (x m : Vec) (t p i : ℕ) → i ≤ length x → i ≤ length m →
+    Lifted x m t p i (lift x m t p i)
+lift-prefix x m t p zero hx hm =
+    (refl, refl, (λ j h. refl), (λ j h. refl), omega only (N.zero-mul t), omega only (N.zero-mul p))
+lift-prefix x m t p (suc i) hx hm =
+    let z = lift x m t p i in
+    let h = lift-prefix x m t p i (omega only hx) (omega only hm) in
+    let q = at z.1 i in
+    let u = q * t + at z.0 i + z.2 in
+    let v = q * p + z.3 in
+    let a = carry z.0 i u (omega only (hx,h.0)) ∙
+            advance _ _ _ _ _ q t (at z.0 i) h.4 in
+    let b = carry z.1 i v (omega only (hm,h.1)) in
+    let w = L.power i in
+    let g : L.low z.1 i + w * v ≡ (L.low m i + w * q) * p =
+        omega only (h.5, N.mul-add w (q * p) z.3, N.add-mul (L.low m i) (w * q) p,
+                    N.mul_assoc w q p) in
+    (length-set _ _ _ ∙ h.0, length-set _ _ _ ∙ h.1,
+     (λ j e. get_or-set-ne z.0 i j (u % B) 0 (λ k. omega only (e,k)) ∙ h.2 j (omega only e)),
+     (λ j e. get_or-set-ne z.1 i j (v % B) 0 (λ k. omega only (e,k)) ∙ h.3 j (omega only e)),
+     a ∙ ap₂ (λ r s. L.low x i + w * r + (L.low m i + w * s) * t)
+         (h.2 i omega) (h.3 i omega),
+     b ∙ g ∙ ap (λ k. (L.low m i + w * k) * p) (h.3 i omega))
+
+pub lifted : (x m : Vec) (t p : ℕ) → length x ≡ length m →
+    let z = lift x m t p (length x) in
+    z.2 ≡ 0 → z.3 ≡ 0 →
+    (length z.0 ≡ length x) × (length z.1 ≡ length m) ×
+    (value z.0 ≡ value x + value m * t) × (value z.1 ≡ value m * p)
+lifted x m t p size cx cm =
+    let n = length x in
+    let z = lift x m t p n in
+    let h = lift-prefix x m t p n omega (omega only size) in
+    let c = ap (L.power n *◌) cx ∙ N.mul-zero _ in
+    let d = ap (L.power n *◌) cm ∙ N.mul-zero _ in
+    let a = decode x n refl in
+    let b = decode m n (sym size) in
+    (h.0, h.1, sym (ap₂ ◌+◌ (decode z.0 n h.0) c ∙ N.add-zero _) ∙ h.4
+        ∙ ap₂ ◌+◌ a (ap (◌* t) b),
+     sym (ap₂ ◌+◌ (decode z.1 n (h.1 ∙ sym size)) d ∙ N.add-zero _)
+        ∙ h.5 ∙ ap (◌* p) b)
+
+abbrev pub unpack : Vec → ℕ → ℕ → ℤ
+unpack words stride i =
+    let start = i * stride in
+    let v = of_nat (chunk words (start + 1) (stride - 1)) in
+    cond (eqb (at words start) 1) (neg v) v
+
+abbrev pub Packed : Vec → ℕ → List ℤ → Type 0
+Packed words stride a =
+    (2 ≤ stride) × (length words ≡ stride * length a) ×
+    ((i : ℕ) → i < length a → (at words (i * stride) ≤ 1) × (get_or a i 𝟘 ≡ unpack words stride i))
+
+abbrev pub Images : ℤ → Vec → Vec → ℕ → ℕ → Vec → Vec → Vec → Vec → Vec → Type 0
+Images z l r ls rs ps a b x y =
+    (i : ℕ) → i < length ps →
+    let p = at ps i in
+    let s = batch l r ls rs ps a b x y i in
+    correct l r ls rs p s → Residue z p (A.output (loaded l ls p s.0) (loaded r rs p s.1) p)
+
+load-size : (words : Vec) (stride p : ℕ) (a : Vec) (i : ℕ) →
+    length (load words stride p a i) ≡ length a
+load-size words stride p a zero = refl
+load-size words stride p a (suc i) = length-set _ _ _ ∙ load-size words stride p a i
+
+pub loaded-size : (words : Vec) (stride p : ℕ) (a : Vec) → length (loaded words stride p a) ≡ length a
+loaded-size words stride p a = load-size words stride p a (length a)
+
+mod-sign : (sign : Bool) (v p : ℕ) → 0 < p →
+    let r = v % p in
+    of_nat (cond (sign && not (eqb r 0)) (p - r) r) ≡ cond sign (neg (of_nat v)) (of_nat v) %ᶻ of_nat p
+mod-sign false v p hp = Z.of_nat-mod v p
+mod-sign true v p hp =
+    let r = v % p in
+    let a = of_nat v in
+    let d = of_nat p in
+    let q = a /ᶻ d in
+    let e : d *ᶻ q +ᶻ of_nat r ≡ a =
+        ap (d *ᶻ q +ᶻ◌) (Z.of_nat-mod v p) ∙ Z.mul-div-add-mod a d in
+    let select = λ (b : Bool). cond (not b) (p - r) r in
+    elim (ℕ_discrete r 0) [
+      yes zero-r ↦
+        let h = ap select ((eqb-eq-true_iff r 0).1 zero-r) in
+        let g : of_nat r +ᶻ d *ᶻ neg q ≡ neg a =
+            omega (linear, zero-r, e, Z.mul-neg d q) in
+        ap of_nat h ∙ ap of_nat (sym (N.mod-eq_of_lt (N.mod-lt v hp))) ∙ Z.of_nat-mod r p
+         ∙ sym (Z.add-mul-mod_self_left _ _ (neg q)) ∙ ap (◌%ᶻ d) g
+    | no nz ↦
+        let h = ap select ((eqb-eq-false_iff r 0).1 nz) in
+        let g : of_nat (p - r) +ᶻ d *ᶻ (neg q -ᶻ 𝟙) ≡ neg a =
+            omega (linear, N.mod-lt v hp, e, Z.mul-neg d q, Z.mul-sub d (neg q) 𝟙, Z.mul-one d) in
+        let fit : p - r < p = omega only (hp,nz) in
+        ap of_nat h ∙ ap of_nat (sym (N.mod-eq_of_lt fit)) ∙ Z.of_nat-mod (p - r) p
+          ∙ sym (Z.add-mul-mod_self_left _ _ (neg q -ᶻ 𝟙)) ∙ ap (◌%ᶻ d) g ]
+
+loaded-entry : (words : Vec) (stride p : ℕ) (a : Vec) (n i : ℕ) → 0 < p →
+    n ≤ length a → i < n → of_nat (at (load words stride p a n) i) ≡ unpack words stride i %ᶻ of_nat p
+loaded-entry words stride p a zero i hp size hi = absurd (omega only hi)
+loaded-entry words stride p a (suc n) i hp size hi =
+    let z = load words stride p a n in
+    let off = n * stride in
+    let s = stride - 1 in
+    let flag = eqb (at words off) 1 in
+    let r = residue words (off + 1) s p s in
+    let f = λ (b : ℕ). cond (flag && not (eqb b 0)) (p - b) b in
+    elim (ℕ_discrete n i) [
+      yes e ↦
+        let v = chunk words (off + 1) s in
+        let read-r : r ≡ v % p = horner words (off + 1) s p s omega hp ∙
+            ap (λ j. chunk words j s % p) (omega) in
+        let same = get_or-set_same z n (f r) 0 (omega only (size, load-size words stride p a n)) in
+        subst (λ j. of_nat (at (load words stride p a (suc n)) j) ≡ unpack words stride j %ᶻ of_nat p)
+          e (ap of_nat (same ∙ ap f read-r) ∙ mod-sign flag v p hp)
+    | no e ↦ ap of_nat (get_or-set-ne z n i (f r) 0 (λ k. omega only (e,k))) ∙
+        loaded-entry words stride p a n i hp (omega only size) (omega only (hi,e)) ]
+
+pub loaded-map : (words : Vec) (stride p : ℕ) (buf : Vec) (a : List ℤ) →
+    0 < p → length buf ≡ length a → Packed words stride a →
+    map of_nat (loaded words stride p buf) ≡ map (λ z. z %ᶻ of_nat p) a
+loaded-map words stride p buf a hp size pack =
+    let xs = loaded words stride p buf in
+    let f = λ (z : ℤ). z %ᶻ of_nat p in
+    let m = length-map xs of_nat ∙ loaded-size words stride p buf in
+    ext_get_or 𝟘 (map of_nat xs) (map f a) (m ∙ size ∙ sym (length-map a f))
+       λ i h.
+         let hi : i < length buf = omega only (h,m) in
+         let j : i < length a = omega only (hi,size) in
+         get_or-map_of_lt xs 0 𝟘 i of_nat (omega only (hi,loaded-size words stride p buf))
+            ∙ loaded-entry words stride p buf (length buf) i hp omega hi
+            ∙ sym (ap f (pack.2 i j).1) ∙ sym (get_or-map_of_lt a 𝟘 𝟘 i f j)
+
+pub shape : (l r : Vec) (ls rs : ℕ) (ps a b x y : Vec) (i : ℕ) →
+    let z = batch l r ls rs ps a b x y i in
+    (length z.0 ≡ length a) × (length z.1 ≡ length b)
+shape l r ls rs ps a b x y zero = (refl,refl)
+shape l r ls rs ps a b x y (suc i) =
+    let z = batch l r ls rs ps a b x y i in
+    let p = at ps i in
+    let h = shape l r ls rs ps a b x y i in
+    let e = A.lengths (loaded l ls p z.0) (loaded r rs p z.1) p in
+    (e.0 ∙ loaded-size l ls p z.0 ∙ h.0, e.1 ∙ loaded-size r rs p z.1 ∙ h.1)
+
+-- Loop initialization overwrites the entire caller workspace.
+cleared : (a : Vec) (i : ℕ) → i ≤ length a →
+    (length (clear a i) ≡ length a) × (L.low (clear a i) i ≡ 0)
+cleared a zero h = (refl,refl)
+cleared a (suc i) h =
+    let prev = cleared a i (omega only h) in
+    (length-set _ _ _ ∙ prev.0, write (clear a i) i 0 (omega only (h,prev.0))
+        ∙ ap₂ ◌+◌ prev.1 (N.mul-zero _))
+
+first : (a : Vec) (v : ℕ) → 0 < length a → value a ≡ 0 → value (set a 0 v) ≡ v
+first [] v size h = absurd (omega only size)
+first (x ∷ xs) v size h = omega only h
+
+pub start : (a : Vec) (v : ℕ) → 0 < length a →
+    (length (initial a v) ≡ length a) × (value (initial a v) ≡ v)
+start a v pos =
+    let h = cleared a (length a) omega in
+    (length-set _ _ _ ∙ h.0,
+     first _ v (omega only (pos,h.0)) (sym (decode _ _ h.0) ∙ h.1))
+
+pub merge : (z : ℤ) (x m : Vec) (r p : ℕ) → length x ≡ length m → 0 < p →
+    State z (value x) (value m) → Residue z p r → exact x m r p →
+    let out = merged x m r p in
+    (length out.0 ≡ length out.1) × (value out.1 ≡ value m * p) ×
+    State z (value out.0) (value out.1)
+merge z x m r p size hp old correct h =
+    let v = residue m 0 (length m) p (length m) in
+    let i = A.inv v p in
+    let t = digit-step x m r p in
+    let ok : Inverse (value m) p i =
+        sym (ap (λ w. i * w % p) (read m p hp)) ∙ h.1 in
+    let back : Check (value x) (value m) p r t =
+        sym (ap₂ (λ b a. (t * b + a) % p) (read m p hp) (read x p hp)) ∙ h.2 in
+    let s = combine z _ _ p r i t old (N.mod-lt _ hp) correct ok back in
+    let eq = lifted x m t p size h.3 h.4 in
+    (eq.0 ∙ size ∙ sym eq.1, eq.3, subst₂ (State z) (sym eq.2) (sym eq.3) s)
+
+-- An additional bit suffices because every accepted p is strictly
+-- larger than 2^30. This includes bits=0 with a single modulus.
+abbrev pub count : ℕ → ℕ
+count bits = (bits + 30) / 30
+
+pub budget : (bits : ℕ) → bits + 1 ≤ 30 * count bits
+budget bits = omega only (N.div-add-mod (bits + 30) 30, N.mod-lt (bits + 30) {m = 30} omega)
+
+abbrev pub Wide : ℕ → ℕ → Type 0
+Wide i m = (2 ^ (30 * i) ≤ m) × (0 < i → 2 ^ (30 * i) < m)
+
+pub grow : (i m p : ℕ) → Wide i m → 1073741824 < p → Wide (suc i) (m * p)
+grow i m p h positive =
+    let base = 2 ^ (30 * i) in
+    let lt = N.mul-lt-mul_of_pos_left positive (N.one-le-pow (30 * i) 2 omega) in
+    let le = N.mul-le-mul_right p h.0 in
+    let e : 2 ^ (30 * suc i) ≡ base * 1073741824 =
+        ap (2 ^◌) (N.mul-suc 30 i) ∙ N.pow-add 2 (30 * i) 30 in
+    let big : 2 ^ (30 * suc i) < m * p = omega only (lt,le,e) in
+    (omega only big, λ _. big)
+
+pub sufficient : (bits i m : ℕ) → 0 < i → bits + 1 ≤ 30 * i → Wide i m →
+    2 * 2 ^ bits < m
+sufficient bits i m hi size h =
+    let le : 2 ^ (bits + 1) ≤ 2 ^ (30 * i) = N.pow-le-pow_right omega size in
+    let e : 2 ^ (bits + 1) ≡ 2 * 2 ^ bits = ap (2 ^◌) {y = suc bits} omega ∙ N.pow-succ' 2 bits in
+    omega only (le,e,h.1 hi)
+
+abbrev pub product : Vec → ℕ → ℕ
+product ps zero = 1
+product ps (suc i) = product ps i * at ps i
+
+-- This invariant also proves the period/product and range checks in
+-- src/solver/rt/resultant.ts for every completed prefix of the run.
+abbrev pub Rebuilt : ℤ → Vec → ℕ → Vec → Vec → Type 0
+Rebuilt z ps i ans period =
+    (length ans ≡ length period) × (value period ≡ product ps i) ×
+    Wide i (value period) × State z (value ans) (value period)
+
+pub rebuild : (z : ℤ) (l r : Vec) (ls rs : ℕ) (ps a b x y : Vec) (i : ℕ) →
+    0 < length ps → length x ≡ length ps → length y ≡ length ps → i ≤ length ps →
+    Images z l r ls rs ps a b x y → verified l r ls rs ps a b x y i →
+    let s = batch l r ls rs ps a b x y i in Rebuilt z ps i s.2 s.3
+rebuild z l r ls rs ps a b x y zero pos sx sy hi images ok =
+    let u = start x 0 (omega only (pos,sx)) in
+    let v = start y 1 (omega only (pos,sy)) in
+    let base : Wide 0 1 = (omega, λ h. absurd (omega only h)) in
+    (u.0 ∙ sx ∙ sym sy ∙ sym v.0, v.1, subst (Wide 0) (sym v.1) base,
+        subst₂ (State z) (sym u.1) (sym v.1) (origin z))
+rebuild z l r ls rs ps a b x y (suc i) pos sx sy hi images ok =
+    let h = rebuild z l r ls rs ps a b x y i pos sx sy (omega only hi) images ok.0 in
+    let s = batch l r ls rs ps a b x y i in
+    let p = at ps i in
+    let v = A.output (loaded l ls p s.0) (loaded r rs p s.1) p in
+    let r0 = images i hi ok.1 in
+    let k = merge z s.2 s.3 v p h.0 (omega only ok.1.0) h.3 r0 ok.1.3 in
+    (k.0, k.1 ∙ ap (◌* p) h.1,
+     subst (Wide (suc i)) (sym k.1) (grow i (value s.3) p h.2 ok.1.0), k.2)
+
+pub checked-output : (z : ℤ) (l r : Vec) (ls rs : ℕ) (ps a b x y ans period : Vec) →
+    0 < length ps → length x ≡ length ps → length y ≡ length ps →
+    Images z l r ls rs ps a b x y → Accepted l r ls rs ps a b x y ans period →
+    Rebuilt z ps (length ps) ans period
+checked-output z l r ls rs ps a b x y ans period pos sx sy images ok =
+    subst₂ (Rebuilt z ps (length ps)) (sym ok.0) (sym ok.1)
+        (rebuild z l r ls rs ps a b x y (length ps) pos sx sy omega images ok.2)
+
+pub accepted : (z : ℤ) (bits : ℕ) (l r : Vec) (ls rs : ℕ) (ps a b x y ans period : Vec) →
+    0 < length ps → length x ≡ length ps → length y ≡ length ps →
+    bits + 1 ≤ 30 * length ps → Z.nat_abs z ≤ 2 ^ bits →
+    Images z l r ls rs ps a b x y → Accepted l r ls rs ps a b x y ans period →
+    signed (value ans) (value period) ≡ z
+accepted z bits l r ls rs ps a b x y ans period pos sx sy size mag images ok =
+    let h = checked-output z l r ls rs ps a b x y ans period pos sx sy images ok in
+    finish z _ _ _ h.3 mag (sufficient bits (length ps) _ pos size h.2)

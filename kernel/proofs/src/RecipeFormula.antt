@@ -1,0 +1,463 @@
+-- Recipe formulas on exact, signed rational inputs. The caller supplies
+-- dimension-checked operands, selected source conditions and exact scales.
+-- Missing or untrusted source evidence is none, never an inferred fraction.
+-- The finite syntax represents an acyclic expansion of source bindings.
+from native.Rat use
+    ℚ, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌, ◌//◌, min, max, inv, neg, floor, ceil, of_int,
+    ℚ_discrete, computes, nat, ≤_dec, ≤_of_≡, total, add-zero,
+    mul-inv, mul_assoc, mul_comm, mul-one, mul-add, zero-mul, inv-pos
+from std.Bool use Bool, false, true, decide, decide_iff
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌↔◌, inl, inr
+from std.Logic.Dec use and
+from std.Option use Option, none, some, none-ne-some, some_inj
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from Flow.Certificates use On, dot, dot_mono, Primal, OptimalCert, optimal, check_on, check_le
+
+pub data Op : Type 0 where
+  plus : Op
+  minus : Op
+  times : Op
+  divide : Op
+  lesser : Op
+  greater : Op
+
+-- Guard even 0/0. The field library's total inverse alone is not the
+-- partial division required by a source-formula evaluator.
+unfoldable pub apply : Op → ℚ → ℚ → Option ℚ
+apply plus a b = some (a + b)
+apply minus a b = some (a - b)
+apply times a b = some (a * b)
+apply divide a b = elim (ℚ_discrete b 𝟘) [ yes zero ↦ none | no nz ↦ some (a * inv b) ]
+apply lesser a b = some (min a b)
+apply greater a b = some (max a b)
+
+unfoldable pub binary : Op → Option ℚ → Option ℚ → Option ℚ
+binary op none b = none
+binary op (some a) none = none
+binary op (some a) (some b) = apply op a b
+
+pub data Rounding : Type 0 where
+  down : Rounding
+  up : Rounding
+  nearest : Rounding
+
+-- Explicit rounding only. A positive step of 1/100 means two decimal
+-- places. Half steps for nearest go towards positive infinity.
+abbrev pub integer : Rounding → ℚ → ℚ
+integer down q = of_int (floor q)
+integer up q = of_int (ceil q)
+integer nearest q = of_int (floor (q + (1 // 2)))
+
+unfoldable pub quantize : Rounding → ℚ → Option ℚ → Option ℚ
+quantize mode step none = none
+quantize mode step (some q) = elim (≤_dec step 𝟘) [
+    inl nonpos ↦ none | inr pos ↦ some (integer mode (q * inv step) * step) ]
+
+pub data Expr (V : Type 0) : Type 0 where
+  literal : ℚ → Expr V
+  input : V → Expr V
+  op : Op → Expr V → Expr V → Expr V
+  choose : Bool → Expr V → Expr V → Expr V
+  rounded : Rounding → ℚ → Expr V → Expr V
+
+unfoldable pub evaluate : {V : Type 0} → (V → Option ℚ) → Expr V → Option ℚ
+evaluate env (literal q) = some q
+evaluate env (input v) = env v
+evaluate env (op f a b) = binary f (evaluate env a) (evaluate env b)
+evaluate env (choose true a b) = evaluate env a
+evaluate env (choose false a b) = evaluate env b
+evaluate env (rounded mode step a) = quantize mode step (evaluate env a)
+
+-- Exactness criterion for division, in both directions. No tolerance,
+-- no cancellation before checking the original denominator.
+cancel : (a d : ℚ) → d ≢ 𝟘 → a * d * inv d ≡ a
+cancel a d nz = mul_assoc a d (inv d) ∙ ap (λ q. a * q) (mul-inv d nz) ∙ mul-one a
+
+restore : (a d : ℚ) → d ≢ 𝟘 → a * inv d * d ≡ a
+restore a d nz = mul_assoc a (inv d) d ∙ ap (λ q. a * q)
+    (mul_comm (inv d) d ∙ mul-inv d nz) ∙ mul-one a
+
+pub exactDivision : (a d q : ℚ) → apply divide a d ≡ some q ↔ ((d ≢ 𝟘) × q * d ≡ a)
+unfolding apply
+exactDivision a d q = go (ℚ_discrete d 𝟘)
+  where
+    go : (test : Dec (d ≡ 𝟘)) →
+        ((elim test [ yes zero ↦ none | no nz ↦ some (a * inv d) ]) ≡ some q)
+          ↔ ((d ≢ 𝟘) × q * d ≡ a)
+    go (yes eq) = ((λ e. absurd (none-ne-some q e)), λ h. absurd (h.0 eq))
+    go (no nz) =
+        ((λ e. (nz, ap (λ b. b * d) (sym (some_inj.0 e)) ∙ restore a d nz)),
+         λ h. some_inj.1 (ap (λ b. b * inv d) (sym h.1) ∙ cancel q d nz))
+
+-- Conversion preserves the original physical quantity after multiplying
+-- by the target scale. The dimension check precedes constructing this node.
+abbrev pub convert : {V : Type 0} → Expr V → ℚ → ℚ → Expr V
+convert e src dst = op times e (op divide (literal src) (literal dst))
+
+pub conversion : {V : Type 0} (env : V → Option ℚ) (e : Expr V) (v src dst : ℚ) →
+    evaluate env e ≡ some v → dst ≢ 𝟘 →
+    (q : ℚ) × (evaluate env (convert e src dst) ≡ some q) × (q * dst ≡ v * src)
+unfolding evaluate binary apply
+conversion env e v src dst ev nz =
+    let div = (exactDivision src dst (src * inv dst)).1 (nz, restore src dst nz) in
+    (v * (src * inv dst), ap₂ (binary times) ev div,
+      mul_assoc v (src * inv dst) dst ∙ ap (λ z. v * z) (restore src dst nz))
+
+-- Inline arbitrary subformulas, including partially defined ones.
+unfoldable pub replace : {V W : Type 0} → (V → Expr W) → Expr V → Expr W
+replace bind (literal q) = literal q
+replace bind (input v) = bind v
+replace bind (op f a b) = op f (replace bind a) (replace bind b)
+replace bind (choose flag a b) = choose flag (replace bind a) (replace bind b)
+replace bind (rounded mode step a) = rounded mode step (replace bind a)
+
+pub substitution : {V W : Type 0} (env : W → Option ℚ) (bind : V → Expr W) (e : Expr V) →
+    evaluate env (replace bind e) ≡ evaluate (λ v. evaluate env (bind v)) e
+unfolding evaluate replace
+substitution env bind (literal q) = refl
+substitution env bind (input v) = refl
+substitution env bind (op f a b) =
+    ap₂ (binary f) (substitution env bind a) (substitution env bind b)
+substitution env bind (choose true a b) = substitution env bind a
+substitution env bind (choose false a b) = substitution env bind b
+substitution env bind (rounded mode step a) = ap (quantize mode step) (substitution env bind a)
+
+-- Pointwise equality transports through any formula context, including
+-- duplicated inputs and denominators. Equality includes failure behavior.
+pub rewriteContext : {V W : Type 0} (env : W → Option ℚ) (e : Expr V)
+    (p q : V → Expr W) → ((v : V) → evaluate env (p v) ≡ evaluate env (q v)) →
+    evaluate env (replace p e) ≡ evaluate env (replace q e)
+rewriteContext env e p q eq = substitution env p e
+    ∙ ap (λ f. evaluate f e) (fun_ext eq) ∙ sym (substitution env q e)
+
+-- Distribution is safe even when a source is unavailable. In contrast,
+-- dropping an unevaluated factor in a product with zero could hide a fault.
+dist : (x y z : Option ℚ) → binary times x (binary plus y z) ≡
+    binary plus (binary times x y) (binary times x z)
+unfolding binary apply
+dist none y z = refl
+dist (some x) none z = refl
+dist (some x) (some y) none = refl
+dist (some x) (some y) (some z) = some_inj.1 (mul-add x y z)
+
+pub distribute : {V : Type 0} (env : V → Option ℚ) (x y z : Expr V) →
+    evaluate env (op times x (op plus y z)) ≡
+    evaluate env (op plus (op times x y) (op times x z))
+unfolding evaluate
+distribute env x y z = dist (evaluate env x) (evaluate env y) (evaluate env z)
+
+pub selfDivide : {V : Type 0} (env : V → Option ℚ) (e : Expr V) (q : ℚ) →
+    evaluate env e ≡ some q → q ≢ 𝟘 →
+    evaluate env (op divide e e) ≡ evaluate env (literal 𝟙)
+unfolding evaluate binary
+selfDivide env e q eq nz =
+    ap₂ (binary divide) eq eq ∙ (exactDivision q q 𝟙).1 (nz, mul_comm 𝟙 q ∙ mul-one q)
+
+-- A run that already produced a rational can never change that value
+-- when further unknown inputs become available.
+abbrev pub Extends : {V : Type 0} → (V → Option ℚ) → (V → Option ℚ) → Type 0
+Extends {V} p q = (v : V) (x : ℚ) → p v ≡ some x → q v ≡ some x
+
+abbrev Keeps : Option ℚ → Option ℚ → Type 0
+Keeps p q = (x : ℚ) → p ≡ some x → q ≡ some x
+
+binaryKeeps : (f : Op) (a b c d : Option ℚ) → Keeps a c → Keeps b d →
+    Keeps (binary f a b) (binary f c d)
+unfolding binary
+binaryKeeps f none b c d ac bd x e = absurd (none-ne-some x e)
+binaryKeeps f (some a) none c d ac bd x e = absurd (none-ne-some x e)
+binaryKeeps f (some a) (some b) c d ac bd x e =
+    ap₂ (binary f) (ac a refl) (bd b refl) ∙ e
+
+roundedKeeps : (mode : Rounding) (step : ℚ) (a b : Option ℚ) → Keeps a b →
+    Keeps (quantize mode step a) (quantize mode step b)
+unfolding quantize
+roundedKeeps mode step none b h x e = absurd (none-ne-some x e)
+roundedKeeps mode step (some a) b h x e = ap (quantize mode step) (h a refl) ∙ e
+
+pub extension : {V : Type 0} (p q : V → Option ℚ) → Extends p q → (e : Expr V) →
+    (x : ℚ) → evaluate p e ≡ some x → evaluate q e ≡ some x
+unfolding evaluate
+extension p q h (literal x) = λ y eq. eq
+extension p q h (input v) = h v
+extension p q h (op f a b) = binaryKeeps f (evaluate p a) (evaluate p b)
+    (evaluate q a) (evaluate q b) (extension p q h a) (extension p q h b)
+extension p q h (choose true a b) = extension p q h a
+extension p q h (choose false a b) = extension p q h b
+extension p q h (rounded mode step a) =
+    roundedKeeps mode step (evaluate p a) (evaluate q a) (extension p q h a)
+
+-- Partial evaluation using only immutable known facts. Keep the source
+-- subtree verbatim if it cannot yet be certified.
+unfoldable pub specialize : {V : Type 0} → (V → Option ℚ) → Expr V → Expr V
+specialize p e = elim (evaluate p e) [ none ↦ e | some x ↦ literal x ]
+
+pub specializeSafe : {V : Type 0} (p q : V → Option ℚ) → Extends p q → (e : Expr V) →
+    evaluate q (specialize p e) ≡ evaluate q e
+unfolding specialize evaluate
+specializeSafe p q h e = go (evaluate p e) refl
+  where
+    go : (r : Option ℚ) → evaluate p e ≡ r →
+        evaluate q (elim r [ none ↦ e | some x ↦ literal x ]) ≡ evaluate q e
+    go none eq = refl
+    go (some x) eq = sym (extension p q h e x eq)
+
+-- Exact comparison for one binding. Two missing results are not evidence
+-- of equality. A yes contains the shared rational and both evaluations.
+abbrev pub SameValue : Option ℚ → Option ℚ → Type 0
+SameValue a b = (x : ℚ) × (a ≡ some x) × (b ≡ some x)
+
+unfoldable pub compare : (a b : Option ℚ) → Dec (SameValue a b)
+compare none b = no (λ t. none-ne-some t.0 t.1)
+compare (some a) none = no (λ t. none-ne-some t.0 t.2)
+compare (some a) (some b) = elim (ℚ_discrete a b) [
+    yes eq ↦ yes (b, some_inj.1 eq, refl)
+  | no ne ↦ no (λ t. ne (some_inj.0 (t.1 ∙ sym t.2))) ]
+
+-- An entire equation uses a common multiplier d, e.g. the common
+-- denominator divided by the gcd of the cleared integers. Verify each
+-- supplied coefficient and the RHS. No inference from displayed decimals.
+mod _ {V C : Type 0} where
+  unfoldable pub sumTerms : List C → (C → Expr V) → (C → ℚ) → Expr V
+  sumTerms [] rate x = literal 𝟘
+  sumTerms (j ∷ js) rate x =
+      op plus (op times (literal (x j)) (rate j)) (sumTerms js rate x)
+
+mod _ {V C : Type 0} (env : V → Option ℚ) where
+  abbrev pub Encoded : List C → (C → Expr V) → Expr V → ℚ → (C → ℚ) → ℚ → Type 0
+  Encoded cols rate rhs d a b =
+      (𝟘 < d) × On cols (λ j. evaluate env (rate j) ≡ some (a j * inv d)) ×
+      (evaluate env rhs ≡ some (b * inv d))
+
+  unfoldable pub checkRow : (cols : List C) (rate : C → Expr V) (rhs : Expr V)
+      (d : ℚ) (a : C → ℚ) (b : ℚ) → Dec (Encoded cols rate rhs d a b)
+  checkRow cols rate rhs d a b =
+      elim (check_le d 𝟘) [
+        yes bad ↦ no λ h. h.0 bad
+      | no pos ↦ elim (check_on cols (λ j. evaluate env (rate j) ≡ some (a j * inv d))
+                          (λ j. exact (evaluate env (rate j)) (a j * inv d))) [
+          no missing ↦ no λ h. missing h.1
+        | yes rows ↦ elim (exact (evaluate env rhs) (b * inv d)) [
+            no fault ↦ no λ h. fault h.2
+          | yes ok ↦ yes (pos, rows, ok) ] ] ]
+    where
+      exact : (result : Option ℚ) (q : ℚ) → Dec (result ≡ some q)
+      exact none q = no (none-ne-some q)
+      exact (some p) q = elim (ℚ_discrete p q) [
+          yes e ↦ yes (some_inj.1 e) | no ne ↦ no λ h. ne (some_inj.0 h) ]
+
+  -- The left expression is the original sum of scale times signed rate.
+  -- Includes structural columns such as +1 and -1 for external ports.
+  pub exactSum : (cols : List C) (rate : C → Expr V) (d : ℚ) (a x : C → ℚ) →
+      On cols (λ j. evaluate env (rate j) ≡ some (a j * inv d)) →
+      evaluate env (sumTerms cols rate x) ≡ some (dot cols x a * inv d)
+  unfolding evaluate sumTerms apply binary dot
+  exactSum [] rate d a x ok = some_inj.1 (sym (zero-mul (inv d)))
+  exactSum (j ∷ js) rate d a x ok =
+      ap₂ (binary plus) (ap (binary times (some (x j))) ok.0) (exactSum js rate d a x ok.1)
+      ∙ some_inj.1 (ap₂ ◌+◌
+          (sym (mul_assoc (x j) (a j) (inv d)) ∙ mul_comm (x j * a j) (inv d))
+          (mul_comm (dot js x a) (inv d))
+        ∙ sym (mul-add (inv d) (x j * a j) (dot js x a))
+        ∙ mul_comm (inv d) (dot (j ∷ js) x a))
+
+  pub balanceRow : (cols : List C) (rate : C → Expr V) (rhs : Expr V)
+      (d : ℚ) (a : C → ℚ) (b : ℚ) → Encoded cols rate rhs d a b → (x : C → ℚ) →
+      SameValue (evaluate env (sumTerms cols rate x)) (evaluate env rhs) ↔ (dot cols x a ≡ b)
+  balanceRow cols rate rhs d a b enc x =
+      let e = exactSum cols rate d a x enc.1 in
+      let nz : d ≢ 𝟘 = λ z. enc.0 (≤_of_≡ _ _ z) in
+      ((λ t. sym (restore (dot cols x a) d nz)
+          ∙ ap (λ q. q * d) (some_inj.0 (sym e ∙ t.1 ∙ sym t.2 ∙ enc.2))
+          ∙ restore b d nz),
+       λ eq. (b * inv d, e ∙ some_inj.1 (ap (λ z. z * inv d) eq), enc.2))
+
+-- Inequalities need a positive scale. Use the same monotonicity lemma
+-- as the certificate checker, here specialized to one signed term.
+mulMono : (a b d : ℚ) → 𝟘 < d → a ≤ b → a * d ≤ b * d
+unfolding dot
+mulMono a b d pos h =
+    let step = dot_mono [ false ] (λ _. d) (λ _. a) (λ _. b)
+          (total d 𝟘 pos, tt) (h, tt) in
+    let left = add-zero (d * a) ∙ mul_comm d a in
+    let right = add-zero (d * b) ∙ mul_comm d b in
+    subst (λ t. a * d ≤ t) right (subst (λ t. t ≤ d * b + 𝟘) left step)
+
+pub unscale : (a b d : ℚ) → 𝟘 < d → (a * inv d ≤ b * inv d) ↔ (a ≤ b)
+unscale a b d pos =
+    let nz : d ≢ 𝟘 = λ z. pos (≤_of_≡ _ _ z) in
+    ((λ h. subst (λ t. a ≤ t) (restore b d nz)
+      (subst (λ t. t ≤ b * inv d * d) (restore a d nz)
+        (mulMono _ _ d pos h))), mulMono a b (inv d) (inv-pos d pos))
+
+abbrev pub AtMost : Option ℚ → Option ℚ → Type 0
+AtMost a b = (p : ℚ) × (q : ℚ) × (a ≡ some p) × (b ≡ some q) × (p ≤ q)
+
+pub inequalityRow : {V C : Type 0} (env : V → Option ℚ)
+    (cols : List C) (rate : C → Expr V) (rhs : Expr V) (d : ℚ) (a : C → ℚ) (b : ℚ) →
+    Encoded env cols rate rhs d a b → (x : C → ℚ) →
+    AtMost (evaluate env rhs) (evaluate env (sumTerms cols rate x)) ↔ (b ≤ dot cols x a)
+inequalityRow env cols rate rhs d a b enc x =
+    let e = exactSum env cols rate d a x enc.1 in
+    let iso = unscale b (dot cols x a) d enc.0 in
+    ((λ t. iso.0 (subst (λ q. b * inv d ≤ q) (some_inj.0 (sym t.3 ∙ e))
+       (subst (λ p. p ≤ t.1) (some_inj.0 (sym t.2 ∙ enc.2)) t.4))),
+     λ h. (b * inv d, dot cols x a * inv d, enc.2, e, iso.1 h))
+
+-- Transport every active source inequality in both directions. Discrete
+-- choices and other hard restrictions may still be applied to this same x.
+mod _ {V R C : Type 0} (env : V → Option ℚ) (cols : List C)
+    (rate : R → C → Expr V) (rhs : R → Expr V) where
+  abbrev pub SourceRows : List R → (C → ℚ) → Type 0
+  SourceRows rows x = On rows (λ i. AtMost (evaluate env (rhs i))
+      (evaluate env (sumTerms cols (rate i) x)))
+
+  abbrev pub SourcePrimal : List R → (C → ℚ) → Type 0
+  SourcePrimal rows x = On cols (λ j. 𝟘 ≤ x j) × SourceRows rows x
+
+  mod _ (scale : R → ℚ) (A : R → C → ℚ) (b : R → ℚ) where
+    abbrev pub Translation : List R → Type 0
+    Translation rows = On rows (λ i. Encoded env cols (rate i) (rhs i) (scale i) (A i) (b i))
+
+    rowsSame : (rows : List R) → Translation rows → (x : C → ℚ) →
+        SourceRows rows x ↔ On rows (λ i. b i ≤ dot cols x (A i))
+    rowsSame [] h x = ((λ _. tt), λ _. tt)
+    rowsSame (i ∷ rows) h x =
+        let one = inequalityRow env cols (rate i) (rhs i) (scale i) (A i) (b i) h.0 x in
+        let rest = rowsSame rows h.1 x in
+        ((λ src. (one.0 src.0, rest.0 src.1)), λ lp. (one.1 lp.0, rest.1 lp.1))
+
+    pub solverEquivalent : (rows : List R) → Translation rows → (x : C → ℚ) →
+        SourcePrimal rows x ↔ Primal rows cols A b x
+    solverEquivalent rows h x =
+        let eq = rowsSame rows h x in
+        ((λ src. (src.0, eq.0 src.1)), λ lp. (lp.0, eq.1 lp.1))
+
+    pub certifiedSource : (rows : List R) → Translation rows → (cost x : C → ℚ) (y : R → ℚ) →
+        OptimalCert rows cols A b cost x y →
+        SourcePrimal rows x × ((z : C → ℚ) → SourcePrimal rows z → dot cols x cost ≤ dot cols z cost)
+    certifiedSource rows h cost x y cert =
+        let best = optimal rows cols A b cost x y cert in
+        ((solverEquivalent rows h x).1 best.0,
+         λ z hz. best.1 z ((solverEquivalent rows h z).0 hz))
+
+-- Executable regressions against the source-formula arithmetic. Five
+-- kilograms per 600-second cycle gives 25/3 grams per second. No
+-- rational reconstruction from the already displayed rate is involved.
+mod _ where
+  unfolding computes evaluate binary apply quantize compare decide checkRow
+      check_le check_on and
+
+  abbrev facts : Bool → Option ℚ
+  facts false = some (nat 5)
+  facts true = none
+
+  abbrev milk : Expr Bool
+  milk = convert (input false) (nat 1000) (nat 600)
+
+  abbrev known : Expr Bool → ℚ → Bool
+  known e q = decide (compare (evaluate facts e) (some q))
+
+  perCycle : known milk (25 // 3) ≡ true
+  perCycle = refl
+
+  substituted :
+      known (replace (λ b. milk) (op times (input true) (literal (nat 180)))) (nat 1500) ≡ true
+  unfolding replace
+  substituted = refl
+
+  explicitRound : known (rounded nearest (1 // 100) milk) (833 // 100) ≡ true
+  explicitRound = refl
+
+  notImplicit : known milk (833 // 100) ≡ false
+  notImplicit = refl
+
+  negativeTie :
+      known (rounded nearest (1 // 10) (literal (neg (5 // 4)))) (neg (6 // 5)) ≡ true
+  negativeTie = refl
+
+  zeroDenominator : evaluate facts (op divide (literal 𝟘) (literal 𝟘)) ≡ none
+  zeroDenominator = refl
+
+  missingEvenAtZero : evaluate facts (op times (literal 𝟘) (input true)) ≡ none
+  missingEvenAtZero = refl
+
+  neitherKnown : decide (compare none none) ≡ false
+  neitherKnown = refl
+
+  selectedOnly : known (choose true milk (input true)) (25 // 3) ≡ true
+  selectedOnly = refl
+
+  -- Supply plus signed consumption. Multiply the whole row by 3.
+  abbrev terms : Bool → Expr Bool
+  terms false = op minus (literal 𝟘) milk
+  terms true = literal 𝟙
+
+  abbrev cleared : Bool → ℚ
+  cleared false = neg (nat 25)
+  cleared true = nat 3
+
+  abbrev check : Dec
+      (Encoded facts [ false, true ] terms (literal 𝟘) (nat 3) cleared 𝟘)
+  check = checkRow facts [ false, true ] terms (literal 𝟘) (nat 3) cleared 𝟘
+
+  clearedCorrect : decide check ≡ true
+  clearedCorrect = refl
+
+  exactBalance : (x : Bool → ℚ) →
+      SameValue (evaluate facts (sumTerms [ false, true ] terms x)) (some 𝟘)
+        ↔ (dot [ false, true ] x cleared ≡ 𝟘)
+  exactBalance = balanceRow facts [ false, true ] terms (literal 𝟘) (nat 3) cleared 𝟘
+      ((decide_iff check).0 clearedCorrect)
+
+  wrongFactor :
+      decide (checkRow facts [ false, true ] terms (literal 𝟘) (nat 2) cleared 𝟘) ≡ false
+  wrongFactor = refl
+
+  missingTerm :
+      decide (checkRow facts [ false, true ] (λ j. input true) (literal 𝟘) (nat 3) cleared 𝟘) ≡ false
+  missingTerm = refl
+
+-- Quotient comparison by cross multiplication is valid only when BOTH
+-- original denominators are defined and nonzero. In particular 0/0 and
+-- 1/0 cannot pass just because their cross products coincide.
+swap : (x y z : ℚ) → x * y * z ≡ x * z * y
+swap x y z = mul_assoc x y z ∙ ap (λ a. x * a) (mul_comm y z) ∙ sym (mul_assoc x z y)
+
+pub quotientEquality : (a b c d : ℚ) →
+    SameValue (apply divide a b) (apply divide c d) ↔
+    ((b ≢ 𝟘) × (d ≢ 𝟘) × (a * d ≡ c * b))
+quotientEquality a b c d =
+    ((λ h. let p = (exactDivision a b h.0).0 h.1 in
+           let q = (exactDivision c d h.0).0 h.2 in
+           (p.0, q.0, ap (λ z. z * d) (sym p.1)
+             ∙ swap h.0 b d ∙ ap (λ z. z * b) q.1)),
+     λ h. let v = a * inv b in
+       (v, (exactDivision a b v).1 (h.0, restore a b h.0),
+           (exactDivision c d v).1 (h.1, swap a (inv b) d
+             ∙ ap (λ z. z * inv b) h.2 ∙ cancel c b h.0)))
+
+-- Source-to-source rewrites may change both variables and bindings.
+-- Only the active columns require evidence. The two LP encoders may
+-- choose different nonzero common scales and integer coefficients.
+mod _ {V W C : Type 0} (p : V → Option ℚ) (q : W → Option ℚ)
+    (f : C → Expr V) (g : C → Expr W) where
+  pub rewriteSum : (cols : List C) → On cols (λ j. evaluate p (f j) ≡ evaluate q (g j)) →
+      (x : C → ℚ) → evaluate p (sumTerms cols f x) ≡ evaluate q (sumTerms cols g x)
+  unfolding evaluate sumTerms
+  rewriteSum [] eq x = refl
+  rewriteSum (j ∷ js) eq x = ap₂ (binary plus)
+      (ap (binary times (some (x j))) eq.0) (rewriteSum js eq.1 x)
+
+  pub equivalentEquations : (cols : List C) (r : Expr V) (t : Expr W) →
+      On cols (λ j. evaluate p (f j) ≡ evaluate q (g j)) →
+      evaluate p r ≡ evaluate q t → (d e : ℚ) (a b : C → ℚ) (u v : ℚ) →
+      Encoded p cols f r d a u → Encoded q cols g t e b v →
+      (x : C → ℚ) → (dot cols x a ≡ u) ↔ (dot cols x b ≡ v)
+  equivalentEquations cols r t coeffs rhs d e a b u v left right x =
+      let h = rewriteSum cols coeffs x in
+      let l = balanceRow p cols f r d a u left x in
+      let k = balanceRow q cols g t e b v right x in
+      ((λ eq. let src = l.1 eq in k.0 (src.0, sym h ∙ src.1, sym rhs ∙ src.2)),
+       λ eq. let src = k.1 eq in l.0 (src.0, h ∙ src.1, rhs ∙ src.2))

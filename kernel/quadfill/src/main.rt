@@ -1,0 +1,284 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Rat = (i64, i64);
+// a, b, w, lower numerator/denominator, upper numerator/denominator.
+type Axis = (i64, i64, i64, i64, i64, i64, i64);
+type Event = (Rat, Rat);
+
+fn product(x: i64, y: i64) -> i128
+    ensures { result ≡ x *ℤ y }
+{
+    x as i128 * y as i128
+}
+
+fn less(x: Rat, y: Rat) -> bool
+    ensures { result ≡ false ↔ specs.Le y x }
+{
+    product(x.0,y.1) < product(y.0,x.1)
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b > 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+// Normalize only when the quotient fits in signed ABI words. Verify
+// the exact cross product independently of the gcd computation.
+fn reduce(n: i128, d: i128) -> Option<Rat>
+    ensures { (x : specs.Rat) → result ≡ Some x → specs.Reduced n d x }
+{
+    if d <= 0 || n == i128::MIN { return None; }
+    if n == 0 { return Some((0,1)); }
+    if d == 1 && n >= i64::MIN as i128 && n <= i64::MAX as i128 {
+        return Some((n as i64,1));
+    }
+    let mag = if n < 0 { (-n) as u128 } else { n as u128 };
+    let g = gcd(mag,d as u128);
+    if g == 0 || g > i128::MAX as u128 { return None; }
+    let a = n / g as i128;
+    let b = d / g as i128;
+    if a < i64::MIN as i128 || a > i64::MAX as i128 || b <= 0 || b > i64::MAX as i128 {
+        return None;
+    }
+    let Some(l) = a.checked_mul(d) else { return None; };
+    let Some(r) = n.checked_mul(b) else { return None; };
+    if l != r { return None; }
+    Some((a as i64,b as i64))
+}
+
+fn add(x: Rat, y: Rat) -> Option<Rat>
+    ensures { (z : specs.Rat) → result ≡ Some z → specs.Plus x y z }
+{
+    let Some(n) = product(x.0,y.1).checked_add(product(y.0,x.1)) else { return None; };
+    reduce(n,product(x.1,y.1))
+}
+
+fn sub(x: Rat, y: Rat) -> Option<Rat> {
+    let Some(n) = product(x.0,y.1).checked_sub(product(y.0,x.1)) else { return None; };
+    reduce(n,product(x.1,y.1))
+}
+
+fn mul(x: Rat, y: Rat) -> Option<Rat>
+    ensures { (z : specs.Rat) → result ≡ Some z → specs.Times x y z }
+{
+    reduce(product(x.0,y.0),product(x.1,y.1))
+}
+
+fn divide(x: Rat, y: Rat) -> Option<Rat> {
+    let n = product(x.0,y.1);
+    let d = product(x.1,y.0);
+    if d < 0 {
+        let Some(a) = 0i128.checked_sub(n) else { return None; };
+        let Some(b) = 0i128.checked_sub(d) else { return None; };
+        return reduce(a,b);
+    }
+    reduce(n,d)
+}
+
+// Independent check of the clipped optimum, including a pinned axis.
+fn stationary(a: Axis, price: Rat, x: Rat) -> bool
+    ensures { result ≡ true → specs.Stationary a price x }
+{
+    if a.0 <= 0 || a.4 <= 0 || a.6 <= 0 || price.1 <= 0 || x.1 <= 0 { return false; }
+    let lo = (a.3,a.4);
+    let hi = (a.5,a.6);
+    if less(x,lo) || less(hi,x) { return false; }
+    let Some(twice) = 2i64.checked_mul(a.0) else { return false; };
+    let Some(v) = product(twice,x.0).checked_add(product(a.1,x.1)) else { return false; };
+    let Some(m) = v.checked_mul(price.1 as i128) else { return false; };
+    let Some(t) = product(a.2,price.0).checked_mul(x.1 as i128) else { return false; };
+    if m > t && less(lo,x) { return false; }
+    if m < t && less(x,hi) { return false; }
+    true
+}
+
+// A single coordinate response to a signed price.
+fn clip(a: Axis, price: Rat) -> Option<Rat> {
+    if a.0 <= 0 || a.4 <= 0 || a.6 <= 0 { return None; }
+    let lo = (a.3,a.4);
+    let hi = (a.5,a.6);
+    if less(hi,lo) { return None; }
+    let Some(twice) = a.0.checked_add(a.0) else { return None; };
+    let Some(n) = product(a.2,price.0).checked_sub(product(a.1,price.1)) else { return None; };
+    let Some(x) = reduce(n,product(twice,price.1)) else { return None; };
+    if less(x,lo) { return reduce(a.3 as i128,a.4 as i128); }
+    if less(hi,x) { return reduce(a.5 as i128,a.6 as i128); }
+    Some(x)
+}
+
+fn fill(rows: &[Axis], price: Rat, out: &mut [Rat]) -> Option<Rat>
+    requires { length rows.now ≤ 64 × length out.old ≡ length rows.now + 2 }
+    ensures { (s : specs.Rat) → result ≡ Some s → specs.Total rows.now out.new (length rows.now) s }
+{
+    let mut total = (0i64,1i64);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let row = rows[i];
+        let Some(x) = clip(row,price) else { return None; };
+        let Some(w) = mul((row.2,1),x) else { return None; };
+        let Some(s) = add(total,w) else { return None; };
+        out[i+2] = x;
+        total = s;
+        i += 1;
+    }
+    Some(total)
+}
+
+fn breakpoint(row: Axis, twice: i64, x: Rat) -> Option<Rat> {
+    let Some(n) = product(twice,x.0).checked_add(product(row.1,x.1)) else { return None; };
+    let d = product(row.2,x.1);
+    if d < 0 {
+        let Some(a) = 0i128.checked_sub(n) else { return None; };
+        let Some(b) = 0i128.checked_sub(d) else { return None; };
+        return reduce(a,b);
+    }
+    reduce(n,d)
+}
+
+fn insert(events: &mut [Event;128], count: usize, item: Event)
+    requires { count < 128 }
+{
+    let mut i = count;
+    while i > 0 {
+        let last = events[i-1];
+        if !less(item.0,last.0) { break; }
+        events[i] = last;
+        i -= 1;
+    }
+    events[i] = item;
+}
+
+// For a negative weight, x starts at the upper bound, yet w*x
+// still increases. Each free segment contributes w²/(2a).
+fn prepare(rows: &[Axis], events: &mut [Event;128]) -> Option<(Rat,usize)> {
+    let mut min = (0i64,1i64);
+    let mut count = 0usize;
+    for &a in rows {
+        if a.2 != 0 {
+            let lo = (a.3,a.4);
+            let hi = (a.5,a.6);
+            let start = if a.2 > 0 { lo } else { hi };
+            let end = if a.2 > 0 { hi } else { lo };
+            let Some(w) = mul((a.2,1),start) else { return None; };
+            let Some(total) = add(min,w) else { return None; };
+            min = total;
+            if less(lo,hi) {
+                if count > 126 { return None; }
+                let Some(twice) = a.0.checked_add(a.0) else { return None; };
+                let Some(left) = breakpoint(a,twice,start) else { return None; };
+                let Some(right) = breakpoint(a,twice,end) else { return None; };
+                let Some(s) = reduce(product(a.2,a.2),twice as i128) else { return None; };
+                if s.0 <= 0 { return None; }
+                insert(events,count,(left,s));
+                insert(events,count+1,(right,(-s.0,s.1)));
+                count += 2;
+            }
+        }
+    }
+    Some((min,count))
+}
+
+// The total is continuous and affine between consecutive events.
+// Coincident events have zero span. A flat segment needs no division.
+fn seek(rows: &[Axis], target: Rat) -> Option<Rat> {
+    let mut events = [((0i64,1i64),(0i64,1i64));128];
+    let Some((start,count)) = prepare(rows,&mut events) else { return None; };
+    if count == 0 || count > 128 || less(target,start) { return None; }
+    let mut price = events[0].0;
+    if !less(start,target) { return Some(price); }
+    let mut slope = (0i64,1i64);
+    let mut total = start;
+    let mut i = 0usize;
+    while i < count {
+        let event = events[i];
+        if slope.0 > 0 && less(price,event.0) {
+            let Some(width) = sub(event.0,price) else { return None; };
+            let Some(extra) = mul(slope,width) else { return None; };
+            let Some(upper) = add(total,extra) else { return None; };
+            if !less(upper,target) {
+                let Some(gap) = sub(target,total) else { return None; };
+                let Some(shift) = divide(gap,slope) else { return None; };
+                return add(price,shift);
+            }
+            total = upper;
+        }
+        let Some(next) = add(slope,event.1) else { return None; };
+        slope = next;
+        price = event.0;
+        i += 1;
+    }
+    None
+}
+
+fn optional(x: Rat) -> bool {
+    x.1 > 0 || (x.1 == 0 && x.0 == 0)
+}
+
+fn valid_price(lo: Rat, hi: Rat, price: Rat, sum: Rat) -> bool
+    ensures { result ≡ true → specs.Price lo hi price sum }
+{
+    if sum.1 <= 0 || price.1 <= 0 { return false; }
+    if lo.1 > 0 && less(sum,lo) { return false; }
+    if hi.1 > 0 && less(hi,sum) { return false; }
+    if price.0 > 0 && (lo.1 <= 0 || less(lo,sum)) { return false; }
+    if price.0 < 0 && (hi.1 <= 0 || less(sum,hi)) { return false; }
+    true
+}
+
+fn verify(rows: &[Axis], bounds: &[Rat], out: &[Rat]) -> bool
+    requires { (length rows.now ≤ 64) × (length bounds.now ≡ 2) × (length out.now ≡ length rows.now + 2) }
+    ensures { result ≡ true → specs.Verified rows.now bounds.now out.now }
+{
+    let mut i = 0usize;
+    while i < rows.len() {
+        if !stationary(rows[i],out[0],out[i+2]) { return false; }
+        i += 1;
+    }
+    valid_price(bounds[0],bounds[1],out[0],out[1])
+}
+
+// Scratch output is committed only when the entire call succeeds.
+// Header pairs: signed price and exact total. Remaining pairs: x_i.
+pub fn quad_fill(rows: &[Axis], bounds: &[Rat], out: &mut [Rat]) -> bool
+    ensures shape {
+        result ≡ true → (0 < length rows.now) × (length rows.now ≤ 64) ×
+            (length bounds.now ≡ 2) × (length out.new ≡ length rows.now + 2)
+    }
+    ensures weighted { result ≡ true → specs.Total rows.now out.new (length rows.now) (specs.point out.new 1) }
+    ensures certificate { result ≡ true → specs.Verified rows.now bounds.now out.new }
+{
+    let n = rows.len();
+    if n == 0 || n > 64 || bounds.len() != 2 || out.len() != n + 2 { return false; }
+    let lo = bounds[0];
+    let hi = bounds[1];
+    if !optional(lo) || !optional(hi) || (lo.1 > 0 && hi.1 > 0 && less(hi,lo)) { return false; }
+    let Some(initial) = fill(rows,(0,1),out) else { return false; };
+    let mut total = initial;
+    let mut price = (0i64,1i64);
+    let raise = lo.1 > 0 && less(initial,lo);
+    if raise || (hi.1 > 0 && less(hi,initial)) {
+        let target = if raise { lo } else { hi };
+        let Some(lambda) = seek(rows,target) else { return false; };
+        let Some(value) = fill(rows,lambda,out) else { return false; };
+        price = lambda;
+        total = value;
+    }
+    out[0] = price;
+    out[1] = total;
+    verify(rows,bounds,out)
+}
+
+fn main() -> u8 {
+    let mut out = [(0i64,1i64);4];
+    let row = (1i64,0i64,1i64,0i64,1i64,3i64,1i64);
+    if !quad_fill(&[row,row],&[(3,1),(3,1)],&mut out) { return 1; }
+    if out[0].0 != 3 || out[0].1 != 1 || out[1].0 != 3 || out[1].1 != 1 { return 2; }
+    if out[2].0 != 3 || out[2].1 != 2 || out[3].0 != 3 || out[3].1 != 2 { return 3; }
+    if quad_fill(&[row,row],&[(7,1),(0,0)],&mut out) { return 4; }
+    0
+}

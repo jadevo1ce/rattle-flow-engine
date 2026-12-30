@@ -1,0 +1,213 @@
+#![total]
+#![targets("x86_64-linux")]
+
+mod words;
+
+// Each point coordinate has the common denominator D, including the
+// implicit factor 1 in slot 0. Validate even the unreferenced slots.
+fn scales_ok(scales: &[u32], s: usize, n: usize) -> bool
+    requires { 1 ≤ s × s ≤ 63 }
+    ensures { result ≡ true → specs.Sane scales.now (s + 1) n }
+{
+    let mut a = [0u32;64];
+    let mut i = 0usize;
+    while i < n {
+        if !words::valid(scales,s,i,&mut a) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn reset(out: &mut [u32])
+    ensures { specs.Cleared out.new (length out.new) }
+{
+    let mut i = 0usize;
+    while i < out.len() {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+fn fold(scales: &[u32], weights: &[u32], tags: &[u32], out: &mut [u32],
+        s: usize, k: usize, n: usize, m: usize, r: usize) -> bool
+    requires {
+        (1 ≤ s) × (1 ≤ k) × (2 * s + k ≤ 127) × (m ≤ 8192) ×
+        (n ≡ specs.axes scales.now s) × (r ≡ specs.rows out.old s k) × (length tags.now ≡ 3 * m)
+    }
+    ensures { result ≡ true → specs.batch scales.now weights.now tags.now s k m out.new }
+{
+    reset(out);
+    // Reuse bounded scratch space across terms. Every live magnitude
+    // prefix is initialized by the corresponding read or multiply.
+    let mut a = [0u32;128];
+    let mut b = [0u32;64];
+    let mut c = [0u32;64];
+    let mut d = [0u32;128];
+    let mut product = [0u32;128];
+    let mut i = 0usize;
+    while i < m {
+        let x = tags[3*i] as usize;
+        let y = tags[3*i+1] as usize;
+        let j = tags[3*i+2] as usize;
+        if x >= n || y >= n || j >= r { return false; }
+        if !words::add_term(scales,weights,s,k,i,x,y,j,out,
+                            &mut a,&mut b,&mut c,&mut d,&mut product) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// 0 is a malformed input. 1 and 2 both retain all row and objective
+// numerators. A failed inequality does not truncate the batch.
+fn classify(ops: &[u8], out: &[u32], w: usize) -> u32
+    requires { length ops.now ≤ 512 × w ≤ 129 }
+    ensures valid { result ≢ 0 → specs.legal ops.now (length ops.now) }
+    ensures sign { result ≢ 0 → result ≡ cond (specs.accepts ops.now out.now w (length ops.now)) 1 2 }
+{
+    let mut i = 0usize;
+    let mut ok = true;
+    while i < ops.len() {
+        let op = ops[i];
+        if op > 2 || i*w >= out.len() { return 0; }
+        let sign = out[i*w];
+        let pass = if op == 0 { sign == 0 } else if op == 1 { sign != 1 } else { sign != 2 };
+        ok = ok & pass;
+        i += 1;
+    }
+    if ok { 1 } else { 2 }
+}
+
+// Terms reference two coordinate slots and one destination. Widths
+// exclude the sign word. The extra output limb covers 8192 summands.
+pub fn replay_wide(scales: &[u32], weights: &[u32], tags: &[u32], ops: &[u8],
+                   out: &mut [u32], s: usize, k: usize) -> u32
+    ensures accepted {
+        result ≢ 0 → specs.Accepted scales.now weights.now tags.now ops.now out.new s k result
+    }
+    ensures status { result ≤ 2 }
+{
+    if s == 0 || k == 0 || s > 63 || k > 125 || 2*s+k > 127 { return 0; }
+    let w = 2*s+k+2;
+    let n = scales.len() / (s+1);
+    let m = weights.len() / (k+1);
+    let r = out.len() / w;
+    if n < 1 || n > 65 || m > 8192 || ops.len() > 512 { return 0; }
+    if r < ops.len() || r > ops.len()+16 { return 0; }
+    if scales.len() != n*(s+1) || weights.len() != m*(k+1) { return 0; }
+    if out.len() != r*w || tags.len() != 3*m { return 0; }
+    if scales.len() == 0 || scales[0] != 1 || !scales_ok(scales,s,n) { return 0; }
+    if !fold(scales,weights,tags,out,s,k,n,m,r) { return 0; }
+    classify(ops,out,w)
+}
+
+// Check every word of the residual. In particular, an untouched
+// objective slot cannot carry any nonzero limb or an invalid sign.
+fn cleared(out: &[u32]) -> bool
+    ensures { result ≡ true → specs.Cleared out.now (length out.now) }
+{
+    let mut i = 0usize;
+    while i < out.len() {
+        if out[i] != 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Each recovered prefix is a witness for the previous forward step.
+// This works for arbitrary interleaving and never allocates one scratch
+// table per row. Even a rejected inequality must have all its sums.
+fn undo(scales: &[u32], weights: &[u32], tags: &[u32], out: &mut [u32],
+        s: usize, k: usize, n: usize, m: usize, r: usize) -> bool
+    requires {
+        (1 ≤ s) × (1 ≤ k) × (2 * s + k ≤ 127) × (m ≤ 8192) ×
+        (n ≡ specs.axes scales.now s) × (r ≡ specs.rows out.old s k) × (length tags.now ≡ 3 * m)
+    }
+    ensures accepted { result ≡ true → specs.batch scales.now weights.now tags.now s k m out.old }
+    ensures empty { result ≡ true → specs.Cleared out.new (length out.new) }
+{
+    let mut a = [0u32;128];
+    let mut b = [0u32;64];
+    let mut c = [0u32;64];
+    let mut d = [0u32;128];
+    let mut product = [0u32;128];
+    let mut i = m;
+    while i > 0 {
+        i -= 1;
+        let j = tags[3*i+2] as usize;
+        let y = tags[3*i+1] as usize;
+        let x = tags[3*i] as usize;
+        if j >= r || y >= n || x >= n { return false; }
+        if !words::remove_term(scales,weights,s,k,i,x,y,j,out,
+                               &mut a,&mut b,&mut c,&mut d,&mut product) { return false; }
+    }
+    cleared(out)
+}
+
+// The only failing nonzero signs are those matching an inequality's
+// forbidden direction, or either direction for equality.
+fn judge(ops: &[u8], out: &[u32], w: usize) -> u32
+    requires { length ops.now ≤ 512 × w ≤ 129 }
+    ensures valid { result ≢ 0 → specs.legal ops.now (length ops.now) }
+    ensures sign { result ≢ 0 → result ≡ cond (specs.accepts ops.now out.now w (length ops.now)) 1 2 }
+{
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < ops.len() {
+        let op = ops[i] as u32;
+        if i*w >= out.len() || op > 2 { return 0; }
+        let sign = out[i*w];
+        if sign > 2 { return 0; }
+        if sign != 0 && (op == 0 || op == sign) { ok = false; }
+        i += 1;
+    }
+    if ok { 1 } else { 2 }
+}
+
+// Accept a proposed table only when its original digits, all the
+// signed comparisons and a full inverse replay agree. This export
+// never calls the producer or receives its status as an input.
+pub fn confirm_wide(scales: &[u32], weights: &[u32], tags: &[u32], ops: &[u8],
+                    out: &mut [u32], s: usize, k: usize) -> u32
+    ensures accepted {
+        result ≢ 0 → specs.Accepted scales.now weights.now tags.now ops.now out.old s k result
+    }
+    ensures empty { result ≢ 0 → specs.Cleared out.new (length out.new) }
+    ensures status { result ≤ 2 }
+{
+    if s == 0 || s > 63 || k == 0 || k > 125 || 2*s+k > 127 { return 0; }
+    let w = 2*s+k+2;
+    let r = out.len() / w;
+    let m = weights.len() / (k+1);
+    let n = scales.len() / (s+1);
+    if ops.len() > 512 || r < ops.len() || r > ops.len()+16 || out.len() != r*w { return 0; }
+    if m > 8192 || weights.len() != m*(k+1) || tags.len() != 3*m { return 0; }
+    if n == 0 || n > 65 || scales.len() != n*(s+1) { return 0; }
+    if scales.len() == 0 || scales[0] != 1 || !scales_ok(scales,s,n) { return 0; }
+    let verdict = judge(ops,out,w);
+    if verdict == 0 || verdict > 2 { return 0; }
+    if !undo(scales,weights,tags,out,s,k,n,m,r) { return 0; }
+    verdict
+}
+
+fn main() -> u8 {
+    let mut out = [77u32;10];
+    // D=2, x=-3/2. The constraint 3+2x=0 and objective 5x²
+    // yield numerators 0 and 45, including when terms interleave.
+    let tags = [0u32,0,0,1,1,1,0,1,0];
+    let coeff = [1u32,3,1,5,1,2];
+    if replay_wide(&[1,2,2,3],&coeff,&tags,&[0],&mut out,1,1) != 1 { return 1; }
+    if out[0] != 0 || out[5] != 1 || out[6] != 45 { return 2; }
+    if confirm_wide(&[1,2,2,3],&coeff,&tags,&[0],&mut out,1,1) != 1 { return 9; }
+    if out[5] != 0 || out[6] != 0 { return 10; }
+    if replay_wide(&[1,2,2,4],&coeff,&tags,&[2],&mut out,1,1) != 2 { return 3; }
+    if out[0] != 2 || out[1] != 4 || out[6] != 80 { return 4; }
+    if confirm_wide(&[1,2,2,4],&coeff,&tags,&[2],&mut out,1,1) != 2 { return 11; }
+    if confirm_wide(&[1,2,2,4],&coeff,&tags,&[2],&mut out,1,1) != 0 { return 12; }
+    if replay_wide(&[1,2,2,4],&coeff,&tags,&[3],&mut out,1,1) != 0 { return 5; }
+    if replay_wide(&[1,2,0,4],&coeff,&tags,&[1],&mut out,1,1) != 0 { return 6; }
+    // 2^64 times (−2^32)^2, beyond the signed machine-word path.
+    let mut wide = [0u32;9];
+    if replay_wide(&[1,1,0,2,0,1],&[1,0,0,1],&[1,1,0],&[],&mut wide,2,3) != 1 { return 7; }
+    if wide[0] != 1 || wide[5] != 1 || wide[8] != 0 { return 8; }
+    0
+}

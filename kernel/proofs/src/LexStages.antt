@@ -1,0 +1,608 @@
+-- Conditional minimization on a fixed feasible domain. A score already
+-- has its minimization orientation; a reward can be represented by its
+-- negative. The comparisons are exact. No epsilon relation is assumed.
+from Flow.Certificates use On, dot
+from Flow.Simplex use penalty as spill-sum, zero-penalty, penalty-nonnegative
+from Flow.MixedSearch use Best
+from Flow.ObjectiveLocks use Lock, Evidence, one-lock, same-value
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌/◌, ◌+◌, ◌<◌ as ◌<ₙ◌, ◌≤◌ as ◌≤ₙ◌
+from native.Bool use eqb, leb, ltb
+use native.Rat as Q
+from native.Rat use ℚ, 𝟘, ◌≤◌, ≤_refl, ≤_trans, ≤_of_≡, add-zero, mul-one
+from std.Bool use Bool, true, false, true≢false, cond, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A stable subsequence. Off slots consume no successful solve, issue
+-- no lock, and do not change the relative order of active slots.
+abbrev pub enabled : (ℕ → Bool) → List ℕ → List ℕ
+enabled active [] = []
+enabled active (i ∷ ks) = cond (active i) (i ∷ enabled active ks) (enabled active ks)
+
+mod _ {A : Type 0} where
+  abbrev pub Lex : List (A → ℚ) → A → A → Type 0
+  Lex [] x y = Unit
+  Lex (f ∷ fs) x y = (f x ≤ f y) × (f x ≡ f y → Lex fs x y)
+
+  abbrev pub Optimal : List (A → ℚ) → (A → Type 0) → A → Type 0
+  Optimal fs P x = P x × ((y : A) → P y → Lex fs x y)
+
+  abbrev pub scores : (ℕ → A → ℚ) → List ℕ → List (A → ℚ)
+  scores f [] = []
+  scores f (i ∷ ks) = f i ∷ scores f ks
+
+  abbrev pub masked : (ℕ → Bool) → (ℕ → A → ℚ) → ℕ → A → ℚ
+  masked active f i = cond (active i) (f i) (λ _. 𝟘)
+
+  -- Pairwise comparison, independent of the solver. This holds for
+  -- any later objectives, including the always-present main objective.
+  pub compact-lex : (active : ℕ → Bool) (f : ℕ → A → ℚ) (ks : List ℕ)
+      (tail : List (A → ℚ)) (x y : A)
+      → Lex (scores (masked active f) ks ++ tail) x y
+        ↔ Lex (scores f (enabled active ks) ++ tail) x y
+  compact-lex active f [] tail x y = (λ h. h, λ h. h)
+  compact-lex active f (i ∷ ks) tail x y =
+      branch (active i) (scores (masked active f) ks ++ tail)
+        (enabled active ks) (compact-lex active f ks tail x y)
+    where
+      branch : (b : Bool) (fs : List (A → ℚ)) (js : List ℕ)
+          → (Lex fs x y ↔ Lex (scores f js ++ tail) x y)
+          → Lex (cond b (f i) (λ _. 𝟘) ∷ fs) x y
+            ↔ Lex (scores f (cond b (i ∷ js) js) ++ tail) x y
+      branch true fs js eq =
+          ((λ h. (h.0, λ e. eq.0 (h.1 e))), λ h. (h.0, λ e. eq.1 (h.1 e)))
+      branch false fs js eq =
+          (λ h. eq.0 (h.1 refl), λ h. (≤_refl 𝟘, λ _. eq.1 h))
+
+  pub compact-optimal : (active : ℕ → Bool) (f : ℕ → A → ℚ) (ks : List ℕ)
+      (tail : List (A → ℚ)) (P : A → Type 0) (x : A)
+      → Optimal (scores (masked active f) ks ++ tail) P x
+        ↔ Optimal (scores f (enabled active ks) ++ tail) P x
+  compact-optimal active f ks tail P x =
+      let compare = compact-lex active f ks tail x in
+      ((λ opt. (opt.0, λ y py. (compare y).0 (opt.1 y py))),
+       λ opt. (opt.0, λ y py. (compare y).1 (opt.1 y py)))
+
+  -- A successful stage may append one scaled equality, a coordinate
+  -- lock, or several certified pins. Only its action on the CURRENT
+  -- feasible set is relevant. Both implications are necessary.
+  abbrev pub Exact : (A → ℚ) → (A → Type 0) → A → (A → Type 0) → Type 0
+  Exact f P w keep =
+      Best f P w × ((x : A) → P x → keep x ↔ (f x ≡ f w))
+
+  pub all-minima : (f : A → ℚ) (P : A → Type 0) (w : A) (keep : A → Type 0)
+      → Exact f P w keep → (x : A) → (P x × keep x) ↔ Best f P x
+  all-minima f P w keep cert x =
+      ((λ h. let eq = (cert.1 x h.0).0 h.1 in
+          (h.0, λ y py. subst (λ a. a ≤ f y) (sym eq) (cert.0.1 y py))),
+       λ opt. (opt.0, (cert.1 x opt.0).1 (same-value P f w x cert.0 opt)))
+
+  pub certified-row : (P : A → Type 0) (k : Lock A) (ev : Evidence P k)
+      → Exact k.score P ev.0 (λ x. k.row x ≡ k.rhs)
+  certified-row P k ev =
+      (ev.1, λ x px.
+        (λ held. same-value P k.score ev.0 x ev.1 ((one-lock P k ev x).0 (px, held)),
+         λ tied. ev.2.1 x px ∙ ap (λ a. k.scale Q.* a) tied ∙ sym ev.3))
+
+  -- One-step factorization. The next stage ranges over the complete
+  -- optimal face, without committing to the chosen witness.
+  pub factor : (f : A → ℚ) (fs : List (A → ℚ)) (P : A → Type 0)
+      (w : A) (keep : A → Type 0) → Exact f P w keep → (x : A)
+      → Optimal (f ∷ fs) P x ↔ Optimal fs (λ z. P z × keep z) x
+  factor f fs P w keep cert x =
+      let face = all-minima f P w keep cert in
+      ((λ opt.
+          let head : Best f P x = (opt.0, λ y py. (opt.1 y py).0) in
+          ((face x).1 head, λ y h. (opt.1 y h.0).1
+            (same-value P f y x ((face y).0 h) head))),
+       λ tail.
+          let head = (face x).0 tail.0 in
+          (head.0, λ y py. (head.1 y py, λ eq. tail.1 y
+            ((face y).1 (py, λ z pz. subst (λ t. t ≤ f z) eq (head.1 z pz))))))
+
+  -- A log carries exactly one witness for each successfully solved
+  -- objective. Each predicate is interpreted with the recorded witness.
+  abbrev pub labels : List (ℕ × A) → List ℕ
+  labels [] = []
+  labels (a ∷ log) = a.0 ∷ labels log
+
+  abbrev pub Locked : (ℕ → A → A → Type 0) → List (ℕ × A) → (A → Type 0) → A → Type 0
+  Locked keep [] P = P
+  Locked keep (a ∷ log) P = Locked keep log (λ x. P x × keep a.0 a.1 x)
+
+  abbrev pub Verified : (ℕ → A → ℚ) → (ℕ → A → A → Type 0)
+      → List (ℕ × A) → (A → Type 0) → Type 0
+  Verified f keep [] P = Unit
+  Verified f keep (a ∷ log) P =
+      Exact (f a.0) P a.1 (keep a.0 a.1) × Verified f keep log (λ x. P x × keep a.0 a.1 x)
+
+  pub prefix : (f : ℕ → A → ℚ) (keep : ℕ → A → A → Type 0)
+      (log : List (ℕ × A)) (P : A → Type 0) → Verified f keep log P
+      → (tail : List (A → ℚ)) (x : A)
+      → Optimal (scores f (labels log) ++ tail) P x ↔ Optimal tail (Locked keep log P) x
+  prefix f keep [] P cert tail x = (λ h. h, λ h. h)
+  prefix f keep (a ∷ log) P cert tail x =
+      let first = factor (f a.0) (scores f (labels log) ++ tail)
+         P a.1 (keep a.0 a.1) cert.0 x in
+      let later = prefix f keep log (λ y. P y × keep a.0 a.1 y) cert.1 tail x in
+      (λ h. later.0 (first.0 h), λ h. first.1 (later.1 h))
+
+  pub checked-plan : (active : ℕ → Bool) (ks : List ℕ) (f : ℕ → A → ℚ)
+      (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P : A → Type 0)
+      → labels log ≡ enabled active ks → Verified f keep log P
+      → (tail : List (A → ℚ)) (x : A)
+      → Optimal (scores (masked active f) ks ++ tail) P x ↔ Optimal tail (Locked keep log P) x
+  checked-plan active ks f keep log P order cert tail x =
+      let compact = compact-optimal active f ks tail P x in
+      let locked = prefix f keep log P cert tail x in
+      let result = λ (js : List ℕ). Optimal (scores f js ++ tail) P x in
+      (λ h. locked.0 (subst result (sym order) (compact.0 h)),
+       λ h. compact.1 (subst result order (locked.1 h)))
+
+  pub all-ties : (active : ℕ → Bool) (ks : List ℕ) (f : ℕ → A → ℚ)
+      (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P : A → Type 0)
+      → labels log ≡ enabled active ks → Verified f keep log P → (x : A)
+      → Optimal (scores (masked active f) ks) P x ↔ Locked keep log P x
+  all-ties active ks f keep log P order cert x =
+      let exactly = checked-plan active ks f keep log P order cert [] x in
+      let empty = no-tail (scores (masked active f) ks) in
+      ((λ h. (exactly.0 (subst (λ fs. Optimal fs P x) (sym empty) h)).0),
+       λ p. subst (λ fs. Optimal fs P x) empty (exactly.1 (p, λ y py. tt)))
+    where
+      no-tail : (fs : List (A → ℚ)) → fs ++ [] ≡ fs
+      no-tail [] = refl
+      no-tail (g ∷ gs) = ap (g ∷◌) (no-tail gs)
+
+  pub final-stage : (active : ℕ → Bool) (ks : List ℕ) (f : ℕ → A → ℚ)
+      (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P : A → Type 0)
+      → labels log ≡ enabled active ks → Verified f keep log P
+      → (main : A → ℚ) (x : A)
+      → Optimal (scores (masked active f) ks ++ [ main ]) P x
+        ↔ Best main (Locked keep log P) x
+  final-stage active ks f keep log P order cert main x =
+      let e = checked-plan active ks f keep log P order cert [ main ] x in
+      ((λ h. let r = e.0 h in (r.0, λ y q. (r.1 y q).0)),
+       λ h. e.1 (h.0, λ y q. (h.1 y q, λ _. tt)))
+
+  -- Conversely, any one-shot winner is a valid choice at every active
+  -- stage. This constructs a successful transcript without requiring a
+  -- global assumption that each subproblem attains its infimum.
+  abbrev pub equal-score : (ℕ → A → ℚ) → ℕ → A → A → Type 0
+  equal-score f i w y = f i y ≡ f i w
+
+  pub replay : (ks : List ℕ) (f : ℕ → A → ℚ) (P : A → Type 0)
+      (main : A → ℚ) (x : A) → Optimal (scores f ks ++ [ main ]) P x
+      → (log : List (ℕ × A)) × (labels log ≡ ks) × Verified f (equal-score f) log P
+        × Best main (Locked (equal-score f) log P) x
+  replay [] f P main x opt = ([], refl, tt, (opt.0, λ y q. (opt.1 y q).0))
+  replay (i ∷ ks) f P main x opt =
+      let exact : Exact (f i) P x (equal-score f i x) =
+            ((opt.0, λ y q. (opt.1 y q).0), λ y q. (λ e. e, λ e. e)) in
+      let rest = (factor (f i) (scores f ks ++ [ main ]) P x (equal-score f i x) exact x).0 opt in
+      let run = replay ks f (λ y. P y × equal-score f i x y) main x rest in
+      ((i, x) ∷ run.0, ap (i ∷◌) run.1, (exact, run.2), run.3)
+
+  pub equivalence : (active : ℕ → Bool) (ks : List ℕ) (f : ℕ → A → ℚ)
+      (P : A → Type 0) (main : A → ℚ) (x : A)
+      → Optimal (scores (masked active f) ks ++ [ main ]) P x
+        ↔ ((log : List (ℕ × A)) × (labels log ≡ enabled active ks)
+             × Verified f (equal-score f) log P × Best main (Locked (equal-score f) log P) x)
+  equivalence active ks f P main x =
+      (λ opt. replay (enabled active ks) f P main x
+         ((compact-optimal active f ks [ main ] P x).0 opt),
+       λ h. (final-stage active ks f (equal-score f) h.0 P h.1 h.2 main x).1 h.3)
+
+-- The phaseplan ABI scans the low ten bits of the mask. Command 10
+-- is a serial preference probe. Command 11 solves score 10 (main),
+-- independently of whether a final reporting lock will be requested.
+abbrev pub slots : ℕ → ℕ → List ℕ
+slots first zero = []
+slots first (suc n) = first ∷ slots (first + 1) n
+
+abbrev pub pre : List ℕ
+pre = slots 0 10
+
+pub slot-order : pre ≡ [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 ]
+slot-order = refl
+
+abbrev pub dropped : ℕ → ℕ → ℕ
+dropped mask zero = mask
+dropped mask (suc i) = dropped mask i / 2
+
+abbrev pub bit : ℕ → ℕ → Bool
+bit mask slot = eqb (dropped mask slot % 2) 1
+
+abbrev pub schedule : ℕ → List ℕ
+schedule mask = enabled (bit mask) pre
+
+abbrev pub scan : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+scan bits cursor end slot zero = end
+scan bits cursor end slot (suc n) =
+    cond (leb cursor slot && eqb (bits % 2) 1) slot
+      (scan (bits / 2) cursor end (slot + 1) n)
+
+abbrev pub next : ℕ → ℕ → List ℕ → ℕ
+next cursor end [] = end
+next cursor end (i ∷ ks) = cond (leb cursor i) i (next cursor end ks)
+
+-- Whole scan versus the first still-eligible member of a compact list.
+-- This includes every cursor after a skipped or failed command.
+pub scan-exact : (mask cursor end slot fuel : ℕ)
+    → scan (dropped mask slot) cursor end slot fuel
+      ≡ next cursor end (enabled (bit mask) (slots slot fuel))
+scan-exact mask cursor end slot zero = refl
+scan-exact mask cursor end slot (suc n) =
+    let inc : slot + 1 ≡ suc slot = omega in
+    let shift : dropped mask slot / 2 ≡ dropped mask (slot + 1) =
+          ap (dropped mask) (sym inc) in
+    let tail = ap (λ v. scan v cursor end (slot + 1) n) shift
+          ∙ scan-exact mask cursor end (slot + 1) n in
+    ap (cond (leb cursor slot && bit mask slot) slot) tail
+      ∙ append-if (bit mask slot) (enabled (bit mask) (slots (slot + 1) n))
+  where
+    append-if : (b : Bool) (xs : List ℕ) →
+        cond (leb cursor slot && b) slot (next cursor end xs)
+          ≡ next cursor end (cond b (slot ∷ xs) xs)
+    append-if true xs = yes-case (leb cursor slot)
+      where
+        yes-case : (p : Bool) → cond (p && true) slot (next cursor end xs)
+             ≡ cond p slot (next cursor end xs)
+        yes-case true = refl
+        yes-case false = refl
+    append-if false xs = no-case (leb cursor slot)
+      where
+        no-case : (p : Bool) → cond (p && false) slot (next cursor end xs)
+            ≡ next cursor end xs
+        no-case true = refl
+        no-case false = refl
+
+abbrev pub failure : ℕ → Bool → Bool → ℕ
+failure cursor failed passed =
+    cond (failed || (ltb 0 cursor && leb cursor 10 && not passed)) 16 0
+
+abbrev pub finish : ℕ → Bool → Bool → ℕ
+finish cursor settled verified = cond ((leb cursor 10 && settled) && verified) 10 11
+
+abbrev pub command : ℕ → ℕ → Bool → Bool → Bool → Bool → ℕ
+command mask cursor failed passed settled verified =
+    scan mask cursor (finish cursor settled verified) 0 10 + failure cursor failed passed
+
+pub dispatch : (mask cursor : ℕ) (failed passed settled verified : Bool)
+    → command mask cursor failed passed settled verified
+      ≡ next cursor (finish cursor settled verified) (schedule mask) + failure cursor failed passed
+dispatch mask cursor failed passed settled verified =
+    ap (◌+ failure cursor failed passed) (scan-exact mask cursor (finish cursor settled verified) 0 10)
+
+pub failed-stays : (cursor : ℕ) (passed : Bool) → failure cursor true passed ≡ 16
+failed-stays cursor passed = refl
+
+pub required-failed : (cursor : ℕ) (failed : Bool) → 0 <ₙ cursor → cursor ≤ₙ 10
+    → failure cursor failed false ≡ 16
+required-failed cursor failed lo hi = grind
+
+pub optional-probe : (passed : Bool) → failure 11 false passed ≡ 0
+optional-probe passed = refl
+
+-- Gate inputs after testing cost vectors for nonzero coefficients.
+-- They and the scores stay fixed for a single call of runPhasePlan.
+pub record Features : Type 0 where
+  pub importCost : Bool
+  pub held : Bool
+  pub demandCost : Bool
+  pub residual : Bool
+  pub utilization : Bool
+  pub imports : Bool
+  pub breakpoints : Bool
+  pub sourceCost : Bool
+  pub discrete : Bool
+  pub activityCost : Bool
+  pub referenceRequested : Bool
+  pub referenceCost : Bool
+  pub sinkCost : Bool
+
+abbrev pub flags : Features → List Bool
+flags g =
+    [ g.importCost, g.held && g.demandCost, g.residual, g.utilization,
+      g.imports || g.breakpoints, g.sourceCost, g.held && g.discrete,
+      g.held && g.activityCost, g.referenceRequested && g.referenceCost, g.sinkCost ]
+
+abbrev pub digit : Bool → ℕ → ℕ
+digit b m = cond b (m + m + 1) (m + m)
+
+abbrev pub pack : List Bool → ℕ
+pack [] = 0
+pack (b ∷ bs) = digit b (pack bs)
+
+abbrev pub mask-of : Features → ℕ
+mask-of g = pack (flags g)
+
+pub low : (b : Bool) (m : ℕ) → eqb (digit b m % 2) 1 ≡ b
+low true m = let odd : (m + m + 1) % 2 ≡ 1 = omega in ap (λ n. eqb n 1) odd
+low false m = let even : (m + m) % 2 ≡ 0 = omega in ap (λ n. eqb n 1) even
+
+pub high : (b : Bool) (m : ℕ) → digit b m / 2 ≡ m
+high true m = omega
+high false m = omega
+
+abbrev pub gate : List Bool → ℕ → Bool
+gate [] i = false
+gate (b ∷ bs) zero = b
+gate (b ∷ bs) (suc i) = gate bs i
+
+pub below : (m n i : ℕ) → m / 2 ≡ n → dropped m (suc i) ≡ dropped n i
+below m n zero h = h
+below m n (suc i) h = ap (λ v. v / 2) (below m n i h)
+
+pub unpack : (bs : List Bool) (i : ℕ) → bit (pack bs) i ≡ gate bs i
+unpack [] zero = refl
+unpack [] (suc i) = ap (λ v. eqb (v % 2) 1) (below 0 0 i refl) ∙ unpack [] i
+unpack (b ∷ bs) zero = low b (pack bs)
+unpack (b ∷ bs) (suc i) =
+    ap (λ v. eqb (v % 2) 1) (below (pack (b ∷ bs)) (pack bs) i (high b (pack bs)))
+       ∙ unpack bs i
+
+-- Each of the eleven functions is already a rational minimization
+-- score. A disabled slot contributes a constant. The 11th score is
+-- unconditional, even when the post-solve reporting lock is disabled.
+mod _ {A : Type 0} where
+  abbrev pub eleven : Features → (ℕ → A → ℚ) → List (A → ℚ)
+  eleven g f =
+      [ cond g.importCost (f 0) (λ _. 𝟘),
+        cond (g.held && g.demandCost) (f 1) (λ _. 𝟘),
+        cond g.residual (f 2) (λ _. 𝟘),
+        cond g.utilization (f 3) (λ _. 𝟘),
+        cond (g.imports || g.breakpoints) (f 4) (λ _. 𝟘),
+        cond g.sourceCost (f 5) (λ _. 𝟘),
+        cond (g.held && g.discrete) (f 6) (λ _. 𝟘),
+        cond (g.held && g.activityCost) (f 7) (λ _. 𝟘),
+        cond (g.referenceRequested && g.referenceCost) (f 8) (λ _. 𝟘),
+        cond g.sinkCost (f 9) (λ _. 𝟘),
+        f 10 ]
+
+  pub match-eleven : (g : Features) (f : ℕ → A → ℚ)
+      → scores (masked (bit (mask-of g)) f) pre ++ [ f 10 ] ≡ eleven g f
+  match-eleven g f = λ t.
+      scores (masked (λ i. unpack (flags g) i t) f) pre ++ [ f 10 ]
+
+  pub eleven-stages : (g : Features) (f : ℕ → A → ℚ)
+      (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P : A → Type 0)
+      → labels log ≡ schedule (mask-of g) → Verified f keep log P → (x : A)
+      → Optimal (eleven g f) P x ↔ Best (f 10) (Locked keep log P) x
+  eleven-stages g f keep log P order cert x =
+      subst (λ fs. Optimal fs P x ↔ Best (f 10) (Locked keep log P) x) (match-eleven g f)
+        (final-stage (bit (mask-of g)) pre f keep log P order cert (f 10) x)
+
+  pub eleven-equivalence : (g : Features) (f : ℕ → A → ℚ) (P : A → Type 0) (x : A)
+      → Optimal (eleven g f) P x
+        ↔ ((log : List (ℕ × A)) × (labels log ≡ schedule (mask-of g))
+             × Verified f (equal-score f) log P × Best (f 10) (Locked (equal-score f) log P) x)
+  eleven-equivalence g f P x =
+      let exact = equivalence (bit (mask-of g)) pre f P (f 10) x in
+      let eq = match-eleven g f in
+      (λ h. exact.0 (subst (λ fs. Optimal fs P x) (sym eq) h),
+       λ run. subst (λ fs. Optimal fs P x) eq (exact.1 run))
+
+  -- A joint serial probe adds the predicate Z after the prefix. Its
+  -- feasibility only witnesses some point satisfying all the new rows.
+  -- Given a *main optimum* that survives, the remaining optima are
+  -- exactly the intersection of the old optima with those rows.
+  pub serial-subset : (main : A → ℚ) (P Z : A → Type 0) (w : A)
+      → Best main P w → Z w → (x : A)
+      → Best main (λ y. P y × Z y) x ↔ (Best main P x × Z x)
+  serial-subset main P Z w best survives x =
+      ((λ h. ((h.0.0, λ y p.
+         ≤_trans _ (main w) _ (h.1 w (best.0, survives)) (best.1 y p)), h.0.1)),
+       λ z. ((z.0.0, z.1), λ y q. z.0.1 y q.0))
+
+  pub serial-criterion : (main : A → ℚ) (P Z : A → Type 0) (w : A) → Best main P w
+      → ((x : A) → Best main P x → Z x)
+        ↔ ((x : A) → Best main (λ y. P y × Z y) x ↔ Best main P x)
+  serial-criterion main P Z w best =
+      (λ all x.
+        let e = serial-subset main P Z w best (all w best) x in
+        (λ h. (e.0 h).0, λ h. e.1 (h, all x h)),
+       λ same x h. ((same x).1 h).0.1)
+
+  pub eleven-preserved : (g : Features) (f : ℕ → A → ℚ)
+      (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P Z : A → Type 0)
+      → labels log ≡ schedule (mask-of g) → Verified f keep log P
+      → (w : A) → Optimal (eleven g f) P w
+      → ((x : A) → Optimal (eleven g f) P x → Z x)
+        ↔ ((x : A) → Optimal (eleven g f) P x ↔ Best (f 10) (λ y. Locked keep log P y × Z y) x)
+  eleven-preserved g f keep log P Z order cert w best =
+      let e = eleven-stages g f keep log P order cert in
+      let test = serial-criterion (f 10) (Locked keep log P) Z w ((e w).0 best) in
+      (λ all x.
+        let same = test.0 (λ y h. all y ((e y).1 h)) x in
+        (λ h. same.1 ((e x).0 h), λ h. (e x).1 (same.0 h)),
+       λ same x h. ((same x).0 h).0.1)
+
+  -- Even when a feasible probe changes the winner, its accepted rows
+  -- are an additional priority before main, provided a nonnegative
+  -- penalty vanishes precisely on their common zero set. One can use
+  -- the sum of the targeted nonnegative spill quantities.
+  pub eleven-with-probe : (g : Features) (f : ℕ → A → ℚ)
+      (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P Z : A → Type 0)
+      → labels log ≡ schedule (mask-of g) → Verified f keep log P
+      → (penalty : A → ℚ)
+      → ((x : A) → Locked keep log P x → 𝟘 ≤ penalty x)
+      → ((x : A) → Locked keep log P x → Z x ↔ (penalty x ≡ 𝟘))
+      → (w : A) → Locked keep log P w → Z w → (x : A)
+      → Optimal (scores (masked (bit (mask-of g)) f) pre ++ [ penalty, f 10 ]) P x
+        ↔ Best (f 10) (λ y. Locked keep log P y × Z y) x
+  eleven-with-probe g f keep log P Z order cert penalty nonneg zeros w face zw x =
+      let value = (zeros w face).0 zw in
+      let exact : Exact penalty (Locked keep log P) w Z =
+            ((face, λ y q. ≤_trans _ 𝟘 _ (≤_of_≡ _ _ value) (nonneg y q)),
+             λ y q. (λ z. (zeros y q).0 z ∙ sym value, λ e. (zeros y q).1 (e ∙ value))) in
+      let before = checked-plan (bit (mask-of g)) pre f keep log P order cert [ penalty, f 10 ] x in
+      let probe = factor penalty [ f 10 ] (Locked keep log P) w Z exact x in
+      ((λ h. let r = probe.0 (before.0 h) in (r.0, λ y q. (r.1 y q).0)),
+       λ h. before.1 (probe.1 (h.0, λ y q. (h.1 y q, λ _. tt))))
+
+-- A feasible probe may remove a main tie even when another optimum
+-- survives. Hence checking feasibility alone does not give preservation.
+pub feasible-loses-tie :
+    Best (λ _. 𝟘) (λ (_ : Bool). Unit) true
+    × Best (λ _. 𝟘) (λ (y : Bool). Unit × (y ≡ false)) false
+    × (¬ (Best (λ _. 𝟘) (λ (y : Bool). Unit × (y ≡ false)) true))
+feasible-loses-tie =
+    ((tt, λ y _. ≤_refl 𝟘), ((tt, refl), λ y _. ≤_refl 𝟘), λ h. true≢false h.0.1)
+
+-- Instantiate the extra priority with the actual joint zero-row
+-- semantics for arbitrarily many targeted coordinates (including none).
+mod _ {I A : Type 0} where
+  pub zero-spills : (js : List I) (amount : I → ℚ)
+      → On js (λ j. 𝟘 ≤ amount j) → On js (λ j. amount j ≡ 𝟘) ↔ (spill-sum js amount ≡ 𝟘)
+  unfolding dot
+  zero-spills [] amount nonneg = (λ _. refl, λ _. tt)
+  zero-spills (j ∷ js) amount nonneg =
+      (λ all. ap₂ Q.◌+◌ (mul-one (amount j) ∙ all.0)
+          ((zero-spills js amount nonneg.1).0 all.1) ∙ add-zero 𝟘,
+       zero-penalty (j ∷ js) amount nonneg)
+
+  pub joint-probe : (g : Features) (f : ℕ → A → ℚ)
+      (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P : A → Type 0)
+      → labels log ≡ schedule (mask-of g) → Verified f keep log P
+      → (js : List I) (amount : A → I → ℚ)
+      → ((x : A) → Locked keep log P x → On js (λ j. 𝟘 ≤ amount x j))
+      → (w : A) → Locked keep log P w → On js (λ j. amount w j ≡ 𝟘)
+      → (x : A)
+      → Optimal (scores (masked (bit (mask-of g)) f) pre ++ [ (λ y. spill-sum js (amount y)), f 10 ]) P x
+        ↔ Best (f 10) (λ y. Locked keep log P y × On js (λ j. amount y j ≡ 𝟘)) x
+  joint-probe g f keep log P order cert js amount nonneg =
+      eleven-with-probe g f keep log P (λ y. On js (λ j. amount y j ≡ 𝟘)) order cert
+        (λ y. spill-sum js (amount y)) (λ y p. penalty-nonnegative js (amount y) (nonneg y p))
+          (λ y p. zero-spills js (amount y) (nonneg y p))
+
+-- Relate each successful dispatch in the loop to the ordered log used
+-- above. The settled/verified flags can change after each callback.
+-- The first command at least 10 ends the required prefix; it is either
+-- the optional joint probe or the unconditional main solve.
+abbrev pub Emits : ℕ → ℕ → List ℕ → Type 0
+Emits mask cursor [] =
+    (s : Bool) × (v : Bool) × (10 ≤ₙ command mask cursor false true s v)
+Emits mask cursor (i ∷ ks) =
+    (s : Bool) × (v : Bool) × (i <ₙ 10) × (command mask cursor false true s v ≡ i)
+      × Emits mask (i + 1) ks
+
+abbrev Increasing : ℕ → List ℕ → Type 0
+Increasing cursor [] = Unit
+Increasing cursor (i ∷ ks) = (cursor ≤ₙ i) × (i <ₙ 10) × Increasing (i + 1) ks
+
+earlier : (c d : ℕ) (ks : List ℕ) → c ≤ₙ d → Increasing d ks → Increasing c ks
+earlier c d [] h order = tt
+earlier c d (i ∷ ks) h order = (omega order.0, order.1, order.2)
+
+sorted : (active : ℕ → Bool) (c n : ℕ) → c + n ≤ₙ 10
+    → Increasing c (enabled active (slots c n))
+sorted active c zero max = tt
+sorted active c (suc n) max =
+    branch (active c) (enabled active (slots (c + 1) n)) (sorted active (c + 1) n omega)
+  where
+    branch : (b : Bool) (ks : List ℕ) → Increasing (c + 1) ks
+        → Increasing c (cond b (c ∷ ks) ks)
+    branch true ks ord = (omega, omega, ord)
+    branch false ks ord = earlier c (c + 1) ks omega ord
+
+-- Earlier slots have been consumed. They can never be returned from
+-- this cursor or any later cursor, for any choice of terminal command.
+abbrev Remaining : ℕ → ℕ → List ℕ → Type 0
+Remaining mask cursor pending =
+    (n end : ℕ) → cursor ≤ₙ n → scan mask n end 0 10 ≡ next n end pending
+
+advance : (mask cursor i : ℕ) (ks : List ℕ) → cursor ≤ₙ i → Remaining mask cursor (i ∷ ks)
+    → Remaining mask (i + 1) ks
+advance mask cursor i ks lo rem n end h =
+    let skip : leb n i ≡ false = grind in
+    rem n end omega ∙ ap (λ b. cond b i (next n end ks)) skip
+
+first : (mask cursor : ℕ) (ks : List ℕ) → Remaining mask cursor ks
+    → (s v : Bool) → command mask cursor false true s v ≡ next cursor (finish cursor s v) ks
+first mask cursor ks rem s v =
+    let ok : failure cursor false true ≡ 0 = grind in
+    let end = finish cursor s v in
+    let a = scan mask cursor end 0 10 in
+    ap (a +◌) ok ∙ (let e : a + 0 ≡ a = omega in e) ∙ rem cursor end omega
+
+terminal : (cursor : ℕ) (s v : Bool) → 10 ≤ₙ finish cursor s v
+terminal cursor s v = grind
+
+issued : (mask cursor i : ℕ) (ks : List ℕ) → cursor ≤ₙ i → Remaining mask cursor (i ∷ ks)
+    → (s v : Bool) → command mask cursor false true s v ≡ i
+issued mask cursor i ks lo rem s v =
+    let take : leb cursor i ≡ true = grind in
+    first mask cursor (i ∷ ks) rem s v ∙ ap (λ b. cond b i (next cursor (finish cursor s v) ks)) take
+
+force : (mask c : ℕ) (js ks : List ℕ)
+    → Increasing c ks → Remaining mask c ks → Emits mask c js → js ≡ ks
+force mask c [] [] ord rem run = refl
+force mask c [] (k ∷ ks) ord rem run =
+    let taken = issued mask c k ks ord.0 rem run.0 run.1 in
+    let bad = subst (λ j. 10 ≤ₙ j) taken run.2 in
+    absurd (omega ord.1)
+force mask c (j ∷ js) [] ord rem run =
+    let end = sym (first mask c [] rem run.0 run.1) ∙ run.3 in
+    let bad = subst (λ n. 10 ≤ₙ n) end (terminal c run.0 run.1) in
+    absurd (omega run.2)
+force mask c (j ∷ js) (k ∷ ks) ord rem run =
+    let same = sym run.3 ∙ issued mask c k ks ord.0 rem run.0 run.1 in
+    let tail = subst (λ i. Emits mask (i + 1) js) same run.4 in
+    ap₂ ◌∷◌ same (force mask (k + 1) js ks ord.2 (advance mask c k ks ord.0 rem) tail)
+
+realize : (mask c : ℕ) (ks : List ℕ) → Increasing c ks → Remaining mask c ks → Emits mask c ks
+realize mask c [] ord rem =
+    (false, false, subst (λ n. 10 ≤ₙ n) (sym (first mask c [] rem false false))
+       (terminal c false false))
+realize mask c (k ∷ ks) ord rem =
+    (false, false, ord.1, issued mask c k ks ord.0 rem false false,
+      realize mask (k + 1) ks ord.2 (advance mask c k ks ord.0 rem))
+
+pub dispatch-order : (mask : ℕ) (js : List ℕ) → Emits mask 0 js ↔ (js ≡ schedule mask)
+dispatch-order mask js =
+    let ord = sorted (bit mask) 0 10 omega in
+    let rem : Remaining mask 0 (schedule mask) = λ n end _. scan-exact mask n end 0 10 in
+    (force mask 0 js (schedule mask) ord rem,
+     λ eq. subst (Emits mask 0) (sym eq) (realize mask 0 (schedule mask) ord rem))
+
+pub phaseplan : {A : Type 0} → (g : Features) (f : ℕ → A → ℚ)
+    (keep : ℕ → A → A → Type 0) (log : List (ℕ × A)) (P : A → Type 0)
+    → Emits (mask-of g) 0 (labels log) → Verified f keep log P → (x : A)
+    → Optimal (eleven g f) P x ↔ Best (f 10) (Locked keep log P) x
+phaseplan g f keep log P run =
+    eleven-stages g f keep log P ((dispatch-order (mask-of g) (labels log)).0 run)
+
+-- The host splits the low command and the sticky failure flag by
+-- remainder and comparison with 16. A failure never reorders slots.
+bounded : (c end cursor : ℕ) (ks : List ℕ)
+    → Increasing c ks → end ≤ₙ 11 → next cursor end ks ≤ₙ 11
+bounded c end cursor [] ord h = h
+bounded c end cursor (k ∷ ks) ord h =
+    branch (leb cursor k) (bounded (k + 1) end cursor ks ord.2 h)
+  where
+    branch : (b : Bool) → next cursor end ks ≤ₙ 11
+        → cond b k (next cursor end ks) ≤ₙ 11
+    branch true tail = omega ord.1
+    branch false tail = tail
+
+pub decode : (mask cursor : ℕ) (failed passed settled verified : Bool)
+    → (command mask cursor failed passed settled verified % 16
+        ≡ next cursor (finish cursor settled verified) (schedule mask))
+      × ((16 ≤ₙ command mask cursor failed passed settled verified)
+        ↔ (failure cursor failed passed ≡ 16))
+decode mask cursor failed passed settled verified =
+    let end = finish cursor settled verified in
+    let bound : finish cursor settled verified ≤ₙ 11 = grind in
+    let lo = next cursor end (schedule mask) in
+    let ok = bounded 0 end cursor (schedule mask) (sorted (bit mask) 0 10 omega) bound in
+    let flag = failure cursor failed passed in
+    let split = dispatch mask cursor failed passed settled verified in
+    subst (λ n. ((n % 16) ≡ lo) × ((16 ≤ₙ n) ↔ (flag ≡ 16))) (sym split)
+      (separate lo (failed || (ltb 0 cursor && leb cursor 10 && not passed)) ok)
+  where
+    separate : (n : ℕ) (b : Bool) → n ≤ₙ 11
+        → (((n + cond b 16 0) % 16) ≡ n)
+          × ((16 ≤ₙ (n + cond b 16 0)) ↔ (◌≡◌ {A = ℕ} (cond b 16 0) 16))
+    separate n true h = (omega, (λ _. refl, λ _. omega))
+    separate n false h = (omega, (λ bad. absurd omega, λ bad. absurd omega))

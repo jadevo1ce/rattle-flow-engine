@@ -1,0 +1,313 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Term = (u64, i64);
+type Row = (u32, u32);
+
+// The host packs exponents in radix 2^24 with one guard bit per
+// coordinate. This kernel also permits a partial third coordinate.
+fn valid(k: u64) -> bool
+    ensures { result ≡ true ↔ specs.valid k }
+{
+    k < 9223372036854775808 && k % 16777216 < 8388608 && (k / 16777216) % 16777216 < 8388608
+}
+
+fn product(a: Term, b: Term, sub: bool) -> Option<Term>
+    ensures {
+        (t : specs.Term) → result ≡ Some t → t ≡ specs.product a b sub × specs.valid t.0
+    }
+{
+    let Some(k) = a.0.checked_add(b.0) else { return None; };
+    if !valid(k) { return None; }
+    let Some(p) = a.1.checked_mul(b.1) else { return None; };
+    if sub {
+        let Some(q) = 0i64.checked_sub(p) else { return None; };
+        Some((k,q))
+    } else { Some((k,p)) }
+}
+
+// One plus the index of a live entry. No hash or iteration order can
+// change the point at which two coefficients cancel.
+fn locate(xs: &[Term], s: usize, n: usize, key: u64) -> usize
+    requires { s + n ≤ length xs.now }
+    ensures { result ≤ n × result ≡ specs.locate xs.now s key n }
+{
+    let mut j = 0usize;
+    let mut hit = 0usize;
+    while j < n {
+        if xs[s+j].0 == key { hit = j + 1; }
+        j += 1;
+    }
+    hit
+}
+
+// Stable deletion. A later re-insertion of the same monomial appends.
+fn erase(xs: &mut [Term], s: usize, n: usize)
+    requires { s + n < length xs.old }
+    ensures { xs.new ≡ specs.erase xs.old s n }
+{
+    let mut j = 0usize;
+    while j < n {
+        xs[s+j] = xs[s+j+1];
+        j += 1;
+    }
+}
+
+fn insert(xs: &mut [Term], s: usize, n: usize, t: Term) -> Option<usize>
+    requires { s + 128 ≤ length xs.old × n ≤ 128 }
+    ensures {
+        (m : ℕ) → result ≡ Some m → m ≤ 128 × (xs.new,m) ≡ specs.insert xs.old s n t
+    }
+{
+    if t.1 == 0 { return Some(n); }
+    let h = locate(xs,s,n,t.0);
+    if h == 0 {
+        if n == 128 { return None; }
+        xs[s+n] = t;
+        return Some(n + 1);
+    }
+    let i = s + h - 1;
+    let Some(y) = t.1.checked_add(xs[i].1) else { return None; };
+    if y == 0 {
+        erase(xs,i,n-h);
+        return Some(n-1);
+    }
+    xs[i] = (t.0,y);
+    Some(n)
+}
+
+fn inner(xs: &mut [Term], s: usize, n: usize, a: Term, b: Row, sub: bool) -> Option<usize>
+    requires { s + 128 ≤ length xs.old × n ≤ 128 × b.0 + b.1 ≤ length xs.old }
+    ensures {
+        (m : ℕ) → result ≡ Some m → m ≤ 128 × (xs.new,m) ≡ specs.inner (xs.old,n) s a b.0 sub b.1
+    }
+    ensures safety {
+        (m : ℕ) → result ≡ Some m → specs.Inner (xs.old,n) s a b.0 sub b.1
+    }
+{
+    let mut j = 0usize;
+    let mut used = n;
+    while j < b.1 as usize {
+        let Some(t) = product(a,xs[b.0 as usize + j],sub) else { return None; };
+        let Some(count) = insert(xs,s,used,t) else { return None; };
+        used = count;
+        j += 1;
+    }
+    Some(used)
+}
+
+fn outer(xs: &mut [Term], s: usize, n: usize, a: Row, b: Row, sub: bool) -> Option<usize>
+    requires {
+        s + 128 ≤ length xs.old × n ≤ 128
+        × a.0 + a.1 ≤ length xs.old × b.0 + b.1 ≤ length xs.old
+    }
+    ensures {
+        (m : ℕ) → result ≡ Some m → m ≤ 128 × (xs.new,m) ≡ specs.outer (xs.old,n) s a.0 b sub a.1
+    }
+    ensures safety {
+        (m : ℕ) → result ≡ Some m → specs.Outer (xs.old,n) s a.0 b sub a.1
+    }
+{
+    let mut i = 0usize;
+    let mut used = n;
+    while i < a.1 as usize {
+        let x = xs[a.0 as usize + i];
+        let Some(count) = inner(xs,s,used,x,b,sub) else { return None; };
+        used = count;
+        i += 1;
+    }
+    Some(used)
+}
+
+type Job = (usize, usize, usize, bool);
+
+// Rows 36,37,38 store ab,ac,bc in that order. Keep ab even when
+// ac^2 - ab*bc vanishes identically.
+fn quad(i: usize) -> Job
+    ensures { result ≡ specs.quad i }
+{
+    if i == 0 { return (36,2,4,false); }
+    if i == 1 { return (36,1,5,true); }
+    if i == 2 { return (37,2,3,false); }
+    if i == 3 { return (37,0,5,true); }
+    if i == 4 { return (38,1,3,false); }
+    if i == 5 { return (38,0,4,true); }
+    if i == 6 { return (39,37,37,false); }
+    (39,36,38,true)
+}
+
+// The power of u alternates between 36 and 37, the Horner polynomial
+// between 38 and 39. If u is the caller's unit object, power remains 1.
+fn linear(mode: u32, d: usize, i: usize, part: usize) -> Job
+    requires { d ≤ 32 }
+    ensures { result ≡ specs.linear mode d i part }
+{
+    if i >= d { return (0,0,0,false); }
+    let parity = i % 2;
+    if part == 0 {
+        let base = if i == 0 { 35 } else { 37 - parity };
+        return (36 + parity,base,1,false);
+    }
+    let dest = 38 + parity;
+    if part == 1 {
+        let power = if mode == 2 { 35 } else { 36 + parity };
+        return (dest,power,d + 1 - i,false);
+    }
+    let prev = if i == 0 { d + 2 } else { 39 - parity };
+    (dest,0,prev,true)
+}
+
+fn command(mode: u32, d: usize, i: usize) -> Job
+    requires { d ≤ 32 }
+    ensures { result ≡ specs.command mode d i }
+{
+    if mode == 3 { return quad(i); }
+    if d == 1 {
+        if i == 0 { return (38,1,2,false); }
+        return (38,0,3,true);
+    }
+    if mode == 2 { return linear(mode,d,i / 2,i % 2 + 1); }
+    linear(mode,d,i / 3,i % 3)
+}
+
+fn steps(mode: u32, d: usize) -> usize
+    requires { d ≤ 32 }
+    ensures { result ≡ specs.steps mode d }
+{
+    if mode == 3 { return 8; }
+    if d == 1 || mode == 2 { 2 * d } else { 3 * d }
+}
+
+fn perform(op: Job, rs: &mut [Row], xs: &mut [Term], work: u32, limit: u32) -> Option<u32>
+    requires { length rs.old ≡ 40 × length xs.old ≡ 1025 }
+    ensures {
+        (w : ℕ) → result ≡ Some w → w ≤ limit ×
+        (rs.new,xs.new,w) ≡ specs.apply op (rs.old,xs.old,work)
+    }
+    ensures safety {
+        (w : ℕ) → result ≡ Some w → specs.Apply op (rs.old,xs.old,work)
+    }
+{
+    if op.0 < 36 || op.0 >= 40 || op.1 >= 40 || op.2 >= 40 { return None; }
+    let a = rs[op.1];
+    let b = rs[op.2];
+    if a.1 > 128 || b.1 > 128 || work > 16384 { return None; }
+    let next = work + a.1 * b.1;
+    if next > limit || next > 16384 { return None; }
+    let s = 512 + (op.0 - 36) * 128;
+    let ae = a.0 as usize + a.1 as usize;
+    let be = b.0 as usize + b.1 as usize;
+    if ae > 1025 || be > 1025 { return None; }
+    if (a.0 as usize) < s + 128 && ae > s { return None; }
+    if (b.0 as usize) < s + 128 && be > s { return None; }
+    let n = if op.3 {
+        let old = rs[op.0];
+        if old.0 as usize != s || old.1 > 128 { return None; }
+        old.1 as usize
+    } else { 0 };
+    let Some(count) = outer(xs,s,n,a,b,op.3) else { return None; };
+    rs[op.0] = (s as u32, count as u32);
+    Some(next)
+}
+
+// A caller may hand back scratch rows from a different degree.
+fn reset(mode: u32, d: usize, rs: &mut [Row])
+    requires { length rs.old ≡ 40 × d ≤ 32 }
+    ensures { rs.new ≡ specs.start mode d rs.old × specs.width mode d ≤ 40 }
+{
+    let n = if mode == 3 { 6 } else { d + 3 };
+    let mut i = 0usize;
+    while i < 40 - n {
+        rs[n+i] = (0,0);
+        i += 1;
+    }
+}
+
+fn inputs(mode: u32, d: usize, rs: &[Row], xs: &[Term]) -> bool
+    requires { length rs.now ≡ 40 × length xs.now ≡ 1025 × d ≤ 32 }
+    ensures { result ≡ true → specs.Inputs mode d rs.now xs.now }
+{
+    let count = if mode == 3 { 6 } else { d + 3 };
+    let mut i = 0usize;
+    let mut used = 0usize;
+    while i < count {
+        let r = rs[i];
+        if r.0 as usize != used || r.1 > 128 { return false; }
+        let end = used + r.1 as usize;
+        if end > 512 { return false; }
+        used = end;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < used {
+        let term = xs[j];
+        if !valid(term.0) || term.1 == 0 { return false; }
+        j += 1;
+    }
+    if mode == 2 {
+        let u = rs[1];
+        if u.1 != 1 || u.0 >= 512 { return false; }
+        let entry = xs[u.0 as usize];
+        if entry.0 != 0 || entry.1 != 1 { return false; }
+    }
+    true
+}
+
+// mode 1 is general linear, 2 is linear with a shared unit and 3 is
+// quadratic against quadratic. Work excludes the caller's dispatch and
+// emit charges. No partially evaluated row is valid on a zero return.
+pub fn psc_minor(mode: u32, degree: u32, limit: u32, rs: &mut [Row], xs: &mut [Term]) -> (u32,u32)
+    ensures inputs {
+        0 < result.0 → (length rs.old ≡ 40) × (specs.width mode degree ≤ 40)
+            × specs.Problem mode degree (specs.start mode degree rs.old) xs.old
+    }
+    ensures shape {
+        0 < result.0 → result.0 ≡ specs.finish mode degree × result.1 ≤ limit
+    }
+    ensures exact {
+        0 < result.0 → (rs.new,xs.new,result.1) ≡
+            specs.run mode degree (specs.start mode degree rs.old) xs.old (specs.steps mode degree)
+    }
+    ensures safety {
+        0 < result.0 → specs.Run mode degree (specs.start mode degree rs.old) xs.old (specs.steps mode degree)
+    }
+{
+    if mode < 1 || mode > 3 || degree < 1 || degree > 32 || (mode == 3 && degree != 2) { return (0,0); }
+    if rs.len() != 40 || xs.len() != 1025 { return (0,0); }
+    let d = degree as usize;
+    reset(mode,d,rs);
+    if !inputs(mode,d,rs,xs) { return (0,0); }
+    rs[35] = (1024,1);
+    xs[1024] = (0,1);
+    let count = steps(mode,d);
+    let mut work = 0u32;
+    let mut i = 0usize;
+    while i < count {
+        let op = command(mode,d,i);
+        let Some(next) = perform(op,rs,xs,work,limit) else { return (0,0); };
+        work = next;
+        i += 1;
+    }
+    let head = if mode == 3 { 39 } else { 38 + (degree - 1) % 2 };
+    (head,work)
+}
+
+fn main() -> u8 {
+    let mut xs = [(0u64,1i64); 1025];
+    let mut rs = [(0u32,0u32); 40];
+    rs[0] = (0,1);
+    rs[1] = (1,1);
+    rs[2] = (2,1);
+    rs[3] = (3,0);
+    rs[4] = (3,1);
+    xs[0] = (1,1);
+    xs[2] = (1,1);
+    let (head,work) = psc_minor(2,2,3,&mut rs,&mut xs);
+    if head != 39 || work != 3 || rs[39].1 != 2 { return 1; }
+    if xs[896].0 != 1 || xs[896].1 != 1 || xs[897].0 != 2 || xs[897].1 != 1 { return 2; }
+    if psc_minor(2,2,2,&mut rs,&mut xs).0 != 0 { return 3; }
+    rs[5] = (4,1);
+    if psc_minor(3,2,100,&mut rs,&mut xs).0 != 39 { return 4; }
+    if psc_minor(1,2,100,&mut rs,&mut xs).0 != 39 { return 5; }
+    0
+}

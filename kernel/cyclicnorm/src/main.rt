@@ -1,0 +1,463 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Term = (i64, u64);
+
+fn valid(terms: &[Term], n: usize) -> bool
+    ensures { result ≡ true → specs.valid terms.now n (length terms.now) }
+{
+    let mut j = 0usize;
+    while j < terms.len() {
+        let term = terms[j];
+        if term.0 == 0 || term.1 >= n as u64 { return false; }
+        if j > 0 && terms[j - 1].1 >= term.1 { return false; }
+        j += 1;
+    }
+    true
+}
+
+// Exactly one source digit contributes to residue r for this exponent.
+// B*T^n=A, so the multiplier is A for a wrap and B otherwise.
+fn add_term(sum: i128, t: Term, v: &[i64], n: usize, a: i64, b: i64, r: usize) -> Option<i128>
+    requires { r < n × n ≡ length v.now × n ≤ 96 }
+    ensures {
+        (x : ℤ) → result ≡ Some x → x ≡ sum +ℤ specs.entry t v.now n a b r
+    }
+{
+    if t.1 >= n as u64 { return None; }
+    let i = t.1 as usize;
+    let j = if r < i { r + n - i } else { r - i };
+    let factor = if r < i { a } else { b };
+    let y = v[j];
+    if y == 0 { return Some(sum); }
+    let p = t.0 as i128 * y as i128;
+    if factor == 1 { return sum.checked_add(p); }
+    let Some(product) = p.checked_mul(factor as i128) else { return None; };
+    sum.checked_add(product)
+}
+
+fn wide(terms: &[Term], v: &[i64], n: usize, a: i64, b: i64, r: usize) -> Option<i128>
+    requires { r < n × n ≡ length v.now × n ≤ 96 }
+    ensures {
+        (x : ℤ) → result ≡ Some x → x ≡ specs.dot terms.now v.now n a b r
+    }
+{
+    let mut sum = 0i128;
+    let mut j = 0usize;
+    while j < terms.len() {
+        let Some(next) = add_term(sum, terms[j], v, n, a, b, r) else { return None; };
+        sum = next;
+        j += 1;
+    }
+    Some(sum)
+}
+
+fn source(v: &[i64], n: usize, i: usize, r: usize) -> i64
+    requires { r < n × n ≡ length v.now × n ≤ 96 × i < n }
+    ensures { result ≡ specs.at v.now (cond (ltb r i) (r + n - i) (r - i)) }
+{
+    let j = if r < i { r + n - i } else { r - i };
+    v[j]
+}
+
+// Most image polynomials have two small terms. Keep their dot products
+// in Wasm's native i64 range. Restart this one residue in checked i128
+// whenever any of the sufficient bounds fails. MIN requests a retry,
+// including when the exact dot product really is i64::MIN.
+fn dot(terms: &[Term], v: &[i64], n: usize, a: i64, b: i64, r: usize) -> i64
+    requires { r < n × n ≡ length v.now × n ≤ 96 }
+    ensures {
+        result ≢ (pos 0 -ℤ pos 9223372036854775808) → result ≡ specs.dot terms.now v.now n a b r
+    }
+{
+    let mut sum = 0i64;
+    let mut j = 0usize;
+    while j < terms.len() {
+        let t = terms[j];
+        if t.1 >= n as u64 { return i64::MIN; }
+        let i = t.1 as usize;
+        let y = source(v, n, i, r);
+        let factor = if r < i { a } else { b };
+        if y != 0 {
+            if t.0 >= -32768 && t.0 <= 32767 && factor >= -32768 && factor <= 32767
+                && y >= -2147483648 && y <= 2147483647
+                && sum >= -4611686018427387904 && sum < 4611686018427387904 {
+                let p = t.0 * y;
+                let q = p * factor;
+                sum += q;
+            } else {
+                return i64::MIN;
+            }
+        }
+        j += 1;
+    }
+    sum
+}
+
+// Compute -n*W[0]/k, then multiply back before the value is published.
+fn trace(first: i128, n: usize, k: usize) -> Option<i64>
+    requires { 0 < k × k ≤ n × n ≤ 96 }
+    ensures {
+        (c : ℤ) → result ≡ Some c → c ≡ specs.coefficient first n k × specs.exact first n k c
+    }
+{
+    let Some(num) = first.checked_mul(0i128 - n as i128) else { return None; };
+    let Some(q) = num.checked_div(k as i128) else { return None; };
+    if q < i64::MIN as i128 || q > i64::MAX as i128 { return None; }
+    let c = q as i64;
+    if c as i128 * k as i128 != num { return None; }
+    Some(c)
+}
+
+fn initialize(v: &mut [i64])
+    requires { 0 < length v.old }
+    ensures { v.new ≡ specs.initial v.old }
+{
+    let mut i = 0usize;
+    while i < v.len() {
+        v[i] = 0;
+        i += 1;
+    }
+    v[0] = 1;
+}
+
+fn copy(w: &[i64], v: &mut [i64])
+    requires { length v.old ≡ length w.now }
+    ensures { v.new ≡ specs.copy w.now v.old (length w.now) }
+{
+    let mut i = 0usize;
+    while i < w.len() {
+        v[i] = w[i];
+        i += 1;
+    }
+}
+
+// V and W are linear in n. The input is sparse and no multiplication
+// matrix is formed. Only the next completed V must fit in i64.
+fn advance(terms: &[Term], n: usize, a: i64, b: i64, k: usize,
+           v: &mut [i64], w: &mut [i64]) -> Option<i64>
+    requires { 0 < k × k ≤ n × n ≤ 96 × n ≡ length v.old × n ≡ length w.old }
+    ensures {
+        (c : ℤ) → result ≡ Some c →
+        (v.new,w.new,c) ≡ specs.advance terms.now n a b k v.old w.old
+        × specs.exact (specs.dot terms.now v.old n a b 0) n k c
+    }
+{
+    let Some(first) = wide(terms, v, n, a, b, 0) else { return None; };
+    let Some(c) = trace(first, n, k) else { return None; };
+    let Some(low) = first.checked_add(c as i128) else { return None; };
+    if low < i64::MIN as i128 || low > i64::MAX as i128 { return None; }
+    w[0] = low as i64;
+    let mut i = 0usize;
+    while i < n - 1 {
+        let small = dot(terms, v, n, a, b, i + 1);
+        if small == i64::MIN {
+            let Some(value) = wide(terms, v, n, a, b, i + 1) else { return None; };
+            if value < i64::MIN as i128 || value > i64::MAX as i128 { return None; }
+            w[i + 1] = value as i64;
+        } else {
+            w[i + 1] = small;
+        }
+        i += 1;
+    }
+    copy(w, v);
+    Some(c)
+}
+
+fn vanishes(v: &[i64]) -> bool
+    ensures { result ≡ true → specs.zeroes v.now (length v.now) }
+{
+    let mut j = 0usize;
+    while j < v.len() {
+        if v[j] != 0 { return false; }
+        j += 1;
+    }
+    true
+}
+
+pub fn cyclic_norm(terms: &[Term], n: usize, a: i64, b: i64,
+                   out: &mut [i64], v: &mut [i64], w: &mut [i64]) -> bool
+    ensures shape {
+        result ≡ true → 2 ≤ n × n ≤ 96 × 0 < length terms.now × length terms.now ≤ n
+        × pos 0 <ℤ a × pos 0 <ℤ b × length out.new ≡ n + 1
+        × specs.valid terms.now n (length terms.now)
+    }
+    ensures exact {
+        result ≡ true → specs.accepted terms.now n a b out.old v.old w.old out.new v.new w.new
+    }
+{
+    if n < 2 || n > 96 || a <= 0 || b <= 0 || terms.len() == 0 || terms.len() > n { return false; }
+    if out.len() != n + 1 || v.len() != n || w.len() != n { return false; }
+    if !valid(terms, n) { return false; }
+    initialize(v);
+    out[n] = 1;
+    let mut t = 0usize;
+    while t < n {
+        let Some(c) = advance(terms, n, a, b, t + 1, v, w) else { return false; };
+        out[n - (t + 1)] = c;
+        t += 1;
+    }
+    vanishes(v)
+}
+
+// Signed base-2^32 expansion. The digits may have different signs.
+// Every carry and every quotient is replayed by multiplication back.
+fn split(x: i64, d: i64) -> Option<(i64, i64)>
+    requires { pos 0 <ℤ d }
+    ensures { (q r : ℤ) → result ≡ Some (q,r) → q ≡ specs.quot x d × r ≡ x -ℤ q *ℤ d }
+{
+    let Some(q) = x.checked_div(d) else { return None; };
+    let Some(value) = q.checked_mul(d) else { return None; };
+    let Some(r) = x.checked_sub(value) else { return None; };
+    Some((q,r))
+}
+
+// Accumulate one contiguous source coefficient. A sparse term selects
+// a single cyclic offset for the entire slot, including every digit.
+fn accumulate(v: &[i64], w: &mut [i64], src: usize, dst: usize,
+              width: usize, factor: i64, first: bool) -> bool
+    requires { src ≤ 12288 × dst ≤ 12288 × width ≤ 128 }
+    ensures { result ≡ true → w.new ≡ specs.accum v.now w.old src dst factor first width }
+{
+    if factor < -8388607 || factor > 8388607 { return false; }
+    if src + width > v.len() || dst + width > w.len() { return false; }
+    let mut j = 0usize;
+    while j < width {
+        let x = v[src + j];
+        let y = if first { 0i64 } else { w[dst + j] };
+        if x < -549755813888 || x > 549755813888
+           || y < -4611686018427387904 || y > 4611686018427387903 { return false; }
+        w[dst + j] = y + x * factor;
+        j += 1;
+    }
+    true
+}
+
+fn emit_term(term: Term, n: usize, a: i64, b: i64, r: usize, width: usize,
+             v: &[i64], w: &mut [i64], first: bool) -> bool
+    requires { r < n × n ≤ 96 × width ≤ 128 }
+    ensures { result ≡ true → w.new ≡ specs.emit term n a b r width v.now w.old first }
+{
+    if term.1 >= n as u64 { return false; }
+    let i = term.1 as usize;
+    let k = if r < i { r + n - i } else { r - i };
+    let factor = if r < i { a } else { b };
+    let Some(scale) = term.0.checked_mul(factor) else { return false; };
+    let src = k * width;
+    let dst = r * width;
+    if src > 12288 || dst > 12288 { return false; }
+    accumulate(v,w,src,dst,width,scale,first)
+}
+
+fn normalize(w: &mut [i64], dst: usize, width: usize) -> bool
+    requires { dst ≤ 12288 × width ≤ 128 }
+    ensures { result ≡ true → (w.new,pos 0) ≡ specs.normal w.old dst width }
+{
+    if dst + width > w.len() { return false; }
+    let mut carry = 0i64;
+    let mut j = 0usize;
+    while j < width {
+        let x = w[dst+j];
+        if x < -4611686018427387904 || x > 4611686018427387903
+            || carry < -2147483647 || carry > 2147483647 { return false; }
+        let t = x + carry;
+        let q = t / 4294967296;
+        if q < -2147483647 || q > 2147483647 { return false; }
+        w[dst+j] = t - q * 4294967296;
+        carry = q;
+        j += 1;
+    }
+    carry == 0
+}
+
+fn block(terms: &[Term], n: usize, a: i64, b: i64, r: usize, width: usize,
+         v: &[i64], w: &mut [i64]) -> bool
+    requires { r < n × n ≤ 96 × width ≤ 128 }
+    ensures {
+        result ≡ true → (w.new,pos 0) ≡ specs.block terms.now n a b r width v.now w.old width
+    }
+{
+    if terms.len() == 0 { return false; }
+    let mut h = 0usize;
+    while h < terms.len() {
+        if !emit_term(terms[h],n,a,b,r,width,v,w,h == 0) { return false; }
+        h += 1;
+    }
+    let dst = r * width;
+    if dst > 12288 { return false; }
+    normalize(w,dst,width)
+}
+
+fn trace_digit(rem: i64, value: i64, n: i64, k: i64) -> Option<(i64,i64,i64)>
+    requires { pos 0 <ℤ k }
+    ensures {
+        (q next sum : ℤ) → result ≡ Some (q,next,sum) →
+        (q,next,sum) ≡ specs.trace_digit rem value n k
+    }
+{
+    let Some(top) = rem.checked_mul(4294967296) else { return None; };
+    let Some(p) = value.checked_mul(n) else { return None; };
+    let Some(x) = top.checked_sub(p) else { return None; };
+    let Some((q,next)) = split(x,k) else { return None; };
+    let Some(sum) = value.checked_add(q) else { return None; };
+    Some((q,next,sum))
+}
+
+// Divide -n*W[0] by k, propagating the signed remainder from high
+// to low. The resulting coefficient need not be canonical: the next
+// convolution normalizes all digits before the next division.
+fn wide_trace(n: usize, k: usize, width: usize, out: &mut [i64], w: &mut [i64]) -> bool
+    requires { 0 < k × k ≤ n × n ≤ 96 × width ≤ 128 }
+    ensures {
+        result ≡ true → (out.new,w.new,pos 0) ≡ specs.wtrace n k width out.old w.old width
+    }
+{
+    let mut rem = 0i64;
+    let mut i = 0usize;
+    while i < width {
+        let j = width - (i + 1);
+        let at = (n-k)*width + j;
+        if j >= w.len() || at >= out.len() { return false; }
+        let Some((q,next,sum)) = trace_digit(rem,w[j],n as i64,k as i64) else { return false; };
+        out[at] = q;
+        w[j] = sum;
+        rem = next;
+        i += 1;
+    }
+    rem == 0
+}
+
+fn wide_step(terms: &[Term], n: usize, a: i64, b: i64, width: usize, k: usize,
+             out: &mut [i64], v: &mut [i64], w: &mut [i64]) -> bool
+    requires { 0 < k × k ≤ n × n ≤ 96 × width ≤ 128 × length v.old ≡ length w.old }
+    ensures {
+        result ≡ true → (out.new,v.new,w.new) ≡ specs.wstep terms.now n a b width k out.old v.old w.old
+            × specs.whole terms.now n a b width k out.old v.old w.old
+    }
+{
+    let mut r = 0usize;
+    while r < n {
+        if !block(terms,n,a,b,r,width,v,w) { return false; }
+        r += 1;
+    }
+    if !wide_trace(n,k,width,out,w) { return false; }
+    copy(w,v);
+    true
+}
+
+// The monic coefficient is implicit. All three work areas are n*width
+// signed digits; the host consumes nothing before the final zero test.
+pub fn cyclic_wide(terms: &[Term], n: usize, a: i64, b: i64, width: usize,
+                   out: &mut [i64], v: &mut [i64], w: &mut [i64]) -> bool
+    ensures shape {
+        result ≡ true → 2 ≤ n × n ≤ 96 × 0 < width × width ≤ 128 ×
+            0 < length terms.now × length terms.now ≤ n × pos 0 <ℤ a × pos 0 <ℤ b ×
+            length out.new ≡ n * width × specs.valid terms.now n (length terms.now)
+    }
+    ensures exact {
+        result ≡ true → specs.waccepted terms.now n a b width out.old v.old w.old out.new v.new w.new
+    }
+{
+    if n < 2 || n > 96 || a <= 0 || b <= 0 || terms.len() == 0 || terms.len() > n { return false; }
+    if width < 1 || width > 128 { return false; }
+    let size = n * width;
+    if size == 0 || out.len() != size || v.len() != size || w.len() != size { return false; }
+    if !valid(terms,n) { return false; }
+    initialize(v);
+    let mut t = 0usize;
+    while t < n {
+        if !wide_step(terms,n,a,b,width,t+1,out,v,w) { return false; }
+        t += 1;
+    }
+    vanishes(v)
+}
+
+// Translation of a narrow monic relation, packed into wide slots.
+// One descending row adds shift times the next (already updated) slot.
+// Carries never escape the signed fixed-width representation.
+fn shift_slot(slots: &mut [i64], width: usize, j: usize, shift: i64) -> bool
+    requires { width ≤ 128 × j < 96 × pos 0 -ℤ pos 16777216 ≤ℤ shift × shift ≤ℤ pos 16777216 }
+    ensures { result ≡ true → (slots.new,pos 0) ≡ specs.shift_slot slots.old width j shift width }
+{
+    let start = j * width;
+    let mut carry = 0i64;
+    let mut k = 0usize;
+    while k < width {
+        let index = start + k;
+        if index + width >= slots.len() { return false; }
+        let x = slots[index];
+        let y = slots[index + width];
+        if x < -4294967296 || x > 4294967296 || y < -4294967296 || y > 4294967296
+            || carry < -33554432 || carry > 33554432 { return false; }
+        let t = x + y * shift + carry;
+        let q = t / 4294967296;
+        if q < -33554432 || q > 33554432 { return false; }
+        slots[index] = t - q * 4294967296;
+        carry = q;
+        k += 1;
+    }
+    carry == 0
+}
+
+fn shift_row(slots: &mut [i64], width: usize, n: usize, count: usize, shift: i64) -> bool
+    requires { width ≤ 128 × count ≤ n × n ≤ 96 × pos 0 -ℤ pos 16777216 ≤ℤ shift × shift ≤ℤ pos 16777216 }
+    ensures {
+        result ≡ true → slots.new ≡ specs.shift_row slots.old width n shift count
+            × specs.slot_exact slots.old width n shift count
+    }
+{
+    let mut i = 0usize;
+    while i < count {
+        if !shift_slot(slots,width,n - (i+1),shift) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// For R(Z)=det(Z-B*Q(T)), a constant offset c gives R(Z-B*c).
+// Updating adjacent slots from high to low is Horner translation.
+pub fn cyclic_shift(slots: &mut [i64], n: usize, width: usize, shift: i64) -> bool
+    ensures {
+        result ≡ true → 2 ≤ n × n ≤ 96 × 2 ≤ width × width ≤ 128 ×
+        length slots.new ≡ (n + 1) * width × slots.new ≡ specs.translated slots.old width n shift n
+        × specs.shift_exact slots.old width n shift n
+    }
+{
+    if n < 2 || n > 96 || width < 2 || width > 128 || slots.len() != (n+1)*width { return false; }
+    if shift < -16777216 || shift > 16777216 { return false; }
+    let mut t = 0usize;
+    while t < n {
+        if !shift_row(slots,width,n,n-t,shift) { return false; }
+        t += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut out = [7i64; 3];
+    let mut v = [9i64; 2];
+    let mut w = [4i64; 2];
+    if !cyclic_norm(&[(1,0),(1,1)], 2, 2, 1, &mut out, &mut v, &mut w) { return 1; }
+    if out[0] != -1 || out[1] != -2 || out[2] != 1 || v[0] != 0 || v[1] != 0 { return 2; }
+    if !cyclic_norm(&[(1,1)], 2, 3, 5, &mut out, &mut v, &mut w) { return 3; }
+    if out[0] != -15 || out[1] != 0 || out[2] != 1 { return 4; }
+    if cyclic_norm(&[(1,1),(2,1)], 2, 2, 1, &mut out, &mut v, &mut w) { return 5; }
+    if cyclic_norm(&[(i64::MAX,0)], 2, 2, 1, &mut out, &mut v, &mut w) { return 6; }
+    if trace(1, 3, 2).is_some() { return 7; }
+    let mut wo = [4i64; 4];
+    let mut wv = [4i64; 4];
+    let mut ww = [4i64; 4];
+    if !cyclic_wide(&[(1,0),(1,1)],2,2,1,2,&mut wo,&mut wv,&mut ww) { return 8; }
+    if wo[0] != -1 || wo[1] != 0 || wo[2] != -2 || wo[3] != 0 { return 9; }
+    let mut bad = [1i64,0];
+    if wide_trace(3,2,1,&mut wo,&mut bad) { return 10; }
+    let mut big = [0i64; 576];
+    let mut x = [0i64; 576];
+    let mut y = [0i64; 576];
+    if !cyclic_wide(&[(1,0),(1,2),(1,3)],96,2,1,6,&mut big,&mut x,&mut y) { return 11; }
+    if big[570] != -96 { return 12; }
+    let mut tr = [-2i64,0,0,0,1,0];
+    if !cyclic_shift(&mut tr,2,2,-1) { return 13; }
+    if tr[0] != -1 || tr[2] != -2 || tr[4] != 1 { return 14; }
+    0
+}

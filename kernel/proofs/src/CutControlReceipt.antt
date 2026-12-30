@@ -1,0 +1,713 @@
+-- Two-stage breakpoint supply. Groups and regions are named by their
+-- snapshot indices. As in causalSnapshot, names, live targets and saved
+-- provenance are frozen for the entire round. Solver success, freshness
+-- of the host snapshot and the values of physical flows are not inferred.
+use CutControlSpec as C
+use Flow.BreakpointStages as B
+use Flow.SupplySchedule as Q
+from Prim.Native.Nat use ℕ, zero, suc, ◌/◌, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from native.List use length, length-append, length-eq-zero_iff, get_or, set
+from std.Bool use Bool, true, false, cond, not, So, true≢false, false≢true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, map, ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌, inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+abbrev pub Frame : Type 0
+Frame = B.Snapshot ℕ ℕ
+
+-- sourcePicker traverses the transpose from every member of the
+-- destination region. A stale intermediate must still block the return.
+mod _ (s : Frame) where
+  pub data Blocked (region : ℕ) : ℕ → Type 0 where
+    member : {i : ℕ} → s.area i ≡ region → Blocked region i
+    up : {i j : ℕ} → Blocked region j → So (s.saved i j) → Blocked region i
+
+  reverse-path : (r i a : ℕ) → B.Ancestor s i a → Blocked r a → Blocked r i
+  reverse-path r i a (B.direct e) p = up p e
+  reverse-path r i a (B.earlier {j} path e) p = reverse-path r i j path (up p e)
+
+  pub transpose : (r i : ℕ) → Blocked r i ↔ ((a : ℕ) × B.Ancestor s i a × (s.area a ≡ r))
+  transpose r i = (forward r i, λ t. reverse-path r i t.0 t.1 (member t.2))
+    where
+      forward : (area k : ℕ) → Blocked area k →
+          (a : ℕ) × B.Ancestor s k a × (s.area a ≡ area)
+      forward area k (member e) = (k, B.direct (s.self k), e)
+      forward area k (up {j = j} path e) =
+          let t = forward area j path in (t.0, B.transitive s k j t.0 (B.direct e) t.1, t.2)
+
+  abbrev pub Selected : ℕ → ℕ → Type 0
+  Selected g i = So (s.live i) × So (s.feeds i (s.area g)) × ¬ Blocked (s.area g) i
+
+  pub picker : (g i : ℕ) → Selected g i ↔ B.Incoming s g i
+  picker g i = ((λ p. (p.0, p.1, λ a path same. p.2 ((transpose (s.area g) i).1 (a, path, same)))),
+    λ p. (p.0, p.1, λ cycle. let t = (transpose (s.area g) i).0 cycle in p.2 t.0 t.1 t.2))
+
+-- Every original driver/recipient row is inspected. A solver pin (2)
+-- alone never anchors an area. A nonempty region and all its recipients
+-- use the very same test, with opposite retention decisions.
+abbrev pub Has : {X : Type 0} → X → List X → Type 0
+Has x [] = ⊥
+Has x (y ∷ ys) = (x ≡ y) ⊎ Has x ys
+
+abbrev pub Enabling : Vec → Type 0
+Enabling xs = Has 1 xs ⊎ Has 3 xs
+
+pub trigger : (xs : Vec) (root : Bool) → C.activate xs root ≡ 2 ↔ Enabling xs
+trigger [] true = (λ h. absurd omega, λ e. elim e [ inl p ↦ absurd p | inr p ↦ absurd p ])
+trigger [] false = (λ h. absurd omega, λ e. elim e [ inl p ↦ absurd p | inr p ↦ absurd p ])
+trigger (x ∷ xs) root =
+    let step = trigger xs root in
+    let hot : (eqb x 1 || eqb x 3) ≡ true ↔ ((1 ≡ x) ⊎ (3 ≡ x)) =
+        (λ h. grind, λ h. elim h [ inl p ↦ grind | inr p ↦ grind ]) in
+    go (eqb x 1 || eqb x 3) refl step hot
+  where
+    go : (b : Bool) → (eqb x 1 || eqb x 3) ≡ b →
+        (C.activate xs root ≡ 2 ↔ Enabling xs) →
+        ((eqb x 1 || eqb x 3) ≡ true ↔ ((1 ≡ x) ⊎ (3 ≡ x))) →
+        (C.activate (x ∷ xs) root ≡ 2 ↔ Enabling (x ∷ xs))
+    go true e tail hot = (λ _. elim (hot.0 e) [ inl p ↦ inl (inl p) | inr p ↦ inr (inl p) ],
+        λ _. rw e refl)
+    go false e tail hot = (λ h. elim (tail.0 (rw e at h)) [ inl p ↦ inl (inr p) | inr p ↦ inr (inr p) ],
+        λ h. rw e (elim h [
+          inl q ↦ elim q [ inl p ↦ absurd (true≢false (sym (hot.1 (inl p)) ∙ e)) | inr p ↦ tail.1 (inl p) ] |
+          inr q ↦ elim q [ inl p ↦ absurd (true≢false (sym (hot.1 (inr p)) ∙ e)) | inr p ↦ tail.1 (inr p) ] ]))
+
+pub inoperative : (xs : Vec) (root : Bool) → ¬ Enabling xs → C.activate xs root ≡ cond root 1 0
+inoperative [] root inactive = refl
+inoperative (x ∷ xs) root inactive =
+    let step = inoperative xs root (λ h. inactive (elim h [
+      inl p ↦ inl (inr p) | inr p ↦ inr (inr p) ])) in
+    let p : 1 ≢ x = λ e. inactive (inl (inl e)) in
+    let q : 3 ≢ x = λ e. inactive (inr (inl e)) in
+    rw step grind
+
+abbrev pub on : ℕ → Bool
+on n = not (eqb n 0)
+
+activation : (xs : Vec) (root : Bool) → So (on (C.activate xs root)) ↔ (So root ⊎ Enabling xs)
+activation xs root =
+    let h : (C.activate xs root ≡ 2) ⊎ (C.activate xs root ≢ 2) = grind in
+    let rule = trigger xs root in
+    elim h [
+      inl p ↦ (λ _. inr (rule.0 p), λ _. rw p refl) |
+      inr p ↦ let stop : ¬ Enabling xs = λ yes. p (rule.1 yes) in
+        rw (inoperative xs root stop) (λ run. inl grind, λ q. elim q [
+          inl e ↦ rw e refl | inr y ↦ absurd (stop y) ]) ]
+
+image : (f : ℕ → ℕ) (xs : Vec) (y : ℕ) →
+    Has y (map f xs) ↔ ((i : ℕ) × Has i xs × (f i ≡ y))
+image f [] y = (λ h. absurd h, λ t. absurd t.1)
+image f (x ∷ xs) y =
+    let ih = image f xs y in
+    (λ h. elim h [
+       inl e ↦ (x, inl refl, sym e) |
+       inr p ↦ let u = ih.0 p in (u.0, inr u.1, u.2) ],
+     λ t. elim t.1 [
+       inl e ↦ inl (sym t.2 ∙ ap f e) | inr p ↦ inr (ih.1 (t.0, p, t.2)) ])
+
+mod _ (s : Frame) (g : ℕ) where
+  abbrev pub markers : ℕ → ℕ
+  markers i = cond (s.variable i (s.area g)) 1 0
+
+  -- ids enumerates sourcePicker's selected senders, not all driver ids.
+  -- If a region is rooted, a fixed-only input must not be confused
+  -- with an independent variable input in the causal dispatch packet.
+  pub incoming : (ids : Vec) → ((i : ℕ) → Has i ids ↔ Selected s g i) →
+      Enabling (map markers ids) ↔ ((i : ℕ) × B.Incoming s g i × So (s.variable i (s.area g)))
+  incoming ids picked =
+      let a = image markers ids 1 in
+      let b = image markers ids 3 in
+      (λ e. elim e [
+         inl p0 ↦ let t = a.0 p0 in
+            (t.0, (picker s g t.0).0 ((picked t.0).0 t.1), grind t.2) |
+         inr p1 ↦ let t = b.0 p1 in absurd (grind t.2) ],
+       λ t. inl (a.1 (t.0, (picked t.0).1 ((picker s g t.0).1 t.1), rw t.2 refl)))
+
+  pub active : (ids : Vec) → ((i : ℕ) → Has i ids ↔ Selected s g i) →
+      So (on (C.activate (map markers ids) (s.root (s.area g)))) ↔ B.Active s g
+  active ids picked =
+      let outer = activation (map markers ids) (s.root (s.area g)) in
+      let row = incoming ids picked in
+      (λ h. elim (outer.0 h) [ inl e ↦ inl e | inr p ↦ inr (row.0 p) ],
+       λ h. outer.1 (elim h [ inl e ↦ inl e | inr p ↦ inr (row.1 p) ]))
+
+  -- The second traversal follows only live vertices. A discovery rank
+  -- is a local FIFO witness (seed or earlier marked parent). Closure
+  -- alone would authorize a disconnected live cycle.
+  pub record Trace (marks : ℕ → Bool) : Type 0 where
+    pub depth : ℕ → ℕ
+    pub initial : (i : ℕ) → B.Active s g → Selected s g i → So (marks i)
+    pub closed : (i j : ℕ) → So (marks i) → So (s.saved i j) → So (s.live j) → So (marks j)
+    pub discovers : (j : ℕ) → So (marks j) →
+        (B.Active s g × Selected s g j) ⊎
+          ((i : ℕ) × So (marks i) × (depth i < depth j) × So (s.saved i j) × So (s.live j))
+
+  descent : (marks : ℕ → Bool) (tr : Trace marks) → (fuel i : ℕ) →
+      tr.depth i < fuel → So (marks i) → B.Cone s g i
+  descent marks tr zero i inside h = absurd omega
+  descent marks tr (suc fuel) i inside h =
+      elim (tr.discovers i h) [
+        inl u ↦ B.seed u.0 ((picker s g i).0 u.1) |
+        inr v ↦ B.extend (descent marks tr fuel v.0 (omega v.2) v.1) v.3 v.4 ]
+
+  pub reached : (marks : ℕ → Bool) → Trace marks → (i : ℕ) →
+      So (marks i) ↔ B.Cone s g i
+  reached marks tr i =
+      (descent marks tr (suc (tr.depth i)) i omega,
+       B.least_cone s g (λ x. So (marks x))
+         (λ x a e. tr.initial x a ((picker s g x).1 e)) tr.closed i)
+
+abbrev pub Packet : Type 0
+Packet = List (ℕ × ℕ)
+
+abbrev pub view : Frame → (ℕ → Bool) → Vec → Packet
+view s mark [] = []
+view s mark (i ∷ ids) =
+    let tail = view s mark ids in cond (mark i) ((i, s.revision i) ∷ tail) tail
+
+split-view : (s : Frame) (mark : ℕ → Bool) (xs ys : Vec) →
+    view s mark (xs ++ ys) ≡ view s mark xs ++ view s mark ys
+split-view s mark [] ys = refl
+split-view s mark (x ∷ xs) ys = rw (split-view s mark xs ys) (branch (mark x))
+  where
+    branch : (b : Bool) →
+        cond b ((x, s.revision x) ∷ (view s mark xs ++ view s mark ys))
+          (view s mark xs ++ view s mark ys) ≡
+        cond b ((x, s.revision x) ∷ view s mark xs) (view s mark xs) ++ view s mark ys
+    branch true = refl
+    branch false = refl
+
+-- Each captured entry appears at the precise prefix boundary in the
+-- planner's sorted order. No live, independent branch in the cone is
+-- dropped and no stale branch becomes active by virtue of a saved edge.
+pub ordered : (s : Frame) (g : ℕ) (marks : ℕ → Bool) → Trace s g marks →
+    (pre : Vec) (i : ℕ) (post : Vec) →
+      ((B.Version s g i (s.revision i)) × So (s.live i) × (s.area i ≢ s.area g) ×
+        (view s marks (pre ++ (i ∷ post)) ≡
+          view s marks pre ++ ((i, s.revision i) ∷ view s marks post))) ⊎
+      ((¬ B.Cone s g i) ×
+        (view s marks (pre ++ (i ∷ post)) ≡ view s marks pre ++ view s marks post))
+ordered s g marks tr pre i post =
+    let e = reached s g marks tr i in
+    let branch : (marks i ≡ true) ⊎ (marks i ≡ false) = grind in
+    rw (split-view s marks pre (i ∷ post))
+      (elim branch [
+        inl h ↦ let p = e.0 h in inl ((p, refl), B.live_member s g i p, B.independent s g i p, rw h refl) |
+        inr h ↦ inr (λ p. true≢false (sym (e.1 p) ∙ h), rw h refl) ])
+
+-- Query order is independent of the order in which the solve emitted
+-- flows. packet entries below are (group id, projection status), with
+-- 0 valid, 1 unavailable/unverified and 2 numeric-range-unavailable.
+abbrev pub lookup : ℕ → Packet → ℕ
+lookup i [] = 1
+lookup i (x ∷ flows) = cond (eqb i x.0) x.1 (lookup i flows)
+
+abbrev pub status : Packet → Vec → Vec
+status flows ids = map (λ i. lookup i flows) ids
+
+pub absent : (i : ℕ) (flows : Packet) → ¬ Has i (map (λ x. x.0) flows) → lookup i flows ≡ 1
+absent i [] noneHere = refl
+absent i (x ∷ flows) noneHere =
+    let h : i ≢ x.0 = λ e. noneHere (inl e) in
+    let tail = absent i flows (λ p. noneHere (inr p)) in grind
+
+pub first : (i : ℕ) (pre : Packet) (code : ℕ) (post : Packet) →
+    ¬ Has i (map (λ x. x.0) pre) → lookup i (pre ++ ((i, code) ∷ post)) ≡ code
+first i [] code post absentBefore = grind
+first i (x ∷ pre) code post absentBefore =
+    let h : i ≢ x.0 = λ e. absentBefore (inl e) in
+    let tail = first i pre code post (λ p. absentBefore (inr p)) in grind
+
+pub aligned : (pre : Vec) (i : ℕ) (post : Vec) (flows : Packet) →
+    status flows (pre ++ (i ∷ post)) ≡ status flows pre ++ (lookup i flows ∷ status flows post)
+aligned [] i post flows = refl
+aligned (x ∷ pre) i post flows = ap (lookup x flows ∷◌) (aligned pre i post flows)
+
+abbrev pub missing : Packet → Vec → Vec
+missing flows [] = []
+missing flows (i ∷ ids) = let r = missing flows ids in cond (eqb (lookup i flows) 0) r (i ∷ r)
+
+abbrev pub numeric : Packet → Vec → Bool
+numeric flows [] = false
+numeric flows (i ∷ ids) = eqb (lookup i flows) 2 || numeric flows ids
+
+pub coverage : (flows : Packet) (ids : Vec) (n : ℕ) (flag : Bool) →
+    C.projection (status flows ids) n flag ≡
+        (n + length (missing flows ids), numeric flows ids || flag)
+coverage flows [] n flag = let e : n + 0 ≡ n = omega in rw e refl
+coverage flows (i ∷ ids) n flag =
+    let test = eqb (lookup i flows) 0 in
+    let hit = eqb (lookup i flows) 2 in
+    let step = coverage flows ids (cond test n (suc n)) (hit || flag) in
+    let r = missing flows ids in
+    let count : (cond test n (suc n)) + length r ≡ n + length (cond test r (i ∷ r)) =
+        align test r in
+    let merge : (numeric flows ids || (hit || flag)) ≡ ((hit || numeric flows ids) || flag) = grind in
+    rw (step, count, merge) refl
+  where
+    align : (b : Bool) (r : Vec) →
+        cond b n (suc n) + length r ≡ n + length (cond b r (i ∷ r))
+    align false r = omega
+    align true r = refl
+
+pub numerical : (flows : Packet) (ids : Vec) → So (numeric flows ids) ↔
+    ((i : ℕ) × Has i ids × (lookup i flows ≡ 2))
+numerical flows [] = (λ h. absurd (false≢true h), λ p. absurd p.1)
+numerical flows (x ∷ ids) =
+    let step = numerical flows ids in
+    (λ h. let which : (lookup x flows ≡ 2) ⊎ So (numeric flows ids) = grind in
+      elim which [ inl p ↦ (x, inl refl, p) | inr q ↦
+        let t = step.0 q in (t.0, inr t.1, t.2) ],
+     λ t. elim t.1 [ inl h ↦ grind t.2 | inr p ↦ grind (step.1 (t.0, p, t.2)) ])
+
+pub gaps : (flows : Packet) (ids : Vec) (i : ℕ) → Has i (missing flows ids) ↔
+    (Has i ids × (lookup i flows ≢ 0))
+gaps flows [] i = (λ h. absurd h, λ p. absurd p.0)
+gaps flows (x ∷ ids) i =
+    let test : (eqb (lookup x flows) 0 ≡ true) ⊎ (eqb (lookup x flows) 0 ≡ false) = grind in
+    let step = gaps flows ids i in
+    elim test [
+      inl e ↦ rw e (λ h. (inr (step.0 h).0, (step.0 h).1),
+        λ t. elim t.0 [ inl p ↦ absurd (t.1 (ap (λ y. lookup y flows) p ∙ (eqb-eq-true_iff _ _).0 e)) |
+          inr p ↦ step.1 (p, t.1) ]) |
+      inr e ↦ rw e (λ h. elim h [
+          inl p ↦ (inl p, λ h0. absurd grind) | inr q ↦ (inr (step.0 q).0, (step.0 q).1) ],
+        λ t. elim t.0 [ inl p ↦ inl p | inr p ↦ inr (step.1 (p, t.1)) ]) ]
+
+abbrev pub count : Vec → Packet → ℕ
+count ids flows = length (missing flows ids)
+
+abbrev pub report : Vec → Packet → ℕ × Bool
+report ids flows = C.projection (status flows ids) 0 false
+
+pub accurate : (ids : Vec) (flows : Packet) → report ids flows ≡ (count ids flows, numeric flows ids)
+accurate ids flows =
+    let z : 0 + count ids flows ≡ count ids flows = omega in
+    let b : (numeric flows ids || false) ≡ numeric flows ids = grind in
+    rw (coverage flows ids 0 false, z, b) refl
+
+-- The two predicates below are the respective postconditions of
+-- supply.retry_projection and supply.prefer_retry. A basis issue only
+-- matters on the first pass and in the absence of a numeric reason.
+abbrev pub retry : Vec → Packet → Bool → Bool → Bool
+retry ids flows conflict basis =
+    let r = report ids flows in
+    let n = not conflict && r.1 in
+    let b = not conflict && ltb 0 r.0 && not n && basis in
+    not conflict && ltb 0 r.0 && (n || b)
+
+pub retry-rule : (ids : Vec) (flows : Packet) (conflict basis : Bool) →
+    So (retry ids flows conflict basis) ↔
+      ((conflict ≡ false) × (0 < count ids flows) ×
+        (So basis ⊎ ((i : ℕ) × Has i ids × (lookup i flows ≡ 2))))
+retry-rule ids flows conflict basis =
+    let numericIssue = numerical flows ids in
+    rw (accurate ids flows)
+      (λ h. (grind, grind, let survey : So basis ⊎ So (numeric flows ids) = grind in elim survey [
+        inl p ↦ inl p | inr p ↦ inr (numericIssue.0 p) ]),
+       λ t. elim t.2 [ inl p ↦ grind (t.0, t.1) | inr p ↦ grind (t.0, t.1, numericIssue.1 p) ])
+
+abbrev pub choose : Vec → Packet → Packet → Bool → Packet
+choose ids a b conflict = cond (not conflict && ltb (report ids b).0 (report ids a).0) b a
+
+-- The order of the drivers is changed once. A retry with the same
+-- number of missing flows keeps the first solve, even for disjoint gaps.
+-- All subsequent target lookups therefore use ONE joint solution.
+pub joint : (ids : Vec) (a b : Packet) (conflict : Bool) →
+    ((choose ids a b conflict ≡ a) × (So conflict ⊎ (count ids a ≤ count ids b))) ⊎
+    ((choose ids a b conflict ≡ b) × (conflict ≡ false) × (count ids b < count ids a))
+joint ids a b conflict =
+    let test : (not conflict && ltb (count ids b) (count ids a)) ≡ true ⊎
+               (not conflict && ltb (count ids b) (count ids a)) ≡ false = grind in
+    rw (accurate ids a, accurate ids b)
+      (elim test [ inl p ↦ inr (rw p refl, grind, grind) |
+        inr p ↦ inl (rw p refl, grind) ])
+
+-- Probe outcome 1 is the actual positive cap, after classification of
+-- failed/empty answers. The variable test is taken AFTER permissions.
+mod _ (s : Frame) (g : ℕ) (e : B.Evidence) (raw : ℕ → Bool → Bool) where
+  abbrev pub Survives : Type 0
+  Survives = (r : ℕ) × So (raw r true) × B.Allowed s g e r true
+
+  pub commit : (outcome : ℕ) (variable : Bool) →
+      (So e.newPositive ↔ (outcome ≡ 1)) →
+      (So e.newPositive → (So variable ↔ Survives)) →
+      (C.commit outcome variable ≡ 2 ↔
+        ((r : ℕ) × (v : Bool) × B.Offered s g e raw r v))
+  commit outcome variable cap survived =
+      (λ live. let pos = cap.1 (capEq live) in
+        let p = (survived pos).0 (varEq live) in (p.0, true, (pos, p.1, p.2, p)),
+       λ t. let off = t.2 in
+        let v = (survived off.0).1 off.3 in rw (cap.0 off.0, v) refl)
+    where
+      capEq : C.commit outcome variable ≡ 2 → outcome ≡ 1
+      capEq h = grind
+      varEq : C.commit outcome variable ≡ 2 → So variable
+      varEq h = grind
+
+  pub no-cycle : (outcome : ℕ) (variable : Bool) →
+      (So e.newPositive ↔ (outcome ≡ 1)) →
+      (So e.newPositive → (So variable ↔ Survives)) →
+      B.retain e ≡ false → (i : ℕ) → B.Cone s g i →
+      ((r : ℕ) → So (raw r true) → (a : ℕ) × So (s.saved i a) × (s.area a ≡ r)) →
+      C.commit outcome variable ≢ 2
+  no-cycle outcome variable cap survived fresh i cone returns pubCap =
+      let t = (commit outcome variable cap survived).0 pubCap in
+      let v = t.2.3 in
+      let anc = returns v.0 v.1 in
+      elim v.2 [
+         inl h ↦ true≢false h |
+         inr allowed ↦ allowed anc.0 (inr (fresh, i, cone, anc.1)) anc.2 ]
+
+pub evidence : (outcome : ℕ) (variable : Bool) →
+    (((C.commit outcome variable ≡ 1) ⊎ (C.commit outcome variable ≡ 2)) ↔ (outcome ≡ 1)) ×
+    ((C.commit outcome variable ≡ 3) ↔ (outcome ≡ 2))
+evidence outcome variable =
+    ((λ t. elim t [ inl p ↦ grind | inr p ↦ grind ], λ p. grind), (λ h. grind, λ h. grind))
+
+-- Finish in physical group order, keeping targets in stable ID order.
+-- The four predicates are membership in the corresponding returned
+-- lists/sets. In particular a retained cap can be pending and a zero
+-- amount can still have a numeric fallback.
+pub record Ledger : Type 0 where
+  pub target : ℕ → Bool
+  pub failed : ℕ → Bool
+  pub pending : ℕ → Bool
+  pub fallback : ℕ → Bool
+
+abbrev flags : Bool → Bool → Bool → Bool → ℕ
+flags t f p n = cond t 1 0 + cond f 2 0 + cond p 4 0 + cond n 8 0
+
+abbrev pub bit : ℕ → ℕ → Bool
+bit x k = eqb ((x / k) % 2) 1
+
+pub bits : (t f p n : Bool) →
+    let w = flags t f p n in let x = C.mask w in
+    (C.blocked w ≡ (f || p)) × (bit x 1 ≡ t) × (bit x 2 ≡ (f || p)) × (bit x 4 ≡ n)
+bits false false false false = (refl, refl, refl, refl)
+bits false false false true = (refl, refl, refl, refl)
+bits false false true false = (refl, refl, refl, refl)
+bits false false true true = (refl, refl, refl, refl)
+bits false true false false = (refl, refl, refl, refl)
+bits false true false true = (refl, refl, refl, refl)
+bits false true true false = (refl, refl, refl, refl)
+bits false true true true = (refl, refl, refl, refl)
+bits true false false false = (refl, refl, refl, refl)
+bits true false false true = (refl, refl, refl, refl)
+bits true false true false = (refl, refl, refl, refl)
+bits true false true true = (refl, refl, refl, refl)
+bits true true false false = (refl, refl, refl, refl)
+bits true true false true = (refl, refl, refl, refl)
+bits true true true false = (refl, refl, refl, refl)
+bits true true true true = (refl, refl, refl, refl)
+
+abbrev pub word : Ledger → ℕ → ℕ
+word l i = flags (l.target i) (l.failed i) (l.pending i) (l.fallback i)
+
+abbrev pub bad : Ledger → ℕ → Bool
+bad l i = l.failed i || l.pending i
+
+abbrev pub exists : (ℕ → Bool) → Vec → Bool
+exists f [] = false
+exists f (x ∷ xs) = f x || exists f xs
+
+pub occurs : (f : ℕ → Bool) (ids : Vec) → So (exists f ids) ↔
+    ((i : ℕ) × Has i ids × So (f i))
+occurs f [] = (λ h. absurd (false≢true h), λ p. absurd p.1)
+occurs f (x ∷ ids) =
+    let step = occurs f ids in
+    (λ h. let which : So (f x) ⊎ So (exists f ids) = grind in
+      elim which [ inl p ↦ (x, inl refl, p) | inr q ↦
+        let t = step.0 q in (t.0, inr t.1, t.2) ],
+     λ t. elim t.1 [ inl h ↦ grind t.2 | inr p ↦ grind (step.1 (t.0, p, t.2)) ])
+
+write : (pre : Vec) (v : ℕ) (vs : Vec) (a : ℕ) →
+    set (pre ++ (v ∷ vs)) (length pre) a ≡ pre ++ (a ∷ vs)
+write [] v vs a = refl
+write (b ∷ pre) v vs a = ap (b ∷◌) (write pre v vs a)
+
+abbrev pub masks : Ledger → Vec → Vec
+masks l ids = map (λ i. C.mask (word l i)) ids
+
+suffix : (l : Ledger) (ids pre scratch : Vec) (prior : Bool) →
+    length ids ≡ length scratch →
+    C.settle (map (word l) ids) (length pre) (pre ++ scratch) prior ≡
+      (pre ++ masks l ids, cond (exists (bad l) ids || prior) 2 1)
+suffix l [] pre scratch prior len = rw ((length-eq-zero_iff scratch).0 (sym len)) refl
+suffix l (i ∷ ids) pre [] prior len = absurd omega
+suffix l (i ∷ ids) pre (x ∷ scratch) prior len =
+    let w = word l i in
+    let a = C.mask w in
+    let next = pre ++ [ a ] in
+    let room : ltb (length pre) (length (pre ++ (x ∷ scratch))) ≡ true =
+        (ltb-eq-true_iff _ _).1 (omega (length-append pre (x ∷ scratch))) in
+    let width : suc (length pre) ≡ length next = omega (length-append pre [ a ]) in
+    let clear = (bits (l.target i) (l.failed i) (l.pending i) (l.fallback i)).0 in
+    let step = suffix l ids next scratch (C.blocked w || prior) omega in
+    let join : (exists (bad l) ids || (bad l i || prior)) ≡
+        (bad l i || exists (bad l) ids || prior) = grind in
+    rw (room, write pre x scratch a, ← append_assoc pre [ a ] scratch, width,
+        step, append_assoc pre [ a ] (masks l ids), clear, join) refl
+
+abbrev pub final : Ledger → Vec → Vec → Vec × ℕ
+final l ids scratch = C.settle (map (word l) ids) 0 scratch false
+
+pub settlement : (l : Ledger) (ids scratch : Vec) → length ids ≡ length scratch →
+    final l ids scratch ≡ (masks l ids, cond (exists (bad l) ids) 2 1)
+settlement l ids scratch len =
+    let end : (exists (bad l) ids || false) ≡ exists (bad l) ids = grind in
+    suffix l ids [] scratch false len ∙ rw end refl
+
+-- An index is obtained from the original physical groups, NOT by
+-- enumerating the (sorted and potentially shorter) plan.targets.
+abbrev pub Index : Vec → (ℕ → ℕ) → Type 0
+Index ids slot = (i : ℕ) → Has i ids →
+    (pre : Vec) × (post : Vec) × (ids ≡ pre ++ (i ∷ post)) × (slot i ≡ length pre)
+
+read-mask : (l : Ledger) (pre : Vec) (i : ℕ) (post : Vec) →
+    get_or (masks l (pre ++ (i ∷ post))) (length pre) 0 ≡ C.mask (word l i)
+read-mask l [] i post = refl
+read-mask l (x ∷ pre) i post = read-mask l pre i post
+
+abbrev pub read : Vec → (ℕ → ℕ) → ℕ → ℕ → Bool
+read out slot k i = bit (get_or out (slot i) 0) k
+
+pub aligned-masks : (l : Ledger) (ids scratch : Vec) (slot : ℕ → ℕ) →
+    length ids ≡ length scratch → Index ids slot → (i : ℕ) → Has i ids →
+    let m = read (final l ids scratch).0 slot in
+    (m 1 i ≡ l.target i) × (m 2 i ≡ bad l i) × (m 4 i ≡ l.fallback i)
+aligned-masks l ids scratch slot len keys i mem =
+    let p = keys i mem in
+    let h = bits (l.target i) (l.failed i) (l.pending i) (l.fallback i) in
+    rw (settlement l ids scratch len, p.2, p.3, read-mask l p.0 i p.1) (h.1, h.2, h.3)
+
+abbrev pub keep : (ℕ → Bool) → Vec → Vec
+keep f [] = []
+keep f (i ∷ ids) = let t = keep f ids in cond (f i) (i ∷ t) t
+
+replace : (f g : ℕ → Bool) (ids : Vec) → ((i : ℕ) → Has i ids → f i ≡ g i) →
+    keep f ids ≡ keep g ids
+replace f g [] same = refl
+replace f g (x ∷ ids) same =
+    rw (same x (inl refl), replace f g ids (λ i h. same i (inr h))) refl
+
+unchanged : (f : ℕ → Bool) (ids : Vec) → ((i : ℕ) → Has i ids → So (f i)) → keep f ids ≡ ids
+unchanged f [] all = refl
+unchanged f (x ∷ ids) all =
+    rw (all x (inl refl), unchanged f ids (λ i h. all i (inr h))) refl
+
+pub two-orders : (l : Ledger) (ids targets scratch : Vec) (slot : ℕ → ℕ) →
+    length ids ≡ length scratch → Index ids slot →
+    ((i : ℕ) → Has i targets → Has i ids × So (l.target i)) →
+    let m = read (final l ids scratch).0 slot in
+    (keep (m 1) targets ≡ targets) ×
+    (keep (m 2) ids ≡ keep (bad l) ids) × (keep (m 4) ids ≡ keep l.fallback ids)
+two-orders l ids targets scratch slot len keys present =
+    let ok = aligned-masks l ids scratch slot len keys in
+    (unchanged _ targets (λ i h. (ok i (present i h).0).0 ∙ (present i h).1),
+      replace _ _ ids (λ i h. (ok i h).1), replace _ _ ids (λ i h. (ok i h).2))
+
+pub empty : (f : ℕ → Bool) (ids : Vec) → (keep f ids ≡ []) ↔ (exists f ids ≡ false)
+empty f [] = (λ _. refl, λ _. refl)
+empty f (x ∷ ids) = step (f x) (empty f ids)
+  where
+    step : (b : Bool) → (keep f ids ≡ [] ↔ exists f ids ≡ false) →
+        (cond b (x ∷ keep f ids) (keep f ids) ≡ [] ↔ (b || exists f ids) ≡ false)
+    step false tail = tail
+    step true tail = (λ h. absurd cc, λ h. absurd (true≢false h))
+
+pub complete : (l : Ledger) (ids scratch : Vec) → length ids ≡ length scratch →
+    ((final l ids scratch).1 ≡ 1 ↔ keep (bad l) ids ≡ []) ×
+    ((final l ids scratch).1 ≡ 2 ↔ ((i : ℕ) × Has i ids × (So (l.failed i) ⊎ So (l.pending i))))
+complete l ids scratch len =
+    let rs = occurs (bad l) ids in
+    let noneHere = empty (bad l) ids in
+    rw (settlement l ids scratch len)
+      ((λ h. noneHere.1 grind, λ h. grind (noneHere.0 h)),
+       (λ h. let p = rs.0 grind in (p.0, p.1, grind p.2),
+        λ t. let h : So (bad l t.0) = elim t.2 [ inl p ↦ grind | inr p ↦ grind ] in
+          grind (rs.1 (t.0, t.1, h))))
+
+-- The final non-conflict solve distinguishes failed from numeric-only.
+-- This is the postcondition of supply.verification_state applied to the
+-- three lists in the returned graph. Existing conflict is never replaced.
+abbrev pub verdict : Bool → Ledger → Vec → Vec → (ℕ → ℕ) → ℕ
+verdict conflict l ids scratch slot =
+    let receipt = final l ids scratch in
+    let m = read receipt.0 slot in
+    let failures = cond (eqb receipt.1 1) [] (keep (m 2) ids) in
+    cond conflict 0 (cond (ltb 0 (length failures)) 2
+      (cond (ltb 0 (length (keep (m 4) ids))) 1 0))
+
+nonempty : (f : ℕ → Bool) (ids : Vec) → ltb 0 (length (keep f ids)) ≡ exists f ids
+nonempty f ids =
+    let same = empty f ids in
+    let empty-list = length-eq-zero_iff (keep f ids) in
+    let b : (exists f ids ≡ true) ⊎ (exists f ids ≡ false) = grind in
+    elim b [
+      inl p ↦ let pos : length (keep f ids) ≢ 0 =
+        λ h. true≢false (sym p ∙ same.0 (empty-list.0 h)) in grind |
+      inr p ↦ grind (empty-list.1 (same.1 p)) ]
+
+pub terminal : (conflict : Bool) (l : Ledger) (ids scratch : Vec) (slot : ℕ → ℕ) →
+    length ids ≡ length scratch → Index ids slot →
+    verdict conflict l ids scratch slot ≡
+      cond conflict 0 (cond (exists (bad l) ids) 2 (cond (exists l.fallback ids) 1 0))
+terminal conflict l ids scratch slot len keys =
+    let emptyTargets = two-orders l ids [] scratch slot len keys (λ _ h. absurd h) in
+    let m = read (final l ids scratch).0 slot in
+    let status = (final l ids scratch).1 in
+    let hidden = cond (eqb status 1) [] (keep (m 2) ids) in
+    let unchangedFailed : hidden ≡ keep (bad l) ids =
+      let cases : (eqb status 1 ≡ true) ⊎ (eqb status 1 ≡ false) = grind in
+      elim cases [
+        inl p ↦ rw p (sym ((complete l ids scratch len).0.0 ((eqb-eq-true_iff _ _).0 p))) |
+        inr p ↦ rw p emptyTargets.1 ] in
+    rw (unchangedFailed, emptyTargets.2, nonempty (bad l) ids, nonempty l.fallback ids) refl
+
+-- Interface to dispatch. pending is derived by taking the IDs from the
+-- exact dispatch queue only for disposition 2. There may simultaneously
+-- be withdrawals, unrelated numeric flags, or even a still-live old cap.
+abbrev pub queue : List Q.Row → Vec → Bool → Vec
+queue rows space exhausted =
+    let r = Q.round rows space exhausted in
+    cond (eqb r.1 2) (map (λ x. x.label) (Q.select rows r.0)) []
+
+inside : (pre : List Q.Row) (x : Q.Row) (post : List Q.Row) →
+    Has x.label (map (λ y. y.label) (pre ++ (x ∷ post)))
+inside [] x post = inl refl
+inside (y ∷ pre) x post = inr (inside pre x post)
+
+pub blocked-at-limit : (pre : List Q.Row) (x : Q.Row) (post : List Q.Row) →
+    (space : Vec) (calls limit : ℕ) →
+    let rows = pre ++ (x ∷ post) in
+    length rows ≡ length space → So (Q.needs x) → limit ≤ calls →
+    Has x.label (queue rows space (leb limit calls))
+blocked-at-limit pre x post space calls limit fit changed full =
+    let rows = pre ++ (x ∷ post) in
+    let rule = Q.budget rows space calls limit fit in
+    let pending = rule.0.1 ((pre, x, post, refl, changed), full) in
+    let pos = Q.queue-order pre x post space (leb limit calls) fit in
+    rw (pending, pos, (Q.action-flags x).0, changed) (inside (Q.queue pre) x (Q.queue post))
+
+-- Typed signatures are ordered lists of (id,revision). A fresh signature
+-- uses the original ids for both snapshots; that list need only contain
+-- the queried id for this membership test.
+keep-item : (s : Frame) (marks : ℕ → Bool) (ids : Vec) (i : ℕ) →
+    Has i ids → So (marks i) → Has (i, s.revision i) (view s marks ids)
+keep-item s marks [] i h activeMark = absurd h
+keep-item s marks (x ∷ ids) i h activeMark =
+    let equal = ap (λ z. (z, s.revision z)) in
+    let test : (marks x ≡ true) ⊎ (marks x ≡ false) = grind in
+    elim h [
+      inl e ↦ let onHead = sym (ap marks e) ∙ activeMark in rw onHead (inl (equal e)) |
+      inr p ↦ let tail = keep-item s marks ids i p activeMark in
+        elim test [ inl u ↦ rw u (inr tail) | inr u ↦ rw u tail ] ]
+
+recover : (s : Frame) (marks : ℕ → Bool) (ids : Vec) (i n : ℕ) →
+    Has (i, n) (view s marks ids) → So (marks i) × (s.revision i ≡ n)
+recover s marks [] i n h = absurd h
+recover s marks (x ∷ ids) i n h =
+    let test : (marks x ≡ true) ⊎ (marks x ≡ false) = grind in
+    let step = recover s marks ids i n in
+    elim test [
+      inl u ↦ elim (rw u at h) [
+        inl e ↦ let fst : i ≡ x = ap (λ a. a.0) e in
+           let snd : n ≡ s.revision x = ap (λ a. a.1) e in
+           (ap marks fst ∙ u, ap s.revision fst ∙ sym snd)
+        | inr p ↦ step p ]
+      | inr u ↦ step (rw u at h) ]
+
+pub versions : (s : Frame) (g : ℕ) (marks : ℕ → Bool) → Trace s g marks →
+    (ids : Vec) (i n : ℕ) → Has i ids →
+    (Has (i, n) (view s marks ids) ↔ B.Version s g i n)
+versions s g marks tr ids i n h =
+    let e = reached s g marks tr i in
+    (λ mem. let state = recover s marks ids i n mem in (e.0 state.0, state.1),
+     λ v. rw (← v.1) (keep-item s marks ids i h (e.1 v.0)))
+
+pub changed : (old now : Frame) (g : ℕ) (before after : ℕ → Bool) →
+    Trace old g before → Trace now g after → (ids : Vec) (i : ℕ) → Has i ids →
+    B.Cone now g i → ((old.live i ≡ false) ⊎ (old.revision i ≢ now.revision i)) →
+    view old before ids ≢ view now after ids
+changed old now g before after p q ids i mem cone why same =
+    let n = now.revision i in
+    let here = (versions now g after q ids i n mem).1 (cone, refl) in
+    let earlier = (versions old g before p ids i n mem).0 (rw (← same) at here) in
+    elim why [
+      inl dead ↦ true≢false (sym (B.live_member old g i earlier.0) ∙ dead) |
+      inr diff ↦ diff earlier.1 ]
+
+
+-- Here old is the snapshot used by x's previous probe, which can
+-- predate the last iteration. The equal-signature assumption concerns
+-- only the host's lossless encoding of typed lists. Inactive/absent
+-- signatures cannot equal this probe's active signature.
+pub late-input : (old s : Frame) (x : Q.Row) (senders : Vec) (i : ℕ) →
+    let g = x.label in let r = s.area g in
+    ((j : ℕ) → Has j senders ↔ Selected s g j) →
+    Has i senders → So (s.variable i r) → old.live i ≡ false →
+    x.variable ≡ eqb (C.activate (map (markers s g) senders) (s.root r)) 2 →
+    (before after : ℕ → Bool) → Trace old g before → Trace s g after →
+    (ids : Vec) → Has i ids →
+    (So x.same → view old before ids ≡ view s after ids) → So (Q.needs x)
+late-input old s x senders i picked memberOf var stale varWord before after tr tr2 ids mem signature =
+    let g = x.label in
+    let p = (picker s g i).0 ((picked i).0 memberOf) in
+    let cone : B.Cone s g i = B.seed (inr (i, p, var)) p in
+    let row = (incoming s g senders picked).1 (i, p, var) in
+    let code = (trigger (map (markers s g) senders) (s.root (s.area g))).1 row in
+    let variable : So x.variable = rw (varWord, code) refl in
+    let changedKey = changed old s g before after tr tr2 ids i mem cone (inl stale) in
+    let fresh : x.same ≢ true = λ h. changedKey (signature h) in grind
+
+pub exhausted : (pre : List Q.Row) (x : Q.Row) (post : List Q.Row) →
+    (space : Vec) (calls limit : ℕ) (l : Ledger) (ids scratch : Vec) (slot : ℕ → ℕ) →
+    let rows = pre ++ (x ∷ post) in
+    length rows ≡ length space → So (Q.needs x) → limit ≤ calls →
+    ((i : ℕ) → Has i (queue rows space (leb limit calls)) → So (l.pending i)) →
+    Has x.label ids → Index ids slot → length ids ≡ length scratch →
+    ((final l ids scratch).1 ≡ 2) × (verdict false l ids scratch slot ≡ 2)
+exhausted pre x post space calls limit l ids scratch slot fit changed full pending mem keys len =
+    let queued = blocked-at-limit pre x post space calls limit fit changed full in
+    let mark = pending x.label queued in
+    let fail = (complete l ids scratch len).1.1 (x.label, mem, inr mark) in
+    let existsBad = (occurs (bad l) ids).1 (x.label, mem, grind) in
+    (fail, rw (terminal false l ids scratch slot len keys, existsBad) refl)
+
+-- A single cell of the Map used by summarize. The presence bit matters:
+-- the first matching row can itself report absence of a certificate.
+abbrev pub insert : ℕ → Packet → Bool → ℕ → ℕ
+insert i [] seen value = cond seen value 1
+insert i (x ∷ xs) seen value =
+    let writeNow = not seen && eqb i x.0 in
+    insert i xs (writeNow || seen) (cond writeNow x.1 value)
+
+frozen : (i : ℕ) (flows : Packet) (value : ℕ) → insert i flows true value ≡ value
+frozen i [] value = refl
+frozen i (x ∷ xs) value = frozen i xs value
+
+pub first-map : (i : ℕ) (flows : Packet) (unused : ℕ) → insert i flows false unused ≡ lookup i flows
+first-map i [] unused = refl
+first-map i (x ∷ xs) unused =
+    let h : eqb i x.0 ≡ true ⊎ eqb i x.0 ≡ false = grind in
+    elim h [
+      inl p ↦ rw p (frozen i xs x.1) |
+      inr p ↦ rw p (first-map i xs unused) ]
+
+positive-size : (i : ℕ) (xs : Vec) → Has i xs → 0 < length xs
+positive-size i [] e = absurd e
+positive-size i (x ∷ xs) e = omega
+
+-- The new numeric guard omits "missing > 0". This does not affect the
+-- retry or basis tests because a numeric status counts as a gap.
+pub numeric-gap : (ids : Vec) (flows : Packet) →
+    So (report ids flows).1 → 0 < (report ids flows).0
+numeric-gap ids flows h =
+    let here = (numerical flows ids).0 (rw (accurate ids flows) at h) in
+    let p = (gaps flows ids here.0).1 (here.1, λ e. absurd (omega here.2)) in
+    rw (accurate ids flows) (positive-size here.0 (missing flows ids) p)

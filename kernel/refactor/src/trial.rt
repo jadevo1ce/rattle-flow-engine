@@ -1,0 +1,171 @@
+use crate::Scalar;
+use std::num::MaybeNan;
+
+ghost { from Rattle.refactor.specs.Trial use Valid, Shape, cost, reduced, consider as update, scan, Decision };
+
+type Choice = (u32, Scalar, u32);
+
+fn ids(xs: &[u32], width: usize) -> bool
+    ensures { result ≡ true ↔ Valid xs.now width (length xs.now) }
+{
+    let mut i = 0usize;
+    while i < xs.len() {
+        if xs[i] as usize >= width { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn price(n: usize, j: usize) -> Scalar
+    ensures { result ≡ cost n j }
+{
+    if j < n { 0.0 } else { 1.0 }
+}
+
+// A multiplication and a subtraction for each row, even for signed
+// zeros. No packed copy, compensated sum, or basic-column filter.
+fn column(table: &[Scalar], basis: &[u32], n: usize, col: usize, initial: Scalar) -> Scalar
+    requires { length basis.now ≤ 192 × length table.now ≡ length basis.now * 1032 × col < 512 }
+    ensures { result ≡ reduced table.now basis.now n col initial (length basis.now) }
+{
+    let mut rc = initial;
+    let mut i = 0usize;
+    while i < basis.len() {
+        let a = price(n,basis[i] as usize);
+        let product = a * table[i*1032+col];
+        rc = rc - product;
+        i += 1;
+    }
+    rc
+}
+
+// Four columns share each basis lookup and row address. Each accumulator
+// still performs the original binary64 multiply and subtract in row order,
+// including products with zero weights and non-finite entries.
+fn batch(table: &[Scalar], basis: &[u32], n: usize,
+         c0: usize, v0: Scalar, c1: usize, v1: Scalar,
+         c2: usize, v2: Scalar, c3: usize, v3: Scalar) -> (Scalar,Scalar,Scalar,Scalar)
+    requires { length basis.now ≤ 192 × length table.now ≡ length basis.now * 1032 }
+    requires { c0 < 512 × c1 < 512 × c2 < 512 × c3 < 512 }
+    ensures {
+        result.0 ≡ reduced table.now basis.now n c0 v0 (length basis.now) ×
+        result.1 ≡ reduced table.now basis.now n c1 v1 (length basis.now) ×
+        result.2 ≡ reduced table.now basis.now n c2 v2 (length basis.now) ×
+        result.3 ≡ reduced table.now basis.now n c3 v3 (length basis.now)
+    }
+{
+    let mut r0 = v0;
+    let mut r1 = v1;
+    let mut r2 = v2;
+    let mut r3 = v3;
+    let mut i = 0usize;
+    while i < basis.len() {
+        let a = price(n,basis[i] as usize);
+        let base = i*1032;
+        r0 = r0 - a * table[base+c0];
+        r1 = r1 - a * table[base+c1];
+        r2 = r2 - a * table[base+c2];
+        r3 = r3 - a * table[base+c3];
+        i += 1;
+    }
+    (r0,r1,r2,r3)
+}
+
+fn consider(previous: Choice, row: u32, coefficient: Scalar, rhs: Scalar, variable: u32) -> Choice
+    ensures exact { result ≡ update previous row coefficient rhs variable }
+    ensures number { (result.0 ≡ previous.0) ⊎ (result.0 ≡ row) }
+{
+    if (coefficient > 1e-9) & (coefficient < MaybeNan::new(f64::INFINITY)) {
+        let ratio = rhs / coefficient;
+        let by_basis = (previous.0 == 0) | (variable < previous.2);
+        if (ratio < previous.1) | ((ratio == previous.1) & by_basis) {
+            return (row,ratio,variable);
+        }
+    }
+    previous
+}
+
+fn leaving(table: &[Scalar], rhs: &[Scalar], basis: &[u32], col: usize) -> u32
+    requires { length rhs.now ≤ 192 × length basis.now ≡ length rhs.now }
+    requires { length table.now ≡ length rhs.now * 1032 × col < 512 }
+    ensures exact { result ≡ (scan table.now rhs.now basis.now col (length rhs.now)).0 }
+    ensures bound { result ≤ length rhs.now }
+{
+    let mut choice: Choice = (0,MaybeNan::new(f64::INFINITY),0);
+    let mut i = 0usize;
+    while i < rhs.len() {
+        choice = consider(choice,(i+1) as u32,table[i*1032+col],rhs[i],basis[i]);
+        i += 1;
+    }
+    choice.0
+}
+
+fn choose(table: &[Scalar], rhs: &[Scalar], basis: &[u32], position: &[u32]) -> (u32,u32)
+    requires { Shape table.now rhs.now basis.now position.now }
+    ensures bound { result.0 ≤ length position.now × result.1 ≤ length rhs.now }
+    ensures exact { Decision table.now rhs.now basis.now position.now result }
+{
+    let n = position.len() - basis.len();
+    let mut j = 0usize;
+    while j < position.len() {
+        if j+3 < position.len() {
+            let c0 = position[j] as usize;
+            let c1 = position[j+1] as usize;
+            let c2 = position[j+2] as usize;
+            let c3 = position[j+3] as usize;
+            let values = batch(table,basis,n,
+                               c0,price(n,j), c1,price(n,j+1),
+                               c2,price(n,j+2), c3,price(n,j+3));
+            // Test in logical order. The first failing comparison wins,
+            // including when the comparison is unordered (NaN).
+            if !(values.0 >= -1e-7) {
+                let row = leaving(table,rhs,basis,c0);
+                return ((j+1) as u32,row);
+            }
+            if !(values.1 >= -1e-7) {
+                let row = leaving(table,rhs,basis,c1);
+                return ((j+2) as u32,row);
+            }
+            if !(values.2 >= -1e-7) {
+                let row = leaving(table,rhs,basis,c2);
+                return ((j+3) as u32,row);
+            }
+            if !(values.3 >= -1e-7) {
+                let row = leaving(table,rhs,basis,c3);
+                return ((j+4) as u32,row);
+            }
+            j += 4;
+        } else {
+            let col = position[j] as usize;
+            let initial = price(n,j);
+            let rc = column(table,basis,n,col,initial);
+            if !(rc >= -1e-7) {
+                let row = leaving(table,rhs,basis,col);
+                return ((j+1) as u32,row);
+            }
+            j += 1;
+        }
+    }
+    (0,0)
+}
+
+// Both indices are one based. (0,0) means no improvement and a nonzero
+// entering index with row 0 means no eligible leaving row. Only an invalid
+// shape or ID returns (u32::MAX,0).
+pub fn trial_next(table: &[Scalar], rhs: &[Scalar], basis: &[u32], position: &[u32]) -> (u32,u32)
+    ensures valid { Shape table.now rhs.now basis.now position.now ↔ result.0 < 4294967295 }
+    ensures range {
+        Shape table.now rhs.now basis.now position.now → result.0 ≤ length position.now × result.1 ≤ length rhs.now
+    }
+    ensures exact {
+        Shape table.now rhs.now basis.now position.now → Decision table.now rhs.now basis.now position.now result
+    }
+    ensures invalid { ¬ (Shape table.now rhs.now basis.now position.now) → result ≡ (4294967295,0) }
+{
+    let m = rhs.len();
+    let w = position.len();
+    if m == 0 || m > 192 || w <= m || w > 512 { return (4294967295,0); }
+    if basis.len() != m || table.len() != m*1032 { return (4294967295,0); }
+    if !ids(basis,w) || !ids(position,w) { return (4294967295,0); }
+    choose(table,rhs,basis,position)
+}

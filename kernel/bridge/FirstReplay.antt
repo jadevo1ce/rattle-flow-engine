@@ -1,0 +1,491 @@
+-- Only a copy of the first exact solution crosses requests. The
+-- current Phase I gate and every check in failPreparation run on the
+-- current request, including its own objective and certificate budget.
+use Rattle.PhaseCache as C
+use Rattle.PhaseReuse as R
+use Rattle.FirstFail as F
+use Rattle.Terminal as T
+use Rattle.Extension.Vector as V
+use Rattle.Extension.Forced as U
+use Rattle.refactor.specs.Terminal as A
+use Rattle.refactor.specs.Roster as L
+use Rattle.refactor.specs.Polish as H
+use Rattle.refactor.specs.Staging as S
+use Flow.PhaseReceipt as W
+from Rattle.refactor.specs.Resident use Values, Ids
+from Rattle.refactor.specs use entry, zero64
+from RattleIeee.Float use binary64
+from RattleIeee.Bits use of_bits
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌, ◌%◌, ◌/◌
+from native.List use length, get_or, ext_get_or, length-map
+from native.Nat use div-add-mod', div-lt_iff_lt-mul, mod-lt
+from std.List use [], ◌∷◌, map
+from std.Bool use Bool, true, false, true≢false
+from std.Logic use ◌≢◌, ◌↔◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+-- The key contains every basic identifier, the phase costs and the
+-- augmented T in row order. In that T the RHS occupies the last cell
+-- of each row. The recovery source is dense with no RHS cells.
+abbrev pub Aligned : C.Input → Values → Values → Type 0
+Aligned k a r =
+    let w = length k.cost in
+    let panel = (C.read k).0 in
+    (length r ≡ length k.basis) ×
+    (length a ≡ length k.basis * w) ×
+    ((i : ℕ) → i < length k.basis →
+        (entry r i ≡ entry panel (i * (w + 1) + w)) ×
+        ((j : ℕ) → j < w → entry a (i * w + j) ≡ entry panel (i * (w + 1) + j)))
+
+abbrev pub Match : C.Input → C.Entry → Values → F.Capture → Type 0
+Match k e a c =
+    C.Valid k × (C.same e.0 (C.packed k) ≡ true) ×
+    (0 < length k.cost) × (length c.cost + length c.rhs ≡ length k.cost) ×
+    Aligned k a c.rhs × (c.basis ≡ (C.twin e.1).1)
+
+pub equations : (k : C.Input) (a r b s : Values) → 0 < length k.cost →
+    Aligned k a r → Aligned k b s → (a ≡ b) × (r ≡ s)
+equations k a r b s pos first second =
+    let width = length k.cost in
+    let lhs = ext_get_or zero64 a b (first.1 ∙ sym second.1) (λ t ht.
+        let i = t / width in let j = t % width in
+        let small : t < length k.basis * width = omega only (ht,first.1) in
+        let hi = (div-lt_iff_lt-mul pos).1 small in
+        let hj = mod-lt t pos in
+        let index = div-add-mod' t width in
+        sym (ap (entry a) index) ∙ (first.2 i hi).1 j hj ∙
+            sym ((second.2 i hi).1 j hj) ∙ ap (entry b) index) in
+    (lhs,ext_get_or zero64 r s (first.0 ∙ sym second.0) (λ i hi.
+        let row : i < length k.basis = omega only (hi,first.0) in
+        (first.2 i row).0 ∙ sym (second.2 i row).0))
+
+-- This conclusion deliberately imposes no equality on the objectives,
+-- unscaled source, exact original rows, budget, or failure policy.
+pub shared : (k j : C.Input) (e : C.Entry) (a b : Values) (c d : F.Capture) →
+    Match k e a c → Match j e b d →
+    (k ≡ j) × (a ≡ b) × (c.rhs ≡ d.rhs) × (c.basis ≡ d.basis) ×
+    (length c.cost ≡ length d.cost)
+shared k j e a b c d left right =
+    let hit = sym ((C.equal e.0 (C.packed k)).0 left.1) ∙
+        (C.equal e.0 (C.packed j)).0 right.1 in
+    let key = C.faithful k j left.0.0 right.0.0 hit in
+    let pair = equations k a c.rhs b d.rhs left.2 left.4 (rw key right.4) in
+    let cost = ap (λ i. length i.cost) key in
+    (key,pair.0,pair.1,left.5 ∙ sym right.5,
+        omega only (cost,ap length pair.1,left.3,right.3))
+
+-- The Float64Array payload is modeled by its raw words. No numerical
+-- comparison or tolerance identifies +0 with -0 here.
+abbrev pub decoded : Ids → Values
+decoded v = map (of_bits binary64) v
+
+pub lane : (v : Ids) (i : ℕ) → i < length v →
+    entry (decoded v) i ≡ of_bits binary64 (get_or v i 0)
+lane [] i hi = absurd (omega only hi)
+lane (x ∷ xs) zero hi = refl
+lane (x ∷ xs) (suc i) hi = lane xs i (omega only hi)
+
+pub duplicate : (v : Ids) → decoded (W.copy v) ≡ decoded v
+duplicate v = ap decoded (W.copied v)
+
+abbrev pub Candidate : Values → Values → Ids → ℕ → Values → Type 0
+Candidate a r b n x =
+    (o p : Ids) × (t y : Values) × (code : ℕ) ×
+    (length p ≡ n + length r) × A.Finished a r b o p t x true true r y code
+
+pub completed : (a r : Values) (b : Ids) (n : ℕ) (x : Values) →
+    Candidate a r b n x →
+    (o p : Ids) × (t : Values) × (length p ≡ n + length r) ×
+    A.Completed a r b o p t x true true 1
+completed a r b n x receipt =
+    let done = receipt.6 in
+    let code = (F.exact a r b receipt.0 receipt.1 receipt.2 x receipt.3 receipt.4 done).0 in
+    elim done [
+      inl first ↦ (receipt.0,receipt.1,receipt.2,receipt.5,rw code at first)
+    | inr again ↦ absurd (true≢false again.1)
+    ]
+
+-- Only an authentic numerical candidate is invariant. In particular
+-- Produced does not contain even a mathematical field for a gate
+-- result or an infeasibility certificate.
+abbrev pub Produced : W.Fresh
+Produced e v =
+    (k : C.Input) × (a : Values) × (c : F.Capture) × Match k e a c ×
+    Candidate a c.rhs c.basis (length c.cost) (decoded v)
+
+-- The actual population site receives a checked terminal solution and
+-- an explicit null. The latter is intentionally forgotten on insertion.
+pub store : (k : C.Input) (e : C.Entry) (a : Values) (c : F.Capture) (v : W.Vec)
+    (o p : Ids) (t y : Values) (code : ℕ) →
+    Match k e a c → length p ≡ length c.cost + length c.rhs →
+    A.Finished a c.rhs c.basis o p t (decoded v) true true c.rhs y code →
+    F.Gate c.basis (length c.cost) (decoded v) false →
+    Produced e (W.copy v) × (length v ≡ e.0.0)
+store k e a c v o p t y code same width receipt deny =
+    let shape = (F.exact a c.rhs c.basis o p t (decoded v) y code receipt).1 in
+    let size = ap (λ key. key.0) ((C.equal e.0 (C.packed k)).0 same.1) in
+    let count = sym (length-map v (of_bits binary64)) ∙ shape.10 ∙ shape.8 ∙ same.4.0 ∙ sym size in
+    ((k,a,c,same,(o,p,t,y,code,width,rw (duplicate v) receipt)),count)
+
+pub current : (k : C.Input) (e : C.Entry) (a : Values) (c : F.Capture) (v : W.Vec) →
+    Match k e a c → Produced e v →
+    Candidate a c.rhs c.basis (length c.cost) (decoded v)
+current k e a c v valid stored =
+    let eq = shared stored.0 k e stored.1 a stored.2 c stored.3 valid in
+    rw (eq.1,eq.2,eq.3,eq.4) at stored.4
+
+-- Instantiate the two-slot provenance theorem at the same key and
+-- both ordered AA bases. Any fresh crossover must expose this value,
+-- even if its scratch differs from the original execution.
+pub hit : (w : W.Window) (k : C.Input) (e : C.Entry) (a : Values) (c : F.Capture) (v : W.Vec) →
+    W.Good C.Sound Produced w → W.lookup w e ≡ some v → Match k e a c →
+    R.Valid (C.read k) (C.twin e.1) ×
+    ((s : R.Report) → R.Call (C.read k) s →
+      R.Accept (C.read k) s × (R.value (C.read k) s ≡ C.twin e.1) × (s.3 ≡ c.basis)) ×
+    Candidate a c.rhs c.basis (length c.cost) (decoded v)
+hit w k e a c v good seen guard =
+    let from-slot = W.hit C.Sound Produced w e v good seen in
+    let earlier = C.reuse k e guard.0 from-slot.0 guard.1 in
+    (earlier,λ s call.
+        let ok = R.forced (C.read k) (C.twin e.1) s earlier call in
+        (ok.0,ok.1,ap (λ r. r.1) ok.1 ∙ sym guard.5),
+     current k e a c v guard from-slot.1)
+
+-- Link an actual successful certified_phase_one receipt to the
+-- two-slot representation. The sizes account for both ordered bases.
+pub saved : (k : C.Input) (r : R.Report) → C.Valid k →
+    R.Call (C.read k) r → R.Accept (C.read k) r → C.eligible k ≡ true →
+    W.Saved C.Sound (C.snapshot k r)
+saved k r valid call accepted enabled =
+    let sound = C.issued k r valid call accepted enabled in
+    let same = C.snapshot-eq k r valid accepted in
+    (sound,ap (λ e. length e.1.0) same ∙ accepted.0.1.0,
+     ap (λ e. length e.1.1) same ∙ accepted.0.2.0,sound.4)
+
+-- Both split 32-bit words, including the high sign bit, belong
+-- to the prefix containing the augmented input, before cost or basis.
+pub prefix : (k : C.Input) (v : R.Value) (i : ℕ) → i < length k.table →
+    W.word (C.packed k,v) i ≡ get_or k.table i 0
+prefix k v i lt = W.join C.limbs (λ x xs t. refl)
+    k.table (C.limbs k.cost k.basis) i lt
+
+pub cells : (k : C.Input) (v : R.Value) (s : W.Source) → C.Valid k →
+    W.Staged (C.packed k,v) s → Aligned k (decoded s.0) (decoded s.1)
+cells k v s valid staged =
+    let m = length k.basis in
+    let w = length k.cost in
+    let cell : (i j : ℕ) → i < m → j ≤ w →
+         of_bits binary64 (W.word (C.packed k,v) (i * (w + 1) + j)) ≡
+         entry (C.read k).0 (i * (w + 1) + j) = λ i j hi hj.
+         let u = i * (w + 1) + j in
+         let lt : u < length k.table = rw valid.0
+              (V.extent i m j (w + 1) hi (omega only hj)) in
+         ap (of_bits binary64) (prefix k v u lt) ∙ sym (lane k.table u lt) in
+    (length-map s.1 (of_bits binary64) ∙ staged.1,
+     length-map s.0 (of_bits binary64) ∙ staged.0,
+     λ i hi.
+        let row = staged.4 i hi in
+        (lane s.1 i (rw staged.1 hi) ∙ ap (of_bits binary64) row.0 ∙ cell i w hi (omega),
+         λ j hj. lane s.0 (i * w + j) (rw staged.0 (V.extent i m j w hi hj)) ∙
+          ap (of_bits binary64) (row.1 j hj) ∙ cell i j hi (omega only hj)))
+
+abbrev pub Capture : W.Source → F.Capture → Type 0
+Capture s c = (c.rhs ≡ decoded s.1) × (c.basis ≡ s.2) × (length c.cost ≡ s.3)
+
+pub staged : (k : C.Input) (e : C.Entry) (s : W.Source) (c : F.Capture) →
+    C.Valid k → C.same e.0 (C.packed k) ≡ true → W.Staged e s → Capture s c →
+    0 < length k.cost → Match k e (decoded s.0) c
+staged k e s c valid equal raw source pos =
+    let eq = (C.equal e.0 (C.packed k)).0 equal in
+    let mapped : W.Staged (C.packed k,e.1) s =
+        subst (λ key. W.Staged (key,e.1) s) eq raw in
+    let fields = cells k e.1 s valid mapped in
+    let size = ap length source.0 ∙ fields.0 in
+    (valid,equal,pos,omega only (source.2,mapped.3,size),
+     rw source.0 fields,source.1 ∙ raw.2 ∙ sym (C.copied e.1.1))
+
+-- Instantiation of the window insertion condition. Only a miss with
+-- room for the scan can create an entry. A former hit never requires
+-- a second successful scan as a hypothesis.
+pub issue : (w : W.Window) (k : C.Input) (p : Option W.Value) →
+    C.Valid k →
+    (W.open-window w ≡ true → W.find w (C.packed k) ≡ none →
+     (v : W.Value) → p ≡ some v → W.size (C.packed k,v) ≤ 163840 →
+     R.Valid (C.read k) v) →
+    W.Issued C.Sound w (C.packed k) p
+issue w k p ok source active miss v offered small =
+    let r = source active miss v offered small in
+    let before = sym (ap (λ x. length x.0) r.3) ∙ r.2.0.1.0 in
+    let after = sym (ap (λ x. length x.1) r.3) ∙ r.2.0.2.0 in
+    ((k,ok,refl,r,small),before,after)
+
+-- Reconstruct a current exact terminal receipt straight from a
+-- successful lookup. The pending reference comes from THIS request.
+abbrev pub Warm : W.Window → C.Input → Option W.Value → W.Source →
+    F.Capture → Bool → W.Vec → Type 0
+Warm w k p s c enabled v =
+    C.Valid k × W.Good C.Sound Produced w × W.Issued C.Sound w (C.packed k) p ×
+    Capture s c × (W.peek (W.request w (C.packed k) p) s enabled ≡ some v)
+
+pub authorized : (w : W.Window) (k : C.Input) (p : Option W.Value) (s : W.Source)
+    (c : F.Capture) (enabled : Bool) (v : W.Vec) → Warm w k p s c enabled v →
+    (e : C.Entry) × ((W.request w (C.packed k) p).1 ≡ some e) ×
+    Match k e (decoded s.0) c × R.Valid (C.read k) (C.twin e.1) ×
+    Candidate (decoded s.0) c.rhs c.basis (length c.cost) (decoded v)
+authorized w k p s c enabled v hit =
+    let now = W.request w (C.packed k) p in
+    let safe = W.enrolled C.Sound Produced w (C.packed k) p hit.1 hit.2 in
+    let from-slot = W.authorized C.Sound Produced now s enabled v safe.0 hit.4 in
+    let e = from-slot.0 in
+    let old = from-slot.4 in
+    let eq = W.latest C.Sound Produced w (C.packed k) p e hit.1 from-slot.1 in
+    let equal = (C.equal e.0 (C.packed k)).1 eq in
+    let previous = (C.equal e.0 (C.packed old.0)).0 old.3.1 in
+    let width = ap (λ key. key.1) (sym previous ∙ eq) in
+    let active = staged k e s c hit.0 equal from-slot.2 hit.3 (omega only (old.3.2,width)) in
+    (e,from-slot.1,active,C.reuse k e hit.0 from-slot.3 equal,
+     current k e (decoded s.0) c v active old)
+
+-- A warm receipt determines the signed IEEE vector, including the
+-- signs of zeros, regardless of the scratch contents of a fresh solve.
+pub unique : (a r : Values) (b : Ids) (n : ℕ) (x y : Values) →
+    Candidate a r b n x → Candidate a r b n y → x ≡ y
+unique a r b n x y first second =
+    let f = completed a r b n x first in
+    let g = completed a r b n y second in
+    (U.unique a r b f.0 f.1 g.0 g.1 f.2 x g.2 y f.4.3.1 g.4.3.1
+        (f.3 ∙ sym g.3) f.4.3.2 g.4.3.2).2
+
+pub ready : (a r : Values) (b : Ids) (n : ℕ) (x : Values) →
+    Candidate a r b n x → T.Ready a r n b x
+ready a r b n x first =
+    let f = completed a r b n x first in
+    let eq : n ≡ length f.1 - length r = omega only f.3 in
+    rw eq (T.ready a r b f.0 f.1 f.2 x true true 1 f.4)
+
+-- run_terminal(..., exact=true, same=true, nearby=rhs) checks these
+-- guards before reaching order_basis. The sizes of its new scratch
+-- allocations are supplied separately below.
+abbrev pub Checks : Values → Values → Ids → ℕ → Type 0
+Checks a r b w =
+    let m = length r in
+    (12 ≤ m) × (m ≤ 192) × (m < w) × (w ≤ 512) ×
+    (length a ≡ m * w) × (length b ≡ m) ×
+    S.Numeric a 0 (length a) × S.Numeric r 0 m
+
+-- Only the contracts of the calls reached along the trace are needed.
+-- In particular there is no assumption here that any call succeeds.
+abbrev pub Trace : Values → Values → Ids → ℕ → Ids → Ids →
+    Values → Values → Values → Values → Values → Values → Values →
+    Ids → Ids → Values → Values → ℕ → ℕ → ℕ → Type 0
+Trace a r b n order pos old matrix inv tmp residual trial spare d q out y ordered polished code =
+    let m = length r in
+    (length pos ≡ n + m) × (length order ≡ length pos) ×
+    U.Sizes m old matrix inv tmp residual trial × (length spare ≡ m) ×
+    (Checks a r b (length pos) →
+        (length q ≡ length pos) ×
+        ((ordered ≡ 1) ↔ (L.Dimensions b order pos × L.Legal b (length order))) ×
+        (ordered ≡ 1 → L.Layout b d q)) ×
+    (ordered ≡ 1 →
+        (polished ≤ 1) ×
+        (polished ≡ 1 → H.Polished a r d q out y) ×
+        (polished ≡ 0 → H.Ready a r d q old matrix inv tmp residual trial →
+            H.Declined a r d q)) ×
+    (ordered ≡ 1 → polished ≡ 1 → length b ≡ length y →
+        (0 < code → A.Decision b y (length pos - m) true true code) ×
+        (code ≡ 0 → true ≡ false))
+
+pub forced : (a r : Values) (b : Ids) (n : ℕ) (x : Values) (order pos : Ids)
+    (old matrix inv tmp residual trial spare : Values)
+    (d q : Ids) (out y : Values) (ordered polished code : ℕ) →
+    Candidate a r b n x →
+    Trace a r b n order pos old matrix inv tmp residual trial spare d q out y ordered polished code →
+    (ordered ≡ 1) × (polished ≡ 1) × (code ≡ 1) × (x ≡ y) ×
+    A.Finished a r b d q out y true true r spare code
+forced a r b n x order pos old matrix inv tmp residual trial spare d q out y ordered polished code
+    first trace =
+    let f = completed a r b n x first in
+    let h = ready a r b n x first in
+    let width = trace.0 in
+    let same = trace.1 ∙ width in
+    let checked : Checks a r b (length pos) =
+        (h.0,h.1,omega only (h.2,width),omega only (h.3,width),
+         rw width h.5,h.8,h.6,h.7) in
+    let choose = trace.4 checked in
+    let dimensions : L.Dimensions b order pos =
+        (omega only (h.8,h.0),omega only (h.8,h.1),omega only (h.2,h.8,same),
+         omega only (h.3,same),sym trace.1) in
+    let ok = choose.1.1 (dimensions,rw same h.9) in
+    let layout = choose.2 ok in
+    let step = trace.5 ok in
+    let answer = U.contract a r b f.0 f.1 d q f.2 x old matrix inv tmp residual trial out y
+        polished f.4.3.1 layout (f.3 ∙ sym width ∙ sym choose.0)
+        f.4.3.2 trace.2 step.0 step.1 step.2 in
+    let decide = trace.6 ok answer.0 (h.8 ∙ sym answer.1.3) in
+    let nz : code ≢ 0 = λ bad. true≢false (decide.1 bad) in
+    let done = decide.0 (omega only nz) in
+    let one : code ≡ 1 = elim done [
+      inl first ↦ first.0
+    | inr twice ↦ absurd (true≢false twice.1)
+    ] in
+    (ok,answer.0,one,answer.4,
+     inl (h.6,h.7,h.0,(h.8,layout,answer.1),rw choose.0 done))
+
+-- A direct terminal receipt is needed only for a new vector saved
+-- after the actual null return. There is no such premise on warm hits.
+abbrev pub Cold : W.Machine → W.Probe → F.Capture → Type 0
+Cold st q c =
+    (e : W.Entry) (v : W.Vec) → st.1 ≡ some e →
+    W.guard e q.0 q.1 ≡ true → W.lookup st.0 e ≡ none →
+    q.2 ≡ some v → q.3 v ≡ true →
+    Candidate (decoded q.0.0) c.rhs c.basis (length c.cost) (decoded v)
+
+pub guarded : (w : W.Window) (k : C.Input) (p : Option W.Value)
+    (q : W.Probe) (c : F.Capture) (e : W.Entry) →
+    C.Valid k → W.Good C.Sound Produced w → Capture q.0 c →
+    (W.request w (C.packed k) p).1 ≡ some e → W.guard e q.0 q.1 ≡ true →
+    Match k e (decoded q.0.0) c
+guarded w k p q c e valid good capture here ok =
+    let eq = W.latest C.Sound Produced w (C.packed k) p e good here in
+    let active = W.eligible e q.0 q.1 ok in
+    let raw = W.staged e q.0 q.1 ok in
+    let size = ap (λ key. key.1) eq in
+    let pos : 0 < length k.cost = omega only (raw.3,active.5,size) in
+    staged k e q.0 c valid ((C.equal e.0 (C.packed k)).1 eq) raw capture pos
+
+pub direct : (w : W.Window) (k : C.Input) (p : Option W.Value)
+    (q : W.Probe) (c : F.Capture) →
+    let now = W.request w (C.packed k) p in
+    C.Valid k → W.Good C.Sound Produced w → Capture q.0 c → Cold now q c →
+    W.Direct Produced now q
+direct w k p q c valid good capture fresh e v here ok miss answer null =
+    let same = guarded w k p q c e valid good capture here ok in
+    let first = fresh e v here ok miss answer null in
+    let fit = ready (decoded q.0.0) c.rhs c.basis (length c.cost) (decoded v) first in
+    let size = ap (λ key. key.0) ((C.equal e.0 (C.packed k)).0 same.1) in
+    ((k,decoded q.0.0,c,same,first),
+     sym (length-map v (of_bits binary64)) ∙ fit.10 ∙ fit.8 ∙ same.4.0 ∙ sym size)
+
+-- q.3 is evaluated anew. Its specification is required only for the
+-- actually invoked vector and only when phaseOneFinish returned null.
+abbrev pub Recheck : W.Machine → W.Probe → F.Capture → Type 0
+Recheck st q c =
+    (e : W.Entry) (v : W.Vec) → W.Called st q e v → q.3 v ≡ true →
+    F.Gate c.basis (length c.cost) (decoded v) false
+
+abbrev pub Session : W.Window → C.Input → Option W.Value → W.Probe → F.Capture → Type 0
+Session w k p q c =
+    let now = W.request w (C.packed k) p in
+    C.Valid k × W.Good C.Sound Produced w × W.Issued C.Sound w (C.packed k) p ×
+    Capture q.0 c × Cold now q c × Recheck now q c
+
+abbrev pub verdict : W.Window → C.Input → Option W.Value → W.Probe → Option Bool
+verdict w k p q = (W.first (W.request w (C.packed k) p) q).1
+
+pub stable : (w : W.Window) (k : C.Input) (p : Option W.Value) (q : W.Probe)
+    (c : F.Capture) → Session w k p q c →
+    let now = W.request w (C.packed k) p in
+    let next = W.consume now q in
+    W.Safe C.Sound Produced next × (W.scans next.0 ≡ W.scans now.0) ×
+    (W.footprint next.0 ≤ 327680) × ((again : W.Probe) → W.first next again ≡ (next.0,none))
+stable w k p q c h =
+    let now = W.request w (C.packed k) p in
+    let safe = W.enrolled C.Sound Produced w (C.packed k) p h.1 h.2 in
+    let live = direct w k p q c h.0 h.1 h.3 h.4 in
+    let next = W.checked C.Sound Produced now q safe live in
+    (next.0,next.1,W.storage C.Sound Produced (W.consume now q).0 next.0.0,W.once now q)
+
+-- A single derivation for the cold and warm cases. The operating
+-- branch is recovered from PhaseReceipt.first; callers do not supply
+-- any premise identifying which vector was returned, or its result.
+pub tested : (w : W.Window) (k : C.Input) (p : Option W.Value) (q : W.Probe)
+    (c : F.Capture) → Session w k p q c → verdict w k p q ≡ some true →
+    (e : C.Entry) × (v : W.Vec) ×
+    W.Called (W.request w (C.packed k) p) q e v ×
+    Match k e (decoded q.0.0) c × R.Valid (C.read k) (C.twin e.1) ×
+    Candidate (decoded q.0.0) c.rhs c.basis (length c.cost) (decoded v) ×
+    F.Gate c.basis (length c.cost) (decoded v) false
+tested w k p q c h eq =
+    let now = W.request w (C.packed k) p in
+    let safe = W.enrolled C.Sound Produced w (C.packed k) p h.1 h.2 in
+    let live = direct w k p q c h.0 h.1 h.3 h.4 in
+    let call = W.actual C.Sound Produced now q safe live eq in
+    let e = call.0 in let v = call.1 in
+    let same = guarded w k p q c e h.0 h.1 h.3 call.2.0 call.2.1 in
+    (e,v,call.2,same,C.reuse k e h.0 call.4 same.1,
+     current k e (decoded q.0.0) c v same call.5,h.5 e v call.2 call.7)
+
+pub receipt : (w : W.Window) (k : C.Input) (p : Option W.Value) (q : W.Probe)
+    (c : F.Capture) → Session w k p q c → verdict w k p q ≡ some true →
+    F.Report (decoded q.0.0) c (some false)
+receipt w k p q c h eq =
+    let call = tested w k p q c h eq in
+    let f = call.5 in
+    (f.0,f.1,f.2,decoded call.1,f.3,f.4,f.5,f.6,call.6)
+
+-- A taken exit is equivalent to the original packed rebuild followed
+-- by the exact gate. This includes existence of that execution, equality
+-- of every outcome and state, and the independent certificate condition.
+pub replay : (w : W.Window) (k : C.Input) (p : Option W.Value) (q : W.Probe)
+    (c : F.Capture) → Session w k p q c → verdict w k p q ≡ some true →
+    (State Answer : Type 0) (hooks : F.Hooks State Answer) (state : State)
+    (restore proceed : F.Continue State Answer) →
+    F.Equal State Answer hooks c state (decoded q.0.0) restore proceed ×
+    (F.certified Answer (F.failure State Answer hooks c state).0 ≡
+        (F.separate State Answer hooks c state).0)
+replay w k p q c h eq State Answer hooks state restore proceed =
+    let a = decoded q.0.0 in
+    let r = receipt w k p q c h eq in
+    let same = F.exit a c r.0 r.1 r.2 r.3 r.4 r.5 r.6 r.7 r.8 in
+    (same.5 State Answer hooks state restore proceed,F.certificate State Answer hooks c state)
+
+-- The adapter's return is three-valued. True requests the failure
+-- handler; false has already tried the cold call without a null; none
+-- leaves the *whole* old FF probe in place. In particular a changed
+-- warm verdict retries the cold check, not just the old continuation.
+abbrev pub effective : Option Bool → Option Bool → Option Bool
+effective none fallback = fallback
+effective (some false) fallback = none
+effective (some true) fallback = some false
+
+pub report : (w : W.Window) (k : C.Input) (p : Option W.Value) (q : W.Probe)
+    (c : F.Capture) (fallback : Option Bool) → Session w k p q c →
+    (verdict w k p q ≡ none → F.Report (decoded q.0.0) c fallback) →
+    F.Report (decoded q.0.0) c (effective (verdict w k p q) fallback)
+report w k p q c fallback h retry = select (verdict w k p q) refl
+  where
+    select : (answer : Option Bool) → verdict w k p q ≡ answer →
+        F.Report (decoded q.0.0) c (effective answer fallback)
+    select none eq = retry eq
+    select (some false) eq = tt
+    select (some true) eq = receipt w k p q c h eq
+
+-- Equivalence of the full dispatch, including a cold retry, all guard
+-- misses and any inactive or re-entrant case. Neither the old result
+-- nor the new certificate budget occurs in a cache-entry predicate.
+pub equivalent : (w : W.Window) (k : C.Input) (p : Option W.Value) (q : W.Probe)
+    (c : F.Capture) (g : F.Guard) (fallback : Option Bool) → Session w k p q c →
+    (verdict w k p q ≡ none → F.Report (decoded q.0.0) c fallback) →
+    (State Answer : Type 0) (hooks : F.Hooks State Answer) (state : State)
+    (restore proceed : F.Continue State Answer) (result : F.Outcome State Answer) →
+    let old = F.Old State Answer hooks c state (decoded q.0.0) restore proceed in
+    let reply = effective (verdict w k p q) fallback in
+    old result ↔ F.Dispatch (F.Outcome State Answer) (F.use-probe g c reply)
+        old (F.failure State Answer hooks c state) result
+equivalent w k p q c g fallback h retry =
+    F.equivalent g c (decoded q.0.0) (effective (verdict w k p q) fallback)
+        (report w k p q c fallback h retry)
+
+pub identical : (w : W.Window) (k : C.Input) (p : Option W.Value) (q : W.Probe)
+    (c : F.Capture) (g : F.Guard) (fallback : Option Bool) → Session w k p q c →
+    (verdict w k p q ≡ none → F.Report (decoded q.0.0) c fallback) →
+    (State Answer : Type 0) (hooks : F.Hooks State Answer) (state : State)
+    (restore proceed : F.Continue State Answer) (prior : F.Outcome State Answer) →
+    let reply = effective (verdict w k p q) fallback in
+    (F.use-probe g c reply ≡ true →
+        F.Old State Answer hooks c state (decoded q.0.0) restore proceed prior) →
+    F.choose g c reply prior (F.failure State Answer hooks c state) ≡ prior
+identical w k p q c g fallback h retry =
+    F.identical g c (decoded q.0.0) (effective (verdict w k p q) fallback)
+        (report w k p q c fallback h retry)

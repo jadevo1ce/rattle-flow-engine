@@ -1,0 +1,118 @@
+-- Model the dynamic extent of one live rt.call in runtime.ts. A cell
+-- is addressed by (domain, slot). Main, repair, thermal have different
+-- domain numbers, and simultaneous scratch allocations in one domain
+-- have different slot numbers. A slot holds a complete private snapshot,
+-- including its length and any staged packet. No assumption is made on
+-- what a callback computes, only which slot it may write.
+--
+-- This models the host guard and kernelScratch contract. It assumes
+-- distinct allocations, correct domain selection, no outside aliases
+-- and the check for an already-active endpoint *before* a write.
+-- Failed calls with no write may be omitted from the finite trace.
+use Flow.WordCheckReceipt as W
+use Flow.WordCheckTags as B
+use native.Int as Z
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌, ◌↔◌
+from std.Path use ◌≡◌, refl, sym, subst, ◌∙◌
+
+abbrev pub Bank : Type 0 → Type 0
+Bank A = ℕ → ℕ → A
+
+abbrev pub Write : Type 0 → Type 0
+Write A = ℕ × ℕ × A
+
+abbrev pub same : ℕ → ℕ → ℕ → ℕ → Bool
+same a b c d = eqb a c && eqb b d
+
+abbrev pub next : {A : Type 0} → ℕ → ℕ → Write A → Bank A → Bank A
+next owner key e p i j =
+    cond (same owner key e.0 e.1) (p i j)
+        (cond (same i j e.0 e.1) e.2 (p i j))
+
+abbrev pub run : {A : Type 0} → ℕ → ℕ → List (Write A) → Bank A → Bank A
+run a b [] p = p
+run a b (e ∷ rest) p = run a b rest (next a b e p)
+
+-- An attempted same-domain reentry into the occupied slot cannot
+-- even update the storage of another slot.
+pub busy : {A : Type 0} (a b : ℕ) (p : Bank A) (v : A) →
+    next a b (a,b,v) p ≡ p
+busy a b p v = rw ((eqb-eq-true_iff a a).1 refl,(eqb-eq-true_iff b b).1 refl) refl
+
+-- An independent domain may stage a fresh packet for the same operation.
+pub other-domain : {A : Type 0} (a b c : ℕ) (p : Bank A) (v : A) →
+    a ≢ c → next a b (c,b,v) p c b ≡ v
+other-domain a b c p v diff =
+    rw ((eqb-eq-false_iff a c).1 diff,(eqb-eq-true_iff c c).1 refl,(eqb-eq-true_iff b b).1 refl) refl
+
+-- Distinct allocations within a domain remain usable.
+pub other-slot : {A : Type 0} (a b d : ℕ) (p : Bank A) (v : A) →
+    b ≢ d → next a b (a,d,v) p a d ≡ v
+other-slot a b d p v diff =
+    rw ((eqb-eq-false_iff b d).1 diff,(eqb-eq-true_iff a a).1 refl,(eqb-eq-true_iff d d).1 refl) refl
+
+pub hold : {A : Type 0} (a b : ℕ) (e : Write A) (p : Bank A) →
+    next a b e p a b ≡ p a b
+hold a b e p = cases (same a b e.0 e.1) (p a b) e.2
+  where
+    cases : {X : Type 0} (hit : Bool) (x v : X) →
+        cond hit x (cond hit v x) ≡ x
+    cases true x v = refl
+    cases false x v = refl
+
+pub nested : {A : Type 0} (a b : ℕ) (events : List (Write A)) (p : Bank A) →
+    run a b events p a b ≡ p a b
+nested a b [] p = refl
+nested a b (e ∷ rest) p =
+    nested a b rest (next a b e p) ∙ hold a b e p
+
+pub append : {A : Type 0} (a b : ℕ) (xs ys : List (Write A)) (p : Bank A) →
+    run a b (xs ++ ys) p ≡ run a b ys (run a b xs p)
+append a b [] ys p = refl
+append a b (e ∷ xs) ys p = append a b xs ys (next a b e p)
+
+-- A completed receipt still applies to the caller's original input,
+-- regardless of how many callbacks happened between the two passes.
+pub review : {A : Type 0} (a b : ℕ) (events : List (Write A)) (p : Bank A)
+    (verified : A → Type 0) → verified (run a b events p a b) ↔ verified (p a b)
+review a b events p verified =
+    let unchanged = nested a b events p in
+    (subst verified unchanged,subst verified (sym unchanged))
+
+-- In wordCheckBatch the zero-tag pass can trigger reentry after staging
+-- the regular equations but before handing those equations to Wasm.
+-- Checking the resumed packet entails the original signed identities,
+-- including the rows represented only by zero tags.
+pub batch : (a b : ℕ) (events : List (Write B.Rows)) (p : Bank B.Rows) (n : ℕ) →
+    B.Checked (run a b events p a b) n → W.Every (p a b) n
+batch a b events p n h =
+    let owned = (review a b events p (λ rows. B.Checked rows n)).0 h in
+    (B.every _ n owned).0
+
+pub reject : (a b : ℕ) (events : List (Write B.Rows)) (p : Bank B.Rows) (n j : ℕ) →
+    j < n → ¬ W.Valid (p a b j) → ¬ B.Checked (run a b events p a b) n
+reject a b events p n j bound wrong ok = wrong (batch a b events p n ok j bound)
+
+-- Reading the nested packet in place of the owner's packet changes
+-- the verdict even if the row count, width and sign pattern agree.
+-- Both requests check 1*1+1*1; only the second one asks for 2.
+abbrev bad : W.Tuple
+bad = (Z.𝟙,Z.𝟙,Z.𝟙,Z.𝟙,Z.𝟙)
+
+abbrev good : W.Tuple
+good = (Z.𝟙,Z.𝟙,Z.𝟙,Z.𝟙,Z.of_nat 2)
+
+pub collision : (a b c : ℕ) → a ≢ c →
+    let p : Bank W.Tuple = λ _ _. bad in
+    let updated = next a b (c,b,good) p in
+    (¬ W.Valid (updated a b)) × W.Valid (updated c b)
+collision a b c diff =
+    let p : Bank W.Tuple = λ _ _. bad in
+    let wrong : ¬ W.Valid bad = λ h. omega only (Z.linear,Z.one-mul Z.𝟙,h) in
+    let right : W.Valid good = omega only (Z.linear,Z.one-mul Z.𝟙) in
+    (λ proof. wrong (subst W.Valid (hold a b (c,b,good) p) proof),
+        subst W.Valid (sym (other-domain a b c p good diff)) right)

@@ -1,0 +1,623 @@
+-- Vertices are numbered in the host's iteration order. The relation
+-- on vertex IDs permits self-loops, repeated edges and isolated keys.
+use native.Nat as N
+from Prim.Native.Nat use min, ℕ, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use get_or, length, ext_get_or
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+
+abbrev pub Graph : Type 0
+Graph = ℕ → List ℕ
+
+abbrev pub Output : Type 0
+Output = List (List ℕ)
+
+abbrev pub Has : ℕ → List ℕ → Type 0
+Has u [] = Unit × ⊥
+Has u (x ∷ xs) = (u ≡ x) ⊎ Has u xs
+
+abbrev pub Edge : Graph → ℕ → ℕ → Type 0
+Edge g u v = Has v (g u)
+
+abbrev pub Valid : ℕ → Graph → Type 0
+Valid n g = (u : ℕ) → u < n → (v : ℕ) → Edge g u v → v < n
+
+pub data Path (g : Graph) : ℕ → ℕ → Type 0 where
+  stay : {u : ℕ} → Path g u u
+  hop : {u v w : ℕ} → Edge g u v → Path g v w → Path g u w
+
+abbrev pub Mutual : Graph → ℕ → ℕ → Type 0
+Mutual g u v = Path g u v × Path g v u
+
+pub compose : (g : Graph) (u v w : ℕ) → Path g u v → Path g v w → Path g u w
+compose g u _ w stay back = back
+compose g u v w (hop {v = t} edge tail) back = hop edge (compose g t v w tail back)
+
+pub destination : (n : ℕ) (g : Graph) → Valid n g → (u v : ℕ) → u < n → Path g u v → v < n
+destination n g valid u _ lt stay = lt
+destination n g valid u v lt (hop {v = t} edge tail) =
+    destination n g valid t v (valid u lt t edge) tail
+
+pub reflexive : (g : Graph) (u : ℕ) → Mutual g u u
+reflexive g u = (stay,stay)
+
+pub symmetric : (g : Graph) (u v : ℕ) → Mutual g u v → Mutual g v u
+symmetric g u v h = (h.1,h.0)
+
+pub transitive : (g : Graph) (u v w : ℕ) → Mutual g u v → Mutual g v w → Mutual g u w
+transitive g u v w a b = (compose g u v w a.0 b.0,compose g w v u b.1 a.1)
+
+-- Marks at the completion of a frame, before a pop clears its low link.
+-- group is the zero-based block number in emission order. endOf is the
+-- discovery counter when a block starts popping. Indices start at one.
+pub record Marks : Type 0 where
+  pub index : ℕ → ℕ
+  pub low : ℕ → ℕ
+  pub group : ℕ → ℕ
+  pub root : ℕ → ℕ
+  pub endOf : ℕ → ℕ
+
+abbrev pub leader : Marks → ℕ → ℕ
+leader m u = m.root (m.group u)
+
+-- A strict decrease of low has a local cause. A back edge reads the
+-- index of a vertex pending below u. A child returns its own low link.
+-- These are single-edge conditions, with no path or SCC hypothesis.
+abbrev pub Cause : Graph → Marks → ℕ → Type 0
+Cause g m u =
+    (v : ℕ) × Edge g u v ×
+      (((m.group u ≤ m.group v) × (m.index v ≡ m.low u)) ⊎
+       ((m.group v ≡ m.group u) × (m.index u < m.index v) × (m.low v ≡ m.low u)))
+
+-- Local obligations on a traversal log. A vertex discovered before an
+-- earlier block pops, but emitted later, was below that block's root.
+-- All outgoing edges have been scanned by the time their source pops.
+pub record Audit (n : ℕ) (g : Graph) (m : Marks) : Type 0 where
+  pub valid : Valid n g
+  pub stamp : (u : ℕ) → u < n → (0 < m.index u) ×
+     (m.index u ≤ m.endOf (m.group u)) × (m.endOf (m.group u) ≤ n)
+  pub starts : (u : ℕ) → u < n →
+     (leader m u < n) × (m.group (leader m u) ≡ m.group u) ×
+     (m.low (leader m u) ≡ m.index (leader m u))
+  pub child : (u : ℕ) → u < n → u ≢ leader m u →
+     (m.low u < m.index u) × ((p : ℕ) × (p < n) × Edge g p u × (m.group p ≡ m.group u) ×
+       (m.index p < m.index u) × (m.low p ≤ m.low u))
+  pub cause : (u : ℕ) → u < n → m.low u < m.index u → Cause g m u
+  pub stack : (u v : ℕ) → u < n → v < n → m.group u < m.group v →
+     m.index v ≤ m.endOf (m.group u) → m.index v < m.index (leader m u)
+  pub scan : (u v : ℕ) → u < n → Edge g u v →
+     (m.index v ≤ m.endOf (m.group u)) ×
+     ((m.group v < m.group u) ⊎ (m.low u ≤ m.index v))
+
+-- Follow tree parents back to the first discovered member. The same
+-- induction proves that no member has a low link below that root.
+abbrev pub Trunk : Graph → Marks → ℕ → Type 0
+Trunk g m u = Path g (leader m u) u × (m.index (leader m u) ≤ m.low u) × (m.low u ≤ m.index u)
+
+climb : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (fuel u : ℕ) → u < n → m.index u ≤ fuel → Trunk g m u
+climb n g m h zero u un bound = absurd (omega only (bound,(h.stamp u un).0))
+climb n g m h (suc k) u un bound =
+    elim (ℕ_discrete u (leader m u)) [
+      yes root ↦
+         let eq = ap m.low root ∙ (h.starts u un).2 in
+         (subst (λ v. Path g v u) root stay,omega only eq,omega only (ap m.index root,eq))
+    | no inner ↦
+         let next = h.child u un inner in let p = next.1.0 in
+         let up = climb n g m h k p next.1.1 (omega only (bound,next.1.4)) in
+         let same : leader m p ≡ leader m u = ap m.root next.1.3 in
+         let first = subst (λ v. Path g v p) same up.0 in
+         (compose g _ p _ first (hop next.1.2 stay),
+          omega only (ap m.index same,up.1,next.1.5),omega only next.0) ]
+
+pub trunk : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u : ℕ) → u < n → Trunk g m u
+trunk n g m h u un = climb n g m h (m.index u) u un omega
+
+pub sink : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u v : ℕ) → u < n → Edge g u v → m.group v ≤ m.group u
+sink n g m h u v un e =
+    let slot = h.scan u v un e in
+    let above = (trunk n g m h u un).1 in
+    elim (dec_lt (m.group u) (m.group v)) [
+      no le ↦ omega only le
+    | yes bad ↦
+        let below = h.stack u v un (h.valid u un v e) bad slot.0 in
+        absurd (omega only (slot.1,above,bad,below)) ]
+
+pub downhill : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u v : ℕ) → u < n → Path g u v → m.group v ≤ m.group u
+downhill n g m h u _ un stay = omega
+downhill n g m h u v un (hop {v = t} edge tail) =
+    let step = sink n g m h u t un edge in
+    let rest = downhill n g m h t v (h.valid u un t edge) tail in
+    omega only (step,rest)
+
+-- A cause chain goes down the DFS tree (strictly larger discovery
+-- numbers), then across one pending edge to the recorded lower stamp.
+abbrev pub Lower : Graph → Marks → ℕ → Type 0
+Lower g m u =
+    (v : ℕ) × Path g u v × (m.group v ≡ m.group u) × (m.index v ≡ m.low u)
+
+follow : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (fuel u : ℕ) → u < n → n < m.index u + fuel → m.low u < m.index u → Lower g m u
+follow n g m h zero u un span lt =
+    absurd (omega only (span,(h.stamp u un).1,(h.stamp u un).2))
+follow n g m h (suc k) u un span lt =
+    let witness = h.cause u un lt in let t = witness.0 in
+    let edge = witness.1 in
+    elim witness.2 [
+      inl back ↦ (t,hop edge stay,omega only (back.0,sink n g m h u t un edge),back.1)
+    | inr child ↦
+        let tail = follow n g m h k t (h.valid u un t edge)
+              (omega only (span,child.1)) (omega only (lt,child.1,child.2)) in
+        (tail.0,hop edge tail.1,tail.2 ∙ child.0,tail.3 ∙ child.2) ]
+
+pub lower : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u : ℕ) → u < n → m.low u < m.index u → Lower g m u
+lower n g m h u un lt = follow n g m h (suc n) u un omega lt
+
+-- Following a completed low-link witness strictly decreases discovery
+-- number. Repeating reaches the distinguished root after finitely many
+-- decreases, even when the original graph contains arbitrarily many cycles.
+ascend : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (fuel u : ℕ) → u < n → m.index u ≤ fuel → Path g u (leader m u)
+ascend n g m h zero u un bound = absurd (omega only (bound,(h.stamp u un).0))
+ascend n g m h (suc k) u un bound =
+    elim (ℕ_discrete u (leader m u)) [
+      yes eq ↦ subst (Path g u) eq stay
+    | no inner ↦
+        let dec = (h.child u un inner).0 in
+        let w = lower n g m h u un dec in let t = w.0 in
+        let tn = destination n g h.valid u t un w.1 in
+        let next = ascend n g m h k t tn (omega only (bound,dec,w.3)) in
+        compose g u t _ w.1 (subst (Path g t) (ap m.root w.2) next) ]
+
+pub cycle : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u : ℕ) → u < n → Mutual g u (leader m u)
+cycle n g m h u un = (ascend n g m h (m.index u) u un omega,(trunk n g m h u un).0)
+
+pub exact : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u v : ℕ) → u < n → v < n → (m.group u ≡ m.group v) ↔ Mutual g u v
+exact n g m h u v un vn =
+    ((λ same.
+        let first = subst (Mutual g u) (ap m.root same) (cycle n g m h u un) in
+        transitive g u _ v first (symmetric g v _ (cycle n g m h v vn))),
+      λ both. omega only (downhill n g m h u v un both.0,downhill n g m h v u vn both.1))
+
+pub boundary : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u : ℕ) → u < n → (m.low u ≡ m.index u) ↔ (u ≡ leader m u)
+boundary n g m h u un =
+    ((λ eq. elim (ℕ_discrete u (leader m u)) [
+       yes root ↦ root | no ne ↦ absurd (omega only (eq,(h.child u un ne).0)) ]),
+     λ root. ap m.low root ∙ (h.starts u un).2 ∙ sym (ap m.index root))
+
+pub earliest : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u v : ℕ) → u < n → v < n → Mutual g u v → v ≢ leader m u →
+    m.index (leader m u) < m.index v
+earliest n g m h u v un vn both ne =
+    let eq = ap m.root ((exact n g m h u v un vn).1 both) in
+    let notRoot : v ≢ leader m v = λ e. ne (e ∙ sym eq) in
+    omega only (ap m.index eq,(h.child v vn notRoot).0,(trunk n g m h v vn).1)
+
+-- Every intermediate vertex on a path between members belongs to the
+-- same block. In particular the internal paths do not use other blocks.
+pub internal : (n : ℕ) (g : Graph) (m : Marks) → Audit n g m →
+    (u v w : ℕ) → u < n → m.group u ≡ m.group w → Path g u v → Path g v w →
+    m.group v ≡ m.group u
+internal n g m h u v w un same left right =
+    let vn = destination n g h.valid u v un left in
+    omega only (same,downhill n g m h u v un left,downhill n g m h v w vn right)
+
+-- The discovery interval of a still-open root only admits new vertices
+-- by following an edge from a vertex already in that interval. This
+-- extra DFS fact is needed to distinguish orders of incomparable blocks.
+pub record Forest (n : ℕ) (g : Graph) (m : Marks) : Type 0 where
+  pub log : Audit n g m
+  pub chronological : (u v : ℕ) → u < n → v < n → m.group u < m.group v →
+      m.endOf (m.group u) ≤ m.endOf (m.group v)
+  pub branch : (u v : ℕ) → u < n → v < n → v ≢ leader m u →
+      m.index (leader m u) ≤ m.index v → m.index v ≤ m.endOf (m.group u) →
+      (p : ℕ) × (p < n) × Edge g p v × (m.index (leader m u) ≤ m.index p) × (m.index p < m.index v)
+
+interval : (n : ℕ) (g : Graph) (m : Marks) → Forest n g m →
+    (u : ℕ) → u < n → (fuel v : ℕ) → v < n → m.index v ≤ fuel →
+    m.index (leader m u) ≤ m.index v → m.index v ≤ m.endOf (m.group u) → Path g (leader m u) v
+interval n g m f u un zero v vn limit lower upper =
+    absurd (omega only (limit,(f.log.stamp v vn).0))
+interval n g m f u un (suc k) v vn limit lower upper =
+    elim (ℕ_discrete v (leader m u)) [
+      yes eq ↦ subst (Path g (leader m u)) (sym eq) stay
+    | no inside ↦
+        let w = f.branch u v un vn inside lower upper in
+        let up = interval n g m f u un k w.0 w.1 (omega only (w.4,limit)) w.3 (omega only (w.4,upper)) in
+        compose g _ w.0 v up (hop w.2 stay) ]
+
+pub nested : (n : ℕ) (g : Graph) (m : Marks) → Forest n g m →
+    (u v : ℕ) → u < n → v < n → m.group u < m.group v → m.index v ≤ m.index u → Path g v u
+nested n g m f u v un vn before later =
+    let high = f.chronological u v un vn before in
+    let bounds = trunk n g m f.log v vn in
+    let leg = interval n g m f v vn (m.index u) u un omega
+        (omega only (bounds.1,bounds.2,later)) (omega only (high,(f.log.stamp u un).1)) in
+    compose g v _ u (cycle n g m f.log v vn).0 leg
+
+-- Two components with a one-way path must be returned sink first.
+-- With neither path, discovery order determines their relative position.
+abbrev pub Before : Graph → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Before g index u v = (¬ Path g u v) × (Path g v u ⊎ (index u < index v))
+
+pub order : (n : ℕ) (g : Graph) (m : Marks) → Forest n g m →
+    (u v : ℕ) → u < n → v < n → (m.group u < m.group v) ↔ Before g m.index u v
+order n g m f u v un vn =
+    ((λ lt. ((λ path. omega only (downhill n g m f.log u v un path,lt)),
+        elim (dec_lt (m.index u) (m.index v)) [
+          yes earlier ↦ inr earlier
+        | no later ↦ inl (nested n g m f u v un vn lt (omega only later)) ])),
+      λ precedes.
+        let ne : m.group u ≢ m.group v =
+             λ e. precedes.0 ((exact n g m f.log u v un vn).0 e).0 in
+        elim precedes.1 [
+          inl path ↦ omega only (ne,downhill n g m f.log v u vn path)
+        | inr early ↦ elim (dec_lt (m.group u) (m.group v)) [
+            yes lt ↦ lt
+          | no ge ↦ absurd (precedes.0 (nested n g m f v u vn un
+                    (omega only (ne,ge)) (omega only early))) ] ])
+
+abbrev pub Reverse : (ℕ → ℕ) → List ℕ → Type 0
+Reverse index [] = Unit
+Reverse index (x ∷ xs) =
+    ((v : ℕ) → Has v xs → index v < index x) × Reverse index xs
+
+abbrev pub row : Output → ℕ → List ℕ
+row out i = get_or out i []
+
+-- These checks concern the actual returned rows: all indices are valid,
+-- no empty row is included and the pop sequence is strictly decreasing
+-- in discovery number inside each block.
+pub record Layout (n : ℕ) (m : Marks) (out : Output) : Type 0 where
+  pub placed : (u : ℕ) → u < n → m.group u < length out
+  pub used : (i : ℕ) → i < length out → (u : ℕ) × (u < n) × (m.group u ≡ i)
+  pub members : (i u : ℕ) → i < length out →
+      Has u (row out i) ↔ ((u < n) × (m.group u ≡ i))
+  pub lifo : (i : ℕ) → i < length out → Reverse m.index (row out i)
+
+abbrev pub Together : Output → ℕ → ℕ → Type 0
+Together out u v = (i : ℕ) × (i < length out) × Has u (row out i) × Has v (row out i)
+
+pub partition : (n : ℕ) (g : Graph) (m : Marks) (out : Output) →
+    Audit n g m → Layout n m out → (u v : ℕ) → u < n → v < n →
+    Together out u v ↔ Mutual g u v
+partition n g m out h rows u v un vn =
+    let both = exact n g m h u v un vn in
+    let i = m.group u in let bound = rows.placed u un in
+    ((λ t. both.0 (((rows.members t.0 u t.1).0 t.2).1 ∙ sym ((rows.members t.0 v t.1).0 t.3).1)),
+      λ conn. (i,bound,(rows.members i u bound).1 (un,refl),(rows.members i v bound).1 (vn,sym (both.1 conn))))
+
+-- Nonempty numbered blocks have no gaps. Any strict order embedding
+-- of their ranks into natural numbers is pointwise at least the input.
+abbrev Embeds : ℕ → Marks → Marks → Type 0
+Embeds n a b = (u v : ℕ) → u < n → v < n → a.group u < a.group v → b.group u < b.group v
+
+embed : (n : ℕ) (a b : Marks) (out : Output) → Layout n a out → Embeds n a b →
+    (fuel u : ℕ) → u < n → a.group u ≤ fuel → a.group u ≤ b.group u
+embed n a b out rows mono zero u un le = omega only le
+embed n a b out rows mono (suc k) u un le =
+    elim (ℕ_discrete (a.group u) (suc k)) [
+      no small ↦ embed n a b out rows mono k u un (omega only (small,le))
+    | yes step ↦
+        let prev = rows.used k (omega only (rows.placed u un,step)) in
+        let ih = embed n a b out rows mono k prev.0 prev.1 (omega only prev.2) in
+        let earlier = mono prev.0 u prev.1 un (omega only (prev.2,step)) in
+        omega only (step,prev.2,ih,earlier) ]
+
+abbrev pub Indexes : ℕ → Marks → Marks → Type 0
+Indexes n a b = (u : ℕ) → u < n → a.index u ≡ b.index u
+
+preserves : (n : ℕ) (g : Graph) (a b : Marks) → Forest n g a → Forest n g b →
+    Indexes n a b → Embeds n a b
+preserves n g a b f h same u v un vn earlier =
+    let p = (order n g a f u v un vn).0 earlier in
+    (order n g b h u v un vn).1 (p.0,elim p.1 [
+        inl path ↦ inl path
+      | inr lt ↦ inr (omega only (lt,same u un,same v vn)) ])
+
+pub ranks : (n : ℕ) (g : Graph) (a b : Marks) (xs ys : Output) →
+    Forest n g a → Forest n g b → Layout n a xs → Layout n b ys → Indexes n a b →
+    (u : ℕ) → u < n → a.group u ≡ b.group u
+ranks n g a b xs ys f h rx ry same u un =
+    let left = embed n a b xs rx (preserves n g a b f h same) (a.group u) u un omega in
+    let right = embed n b a ys ry (preserves n g b a h f (λ v vn. sym (same v vn))) (b.group u) u un omega in
+    omega only (left,right)
+
+size : (n : ℕ) (a b : Marks) (xs ys : Output) → Layout n a xs → Layout n b ys →
+    ((u : ℕ) → u < n → a.group u ≡ b.group u) → length xs ≤ length ys
+size n a b xs ys rx ry same =
+    elim (dec_lt (length ys) (length xs)) [
+      no le ↦ omega only le
+    | yes shorter ↦
+        let extra = rx.used (length ys) shorter in
+        absurd (omega only (extra.2,same extra.0 extra.1,ry.placed extra.0 extra.1)) ]
+
+-- A descending sequence is an exact list certificate: no stuttering,
+-- omissions or permutations remain possible after fixing membership.
+abbrev Same : List ℕ → List ℕ → Type 0
+Same xs ys = (u : ℕ) → Has u xs ↔ Has u ys
+
+drop : (index : ℕ → ℕ) (x : ℕ) (xs ys : List ℕ) →
+    Reverse index (x ∷ xs) → Reverse index (x ∷ ys) → Same (x ∷ xs) (x ∷ ys) → Same xs ys
+drop index x xs ys rx ry same u =
+    ((λ hit. elim ((same u).0 (inr hit)) [
+       inl head ↦ absurd (omega only (ap index head,rx.0 u hit))
+     | inr tail ↦ tail ]),
+      λ hit. elim ((same u).1 (inr hit)) [
+       inl head ↦ absurd (omega only (ap index head,ry.0 u hit))
+     | inr tail ↦ tail ])
+
+ordered : (index : ℕ → ℕ) (xs ys : List ℕ) → Reverse index xs → Reverse index ys →
+    Same xs ys → xs ≡ ys
+ordered index [] [] rx ry same = refl
+ordered index [] (y ∷ ys) rx ry same = absurd (((same y).1 (inl refl)).1)
+ordered index (x ∷ xs) [] rx ry same = absurd (((same x).0 (inl refl)).1)
+ordered index (x ∷ xs) (y ∷ ys) rx ry same =
+    let eq : x ≡ y = elim ((same x).0 (inl refl)) [
+        inl e ↦ e
+      | inr here ↦ elim ((same y).1 (inl refl)) [
+          inl e ↦ sym e
+        | inr there ↦ absurd (omega only (ry.0 x here,rx.0 y there)) ] ] in
+    let trans = subst (λ u. Reverse index (u ∷ ys)) (sym eq) ry in
+    let share = subst (λ u. Same (x ∷ xs) (u ∷ ys)) (sym eq) same in
+    let tail = ordered index xs ys rx.1 ry.1 (drop index x xs ys rx trans share) in
+    ap (x ∷◌) tail ∙ ap (◌∷ ys) eq
+
+reindex : (i j : ℕ → ℕ) (xs : List ℕ) → ((v : ℕ) → Has v xs → i v ≡ j v) →
+    Reverse i xs → Reverse j xs
+reindex i j [] same rev = tt
+reindex i j (x ∷ xs) same rev =
+    ((λ v seen. omega only (rev.0 v seen,same v (inr seen),same x (inl refl))),
+      reindex i j xs (λ v seen. same v (inr seen)) rev.1)
+
+-- Once the graph and the discovery order agree, every component index,
+-- every member and their precise output order agree. Neither audit needs
+-- to have picked the same causes for tied low-link values.
+pub deterministic : (n : ℕ) (g : Graph) (a b : Marks) (xs ys : Output) →
+    Forest n g a → Forest n g b → Layout n a xs → Layout n b ys → Indexes n a b → xs ≡ ys
+deterministic n g a b xs ys f h rx ry same =
+    let rank = ranks n g a b xs ys f h rx ry same in
+    let le = size n a b xs ys rx ry rank in
+    let ge = size n b a ys xs ry rx (λ u un. sym (rank u un)) in
+    ext_get_or [] xs ys (omega only (le,ge)) (λ i ix.
+       let iy : i < length ys = omega only (ix,le) in
+       let sameSet : Same (row xs i) (row ys i) =
+           λ u.
+             let x = rx.members i u ix in let y = ry.members i u iy in
+             ((λ seen. let p = x.0 seen in y.1 (p.0,sym (rank u p.0) ∙ p.1)),
+               λ seen. let p = y.0 seen in x.1 (p.0,rank u p.0 ∙ p.1)) in
+       let rev = reindex a.index b.index (row xs i)
+          (λ v hv. same v ((rx.members i v ix).0 hv).0) (rx.lifo i ix) in
+       ordered b.index (row xs i) (row ys i) rev (ry.lifo i iy) sameSet)
+
+-- Make the low-link part of the audit executable on a DFS journal.
+-- "returned" is processed when the child's frame returns. The journal
+-- records a separate event per occurrence, including parallel edges.
+pub data Kind : Type 0 where
+  emitted : Kind
+  pending : Kind
+  returned : Kind
+
+abbrev pub Entry : Type 0
+Entry = ℕ × Kind
+
+abbrev pub Journal : Type 0
+Journal = ℕ → List Entry
+
+abbrev pub targets : List Entry → List ℕ
+targets [] = []
+targets (e ∷ es) = e.0 ∷ targets es
+
+abbrev pub Seen : Entry → List Entry → Type 0
+Seen e [] = Unit × ⊥
+Seen e (a ∷ es) = (e ≡ a) ⊎ Seen e es
+
+abbrev pub offer : Marks → ℕ → Entry → ℕ
+offer m u (v,emitted) = m.index u
+offer m u (v,pending) = m.index v
+offer m u (v,returned) = m.low v
+
+abbrev pub fold : Marks → ℕ → List Entry → ℕ → ℕ
+fold m u [] current = current
+fold m u (e ∷ es) current = fold m u es (min current (offer m u e))
+
+abbrev pub replay : Marks → Journal → ℕ → ℕ
+replay m log u = fold m u (log u) (m.index u)
+
+-- A completed target is skipped. In the minimum proof it contributed
+-- the initial stamp, which can never lower the current value.
+abbrev pub scan : Marks → List Entry → ℕ → ℕ
+scan m [] current = current
+scan m ((v,emitted) ∷ es) current = scan m es current
+scan m ((v,pending) ∷ es) current = scan m es (min current (m.index v))
+scan m ((v,returned) ∷ es) current = scan m es (min current (m.low v))
+
+pub skipped : (m : Marks) (u : ℕ) (es : List Entry) (current : ℕ) →
+    current ≤ m.index u → scan m es current ≡ fold m u es current
+skipped m u [] current le = refl
+skipped m u ((v,emitted) ∷ es) current le =
+    rw (N.min-eq_left le) (skipped m u es current le)
+skipped m u ((v,pending) ∷ es) current le =
+    skipped m u es (min current (m.index v)) (omega only (le,N.min-le_left current (m.index v)))
+skipped m u ((v,returned) ∷ es) current le =
+    skipped m u es (min current (m.low v)) (omega only (le,N.min-le_left current (m.low v)))
+
+abbrev Choice : Marks → ℕ → List Entry → ℕ → Type 0
+Choice m u es current =
+    (fold m u es current ≡ current) ⊎
+    ((e : Entry) × Seen e es × (fold m u es current ≡ offer m u e))
+
+pub minimum : (m : Marks) (u : ℕ) (es : List Entry) (current : ℕ) →
+    (fold m u es current ≤ current) ×
+    ((e : Entry) → Seen e es → fold m u es current ≤ offer m u e) × Choice m u es current
+minimum m u [] current = (omega,(λ e bad. absurd bad.1),inl refl)
+minimum m u (x ∷ es) current =
+    let k = offer m u x in let next = min current k in
+    let ih = minimum m u es next in
+    let bound : fold m u es next ≤ k = omega only (ih.0,N.min-le_right current k) in
+    (omega only (ih.0,N.min-le_left current k),
+     (λ e seen. elim seen [ inl eq ↦ rw eq bound | inr rest ↦ ih.1 e rest ]),
+     elim ih.2 [
+       inr arg ↦ inr (arg.0,inr arg.1,arg.2)
+     | inl eq ↦ elim (dec_lt k current) [
+         yes fresh ↦ inr (x,inl refl,eq ∙ N.min-eq_right (omega only fresh))
+       | no kept ↦ inl (eq ∙ N.min-eq_left (omega only kept)) ] ])
+
+target : (es : List Entry) (v : ℕ) →
+    Has v (targets es) ↔ ((event : Kind) × Seen (v,event) es)
+target [] v = ((λ miss. absurd miss.1),λ miss. absurd miss.1.1)
+target (x ∷ es) v =
+    let next = target es v in
+    ((λ seen. elim seen [
+       inl e ↦ (x.1,inl (ap (λ t. (t,x.1)) e))
+     | inr rest ↦ let w = next.0 rest in (w.0,inr w.1) ]),
+      λ w. elim w.1 [
+        inl e ↦ inl (ap (λ t. t.0) e)
+      | inr rest ↦ inr (next.1 (w.0,rest)) ])
+
+-- Stack discipline for each of the three cases. An active edge to a
+-- lower stamp targets a point below the caller. A returning child
+-- either starts its own pop or stays in the caller's pending block.
+abbrev pub Status : Marks → ℕ → ℕ → Kind → Type 0
+Status m u v emitted = m.group v < m.group u
+Status m u v pending = m.index v < m.index u → m.group u ≤ m.group v
+Status m u v returned = (m.index u < m.index v) × ((v ≡ leader m v) ⊎ (m.group v ≡ m.group u))
+
+pub record Frames (n : ℕ) (g : Graph) (m : Marks) (log : Journal) : Type 0 where
+  pub valid : Valid n g
+  pub stamp : (u : ℕ) → u < n → (0 < m.index u) ×
+      (m.index u ≤ m.endOf (m.group u)) × (m.endOf (m.group u) ≤ n)
+  pub starts : (u : ℕ) → u < n → (leader m u < n) × (m.group (leader m u) ≡ m.group u)
+  pub stack : (u v : ℕ) → u < n → v < n → m.group u < m.group v →
+      m.index v ≤ m.endOf (m.group u) → m.index v < m.index (leader m u)
+  pub visits : (u : ℕ) → u < n → targets (log u) ≡ g u
+  pub done : (u : ℕ) → u < n → m.low u ≡ scan m (log u) (m.index u)
+  pub pop : (u : ℕ) → u < n → (m.low u ≡ m.index u) ↔ (u ≡ leader m u)
+  pub caller : (v : ℕ) → v < n → v ≢ leader m v →
+      (p : ℕ) × (p < n) × Seen (v,returned) (log p)
+  pub status : (u v : ℕ) (e : Kind) → u < n → Seen (v,e) (log u) →
+      (m.index v ≤ m.endOf (m.group u)) × Status m u v e
+
+pub settled : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) → Frames n g m l →
+    (u : ℕ) → u < n → m.low u ≡ replay m l u
+settled n g m l f u un = f.done u un ∙ skipped m u (l u) (m.index u) (N.le_refl _)
+
+outgoing : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) → Frames n g m l →
+    (u v : ℕ) (e : Kind) → u < n → Seen (v,e) (l u) → Edge g u v
+outgoing n g m l f u v e un seen =
+    subst (Has v) (f.visits u un) ((target (l u) v).1 (e,seen))
+
+prior : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) → Frames n g m l →
+    (u : ℕ) → u < n → m.low u ≤ m.index u
+prior n g m l f u un =
+    omega only (settled n g m l f u un,(minimum m u (l u) (m.index u)).0)
+
+offer-bound : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) → Frames n g m l →
+    (u : ℕ) (e : Entry) → u < n → Seen e (l u) → m.low u ≤ offer m u e
+offer-bound n g m l f u e un seen =
+    omega only (settled n g m l f u un,(minimum m u (l u) (m.index u)).1 e seen)
+
+source : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) → Frames n g m l →
+    (u : ℕ) (e : Entry) → u < n → Seen e (l u) →
+    m.low u < m.index u → m.low u ≡ offer m u e → Cause g m u
+source n g m l f u (v,emitted) un seen lt eq = absurd (omega only (lt,eq))
+source n g m l f u (v,pending) un seen lt eq =
+    let active = (f.status u v pending un seen).1 in
+    (v,outgoing n g m l f u v pending un seen,inl (active (omega only (lt,eq)),sym eq))
+source n g m l f u (v,returned) un seen lt eq =
+    let edge = outgoing n g m l f u v returned un seen in
+    let child = (f.status u v returned un seen).1 in
+    (v,edge,inr (elim child.1 [
+        inl root ↦ let done = (f.pop v (f.valid u un v edge)).1 root in
+                    absurd (omega only (lt,eq,done,child.0))
+      | inr stays ↦ stays ],child.0,sym eq))
+
+scanned : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) → Frames n g m l →
+    (u v : ℕ) (e : Kind) → u < n → Seen (v,e) (l u) →
+    (m.group v < m.group u) ⊎ (m.low u ≤ m.index v)
+scanned n g m l f u v emitted un seen = inl (f.status u v emitted un seen).1
+scanned n g m l f u v pending un seen = inr (offer-bound n g m l f u (v,pending) un seen)
+scanned n g m l f u v returned un seen =
+    let child = (f.status u v returned un seen).1 in
+    inr (omega only (prior n g m l f u un,child.0))
+
+pub audit : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) → Frames n g m l → Audit n g m
+audit n g m l f = record {
+    valid = f.valid;
+    stamp = f.stamp;
+    stack = f.stack;
+    starts = λ u un.
+        let root = f.starts u un in
+        (root.0,root.1,(f.pop (leader m u) root.0).1 (sym (ap m.root root.1)));
+    child = λ u un ne.
+        let above = prior n g m l f u un in
+        let strict : m.low u ≢ m.index u = λ h. ne ((f.pop u un).0 h) in
+        let up = f.caller u un ne in let p = up.0 in
+        let frame = (f.status p u returned up.1 up.2).1 in
+        let same : m.group p ≡ m.group u =
+              elim frame.1 [ inl bad ↦ absurd (ne bad) | inr e ↦ sym e ] in
+        (omega only (above,strict),(p,up.1,outgoing n g m l f p u returned up.1 up.2,
+           same,frame.0,offer-bound n g m l f p (u,returned) up.1 up.2));
+    cause = λ u un lt.
+        let recorded = settled n g m l f u un in
+        elim (minimum m u (l u) (m.index u)).2 [
+          inl same ↦ absurd (omega only (recorded,lt,same))
+        | inr hit ↦ source n g m l f u hit.0 un hit.1 lt (recorded ∙ hit.2) ];
+    scan = λ u v un edge.
+        let e = (target (l u) v).0 (subst (Has v) (sym (f.visits u un)) edge) in
+        ((f.status u v e.0 un e.1).0,scanned n g m l f u v e.0 un e.1) }
+
+pub accepted : (n : ℕ) (g : Graph) (m : Marks) (l : Journal) (out : Output) →
+    Frames n g m l → Layout n m out → (u v : ℕ) → u < n → v < n →
+    Together out u v ↔ Mutual g u v
+accepted n g m l out f rows = partition n g m out (audit n g m l f) rows
+
+abbrev pub last : ℕ → List ℕ → ℕ
+last fallback [] = fallback
+last fallback (x ∷ xs) = last x xs
+
+final-member : (i : ℕ → ℕ) (x : ℕ) (xs : List ℕ) → Reverse i (x ∷ xs) →
+    Has (last x xs) (x ∷ xs) × ((u : ℕ) → Has u (x ∷ xs) → i (last x xs) ≤ i u)
+final-member i x [] rev =
+    (inl refl,λ u h. elim h [ inl eq ↦ rw eq omega | inr bad ↦ absurd bad.1 ])
+final-member i x (y ∷ ys) rev =
+    let ih = final-member i y ys rev.1 in
+    (inr ih.0,λ u h. elim h [
+      inl eq ↦ omega only (ap i eq,rev.0 (last y ys) ih.0)
+    | inr rest ↦ ih.1 u rest ])
+
+at-end : (i : ℕ → ℕ) (xs : List ℕ) (u v : ℕ) → Has v xs → Reverse i xs →
+    Has (last u xs) xs × (i (last u xs) ≤ i v)
+at-end i [] u v h rev = absurd h.1
+at-end i (x ∷ xs) u v h rev =
+    let e = final-member i x xs rev in (e.0,e.1 v h)
+
+-- The block-end flag tested by the receiver identifies the root exactly.
+pub terminal : (n : ℕ) (g : Graph) (m : Marks) (out : Output) →
+    Audit n g m → Layout n m out → (u : ℕ) → u < n →
+    (last u (row out (m.group u)) ≡ leader m u) ×
+      ((m.low u ≡ m.index u) ↔ (last u (row out (m.group u)) ≡ u))
+terminal n g m out h rows u un =
+    let i = m.group u in let il = rows.placed u un in
+    let r = leader m u in let start = h.starts u un in
+    let seen = (rows.members i r il).1 (start.0,start.1) in
+    let z = last u (row out i) in
+    let e = at-end m.index (row out i) u r seen (rows.lifo i il) in
+    let v = (rows.members i z il).0 e.0 in
+    let eq : z ≡ r = elim (ℕ_discrete z r) [
+      yes same ↦ same
+    | no ne ↦
+        let conn = (exact n g m h u z un v.0).0 (sym v.1) in
+        let strict = earliest n g m h u z un v.0 conn ne in
+        absurd (omega only (strict,e.1)) ] in
+    let b = boundary n g m h u un in
+    (eq,((λ a. eq ∙ sym (b.0 a)),λ a. b.1 (sym a ∙ eq)))

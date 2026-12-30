@@ -1,0 +1,377 @@
+-- Delaying the continuous report in solveIntMinMaxCore. A successful LP
+-- has already written the ordered scales, including exact side entries.
+-- This proof concerns *when* to run its remaining report, not the validity
+-- of an LP, the optimality of a provider or the accuracy of a range oracle.
+use BranchingSpec as S
+use TreeControlSpec as T
+use RangeControlSpec as K
+use Flow.RangeControlReceipt as G
+use Flow.BranchPolicy as B
+use Flow.BranchReceipt as R
+use Flow.BranchDispatch as D
+use Flow.TreeControlReceipt as H
+use Flow.NativeLeaf as N
+use Flow.NativeDispatch as M
+use Flow.StageOrigin as O
+use Flow.SpillCandidate as C
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌+◌
+from native.Bool use eqb
+from native.Rat use ℚ
+from std.Bool use Bool, true, false, not, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inr
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+-- numeric means the OUTER exactVerification === false. The inner solve
+-- can have escalated to exact. retry denotes a certified outlet replay,
+-- which receives no continuation table, even with a good exact point.
+pub record Frame : Type 0 where
+    pub strict : Bool
+    pub numeric : Bool
+    pub continuous : Bool
+    pub fixedSupply : Bool
+    pub discrete : Bool
+    pub provider : Bool
+    pub exact : Bool
+    pub face : Bool
+    pub mode : ℕ
+    pub optimal : Bool
+    pub primal : Bool
+    pub unverified : Bool
+    pub issues : Bool
+    pub partial : Bool
+    pub spill : Bool
+    pub unsupported : Bool
+    pub sources : Bool
+    pub fairness : Bool
+    pub retry : Bool
+
+abbrev pub ordinary : Frame → Bool
+ordinary f = f.strict && f.numeric && not f.continuous
+
+abbrev pub certified : Frame → Bool
+certified f = f.exact && f.face && eqb f.mode 2 && f.optimal
+
+abbrev pub clean : Frame → Bool
+clean f = not f.unverified && not f.issues && not f.partial && not f.spill &&
+    not f.unsupported && not f.sources && not f.fairness
+
+abbrev pub wanted : Frame → Bool
+wanted f = S.deferReport (ordinary f) (not f.fixedSupply) f.discrete f.provider
+    (certified f) f.primal (clean f) f.retry
+
+-- Malformed replies (including a non-number or a trapped call) are none.
+-- An optional hint cannot turn a failed independent guard into success.
+abbrev pub defer : Frame → Option ℕ → Bool
+defer f none = false
+defer f (some code) = eqb code 1 && ordinary f && not f.fixedSupply &&
+    f.discrete && f.provider && certified f && f.primal && clean f && not f.retry
+
+pub receipt : (f : Frame) (raw : Option ℕ) →
+    (defer f raw ≡ true) ↔ ((raw ≡ some 1) × (wanted f ≡ true))
+receipt f none = grind_qf
+receipt f (some code) = grind_qf
+
+pub conditions : (f : Frame) → (wanted f ≡ true) ↔
+    ((f.strict ≡ true) × (f.numeric ≡ true) × (f.continuous ≡ false) ×
+     (f.fixedSupply ≡ false) × (f.discrete ≡ true) × (f.provider ≡ true) ×
+     (f.exact ≡ true) × (f.face ≡ true) × (f.mode ≡ 2) × (f.optimal ≡ true) ×
+     (f.primal ≡ true) × (f.unverified ≡ false) × (f.issues ≡ false) ×
+     (f.partial ≡ false) × (f.spill ≡ false) × (f.unsupported ≡ false) ×
+     (f.sources ≡ false) × (f.fairness ≡ false) × (f.retry ≡ false))
+conditions f = grind_qf
+
+-- Review cannot restart solveMinMaxCore with another scale vector.
+pub fixed : (f : Frame) → wanted f ≡ true →
+    (f.spill ≡ false) × ((cursor : ℕ) (v a b c d t : Bool) →
+       K.review cursor f.exact v a b c d t ≡ 0)
+fixed f ok =
+    let h = (conditions f).0 ok in
+    (h.14,λ cursor v a b c d t. rw h.6 ((G.retry false v a b c d t).1 cursor))
+
+-- The strict root is already non-conflicting here and fixed supply
+-- probes are absent. A certified retry, if requested, is still eager.
+-- Its own completion bit decides adoption; only ordinary replays can
+-- carry a provisional result. A range issue on such a replay is harmless.
+pub selection : (f : Frame) → wanted f ≡ true → (infeasible vents checked pending : Bool) →
+    let r = D.root-plan infeasible false (not f.fixedSupply) vents false in
+    (r ≡ D.root-plan infeasible false true vents false) × (r.1 ≢ 1) ×
+    (r.1 ≡ 2 → D.resume true checked ≡ checked) ×
+    (D.resume f.retry (not pending) ≡ D.resume f.retry false) ×
+    (D.resume f.retry false ≡ true)
+selection f ok infeasible vents checked pending =
+    let h = (conditions f).0 ok in
+    rw (h.3,h.18) (refl,grind_qf,λ _. grind_qf,refl,refl)
+
+-- The scale token, its displayed value (binary64 bits) and its optional
+-- exact amount stay together, in recipe order, through driverAmounts.
+-- X contains the remaining payload, including edges, net exchanges,
+-- activity spills, ranges and objective. Its construction is local to
+-- the captured LP. No provisional object has type Report X.
+abbrev pub Scales : Type 0
+Scales = List (ℕ × ℕ × Option ℚ)
+
+abbrev pub Details : Type 0 → Type 0
+Details X = Bool × Bool × X
+
+-- scales, determined, verified, source issue, payload
+abbrev pub Report : Type 0 → Type 0
+Report X = Scales × Bool × Bool × Bool × X
+
+abbrev pub fill : {X : Type 0} → Frame → Bool → Scales → Details X → Report X
+fill f source xs d =
+    let complete = not f.issues && not d.1 in
+    (xs,d.0 && complete,complete,f.issues && source,d.2)
+
+-- Both success statuses are non-conflict. A late range-verification
+-- issue may make the full report incomplete but is not a source issue.
+pub gate : {X : Type 0} (f : Frame) (source : Bool) (xs : Scales) (d : Details X)
+    (raw : Option ℕ) → defer f raw ≡ true →
+    let full = fill f source xs d in
+    (full.0 ≡ xs) × (full.2 ≡ not d.1) ×
+    (T.gate false full.3 f.continuous f.discrete ≡ 2) ×
+    (T.gate false false f.continuous f.discrete ≡ 2)
+gate f source xs d raw ok =
+    let h = (conditions f).0 ((receipt f raw).0 ok).1 in
+    let two = (H.gate-check false false f.continuous f.discrete 2).0
+              (inr (inr (refl,refl,refl,h.2,h.4))) in
+    (refl,rw h.12 refl,rw h.12 (sym two),sym two)
+
+-- The argument list is the read set of the proposal: driver amounts,
+-- legal outlet domain and allowance. The same values key the ordinary
+-- search after amountCache.set(finishRoot(),rootAmounts).
+abbrev pub Inputs : Type 0 → Type 0
+Inputs A = A × C.Domain × ℕ
+
+abbrev pub inputs : {A : Type 0} → Frame → (Scales → A) → Scales →
+    C.Domain → C.Domain → ℕ → Inputs A
+inputs f amounts xs active pool b =
+    let shared = not f.fixedSupply in
+    (amounts xs,cond shared pool active,B.allowance b f.numeric shared)
+
+pub arguments : {A X : Type 0} (f : Frame) (source : Bool) (d : Details X)
+    (amounts : Scales → A) (xs : Scales) (active pool : C.Domain) (b : ℕ) →
+    wanted f ≡ true →
+    let full = fill f source xs d in
+    let saved = inputs f amounts xs active pool b in
+    (saved ≡ inputs f amounts full.0 active pool b) ×
+    (saved ≡ (amounts xs,pool,B.allowance b true true))
+arguments f source d amounts xs active pool b ok =
+    let h = (conditions f).0 ok in
+    (refl,rw (h.3,h.1) refl)
+
+-- Only a consumed continuation installs a completed value. The second
+-- projection counts evaluations of the closure, not tree visits.
+abbrev pub force : {X : Type 0} → (Scales → Report X) → Scales →
+    Option (Report X) → Report X × ℕ
+force finish xs none = (finish xs,1)
+force finish xs (some out) = (out,0)
+
+pub once : {X : Type 0} (finish : Scales → Report X) (xs : Scales) →
+    let first = force finish xs none in
+    (first ≡ (finish xs,1)) × (force finish xs (some first.0) ≡ (finish xs,0))
+once finish xs = (refl,refl)
+
+-- A tree traversal returns its child admissions in replay order and
+-- its actual result (possibly a root gap, stalled or partial result).
+-- The native continuation receives the charge at entry to finishPlan.
+-- Any later work, including a pending residual, is part of Y, not
+-- silently charged as a successful native publication.
+abbrev pub Queue : Type 0 → Type 0 → Type 0 → Type 0
+Queue X A Y = Report X → A → List Bool × Y
+
+abbrev pub Attempt : Type 0 → Type 0
+Attempt Y = R.Tape × (ℕ → Y)
+
+abbrev pub Output : Type 0 → Type 0
+Output Y = Y × ℕ × ℕ
+
+abbrev pub traverse : {X A Y : Type 0} → ℕ → Queue X A Y → Report X → A → Output Y
+traverse b q full a =
+    let result = q full a in
+    (result.1,(H.book b result.0).0.0,0)
+
+abbrev pub independent : {Y : Type 0} → ℕ → Attempt Y → Output Y
+independent b p = (p.1 (R.cost-of b p.0),R.cost-of b p.0,R.verdict p.0)
+
+abbrev pub route : {X A Y : Type 0} → ℕ → Queue X A Y → (Scales → Report X) →
+    Scales → A → Attempt Y → Output Y × ℕ
+route b q finish xs a p =
+    cond (eqb (R.verdict p.0) 0)
+        (let ready = force finish xs none in (traverse b q ready.0 a,ready.1))
+        (independent b p,0)
+
+-- These controllers are compared after selecting a non-conflicting root
+-- and observing gate 2. Probe and queue are arbitrary continuations on
+-- their respective inputs. This expresses the required independence
+-- from host time, mutation and the order of display-only range queries.
+abbrev pub eager : {X A Y : Type 0} → ℕ → Queue X A Y → (Scales → Report X) →
+    Scales → (Scales → Inputs A) → (Inputs A → Attempt Y) → Output Y
+eager b q finish xs read probe =
+    let full = finish xs in
+    let args = read full.0 in
+    let p = probe args in
+    cond (eqb (R.verdict p.0) 0) (traverse b q full args.0) (independent b p)
+
+abbrev pub staged : {X A Y : Type 0} → Bool → ℕ → Queue X A Y → (Scales → Report X) →
+    Scales → (Scales → Inputs A) → (Inputs A → Attempt Y) → Output Y × ℕ
+staged false b q finish xs read probe = (eager b q finish xs read probe,1)
+staged true b q finish xs read probe =
+    let args = read xs in route b q finish xs args.0 (probe args)
+
+project : {Y : Type 0} (test : Bool) (u v : Output Y) →
+    (cond {A = Output Y × ℕ} test (u,1) (v,0)).0 ≡ cond test u v
+project true u v = refl
+project false u v = refl
+
+pub equivalent : {X A Y : Type 0} (delay : Bool) (b : ℕ) (q : Queue X A Y)
+    (finish : Scales → Report X) (xs : Scales) (read : Scales → Inputs A)
+    (probe : Inputs A → Attempt Y) → (finish xs).0 ≡ xs →
+    (staged delay b q finish xs read probe).0 ≡ eager b q finish xs read probe
+equivalent false b q finish xs read probe kept = refl
+equivalent true b q finish xs read probe kept =
+    let p = probe (read xs) in
+    project (eqb (R.verdict p.0) 0)
+        (traverse b q (finish xs) (read xs).0) (independent b p) ∙
+    ap (λ s. cond (eqb (R.verdict (probe (read s)).0) 0)
+        (traverse b q (finish xs) (read s).0) (independent b (probe (read s)))) (sym kept)
+
+-- In particular the range oracle may leave d.1 true. No premise on the
+-- eventual determination, contents of the partial result, or node budget
+-- is needed to commute the report with the speculative call.
+pub commute : {X A Y : Type 0} (f : Frame) (raw : Option ℕ) (source : Bool)
+    (display : Scales → Details X) (amounts : Scales → A) (xs : Scales)
+    (active pool : C.Domain) (b : ℕ) (q : Queue X A Y) (probe : Inputs A → Attempt Y) →
+    let finish = λ (s : Scales). fill f source s (display s) in
+    let read = λ (s : Scales). inputs f amounts s active pool b in
+    let r = staged (defer f raw) b q finish xs read probe in
+    (r.0 ≡ eager b q finish xs read probe) ×
+    (defer f raw ≡ true →
+      (T.gate false (finish xs).3 f.continuous f.discrete ≡ 2) ×
+      (r ≡ route b q finish xs (amounts xs)
+             (probe (amounts xs,pool,B.allowance b true true))))
+commute f raw source display amounts xs active pool b q probe =
+    let finish = λ (s : Scales). fill f source s (display s) in
+    let read = λ (s : Scales). inputs f amounts s active pool b in
+    (equivalent (defer f raw) b q finish xs read probe refl,λ ok.
+        let equal = (arguments f source (display xs) amounts xs active pool b
+                      ((receipt f raw).0 ok).1).1 in
+        ((gate f source xs (display xs) raw ok).2,
+          rw ok (ap (λ arg. route b q finish xs (amounts xs) (probe arg)) equal)))
+
+-- Cover all ways of returning to ordinary search. In particular a caught
+-- nonfatal exception or a failed frontier check need only decline. A
+-- missing mandatory publication receipt is a distinct, blocked outcome.
+pub restored : {X A Y : Type 0} (b : ℕ) (q : Queue X A Y) (finish : Scales → Report X)
+    (xs : Scales) (a : A) (p : Attempt Y) → R.Safe b → R.verdict p.0 ≡ 0 →
+    let e = q (finish xs) a in
+    let result = route b q finish xs a p in
+    (result ≡ ((e.1,(B.replay b e.0).0,0),1)) ×
+    B.Accounted b (B.demand e.0) (B.replay b e.0) ×
+    (H.book b e.0 ≡ (B.replay b e.0,H.serials (B.replay b e.0).0))
+restored b q finish xs a p safe rejected =
+    let es = (q (finish xs) a).0 in
+    let log = H.log b es safe in
+    (rw (rejected,log) refl,B.ordinary-ledger b es,log)
+
+pub absent : {X A Y : Type 0} (b : ℕ) (q : Queue X A Y) (finish : Scales → Report X)
+    (xs : Scales) (a : A) (p : Attempt Y) (trial : B.Trial) →
+    R.Safe b → R.Safe trial.spent → R.Checked b trial p.0 → trial.proposed ≡ false →
+    let e = q (finish xs) a in
+    (R.cost-of b p.0 ≡ (B.root b).0) ×
+    (route b q finish xs a p ≡ ((e.1,(B.replay b e.0).0,0),1)) ×
+    B.Accounted b (B.demand e.0) (B.replay b e.0)
+absent b q finish xs a p trial safe valid tape missing =
+    let schedule = R.schedule b trial p.0 safe valid tape in
+    let no = O.declined b trial (q (finish xs) a).0 safe missing in
+    (schedule.2 ∙ no.1,(restored b q finish xs a p safe (schedule.1 ∙ no.0)).0,no.2)
+
+-- The only ways to erase the closure are a paid and verified fixed
+-- candidate followed by a complete plan, or by a pending residual.
+-- A proposal by itself, including a numerical incumbent, is insufficient.
+pub erased : {X A Y : Type 0} (b : ℕ) (q : Queue X A Y) (finish : Scales → Report X)
+    (xs : Scales) (a : A) (p : Attempt Y) (trial : B.Trial) →
+    R.Safe b → R.Safe trial.spent → R.Checked b trial p.0 →
+    ((route b q finish xs a p).1 ≡ 0 ↔ B.Admissible b trial) ×
+    ((route b q finish xs a p).1 ≡ 1 ↔ ¬ B.Admissible b trial)
+erased b q finish xs a p trial safe valid tape =
+    let order = (R.schedule b trial p.0 safe valid tape).1 in
+    let iff = (B.native-fallback b trial (omega only safe)).0 in
+    rw order (grind_qf,grind_qf)
+
+pub paid : {X A Y : Type 0} (b : ℕ) (q : Queue X A Y) (finish : Scales → Report X)
+    (xs : Scales) (a : A) (p : Attempt Y) (trial : B.Trial) (ts : List M.Stage) →
+    R.Safe b → R.Safe trial.spent → R.Checked b trial p.0 →
+    trial.spent ≡ M.cost (M.total ts) → R.verdict p.0 ≡ 4 →
+    let bill = M.cost (M.total ts) + 1 in
+    (route b q finish xs a p ≡ ((p.1 bill,bill,4),0)) ×
+    (trial.candidate ≡ true) × (trial.certified ≡ true) ×
+    (trial.searched ≡ true) × (trial.verified ≡ true) × (bill ≤ b)
+paid b q finish xs a p trial ts safe valid tape billed ok =
+    let h = O.published b trial p.0 ts safe valid tape ok billed in
+    (rw (h.4,ok) refl,h.0,h.1,h.2,h.3,omega only (h.4,h.5))
+
+-- Specialize the output continuation to the independent fixed-count
+-- result. No field of the numerical proposal or the root's pending
+-- report is an alternative source of the returned payload.
+pub checked : {X A Y : Type 0} (b : ℕ) (q : Queue X A Y) (finish : Scales → Report X)
+    (xs : Scales) (a : A) (r : C.Request) → r.shared ≡ true →
+    (raw : C.Response) → raw.conflict ≡ false → (check : C.Solve)
+    (spent : ℕ) (searched verified : Bool) (v : R.Tape)
+    (residual : C.Response → ℕ → Y) →
+    R.Safe b → R.Safe spent →
+    R.Checked b (N.trial r raw check spent searched verified) v →
+    let witness = check r.start in
+    let p : Attempt Y = (v,residual witness) in
+    let result = route b q finish xs a p in
+    let e = q (finish xs) a in
+    (N.replay r raw check ≡ (C.verdict witness,(r.start,witness),[ r.start ])) ×
+    ((result.1 ≡ 0) ↔ N.Ready witness spent b) ×
+    (¬ N.Ready witness spent b →
+       (R.cost-of b v ≡ (B.root b).0) × (result ≡ ((e.1,(B.replay b e.0).0,0),1))) ×
+    (N.Ready witness spent b →
+       (result ≡ ((residual witness (spent + 1),spent + 1,R.verdict v),0)) ×
+       (spent ≤ B.allowance b true true) × (spent + 1 ≤ b) ×
+       ((R.verdict v ≡ 4) ↔ ((searched ≡ true) × (verified ≡ true))) ×
+       ((R.verdict v ≡ 3) ↔ ((searched ≡ false) ⊎ (verified ≡ false))))
+checked {X} {A} {Y} b q finish xs a r common raw pass check spent searched verified v residual safe valid tape =
+    let p : Attempt Y = (v,residual (check r.start)) in
+    let t = N.trial r raw check spent searched verified in
+    let h = N.publication r common raw pass check spent b searched verified v safe valid tape in
+    let erased-iff = (erased b q finish xs a p t safe valid tape).0 in
+    let accepted = N.admissible r common raw pass check spent b searched verified in
+    (N.verify-once r common raw pass check,
+     ((λ ok. accepted.0 (erased-iff.0 ok)),λ ready. erased-iff.1 (accepted.1 ready)),
+     (λ fail. (h.3 (h.2.1 fail),(restored b q finish xs a p safe (h.2.1 fail)).0)),
+     λ ready.
+       let live : R.verdict v ≢ 0 = λ z. h.2.0 z ready in
+       let paid = h.4 live in
+       let skip : eqb (R.verdict v) 0 ≡ false = grind_qf only live in
+       (rw (paid.0,skip) refl,paid.1,ready.2,
+         ((λ done. ((h.0.0 done).1,(h.0.0 done).2)),λ ok. h.0.1 (ready,ok.0,ok.1)),
+         ((λ held. (h.1.0 held).1),λ missing. h.1.1 (ready,missing))))
+
+-- Queue reads a.verification?.complete === false after restoration.
+-- For a live range issue and no root partition, slot 0 is uncertain,
+-- not conflict. A provisional result has no verification object: using
+-- it directly in that same poll would choose conflict (20).
+abbrev pub uncertain : {X : Type 0} → Option (Report X) → Bool
+uncertain none = false
+uncertain (some full) = not full.2
+
+pub partial : {X : Type 0} (f : Frame) (raw : Option ℕ) (source : Bool)
+    (display : Scales → Details X) (xs : Scales) (split : Bool) →
+    defer f raw ≡ true → (display xs).1 ≡ true →
+    let finish = λ (s : Scales). fill f source s (display s) in
+    let out = (force finish xs none).0 in
+    let u = uncertain (some out) in
+    (out.4 ≡ (display xs).2) × (u ≡ true) ×
+    (T.select false false split ≡ 0) ×
+    (T.finish (D.queue false true false false false u split) ≡ (1,0)) ×
+    (T.finish (D.queue false false false false false u false) ≡ (2,0)) ×
+    (T.finish (D.queue true false false false false u split) ≡ (2,3)) ×
+    (T.finish (D.queue false false false false false (uncertain {X = X} none) false) ≡ (4,4))
+partial f raw source display xs split ok pending =
+    let h = (gate f source xs (display xs) raw ok).1 in
+    (refl,rw (h,pending) refl,refl,refl,rw (h,pending) refl,refl,refl)

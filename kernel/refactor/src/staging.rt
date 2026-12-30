@@ -1,0 +1,183 @@
+use crate::Scalar;
+use core::slot::{Slot, copy_from, with_slots};
+use std::num::MaybeNan;
+
+ghost { from Rattle.core.specs.Unsafe.Slot use filled };
+ghost { from Rattle.refactor.specs.Pivot use Region, Tableau };
+ghost { from Rattle.refactor.specs.Refine use Written };
+ghost { from Rattle.refactor.specs.Improve use finite };
+ghost { from Rattle.refactor.specs.Staging use Indices, Bounded, Shape, gathered, basis, staged, Numeric, RowsFinite, inverted, solved };
+
+fn indices(order: &[u32]) -> bool
+    ensures { result ≡ true ↔ Indices order.now (length order.now) }
+{
+    let mut j = 0usize;
+    while j < order.len() {
+        if order[j] as usize >= order.len() { return false; }
+        j += 1;
+    }
+    true
+}
+
+// Split off all three offsets before entering the gather loop. The
+// row and permutation tails may be longer than the live prefix.
+fn collect(source: &[Scalar], order: &[u32], target: &mut [Scalar], count: usize)
+    requires {
+        Bounded order.now count (length source.now) × (count ≤ length order.now) ×
+        (count ≤ length target.old)
+    }
+    ensures { Region target.old target.new 0 count (gathered source.now 0 order.now 0) }
+{
+    let mut j = 0usize;
+    while j < count {
+        let original = order[j] as usize;
+        target[j] = source[original];
+        j += 1;
+    }
+}
+
+fn gather(source: &[Scalar], base: usize, order: &[u32], offset: usize,
+          target: &mut [Scalar], dst: usize, count: usize)
+    requires {
+        Indices order.now (length order.now) × (base + length order.now ≤ length source.now) ×
+        (offset + count ≤ length order.now) × (dst + count ≤ length target.old)
+    }
+    ensures { Region target.old target.new dst count (gathered source.now base order.now offset) }
+{
+    collect(source.split_at(base).1, order.split_at(offset).1,
+            target.split_at_mut(dst).1, count);
+}
+
+// Copy the leading block in one operation. with_slots requires every
+// slot to be filled on return, which copy_from guarantees.
+pub fn block(table: &[Scalar], matrix: &mut [Scalar])
+    requires { (0 < length table.now) × (length matrix.old ≡ length table.now) }
+    ensures { matrix.new ≡ table.now }
+{
+    with_slots(matrix, |slots: &mut [Slot<Scalar>]|
+        requires { (0 < length table.now) × (length slots.old ≡ length table.now) }
+        ensures { slots.new ≡ filled table.now }
+    { copy_from(slots, table) });
+}
+
+pub fn copy_basis(table: &[Scalar], matrix: &mut [Scalar], dst: usize, count: usize)
+    requires { (dst + count ≤ length table.now) × (dst + count ≤ length matrix.old) }
+    ensures { Region matrix.old matrix.new dst count (λ j. specs.entry table.now (dst + j)) }
+{
+    // Tiny basis rows cost less to copy directly than to split both slices.
+    if count <= 32 {
+        let mut j = 0usize;
+        while j < count {
+            matrix[dst + j] = table[dst + j];
+            j += 1;
+        }
+        return;
+    }
+    let src = table.split_at(dst).1.split_at(count).0;
+    let output = matrix.split_at_mut(dst).1.split_at_mut(count).0;
+    block(src, output);
+}
+
+// Unmodified coefficients stay resident across candidate bases.
+// Write only the active table and the leading square basis.
+pub fn stage(source: &[Scalar], rhs: &[Scalar], order: &[u32],
+             table: &mut [Scalar], matrix: &mut [Scalar]) -> u32
+    ensures code { result ≤ 1 }
+    ensures accepted {
+        result ≡ 1 ↔
+        Shape (length rhs.now) (length order.now) (length table.old) (length matrix.old) ×
+        (length source.now ≡ length rhs.now * length order.now) × Indices order.now (length order.now)
+    }
+    ensures permuted {
+        result ≡ 1 → Tableau table.old table.new (length rhs.now) (length order.now + 1)
+          (staged source.now rhs.now order.now)
+    }
+    ensures square {
+        result ≡ 1 → Tableau matrix.old matrix.new (length rhs.now) (length rhs.now)
+          (basis source.now order.now)
+    }
+{
+    let m = rhs.len();
+    let w = order.len();
+    if m == 0 || m > 192 || w <= m || w > 512 { return 0; }
+    if table.len() != m * 1032 || matrix.len() != m * 1032 || source.len() != m * w {
+        return 0;
+    }
+    if !indices(order) { return 0; }
+    let mut i = 0usize;
+    while i < m {
+        let dst = i * 1032;
+        gather(source, i * w, order, 0, table, dst, w);
+        copy_basis(table, matrix, dst, m);
+        table[dst + w] = rhs[i];
+        i += 1;
+    }
+    1
+}
+
+fn finite_value(value: Scalar) -> bool
+    ensures { result ≡ finite value }
+{
+    value.abs() < MaybeNan::new(f64::INFINITY)
+}
+
+// One comparison checks four entries. Finite inputs give signed zeros.
+// Any infinity or NaN gives a NaN. Only the boolean result is used.
+fn finite_four(a: Scalar, b: Scalar, c: Scalar, d: Scalar) -> bool
+    ensures { result ≡ ((finite a && finite b) && (finite c && finite d)) }
+{
+    (a * 0.0 + b * 0.0) + (c * 0.0 + d * 0.0) == 0.0
+}
+
+// The RHS is active. Padding is scratch and may contain non-finite data.
+pub fn numeric(table: &[Scalar], base: usize, count: usize) -> bool
+    requires { base + count ≤ length table.now }
+    ensures { result ≡ true ↔ Numeric table.now base count }
+{
+    let mut k = 0usize;
+    while count - k >= 4 {
+        if !finite_four(table[base + k], table[base + k + 1],
+                        table[base + k + 2], table[base + k + 3]) { return false; }
+        k += 4;
+    }
+    let mut j = k;
+    while j < count {
+        if !finite_value(table[base + j]) { return false; }
+        j += 1;
+    }
+    true
+}
+
+pub fn extract(table: &[Scalar], position: &[u32],
+               inverse: &mut [Scalar], solution: &mut [Scalar]) -> u32
+    ensures code { result ≤ 1 }
+    ensures accepted {
+        result ≡ 1 ↔
+        Shape (length solution.old) (length position.now) (length table.now) (length inverse.old) ×
+        Indices position.now (length position.now) ×
+        RowsFinite table.now (length position.now) (length solution.old)
+    }
+    ensures identity {
+        result ≡ 1 → Tableau inverse.old inverse.new (length solution.old) (length solution.old)
+          (inverted table.now position.now (length solution.old))
+    }
+    ensures values {
+        result ≡ 1 → Written solution.old solution.new (length solution.old)
+          (solved table.now (length position.now))
+    }
+{
+    let m = solution.len();
+    let w = position.len();
+    if m == 0 || m > 192 || w <= m || w > 512 { return 0; }
+    if table.len() != m * 1032 || inverse.len() != m * 1032 { return 0; }
+    if !indices(position) { return 0; }
+    let mut i = 0usize;
+    while i < m {
+        let dst = i * 1032;
+        if !numeric(table, dst, w + 1) { return 0; }
+        gather(table, dst, position, w - m, inverse, dst, m);
+        solution[i] = table[dst + w];
+        i += 1;
+    }
+    1
+}

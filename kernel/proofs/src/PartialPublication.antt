@@ -1,0 +1,639 @@
+-- Ordinary canvas integer search and component publication. Relate
+-- coversFrontier, the caller's interrupted return, the shared component
+-- budget and the separate strict-mode refusal path. A pending result
+-- carries no claim about optimality or infeasibility.
+use Flow.BranchPolicy as B
+use Flow.BranchDispatch as D
+use Flow.ExecutionScope as E
+use Flow.BudgetReplay as R
+use Flow.Partition as P
+use Flow.ExactRetry as X
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb, eqb
+from native.Decide use ℕ_discrete
+from native.List use length
+from native.Rat use ℚ
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, false≢true
+from std.Option use Option, none, some
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.List.Memᴰ use Memᴰ
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+-- Input to the gate, after observation, not before conversion to JS
+-- Number. Count none represents a non-natural observation. A finite
+-- natural can still exceed MAX_SAFE_INTEGER. Box stores the rounded
+-- integer bounds intersected with nonnegative counts (no upper = none).
+abbrev pub Count : Type 0
+Count = Option ℕ
+
+abbrev pub Box : Type 0
+Box = ℕ × Option ℕ
+
+abbrev pub below : Option ℕ → ℕ → Bool
+below none n = true
+below (some h) n = leb n h
+
+abbrev pub inside : Box → Count → Bool
+inside b none = false
+inside b (some n) = leb n 9007199254740991 && leb b.0 n && below b.1 n
+
+abbrev pub vector : List Box → List Count → Bool
+vector [] [] = true
+vector [] (x ∷ xs) = false
+vector (b ∷ bs) [] = false
+vector (b ∷ bs) (x ∷ xs) = inside b x && vector bs xs
+
+pub arity : (bs : List Box) (xs : List Count) →
+    vector bs xs ≡ true → length bs ≡ length xs
+arity [] [] _ = refl
+arity [] (_ ∷ _) bad = absurd (false≢true bad)
+arity (_ ∷ _) [] bad = absurd (false≢true bad)
+arity (b ∷ bs) (x ∷ xs) ok = ap suc (arity bs xs (grind_qf only ok))
+
+pub invalid : (bs : List Box) (before after : List Count) (x : Count) →
+    ((b : Box) → inside b x ≡ false) → vector bs (before ++ (x ∷ after)) ≡ false
+invalid [] [] after x bad = refl
+invalid [] (_ ∷ _) after x bad = refl
+invalid (b ∷ bs) [] after x bad = rw (bad b) refl
+invalid (b ∷ bs) (y ∷ ys) after x bad =
+    rw (invalid bs ys after x bad) (grind_qf)
+
+pub oversized : (bs : List Box) (before after : List Count) (n : ℕ) →
+    9007199254740991 < n → vector bs (before ++ (some n ∷ after)) ≡ false
+oversized bs before after n high = invalid bs before after (some n) (λ b. grind_qf only high)
+
+-- The split names a driver in ids, and the two numbers passed to
+-- enqueueBranch must be consecutive admissible integers.
+abbrev pub split : Bool → Box → Count → Count → Bool
+split known b (some l) (some h) =
+    known && inside b (some h) && inside b (some l) && eqb l (h + 1)
+split known b none _ = false
+split known b (some l) none = false
+
+pub safe-split : (known : Bool) (b : Box) (l h : ℕ) →
+    split known b (some l) (some h) ≡ true →
+    (known ≡ true) × (l ≤ 9007199254740991) × (h < 9007199254740991) ×
+    (inside b (some l) ≡ true) × (inside b (some h) ≡ true) ×
+    ((x : ℕ) → (x ≤ h ↔ ¬ (l ≤ x)))
+safe-split known b l h ok = (grind_qf,grind_qf,grind_qf,grind_qf,grind_qf,λ x. grind_qf)
+
+-- Native proposals are speculative. A bad count cancels that
+-- proposal; it does not interrupt or precharge the ordinary frontier.
+abbrev pub speculative : List Box → List Count → B.Trial → ℕ → ℕ
+speculative bs xs t n = cond (vector bs xs) (B.initial-cost n t) (B.charge 0 n)
+
+abbrev pub proposal : List Box → List Count → B.Trial → ℕ → ℕ
+proposal bs xs t n = cond (vector bs xs) (B.attempt n t) 0
+
+pub native-gate : (bs : List Box) (xs : List Count) (t : B.Trial) (n : ℕ) →
+    n ≤ B.disabled →
+    ((proposal bs xs t n ≡ 4) ↔
+       ((vector bs xs ≡ true) × B.Admissible n t × (t.searched ≡ true) × (t.verified ≡ true))) ×
+    (proposal bs xs t n ≡ 0 → speculative bs xs t n ≡ B.charge 0 n)
+native-gate bs xs t n cap = go (vector bs xs)
+  where
+    go : (v : Bool) →
+        ((cond v (B.attempt n t) 0 ≡ 4) ↔
+         ((v ≡ true) × B.Admissible n t × (t.searched ≡ true) × (t.verified ≡ true))) ×
+        (cond v (B.attempt n t) 0 ≡ 0 → cond v (B.initial-cost n t) (B.charge 0 n) ≡ B.charge 0 n)
+    go false = (grind_qf,λ _. refl)
+    go true = (((λ h. let ok = (B.native-accept n t cap).0 h in (refl,ok.0,ok.1,ok.2)),λ h. (B.native-accept n t cap).1 (h.1,h.2,h.3)),
+               (B.native-budget n t cap).1)
+
+-- In ordinary Select, regardless of any incumbent already available,
+-- failure prevents the selected action. Components before this one
+-- can be warm or cold. Record what was chosen, not cache eligibility.
+abbrev pub Task : Type 0 → Type 0
+Task A = R.Job ℕ A
+
+mod _ {A : Type 0} (warm : Bool) where
+  abbrev pub Prefix : List (Task A) → R.Budget → R.Budget → Type 0
+  Prefix [] start left = start ≡ left
+  Prefix (j ∷ js) start left =
+      (fee : R.Budget) × (a : A) ×
+      (R.choose ℕ_discrete warm j start ≡ R.solved fee a) ×
+      Prefix js (R.debit start fee) left
+
+  choose-valid : (j : Task A) (start : R.Budget) →
+      R.Valid start (R.choose ℕ_discrete warm j start)
+  choose-valid j start = go warm
+    where
+      go : (v : Bool) → R.Valid start (R.choose ℕ_discrete v j start)
+      go false = j.valid start
+      go true = R.probeValid ℕ_discrete j start j.cached
+
+  -- A failed cold call is relevant only on the path actually taken.
+  -- An unaffordable cached solution is never itself a failure reason.
+  abbrev pub Cold : Task A → R.Budget → Type 0
+  Cold j left = (warm ≡ false) ⊎ ((e : R.Entry ℕ A) → j.cached ≡ some e →
+       ¬ R.CanReplay ℕ_discrete j left e)
+
+  pub chosen : (j : Task A) (left : R.Budget) → Cold j left →
+      R.choose ℕ_discrete warm j left ≡ j.cold left
+  unfolding R.probe
+  chosen j left (inl no-cache) = rw no-cache refl
+  chosen j left (inr miss) = go warm
+    where
+      probe : (e : Option (R.Entry ℕ A)) → j.cached ≡ e →
+          R.probe ℕ_discrete j left e ≡ j.cold left
+      probe none _ = refl
+      probe (some e) name = R.miss ℕ_discrete j left e (miss e name)
+      go : (flag : Bool) → R.choose ℕ_discrete flag j left ≡ j.cold left
+      go false = refl
+      go true = probe j.cached refl
+
+-- When the first bad vector appears at the final available slot,
+-- pending does not mean that another node was attempted.
+pub cutoff-or-gap : (b : ℕ) (vs : List Bool) →
+    (B.replay b vs).0 ≡ b ↔
+    ((B.demand vs ≡ b × (B.replay b vs).1 ≡ false) ⊎
+     (b < B.demand vs × (B.replay b vs).1 ≡ true))
+cutoff-or-gap b vs = grind_qf only (B.ordinary-ledger b vs)
+
+-- Exact observations have a separate, non-exceptional path. Keep
+-- explicit incompleteness distinct from optional verification metadata
+-- absent on a numerical solve. Only the former is a deferred LP.
+abbrev pub Observation : Type 0
+Observation = Bool × Option Bool
+
+abbrev pub conflict : Observation → Bool
+conflict r = r.0
+
+abbrev pub verification : Observation → Option Bool
+verification r = r.1
+
+abbrev pub observe : {T : Type 0} → X.Verdict T → Observation
+observe X.empty = (true,some true)
+observe X.unresolved = (false,some false)
+observe (X.winner x) = (false,some true)
+
+-- A rejected or absent queue receipt cannot be interpreted as any
+-- enumerated action. Option none here signals a blocked transition;
+-- it is not equivalent to an empty branch queue.
+mod _ (n : ℕ) (first : Observation) (es : List (Bool × Observation))
+    (leaves : List B.Leaf) (cuts : List B.Split) (pending uncertain : Bool) where
+  abbrev pub receipts : List Observation
+  receipts = D.paid n first es
+
+  abbrev pub checked : Option ℕ → Option ℕ
+  checked none = none
+  checked (some code) =
+      let held = D.present (D.replay conflict verification receipts).0 in
+      let exhausted = (B.replay n (D.attempts es)).1 in
+      cond (D.valid-queue held exhausted pending (B.elect leaves).1
+          (B.elect leaves).0 uncertain (B.partitioned cuts) code) (some code) none
+
+  pub issue : (raw : Option ℕ) (r : ℕ) → checked raw ≡ some r ↔
+      ((raw ≡ some r) × (r ≡ D.poll conflict verification n first es leaves cuts pending uncertain))
+  issue none r = grind_qf
+  issue (some code) r =
+      let held = D.present (D.replay conflict verification receipts).0 in
+      let exhausted = (B.replay n (D.attempts es)).1 in
+      let test = D.queue-iff held exhausted pending (B.elect leaves).1
+          (B.elect leaves).0 uncertain (B.partitioned cuts) code in
+      grind_qf only test
+
+  pub deferred : (raw : Option ℕ) → B.Seen (D.Stalled conflict verification) receipts →
+      ((checked raw ≡ none) ⊎ (checked raw ≡ some 22)) ×
+      (checked raw ≢ some 18) × (checked raw ≢ some 20) × (length receipts ≤ n)
+  deferred raw miss =
+      let poll = (D.unresolved conflict verification n first es leaves cuts pending uncertain).1 miss in
+      let only = λ (r : ℕ) (h : checked raw ≡ some r). ((issue raw r).0 h).1 ∙ poll in
+      (cases (checked raw) refl, λ h. absurd (omega only (only 18 h)),
+        λ h. absurd (omega only (only 20 h)), bound (D.count n first es))
+    where
+      cases : (v : Option ℕ) → checked raw ≡ v →
+          ((v ≡ none) ⊎ (v ≡ some 22))
+      cases none e = inl refl
+      cases (some r) e = inr (ap some (((issue raw r).0 e).1 ∙
+          (D.unresolved conflict verification n first es leaves cuts pending uncertain).1 miss))
+      bound : B.Accounted n (B.demand (D.attempts es))
+                 (length receipts,(B.replay n (D.attempts es)).1) → length receipts ≤ n
+      bound h = grind_qf only h
+
+  pub barred : (raw : Option ℕ) → B.Seen B.Unresolved leaves →
+      (checked raw ≢ some 18) × (checked raw ≢ some 20)
+  barred raw miss =
+      (λ h. ((D.finish conflict verification n first es leaves cuts pending uncertain).0
+               (sym ((issue raw 18).0 h).1)).3 miss,
+       λ h. ((D.conflict conflict verification n first es leaves cuts pending uncertain).0
+               (sym ((issue raw 20).0 h).1)).3 miss)
+
+  -- One failed LP suffices anywhere in the *paid* responses. The
+  -- existence of a separate incumbent or an exhausted queue cannot
+  -- turn this into Finish or Conflict. Only the final LP observation
+  -- after all retries for that node enters this queue.
+  pub missing : {I J : Type 0} (rows : List I) (cols : List J)
+      (a : I → J → ℚ) (b : I → ℚ) (c : J → ℚ)
+      (extra : (J → ℚ) → Type 0) (guard : (x : J → ℚ) → Dec (extra x))
+      (trials : List (X.Trial I J)) (newer older : List Observation) (raw : Option ℕ) →
+      X.Failed rows cols a b c extra trials →
+      receipts ≡ newer ++ (observe (X.retry rows cols a b c extra guard trials) ∷ older) →
+      (checked raw ≢ some 18) × (checked raw ≢ some 20)
+  missing rows cols a b c extra guard trials newer older raw stopped seen =
+      let no = (X.stopped rows cols a b c extra guard trials).1 stopped in
+      let block : B.Seen (D.Stalled conflict verification) receipts =
+          rw (seen,no) (find newer) in
+      let check = deferred raw block in (check.1,check.2)
+    where
+      find : (xs : List Observation) →
+          B.Seen (D.Stalled conflict verification) (xs ++ ((false,some false) ∷ older))
+      find [] = inl (refl,refl)
+      find (_ ∷ xs) = inr (find xs)
+
+-- In Certify, absence of a verification certificate has the same
+-- effect as an explicit false. Without a separate exclusion witness
+-- the action must be Remember, never Commit.
+pub unverified : (flag : Option Bool) (best gain : Bool) →
+    flag ≢ some true →
+    let leaf : B.Leaf = record {
+      found = true; checked = D.complete flag; violates = false; improves = gain } in
+    (B.leaf-action best leaf ≡ 7) × B.Unresolved leaf × ¬ B.Certified leaf
+unverified none best gain h = grind_qf
+unverified (some flag) best gain h = grind_qf
+
+-- Admission at the store boundary. The nominal reason token in a
+-- denied entry only identifies its source; it is not a thrown exception.
+-- In particular a reported, non-budget interruption returns undefined
+-- after charging its own explored nodes, exactly once. Skips never run.
+abbrev pub Slot : Type 0 → Type 0
+Slot A = ℕ × E.Exit A
+
+abbrev pub cost : R.Budget → R.Budget → R.Budget
+cost initial left = (initial.0 - left.0,initial.1 - left.1)
+
+abbrev pub unavailable : {A : Type 0} → ℕ → ℕ → R.Budget → R.Answer (Slot A)
+unavailable key route bill = R.solved bill (key,E.denied route)
+
+abbrev pub reject : {A : Type 0} → ℕ → ℕ → ℕ → Bool → R.Answer (Slot A)
+reject key route used budgetHit =
+    cond budgetHit (R.pending used) (unavailable key route (used,0))
+
+abbrev pub select : {A : Type 0} → ℕ → ℕ → Bool → ℕ → R.Answer (Slot A) → R.Answer (Slot A)
+select key route covered used next = cond covered next (reject key route used false)
+
+-- Reconstruct the strict path after a caught error. The charged flag
+-- describes the actual callback: a completed search's debit survives
+-- even if a later guard vetoes its result at scope exit.
+abbrev pub residue : R.Budget → Bool → Bool → E.Trace → R.Budget
+residue left integral charged trace =
+    E.reserve integral (not charged) (E.debit left (E.charges trace))
+
+pub holdback : (left : R.Budget) (integral charged : Bool) (trace : E.Trace) →
+    let rest = residue left integral charged trace in
+    let bill = cost left rest in
+    (R.Fits bill left) × (R.debit left bill ≡ rest) ×
+    ((integral ≡ true) → charged ≡ false → rest.0 ≡ 0) ×
+    ((integral ≡ false ⊎ charged ≡ true) → rest ≡ E.debit left (E.charges trace))
+holdback left integral charged trace =
+    let bound = E.decreases left (E.charges trace) in
+    let a : (residue left integral charged trace).0 ≤ left.0 = grind_qf only bound.0 in
+    let b = bound.1 in
+    ((omega only,omega only), (λ i. (fst a i,snd b i)), grind_qf,
+      λ ok. λ i. ((already ok) i,(E.debit left (E.charges trace)).1))
+  where
+    fst : {k : ℕ} → k ≤ left.0 → left.0 - (left.0 - k) ≡ k
+    fst h = omega only h
+    snd : {k : ℕ} → k ≤ left.1 → left.1 - (left.1 - k) ≡ k
+    snd h = omega only h
+    already : (integral ≡ false ⊎ charged ≡ true) →
+        (residue left integral charged trace).0 ≡ (E.debit left (E.charges trace)).0
+    already h = grind_qf only h
+
+pub strict : {A : Type 0} (st : E.Stack) (p : E.Trace) (v : E.Exit A)
+    (r : ℕ) (rs : E.Log) (key : ℕ) (left : R.Budget) (integral charged : Bool) →
+    E.requests p ≡ r ∷ rs →
+    let result = (E.scope true st p v).0 in
+    let bill = cost left (residue left integral charged p) in
+    (E.attempt result ≡ inr none) × R.Fits bill left ×
+    (R.solved bill (key,result) ≡ unavailable key r bill)
+strict st p v r rs key left integral charged hit =
+    let h = E.caught st p v r rs hit in
+    (ap (λ out. E.attempt out.0) h,(holdback left integral charged p).0,
+     ap (λ out. R.solved (cost left (residue left integral charged p)) (key,out.0)) h)
+
+-- Splice only whole completed prefix entries into a later result.
+-- A later real budget interruption erases every prefix, including
+-- cached successes, and reports their charges against the outer limit.
+mod _ {A : Type 0} where
+  abbrev pub splice : R.Budget → R.Budget → List (R.Receipt A) →
+      R.Publication A → R.Publication A
+  splice start left rows (R.retry used _) = R.retry (start.0 - left.0 + used) start.0
+  splice start left rows (R.release tail last) = R.release (rows ++ tail) last
+
+  identity : (left : R.Budget) (p : R.Publication A) → R.Accounted left p → p ≡ splice left left [] p
+  identity left (R.retry u l) ok = let e : left.0 - left.0 + u ≡ u = omega only in rw (ok.1,e) refl
+  identity left (R.release xs b) ok = refl
+
+  rebase : (start left bill : R.Budget) (x : A) (rows : List (R.Receipt A))
+      (p : R.Publication A) → R.Fits left (R.debit start bill) → R.Fits bill start →
+      R.prepend start bill x (splice (R.debit start bill) left rows p) ≡
+      splice start left ((x,bill,start.0) ∷ rows) p
+  unfolding R.prepend
+  rebase start left bill x rows (R.release xs last) lit paid = refl
+  rebase start left bill x rows (R.retry u l) lit paid =
+      let e : bill.0 + (start.0 - bill.0 - left.0 + u) ≡ start.0 - left.0 + u =
+            omega only (lit.0,paid.0) in ap (λ n. R.retry n start.0) e
+
+  pub history : (warm : Bool) (before : List (Task A)) (start left : R.Budget) →
+      Prefix warm before start left →
+      (rows : List (R.Receipt A)) × R.Fits left start ×
+      ((tail : List (Task A)) →
+       R.publish ℕ_discrete warm (before ++ tail) start ≡
+       splice start left rows (R.publish ℕ_discrete warm tail left))
+  unfolding R.publish R.proceed
+  history warm [] start left same =
+      rw same ([],(omega only,omega only), λ tail.
+        identity left _ (R.sharedBudget ℕ_discrete warm tail left))
+  history warm (j ∷ js) start left pre =
+      let fee = pre.0 in
+      let x = pre.1 in
+      let fit = subst (R.Valid start) pre.2 (choose-valid warm j start) in
+      let rest = history warm js (R.debit start fee) left pre.3 in
+      ((x,fee,start.0) ∷ rest.0, (omega only rest.1.0,omega only rest.1.1),
+        λ tail. rw (pre.2,rest.2 tail)
+          (rebase start left fee x rest.0 (R.publish ℕ_discrete warm tail left) rest.1 fit))
+
+-- The step consumes an observed charge; it cannot mint fuel, and the
+-- next component sees precisely the remainder. Rejection preserves the
+-- publication-group key even when there is no usable LP payload.
+mod _ {A : Type 0} (warm : Bool) (before : List (Task (Slot A)))
+      (j : Task (Slot A)) (start left : R.Budget) (key route : ℕ) where
+  abbrev pub Blocked : R.Budget → Type 0
+  Blocked fee =
+      R.Fits fee left × R.Fits left start ×
+      ((prior : List (R.Receipt (Slot A))) ×
+       ((after : List (Task (Slot A))) →
+        R.publish ℕ_discrete warm (before ++ (j ∷ after)) start ≡
+        splice start left prior
+         (R.prepend left fee (key,E.denied route)
+            (R.publish ℕ_discrete warm after (R.debit left fee)))))
+
+  pub local : (fee : R.Budget) →
+      Prefix warm before start left → Cold warm j left →
+      j.cold left ≡ unavailable key route fee → Blocked fee
+  unfolding R.publish R.proceed
+  local fee prefix cold refused =
+      let pre = history warm before start left prefix in
+      let missing = chosen warm j left cold ∙ refused in
+      (subst (R.Valid left) refused (j.valid left),pre.1,
+       (pre.0,λ after. pre.2 (j ∷ after) ∙ rw missing refl))
+
+  pub gate : (vs : List Bool) (ok : Bool) (next : R.Answer (Slot A)) →
+      Prefix warm before start left → Cold warm j left → ok ≡ false →
+      let used = (B.replay left.0 vs).0 in
+      j.cold left ≡ select key route ok used next →
+      Blocked (used,0) ×
+      (B.demand vs < left.0 → 0 < (R.debit left (used,0)).0)
+  gate vs ok next pre cold miss result =
+      let stop = result ∙ ap (λ x. select key route x (B.replay left.0 vs).0 next) miss in
+      (local _ pre cold stop,λ spare. grind_qf only (spare,B.ordinary-ledger left.0 vs))
+
+  -- A later component can still legitimately exhaust the remaining
+  -- allowance. In that case no earlier payload reaches the group filter.
+  pub later-cut : (fee : R.Budget) (after : List (Task (Slot A))) (used : ℕ) →
+      Blocked fee →
+      R.publish ℕ_discrete warm after (R.debit left fee) ≡
+        R.retry used (left.0 - fee.0) →
+      let total = start.0 - left.0 + (fee.0 + used) in
+      (R.publish ℕ_discrete warm (before ++ (j ∷ after)) start ≡
+        R.retry total start.0) × (total ≤ start.0) ×
+      ((used ≡ left.0 - fee.0) ↔ (total ≡ start.0))
+  unfolding R.prepend
+  later-cut fee after used partial cut =
+      let total = start.0 - left.0 + (fee.0 + used) in
+      let out : R.publish ℕ_discrete warm (before ++ (j ∷ after)) start ≡ R.retry total start.0 =
+           partial.2.1 after ∙ rw cut refl in
+      let bound = subst (R.Accounted start) out
+          (R.sharedBudget ℕ_discrete warm (before ++ (j ∷ after)) start) in
+      (out,bound.0,grind_qf only (partial.0.0,partial.1.0))
+
+  -- For a zero budget, or a failed child charge, the caller saw
+  -- reason=node-budget and returns from the whole pass immediately.
+  pub exhausted : (vs : List Bool) (after : List (Task (Slot A))) →
+      Prefix warm before start left → Cold warm j left →
+      let account = B.replay left.0 vs in
+      account.1 ≡ true → j.cold left ≡ reject key route account.0 true →
+      R.publish ℕ_discrete warm (before ++ (j ∷ after)) start ≡ R.retry start.0 start.0
+  unfolding R.publish R.proceed
+  exhausted vs after pre cold full stop =
+      let spent : (B.replay left.0 vs).0 ≡ left.0 = grind_qf only
+            (full,B.ordinary-ledger left.0 vs) in
+      let chunk = history warm before start left pre in
+      let hit = chosen warm j left cold ∙ stop in
+      let total : start.0 - left.0 + (B.replay left.0 vs).0 ≡ start.0 =
+            omega only (chunk.1.0,spent) in
+      chunk.2 (j ∷ after) ∙ rw (hit,total) refl
+
+-- Each projection uses a distinct local cache key. The first component
+-- of a Slot is the *publication* key, shared by a possibly larger group.
+-- Only a pass that reaches release computes failed / refused group sets.
+abbrev pub entries : {A : Type 0} → R.Publication (Slot A) → E.Entries A
+entries (R.retry _ _) = []
+entries (R.release xs _) = map (λ e. e.0) xs
+
+mod _ {A : Type 0} where
+  abbrev pub inserted : ℕ → ℕ → E.Entries A → E.Entries A → E.Entries A
+  inserted key route prior later = prior ++ ((key,E.denied route) ∷ later)
+
+  pack : (key route : ℕ) (limit : ℕ) (fee last : R.Budget)
+      (prior later : List (R.Receipt (Slot A))) →
+      entries (R.release (prior ++ (((key,E.denied route),fee,limit) ∷ later)) last) ≡
+        inserted key route (map (λ e. e.0) prior) (map (λ e. e.0) later)
+  pack key route limit fee last [] later = refl
+  pack key route limit fee last (x ∷ xs) later =
+      ap (x.0 ∷◌) (pack key route limit fee last xs later)
+
+  pub release : (warm : Bool) (before after : List (Task (Slot A))) (j : Task (Slot A))
+      (start left : R.Budget) (key route : ℕ) (fee last : R.Budget)
+      (later : List (R.Receipt (Slot A))) →
+      Blocked warm before j start left key route fee →
+      R.publish ℕ_discrete warm after (R.debit left fee) ≡ R.release later last →
+      let full = R.publish ℕ_discrete warm (before ++ (j ∷ after)) start in
+      (prior : List (R.Receipt (Slot A))) ×
+      (entries full ≡ inserted key route (map (λ e. e.0) prior) (map (λ e. e.0) later)) ×
+      R.Limits (R.debit left fee) later ×
+      (R.add (R.total (R.charges later)) last ≡ R.debit left fee)
+  unfolding R.prepend
+  release warm before after j start left key route fee last later block ok =
+      let rec = subst (R.Accounted (R.debit left fee)) ok
+             (R.sharedBudget ℕ_discrete warm after (R.debit left fee)) in
+      (block.2.0,ap entries (block.2.1 after) ∙ rw ok
+          (pack key route left.0 fee last block.2.0 later),rec.0,rec.2)
+
+-- The incidence graph used to solve is refined for publication by
+-- adding Heat material and owner/maintenance links. The first driver
+-- (or material on a driver-free block) can therefore be used as the
+-- representative of the entire nonempty solve block.
+mod _ {V : Type 0} (edge added : V → V → Type 0) where
+  abbrev pub enlarged : V → V → Type 0
+  enlarged a b = edge a b ⊎ (added a b ⊎ added b a)
+
+  pub lift : {a b : V} → P.Walk edge a b → P.Walk enlarged a b
+  lift (P.stay h) = P.stay h
+  lift (P.follow old arc) = P.follow (lift old) (inl arc)
+
+  mod _ (symm : (a b : V) → edge a b → edge b a) where
+    pub reverse : (a b : V) → enlarged a b → enlarged b a
+    reverse a b (inl old) = inl (symm a b old)
+    reverse a b (inr (inl e)) = inr (inr e)
+    reverse a b (inr (inr e)) = inr (inl e)
+
+    mod _ (vs : List V) (blocks : List (P.Block enlarged)) (sweep : P.Sweep enlarged vs blocks)
+          (key : P.Block enlarged → ℕ)
+          (inject : (a b : P.Block enlarged) → Memᴰ a blocks → Memᴰ b blocks →
+                    key a ≡ key b → a ≡ b) where
+      pub representative : (old : P.Block edge) (a b : P.Block enlarged) →
+          Memᴰ a blocks → Memᴰ b blocks → (x y : V) →
+          Memᴰ x old.members → Memᴰ y old.members →
+          Memᴰ x a.members → Memᴰ y b.members → key a ≡ key b
+      representative old a b first second x y u v hx hy =
+          (E.group enlarged reverse vs blocks sweep key inject a b first second x y hx hy).1
+             (lift (E.connected edge symm old x y u v))
+
+      -- Hold all other observations, including actual costs, fixed.
+      -- Removing a denial does not remove a conflict: conflict regions
+      -- depend only on separately reported conflicts, never on refusal.
+      -- The equality for disjoint groups is conditional on reaching
+      -- release, since exhaustion really does withhold the whole pass.
+      pub isolate : {A : Type 0} (a b : P.Block enlarged) →
+          Memᴰ a blocks → Memᴰ b blocks → (x y : V) → Memᴰ x a.members → Memᴰ y b.members →
+          (warm : Bool) (before after : List (Task (Slot A))) (j : Task (Slot A))
+          (start left : R.Budget) (route : ℕ) (fee last : R.Budget)
+          (later : List (R.Receipt (Slot A))) (check : A → Bool) (page : Option A) →
+          Blocked warm before j start left (key b) route fee →
+          R.publish ℕ_discrete warm after (R.debit left fee) ≡ R.release later last →
+          let full = entries (R.publish ℕ_discrete warm (before ++ (j ∷ after)) start) in
+          (prefix : E.Entries A) ×
+          let baseline = prefix ++ map (λ e. e.0) later in
+          (E.has (E.conflict check) (key a) full ≡ E.has (E.conflict check) (key a) baseline) ×
+          (P.Walk enlarged x y → (E.has E.blocked (key a) full ≡ true) ×
+                                 (E.publish check (key a) full page ≡ none)) ×
+          ((P.Walk enlarged x y → ⊥) →
+             E.publish check (key a) full page ≡ E.publish check (key a) baseline page)
+      isolate a b ia ib x y hx hy warm before after j start left route fee last later check page block ok =
+          let same = E.group enlarged reverse vs blocks sweep key inject a b ia ib x y hx hy in
+          let h = release warm before after j start left (key b) route fee last later block ok in
+          let earlier = map (λ e. e.0) h.0 in
+          let suffix = map (λ e. e.0) later in
+          (earlier,
+           (rw h.1 (E.no-conflict check (key a) (key b) earlier suffix route),
+            λ path. rw (h.1,same.1 path)
+               (E.refused _ earlier suffix route,E.suppress check _ earlier suffix route page),
+            λ diff. rw h.1
+               (E.preserve check (key a) (key b) earlier suffix route page (λ eq. diff (same.0 eq)))))
+
+-- The incomplete search's displayed number has already been rebased.
+-- solveProjectedComponent subtracts componentExploredNodes (the local
+-- number), not that displayed number. A missing plan and a thrown call
+-- are separated before updating the global balance.
+abbrev pub accounting : Bool → Bool → Bool → R.Budget → R.Budget
+accounting skip integral charged b =
+    (cond (not skip && not charged && integral) 0 b.0,b.1)
+
+abbrev pub partial : {A : Type 0} → R.Budget → R.Budget → ℕ → ℕ → ℕ → Bool → Bool →
+    ℕ × Bool × R.Answer (Slot A)
+partial start left key route used byBudget integral =
+    let visible = (start.0 - left.0) + used in
+    let noPlan = not byBudget in
+    let charged = noPlan in
+    let prior : R.Budget = (cond noPlan (left.0 - used) left.0,left.1) in
+    let final = accounting false integral charged prior in
+    (visible,charged,cond noPlan (unavailable key route (cost left final)) (R.pending used))
+
+pub reported : {A : Type 0} (start left : R.Budget) (key route used : ℕ)
+    (budgetHit integral : Bool) → R.Fits left start → used ≤ left.0 →
+    let answer = partial {A = A} start left key route used budgetHit integral in
+    (answer.0 ≤ start.0) × (answer.1 ≡ not budgetHit) ×
+    (answer.2 ≡ reject key route used budgetHit) ×
+    (answer.0 + (left.0 - used) ≡ start.0)
+reported start left key route used true integral before fit =
+    (omega only (before.0,fit),refl,refl,omega only (before.0,fit))
+reported start left key route used false integral before fit =
+    let localCost : left.0 - (left.0 - used) ≡ used = omega only fit in
+    let same : left.1 - left.1 ≡ 0 = omega only in
+    (omega only (before.0,fit),refl,rw (localCost,same) refl,omega only (before.0,fit))
+
+pub skipped : (left : R.Budget) (integral : Bool) →
+    (accounting true integral false left ≡ left) ×
+    (cost left (accounting true integral false left) ≡ (0,0))
+skipped left integral =
+    let a : left.0 - left.0 ≡ 0 = omega only in
+    let b : left.1 - left.1 ≡ 0 = omega only in (refl,λ i. (a i,b i))
+
+pub explicit : {A : Type 0} (warm : Bool) (before : List (Task (Slot A)))
+    (j : Task (Slot A)) (start left : R.Budget) (key route : ℕ) (integral : Bool)
+    (vs : List Bool) (pass : Bool) (next : R.Answer (Slot A)) →
+    Prefix warm before start left → Cold warm j left → pass ≡ false →
+    let used = (B.replay left.0 vs).0 in
+    let reply = partial {A = A} start left key route used false integral in
+    j.cold left ≡ cond pass next reply.2 →
+    (reply.1 ≡ true) × (reply.0 + (left.0 - used) ≡ start.0) ×
+      Blocked warm before j start left key route (used,0) ×
+      (B.demand vs < left.0 → 0 < (R.debit left (used,0)).0)
+explicit {A} warm before j start left key route integral vs pass next pre cold gap found =
+    let room = (history warm before start left pre).1 in
+    let paid : (B.replay left.0 vs).0 ≤ left.0 = grind_qf only (B.ordinary-ledger left.0 vs) in
+    let cert = reported {A = A} start left key route _ false integral room paid in
+    let noStage = found ∙ ap (cond pass next) cert.2 in
+    let stop = gate warm before j start left key route vs pass next pre cold gap noStage in
+    (cert.1,cert.3,stop.0,stop.1)
+
+-- Concrete call at Select: the countVector consumed by either Certify
+-- or Exclude is checked against the current box. The witness can be
+-- at any offset. The cost here is the number of LP nodes actually paid.
+pub unsafe-leaf : {A T : Type 0} (warm : Bool) (before : List (Task (Slot A)))
+    (j : Task (Slot A)) (start left : R.Budget) (key route : ℕ) (integral : Bool)
+    (first : T) (es : List (Bool × T)) (bs : List Box)
+    (front tail : List Count) (n : ℕ) (next : R.Answer (Slot A)) →
+    Prefix warm before start left → Cold warm j left → 9007199254740991 < n →
+    let used = length (D.paid left.0 first es) in
+    let reply = partial {A = A} start left key route used false integral in
+    j.cold left ≡ cond (vector bs (front ++ (some n ∷ tail))) next reply.2 →
+    (reply.1 ≡ true) × (reply.0 + (left.0 - used) ≡ start.0) ×
+    Blocked warm before j start left key route (used,0) ×
+    (B.demand (D.attempts es) < left.0 → 0 < (R.debit left (used,0)).0)
+unsafe-leaf warm before j start left key route integral first es bs front tail n next pre cold high result =
+    rw (D.ledger left.0 first es)
+       (explicit warm before j start left key route integral (D.attempts es) _ next pre cold
+          (oversized bs front tail n high) (rw (D.ledger left.0 first es) at result))
+
+-- Even when an inner catch manufactured a plausible result, a marked
+-- outer calculation cannot contribute its own optimal or conflict
+-- payload. Only an interrupted integer search with no charge report
+-- reserves all remaining integer fuel.
+pub marked : {A : Type 0} (warm : Bool) (before : List (Task (Slot A)))
+    (j : Task (Slot A)) (start left : R.Budget) (key route : ℕ) (integral charged : Bool)
+    (st : E.Stack) (p : E.Trace) (v : E.Exit A) (rs : E.Log) →
+    Prefix warm before start left → Cold warm j left → E.requests p ≡ route ∷ rs →
+    let rest = residue left integral charged p in let fee = cost left rest in
+    j.cold left ≡ R.solved fee (key,(E.scope true st p v).0) →
+    Blocked warm before j start left key route fee ×
+    (R.debit left fee ≡ rest) ×
+    ((integral ≡ true) → charged ≡ false → fee.0 ≡ left.0) ×
+    ((integral ≡ false ⊎ charged ≡ true) → rest ≡ E.debit left (E.charges p))
+marked warm before j start left key route integral charged st p v rs pre cold hit result =
+    let h = strict st p v route rs key left integral charged hit in
+    let charge = holdback left integral charged p in
+    (local warm before j start left key route _ pre cold (result ∙ h.2),
+     charge.1, λ integer unpaid. rw (charge.2 integer unpaid) (omega only),charge.3)
+
+-- The observable gate is reached only by the ordinary path here.
+-- The prior charge is one root, even if the budget is one. A warm
+-- completed suffix of a different group can still use the next slot.
+pub edge-case :
+    let bs : List Box = [ (0,none) ] in
+    let counts = [ some 9007199254740992 ] in
+    let bill = (B.replay 2 []).0 in
+    let reply = partial {A = ℕ} (5,0) (2,0) 10 1 bill false true in
+    let suffix : Slot ℕ = (11,E.returned 3) in
+    let next : R.Publication (Slot ℕ) = R.proceed (2,0) reply.2
+           (λ left. R.proceed left (R.solved (1,0) suffix) (R.release [])) in
+    let all = entries next in let test = λ (x : ℕ). eqb x 0 in
+    (vector bs counts ≡ false) × (reply.0 ≡ 4) × (reply.1 ≡ true) ×
+    (E.publish test 10 all (some 3) ≡ none) ×
+    (E.publish test 11 all (some 3) ≡ some 3) ×
+    (E.has (E.conflict test) 10 all ≡ false)
+unfolding B.replay R.proceed R.prepend
+edge-case = (refl,refl,refl,refl,refl,refl)

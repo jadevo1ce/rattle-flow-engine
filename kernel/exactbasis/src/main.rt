@@ -1,0 +1,489 @@
+#![total]
+
+mod convolution;
+mod horner;
+mod residual;
+mod dense;
+mod cramer;
+mod replay;
+use crate::convolution::add_product;
+ghost { from Rattle.exactbasis.specs.Big use Poly, Sign };
+ghost { from Rattle.exactbasis.specs.Balance use balance, target, product };
+
+ghost { from Rattle.exactbasis.specs use back_step, ExactDivision, ExactUpdate, determinant, det3 };
+ghost { from RattleIntegers.Integer use magnitude, neg_ℤ };
+
+// A product of two i64s can attain +2^126 but never -2^126.
+// The difference of two such products and its negation both fit in i128.
+fn wide_product(a: i64, b: i64) -> i128
+    ensures exact { result ≡ a *ℤ b }
+    ensures lower { neg_ℤ (pos (2 ^ 126)) <ℤ result }
+    ensures upper { result ≤ℤ pos (2 ^ 126) }
+{
+    a as i128 * b as i128
+}
+
+fn det(a: i64, b: i64, c: i64, d: i64) -> i128
+    ensures exact { result ≡ determinant a b c d }
+    ensures bound { magnitude result < 2 ^ 127 }
+{
+    wide_product(a, d) - wide_product(b, c)
+}
+
+// Bareiss elimination and back substitution keep i64 entries with checked i128 intermediates.
+// None aborts this candidate. No truncated value may escape as a solution.
+fn exact_div(value: i128, divisor: i64) -> Option<i64>
+    ensures exact { (q : ℤ) → result ≡ Some q → ExactDivision value divisor q }
+    ensures nonzero { (q : ℤ) → result ≡ Some q → divisor ≢ pos 0 }
+{
+    if divisor == 0 { return None; }
+    let Some(q) = value.checked_div(divisor as i128) else { return None; };
+    if q < i64::MIN as i128 || q > i64::MAX as i128 { return None; }
+    let small = q as i64;
+    if wide_product(small, divisor) != value { return None; }
+    Some(small)
+}
+
+// Clear one denominator only when the supplied common scale is an
+// integer multiple, including when the numerator happens to be zero.
+fn scale_entry(x: i64, d: i64, common: i64) -> Option<i64>
+    ensures { (v : ℤ) → result ≡ Some v → specs.ScaledEntry x d common v }
+    ensures accepts {
+        pos 0 <ℤ common → (v : ℤ) → specs.ScaledEntry x d common v →
+        specs.FitsWord v → result ≡ Some v }
+{
+    if common <= 0 || d <= 0 { return None; }
+    let factor = common / d;
+    prove! {
+        (v : ℤ) → specs.ScaledEntry x d common v →
+        (pos 0 <ℤ factor) × (factor *ℤ d ≡ common) × (v ≡ x *ℤ factor) };
+    if factor <= 0 || wide_product(factor, d) != common as i128 { return None; }
+    let scaled = wide_product(x, factor);
+    if scaled < i64::MIN as i128 || scaled > i64::MAX as i128 { return None; }
+    Some(scaled as i64)
+}
+
+// A complete source row has up to 512 LP coefficients and one RHS.
+// The caller discards the output prefix on any failure.
+pub fn scale_source_row(nums: &[i64; 513], den: &[i64; 513], common: i64,
+                        n: usize, out: &mut [i64; 513]) -> bool
+    ensures {
+        result ≡ true → (n ≤ 513) × (pos 0 <ℤ common)
+          × specs.ScaledPrefix n nums.now den.now common out.new
+    }
+    ensures accepts {
+        n ≤ 513 → pos 0 <ℤ common →
+        specs.Scalable n nums.now den.now common → result ≡ true
+    }
+{
+    if n > 513 || common <= 0 { return false; }
+    let mut i = 0;
+    while i < n {
+        let Some(value) = scale_entry(nums[i], den[i], common) else { return false; };
+        out[i] = value;
+        i += 1;
+    }
+    true
+}
+
+// Check the proposed value by cross multiplication in i128. Divisibility
+// is a separate obligation: 0/d cannot certify it, even with a zero output.
+fn review_entry(x: i64, d: i64, common: i64, v: i64) -> bool
+    ensures { result ≡ true → specs.ScaledEntry x d common v }
+    ensures accepts { pos 0 <ℤ common → specs.ScaledEntry x d common v → result ≡ true }
+{
+    if common <= 0 || d <= 0 { return false; }
+    if d == common { return v == x; }
+    if common % d != 0 { return false; }
+    wide_product(v, d) == wide_product(x, common)
+}
+
+// Read only the live prefix, including the RHS. No output is written
+// here, so a bad proposal cannot be repaired by the checking pass.
+pub fn review_source_row(nums: &[i64; 513], den: &[i64; 513], common: i64,
+                         n: usize, proposed: &[i64; 513]) -> bool
+    ensures {
+        result ≡ true → (n ≤ 513) × (pos 0 <ℤ common)
+          × specs.ScaledPrefix n nums.now den.now common proposed.now
+    }
+    ensures accepts {
+        n ≤ 513 → pos 0 <ℤ common →
+        specs.ScaledPrefix n nums.now den.now common proposed.now → result ≡ true
+    }
+{
+    if n > 513 || common <= 0 { return false; }
+    let mut i = 0;
+    while i < n {
+        if !review_entry(nums[i], den[i], common, proposed[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn update(v: i64, pivot: i64, eliminated: i64, u: i64, previous: i64) -> Option<i64>
+    ensures exact { (w : ℤ) → result ≡ Some w → ExactUpdate v pivot eliminated u previous w }
+{
+    exact_div(det(v, eliminated, u, pivot), previous)
+}
+
+// A fixed row satisfies the Bareiss update for every entry, including b.
+fn keep_row(pivot: i64, eliminated: i64, previous: i64) -> bool
+    ensures nonzero { result ≡ true → previous ≢ pos 0 }
+    ensures exact { result ≡ true → (v u : ℤ) → ExactUpdate v pivot eliminated u previous v }
+{
+    (eliminated == 0) & (pivot == previous) & (previous != 0)
+}
+
+fn keep_zero(eliminated: i64, u: i64, previous: i64) -> bool
+    ensures nonzero { result ≡ true → previous ≢ pos 0 }
+    ensures exact { result ≡ true → (pivot : ℤ) → ExactUpdate (pos 0) pivot eliminated u previous (pos 0) }
+{
+    ((eliminated == 0) | (u == 0)) & (previous != 0)
+}
+
+fn back(acc: i128, coefficient: i64, x: i64) -> Option<i128>
+    ensures exact { (v : ℤ) → result ≡ Some v → v ≡ back_step acc coefficient x }
+{
+    if coefficient == 0 || x == 0 { return Some(acc); }
+    acc.checked_sub(wide_product(coefficient, x))
+}
+
+// At most 192 rows, each with space for 192 coefficients and one RHS.
+type Matrix = [i64; 37056];
+type Vector = [i64; 192];
+
+fn triangular(a: &mut Matrix, n: usize) -> i64
+    requires { n ≤ 192 }
+{
+    let mut previous = 1i64;
+    for column in 0..n {
+        let mut chosen = column;
+        while chosen < n {
+            if a[chosen * 193 + column] != 0 { break; }
+            chosen += 1;
+        }
+        if chosen == n { return 0; }
+        if chosen != column {
+            for j in column..(n + 1) {
+                let tmp = a[column * 193 + j];
+                a[column * 193 + j] = a[chosen * 193 + j];
+                a[chosen * 193 + j] = tmp;
+            }
+        }
+        let pivot = a[column * 193 + column];
+        for row in (column + 1)..n {
+            let eliminated = a[row * 193 + column];
+            if keep_row(pivot, eliminated, previous) { continue; }
+            for j in (column + 1)..(n + 1) {
+                let v = a[row * 193 + j];
+                let u = a[column * 193 + j];
+                if v == 0 && keep_zero(eliminated, u, previous) { continue; }
+                let Some(w) = update(v, pivot, eliminated, u, previous)
+                    else { return 0; };
+                a[row * 193 + j] = w;
+            }
+            a[row * 193 + column] = 0;
+        }
+        previous = pivot;
+    }
+    previous
+}
+
+fn back_row(a: &Matrix, n: usize, d: i64, x: &Vector, i: usize) -> Option<i64>
+    requires { (i < n) × (n ≤ 192) }
+    ensures { (v : ℤ) → result ≡ Some v → specs.Quotient a.now n x.now d i v }
+{
+    let mut acc = wide_product(a[i * 193 + n], d);
+    let mut j = i + 1;
+    while j < n {
+        let Some(next) = back(acc, a[i * 193 + j], x[j]) else { return None; };
+        acc = next;
+        j += 1;
+    }
+    exact_div(acc, a[i * 193 + i])
+}
+
+fn substitute(a: &Matrix, n: usize, d: i64, x: &mut Vector) -> bool
+    requires { n ≤ 192 }
+    ensures { result ≡ true → specs.Substituted a.now n x.new d 0 }
+{
+    let mut start = n;
+    while start > 0 {
+        let i = start - 1;
+        let Some(value) = back_row(a, n, d, x, i) else { return false; };
+        x[i] = value;
+        start = i;
+    }
+    true
+}
+
+// Recheck each equation of the original matrix, independently of the
+// pivoting strategy or the contents of the candidate buffer on entry.
+fn accumulate(acc: i128, a: i64, b: i64) -> Option<i128>
+    ensures exact { (v : ℤ) → result ≡ Some v → v ≡ acc +ℤ a *ℤ b }
+{
+    if a == 0 || b == 0 { return Some(acc); }
+    acc.checked_add(wide_product(a, b))
+}
+
+fn check_row(a: &Matrix, n: usize, x: &Vector, d: i64, i: usize) -> bool
+    requires { (i < n) × (n ≤ 192) }
+    ensures { result ≡ true → specs.Equation a.now n x.now d i }
+{
+    let mut acc = 0i128;
+    let mut j = 0;
+    while j < n {
+        let Some(next) = accumulate(acc, a[i * 193 + j], x[j]) else { return false; };
+        acc = next;
+        j += 1;
+    }
+    acc == wide_product(d, a[i * 193 + n])
+}
+
+fn check_all(a: &Matrix, n: usize, x: &Vector, d: i64) -> bool
+    requires { n ≤ 192 }
+    ensures { result ≡ true → specs.Solves a.now n x.now d }
+{
+    let mut i = 0;
+    while i < n {
+        if !check_row(a, n, x, d, i) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Recheck a signed primal, dual or repair vector on the original rows.
+pub fn verify(a: &[i64; 37056], n: usize, x: &[i64; 192], d: i64) -> bool
+    ensures { result ≡ true → (n ≤ 192) × (pos 0 <ℤ d) × specs.Solves a.now n x.now d }
+{
+    if n > 192 || d <= 0 { return false; }
+    check_all(a, n, x, d)
+}
+
+// Return the exact signed cost or i64::MIN to request wider arithmetic.
+// A representable i64::MIN is recomputed by the wider path as well.
+pub fn residual64(xs: &[i64; 162], n: usize) -> i64
+    ensures exact { result ≢ neg_ℤ (pos (2 ^ 63)) → result ≡ specs.residual64 xs.now n }
+{
+    if n > 80 { return i64::MIN; }
+    let mut acc = wide_product(xs[80], xs[161]);
+    let mut j = 0;
+    while j < n {
+        let Some(value) = back(acc, xs[j], xs[81 + j]) else { return i64::MIN; };
+        acc = value;
+        j += 1;
+    }
+    if acc < i64::MIN as i128 || acc > i64::MAX as i128 { return i64::MIN; }
+    acc as i64
+}
+
+// A row or column may contain more live terms than fit in the packing
+// buffer. Continue subtracting products into the same signed polynomial.
+pub fn subtract_block(xs: &[i16; 176256], n: usize, small: usize, width: usize,
+                      coeff: &mut [i64; 2176]) -> bool
+    ensures { result ≡ true → Poly coeff.new ≡ Poly coeff.old -ℤ product xs.now small width n }
+{
+    if n > 80 || small == 0 || width == 0 || small > 1088 || width > 1088 { return false; }
+    let mut j = 0;
+    while j < n {
+        if !add_product(coeff, xs, j, 81 + j, small, width, true) { return false; }
+        j += 1;
+    }
+    true
+}
+
+// Signed radix-32768 coefficients for b*d - dot(a,x). All digit updates
+// are checked. Any failure discards the entire output.
+pub fn expand_row(xs: &[i16; 176256], n: usize, small: usize, width: usize,
+                  coeff: &mut [i64; 2176]) -> bool
+    ensures { result ≡ true → Poly coeff.new ≡ balance xs.now small width n }
+{
+    if n > 80 || small == 0 || width == 0 || small > 1088 || width > 1088 { return false; }
+    *coeff = [0i64; 2176];
+    if !add_product(coeff, xs, 80, 161, small, width, false) { return false; }
+    subtract_block(xs, n, small, width, coeff)
+}
+
+// 0 = negative, 1 = exact equality, 2 = positive, 3 = unsupported.
+pub fn row_sign(xs: &[i16; 176256], n: usize, small: usize, width: usize) -> u32
+    ensures sign { result ≢ 3 → Sign (balance xs.now small width n) result }
+    ensures exact { result ≡ 1 → target xs.now small width ≡ product xs.now small width n }
+{
+    let mut coeff = [0i64; 2176];
+    if !expand_row(xs, n, small, width, &mut coeff) { return 3; }
+    horner::sign(&coeff)
+}
+
+// Zero signals an unusable result (including a singular matrix or overflow).
+// With a positive return value the first n entries of x solve Ax = result * b.
+pub fn solve(original: &[i64; 37056], n: usize, x: &mut [i64; 192]) -> i64
+    ensures range { pos 0 ≤ℤ result }
+    ensures correct { pos 0 <ℤ result → specs.Solves original.now n x.new result }
+{
+    if n > 192 { return 0; }
+    let mut a = *original;
+    let raw = triangular(&mut a, n);
+    if raw == 0 { return 0; }
+    let Some(d) = raw.checked_abs() else { return 0; };
+    if !substitute(&a, n, d, x) { return 0; }
+    if !check_all(original, n, x, d) { return 0; }
+    d
+}
+
+fn det2(a: i16, b: i16, c: i16, d: i16) -> i64
+    ensures exact { result ≡ a *ℤ d -ℤ b *ℤ c }
+    ensures size { magnitude result ≤ 2 ^ 31 }
+{
+    a as i64 * d as i64 - b as i64 * c as i64
+}
+
+// Each signed first-row product has magnitude at most 2^46.
+fn expand(a: i16, b: i16, c: i16, p: i64, q: i64, r: i64) -> i64
+    requires { (magnitude p ≤ 2 ^ 31) × (magnitude q ≤ 2 ^ 31) × (magnitude r ≤ 2 ^ 31) }
+    ensures { result ≡ a *ℤ p -ℤ b *ℤ q +ℤ c *ℤ r }
+{
+    let pair = a as i64 * p - b as i64 * q;
+    prove! { magnitude pair ≤ 2 ^ 47 };
+    let tail = c as i64 * r;
+    prove! { magnitude tail ≤ 2 ^ 46 };
+    pair + tail
+}
+
+// Three augmented rows [x y z rhs]. A singular digit triple can have
+// nonzero replacement determinants, so keep all four signed results.
+pub fn minors(a: i16, b: i16, c: i16, u: i16,
+              d: i16, e: i16, f: i16, v: i16,
+              g: i16, h: i16, i: i16, w: i16) -> (i64, i64, i64, i64)
+    ensures denominator { result.0 ≡ det3 a b c d e f g h i }
+    ensures x { result.1 ≡ det3 u b c v e f w h i }
+    ensures y { result.2 ≡ det3 a u c d v f g w i }
+    ensures z { result.3 ≡ det3 a b u d e v g h w }
+{
+    let yz = det2(e, f, h, i);
+    let xz = det2(d, f, g, i);
+    let xy = det2(d, e, g, h);
+    let rz = det2(v, f, w, i);
+    let ry = det2(v, e, w, h);
+    let xr = det2(d, v, g, w);
+    let yr = -ry;
+    (expand(a, b, c, yz, xz, xy),
+     expand(u, b, c, yz, rz, ry),
+     expand(a, u, c, rz, xz, xr),
+     expand(a, b, u, yr, xr, xy))
+}
+
+// Returning a diagnostic code lets the native runner and Wasm _start exercise
+// success and refusal paths without requiring existence for arbitrary inputs.
+fn main() -> u8 {
+    if replay::basis_policy(1,192,1,135,0) != 3083 { return 41; }
+    if replay::review_basis_policy(2,2,1,127,0) != 20 { return 42; }
+    if replay::basis_line(1,81,0,1) != 28 || replay::review_basis_line(3,0,1,1) != 11 { return 43; }
+    if replay::basis_window(1,81,0,1,1,81,0,0,38,2147483648).0 != 2 { return 44; }
+    if replay::review_basis_window(1,81,80,1,1,1,162,1,37,2147483648).0 != 0 { return 45; }
+    if replay::basis_replay(4,3,0,0,9,0,0).0 != 5 || replay::review_basis_replay(6,3,2,1,9,9,2).0 != 0 { return 46; }
+    if replay::basis_verdict(3,3,1,1,3) != 2 || replay::review_basis_verdict(3,3,3,1,3) != 4 { return 47; }
+    if !cramer::basis_retry(3) || cramer::review_basis_retry(4) { return 36; }
+    let mut packet = [(0i64,0i64,0i64,0i64);521];
+    let p = [(1, -2, 0, 0, 3)];
+    let q = [(0, 0, 1, 0, 0)];
+    let r = [(0, 0, 0, 1, 0)];
+    if cramer::review_cramer_basis(&p,&q,&r,&mut packet) != 11 { return 37; }
+    if packet[1].0 != 2 || packet[1].1 != 32765 || packet[2].1 != -1 { return 38; }
+    if cramer::cramer_basis(&q,&q,&r,&mut packet) != 5 { return 39; }
+    if cramer::cramer_basis(&[],&q,&r,&mut packet) != 0 { return 40; }
+    let mut a = [0i64; 37056];
+    let mut x = [0i64; 192];
+    if solve(&a, 193, &mut x) != 0 || solve(&a, 2, &mut x) != 0 { return 1; }
+    if solve(&a, 0, &mut x) != 1 { return 2; }
+    // Swap the pivot row and normalize a negative determinant.
+    a[1] = 2;
+    a[2] = 6;
+    a[193] = -3;
+    a[194] = 2;
+    a[195] = 3;
+    let d = solve(&a, 2, &mut x);
+    if d != 6 || x[0] != 6 || x[1] != 18 { return 3; }
+    // A nonintegral solution with a negative component.
+    a[0] = 2;
+    a[1] = 0;
+    a[2] = -1;
+    a[193] = 0;
+    a[194] = 3;
+    a[195] = 2;
+    let scale = solve(&a, 2, &mut x);
+    if scale != 6 || x[0] != -3 || x[1] != 4 { return 4; }
+    if !verify(&a, 2, &x, scale) || verify(&a, 2, &x, 0) { return 10; }
+    let mut costs = [0i64; 162];
+    costs[80] = -3;
+    costs[161] = 7;
+    costs[0] = -2;
+    costs[81] = 4;
+    if residual64(&costs, 1) != -13 { return 15; }
+    costs[0] = i64::MAX;
+    if residual64(&costs, 1) != i64::MIN { return 16; }
+    let mut data = [0i16; 176256];
+    data[1] = -1;
+    data[80 * 1088 + 2] = 1;
+    data[81 * 1088 + 1] = -1;
+    data[161 * 1088] = 1;
+    if row_sign(&data, 1, 3, 2) != 1 { return 11; }
+    data[80 * 1088] = 1;
+    if row_sign(&data, 1, 3, 2) != 2 { return 12; }
+    data[80 * 1088] = -1;
+    if row_sign(&data, 1, 3, 2) != 0 { return 13; }
+    if row_sign(&data, 1, 0, 1) != 3 { return 14; }
+    let mut sums = [0i64; 2176];
+    data[80 * 1088] = 0;
+    if !expand_row(&data, 0, 3, 2, &mut sums) || horner::sign(&sums) != 2 { return 17; }
+    if !subtract_block(&data, 1, 2, 2, &mut sums) || horner::sign(&sums) != 1 { return 18; }
+    if !subtract_block(&data, 1, 2, 2, &mut sums) || horner::sign(&sums) != 0 { return 19; }
+    if subtract_block(&data, 81, 2, 2, &mut sums) { return 20; }
+    let mut digits = [0u16; 2175];
+    if residual::normalize_residual(&sums, 3, &mut digits) != -1 { return 51; }
+    if digits[0] != 0 || digits[1] != 0 || digits[2] != 32767 { return 52; }
+    if residual::normalize_residual(&sums, 2, &mut digits) != i64::MIN { return 53; }
+    if residual::normalize_residual(&sums, 2176, &mut digits) != i64::MIN { return 54; }
+    x[0] = 0;
+    if check_all(&a, 2, &x, scale) { return 5; }
+    a[0] = i64::MAX;
+    if solve(&a, 2, &mut x) != 0 { return 6; }
+    a[0] = i64::MIN;
+    if solve(&a, 1, &mut x) != 0 { return 7; }
+    if exact_div(5, 2).is_some() { return 8; }
+    let (m, u, v, w) = minors(1, 0, -1, 0, 0, 1, -1, 0, 1, 1, -2, 1);
+    if m != 0 || u != 1 || v != 1 || w != 1 { return 9; }
+    let mut nums = [0i64; 513];
+    let mut den = [1i64; 513];
+    let mut out = [0i64; 513];
+    nums[0] = -25;
+    den[0] = 3;
+    nums[1] = 1500;
+    nums[512] = 5;
+    den[512] = 2;
+    if !scale_source_row(&nums, &den, 6, 513, &mut out) { return 21; }
+    if out[0] != -50 || out[1] != 9000 || out[512] != 15 { return 22; }
+    if !review_source_row(&nums, &den, 6, 513, &out) { return 48; }
+    out[512] = -15;
+    if review_source_row(&nums, &den, 6, 513, &out) { return 49; }
+    den[2] = 4;
+    if review_source_row(&nums, &den, 6, 3, &out) { return 50; }
+    den[2] = 1;
+    if scale_source_row(&nums, &den, 3, 513, &mut out) { return 23; }
+    if scale_source_row(&nums, &den, 6, 514, &mut out) { return 24; }
+    if scale_source_row(&nums, &den, 0, 0, &mut out) { return 25; }
+    den[2] = 0;
+    if scale_source_row(&nums, &den, 6, 3, &mut out) { return 26; }
+    nums[1] = i64::MIN;
+    if scale_source_row(&nums, &den, 6, 2, &mut out) { return 27; }
+    if dense::review_wide_request(3,2,10,14).2 != 4 { return 33; }
+    if dense::review_wide_settle(7,3,3,0).1 != 4 { return 34; }
+    if dense::review_wide_settle(2,4,2,2).1 != 2 { return 35; }
+    let plan = dense::review_wide_plan(0,4,&[0u8,2,1]);
+    if plan.0 != 7 || plan.1 != 1 || plan.2 != 0 || plan.3 != 4 { return 28; }
+    let mut jobs = [(0u32,0u32);4];
+    if !dense::review_wide_jobs(0,3,false,&mut jobs) { return 29; }
+    if jobs[2].0 != 1 || jobs[2].1 != 3 || jobs[3].0 != 2 || jobs[3].1 != 1 { return 30; }
+    if dense::wide_plan(3,2,&[0u8,1,2]).0 != 4 { return 31; }
+    if dense::wide_plan(5,0,&[0u8,1,2]).0 != 6 { return 32; }
+    0
+}

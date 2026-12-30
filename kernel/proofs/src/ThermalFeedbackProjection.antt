@@ -1,0 +1,243 @@
+-- The coalesced terms carry both the exact coefficient used to verify
+-- the LP and its independently rounded hint. No equality of these two
+-- numbers is assumed. The count can be any candidate scale.
+use ThermalSpec.Feedback as S
+use Flow.HeatFeedbackRows as H
+use Flow.ThermalMix as M
+use native.Rat as Q
+from native.Rat use ℚ, 𝟘, 𝟙, neg, ◌+◌, ◌*◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use Float
+from RattleIeee.Compare use eq, lt
+from std.Bool use
+    Bool, true, false, cond, not, decide, decide_iff, and-true, or-false,
+    and_assoc, or_assoc, false≢true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌, ◌≢◌
+from std.Path use ap, ap₂, sym, refl, ◌≡◌, ◌∙◌
+
+pub record Column : Type 0 where
+  pub coefficient : ℚ
+  pub count : ℚ
+  pub fixed : Bool
+  pub hint : Float
+
+abbrev pub absent : ℚ → Bool
+absent q = decide (Q.ℚ_discrete q 𝟘)
+
+abbrev pub role : Bool → Bool → Bool → ℕ
+role fixed zero down = cond zero 0 (cond fixed (cond down 2 1) (cond down 4 3))
+
+abbrev pub lane : Column → S.Lane
+lane c = (c.hint, role c.fixed (absent c.coefficient) (Q.leb c.coefficient 𝟘))
+
+abbrev pub packet : List Column → List S.Lane
+packet [] = []
+packet (c ∷ cs) = lane c ∷ packet cs
+
+-- Describe admissibility without using the kernel's state or role codes.
+abbrev pub fits : Float → Bool → Bool → Bool
+fits x zero down =
+    cond zero (eq x S.zero64)
+      (S.visible x && cond down (lt x S.zero64) (lt S.zero64 x))
+
+abbrev pub safe : List Column → Bool
+safe [] = true
+safe (c ∷ cs) = fits c.hint (absent c.coefficient) (Q.leb c.coefficient 𝟘) && safe cs
+
+abbrev pub active : List Column → Bool
+active [] = false
+active (c ∷ cs) = (not c.fixed && not (absent c.coefficient)) || active cs
+
+abbrev pub status : Bool → Bool → ℕ
+status ok seen = cond ok (cond seen 2 1) 0
+
+step : (ok seen fixed zero down : Bool) (x : Float) →
+    S.step (status ok seen) x (role fixed zero down) ≡
+      status (ok && fits x zero down) (seen || (not fixed && not zero))
+step ok seen fixed zero down x = grind_qf
+
+pub scan : (cs : List Column) (ok seen : Bool) →
+    S.walk (packet cs) (status ok seen) ≡ status (ok && safe cs) (seen || active cs)
+scan [] ok seen = ap₂ status (sym (and-true ok)) (sym (or-false seen))
+scan (c ∷ cs) ok seen =
+    let zero = absent c.coefficient in
+    let down = Q.leb c.coefficient 𝟘 in
+    let good = fits c.hint zero down in
+    let free = not c.fixed && not zero in
+    ap (S.walk (packet cs)) (step ok seen c.fixed zero down c.hint)
+      ∙ scan cs (ok && good) (seen || free)
+      ∙ ap₂ status (and_assoc ok good (safe cs)) (or_assoc seen free (active cs))
+
+pub decision : (cs : List Column) →
+    S.row (packet cs) ≡ 2 ↔ ((safe cs ≡ true) × (active cs ≡ true))
+decision cs =
+    let law : S.row (packet cs) ≡ status (safe cs) (active cs) = scan cs true false in
+    ((λ h. (grind_qf only (law,h),grind_qf only (law,h))),
+     λ h. law ∙ ap₂ status h.0 h.1)
+
+-- The free term must survive exact coalescing. Neither a nonzero fixed
+-- unit column nor a free driver with a cancelled total suffices.
+abbrev pub Variable : List Column → Type 0
+Variable [] = ⊥
+Variable (c ∷ cs) = ((c.fixed ≡ false) × (c.coefficient ≢ 𝟘)) ⊎ Variable cs
+
+split : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+split false b h = inr h
+split true b h = inl refl
+
+pub variable : (cs : List Column) → active cs ≡ true → Variable cs
+variable [] h = false≢true h
+variable (c ∷ cs) h =
+    elim (split (not c.fixed && not (absent c.coefficient)) (active cs) h) [
+      inl first ↦ inl (grind_qf only first,
+          λ zero. let miss = (decide_iff (Q.ℚ_discrete c.coefficient 𝟘)).1 zero in
+            absurd (false≢true (grind_qf only (first, miss))))
+    | inr later ↦ inr (variable cs later) ]
+
+abbrev pub dense : List Column → ℚ
+dense [] = 𝟘
+dense (c ∷ cs) = c.count * c.coefficient + dense cs
+
+abbrev pub installed : List Column → ℚ
+installed [] = 𝟘
+installed (c ∷ cs) = cond (absent c.coefficient) (installed cs)
+    (c.count * c.coefficient + installed cs)
+
+pub merge : (a b sum : Column) (cs : List Column) →
+    b.count ≡ a.count → sum.count ≡ a.count → sum.coefficient ≡ a.coefficient + b.coefficient →
+    dense (sum ∷ cs) ≡ dense (a ∷ b ∷ cs)
+merge a b sum cs same first added =
+    ap (◌+ dense cs) (ap₂ ◌*◌ first added ∙ Q.mul-add a.count a.coefficient b.coefficient
+       ∙ ap (a.count * a.coefficient +◌) (ap (◌* b.coefficient) (sym same)))
+       ∙ Q.add_assoc _ _ _
+
+zero-left : (x : ℚ) → 𝟘 + x ≡ x
+zero-left x = Q.add_comm _ _ ∙ Q.add-zero x
+
+pub sparse : (cs : List Column) → installed cs ≡ dense cs
+sparse [] = refl
+sparse (c ∷ cs) =
+    keep (absent c.coefficient) refl (sparse cs)
+  where
+    keep : (skip : Bool) → absent c.coefficient ≡ skip → installed cs ≡ dense cs →
+        cond skip (installed cs) (c.count * c.coefficient + installed cs) ≡ dense (c ∷ cs)
+    keep false h rest = ap (c.count * c.coefficient +◌) rest
+    keep true h rest =
+        let z = (decide_iff (Q.ℚ_discrete c.coefficient 𝟘)).0 h in
+        rest ∙ sym (zero-left (dense cs)) ∙
+          ap (◌+ dense cs) (sym (ap (c.count *◌) z ∙ Q.mul-zero c.count))
+
+-- Append the unit driver only for a nonzero RHS. It contributes -duty.
+abbrev pub anchor : ℚ → Float → Column
+anchor duty x = record { coefficient = neg duty; count = 𝟙; fixed = true; hint = x }
+
+abbrev pub extend : List Column → ℚ → Float → List Column
+extend [] duty x = cond (absent duty) [] [ anchor duty x ]
+extend (c ∷ cs) duty x = c ∷ extend cs duty x
+
+pub free-before-pin : (cs : List Column) (duty : ℚ) (x : Float) →
+    active (extend cs duty x) ≡ active cs
+free-before-pin [] duty x = grind_qf
+free-before-pin (c ∷ cs) duty x =
+    ap ((not c.fixed && not (absent c.coefficient)) ||◌) (free-before-pin cs duty x)
+
+value : (cs : List Column) (duty : ℚ) (x : Float) →
+    dense (extend cs duty x) ≡ dense cs + neg duty
+value [] duty x = base (absent duty) refl
+  where
+    base : (skip : Bool) → absent duty ≡ skip →
+        dense (cond skip [] [ anchor duty x ]) ≡ 𝟘 + neg duty
+    base true h = sym (Q.add-neg duty)
+        ∙ ap (◌+ neg duty) ((decide_iff (Q.ℚ_discrete duty 𝟘)).0 h)
+    base false h = Q.add-zero _ ∙ Q.mul_comm _ _ ∙ Q.mul-one _ ∙ sym (zero-left _)
+value (c ∷ cs) duty x =
+    ap (c.count * c.coefficient +◌) (value cs duty x) ∙ sym (Q.add_assoc _ _ _)
+
+pub preserves : (cs : List Column) (duty : ℚ) (x : Float) →
+    (installed (extend cs duty x) ≡ 𝟘) ↔ (dense cs ≡ duty)
+preserves cs duty x =
+    let net = sparse (extend cs duty x) ∙ value cs duty x in
+    let cancel = Q.add_comm (neg duty) duty ∙ Q.add-neg duty in
+    ((λ h. sym (Q.add-zero (dense cs)) ∙ ap (dense cs +◌) (sym cancel)
+       ∙ sym (Q.add_assoc _ _ _) ∙ ap (◌+ duty) (sym net ∙ h) ∙ zero-left duty),
+     λ h. net ∙ ap (◌+ neg duty) h ∙ Q.add-neg duty)
+
+pub certified : (cs : List Column) (duty : ℚ) (x : Float) →
+    S.row (packet (extend cs duty x)) ≡ 2 →
+    (safe (extend cs duty x) ≡ true) × Variable cs ×
+      ((installed (extend cs duty x) ≡ 𝟘) ↔ (dense cs ≡ duty))
+certified cs duty x receipt =
+    let accepted = (decision (extend cs duty x)).0 receipt in
+    (accepted.0,variable cs (sym (free-before-pin cs duty x) ∙ accepted.1),preserves cs duty x)
+
+-- A pool supplies one actual junction driver per inlet. The feed is
+-- (driver scale, mass per scale, source temperature). Its exact rate and
+-- the intensity at that temperature determine the coefficient. The packet
+-- carries a hint for this coefficient, never an observation of the scale.
+pub record Port : Type 0 where
+  pub feed : H.Feed
+  pub fixed : Bool
+  pub hint : Float
+
+abbrev pub readings : List Port → List H.Feed
+readings [] = []
+readings (p ∷ ps) = p.feed ∷ readings ps
+
+abbrev pub inlets : List Port → List M.Inlet
+inlets ps = H.flows (readings ps)
+
+abbrev pub columns : List Port → (ℚ → ℚ) → List Column
+columns [] f = []
+columns (p ∷ ps) f = record {
+    coefficient = p.feed.1 * f p.feed.2; count = p.feed.0;
+    fixed = p.fixed; hint = p.hint } ∷ columns ps f
+
+scales : (ps : List Port) (f : ℚ → ℚ) → dense (columns ps f) ≡ H.linear (readings ps) f
+scales [] f = refl
+scales (p ∷ ps) f = ap (p.feed.0 * (p.feed.1 * f p.feed.2) +◌) (scales ps f)
+
+projected : (ps : List Port) (f : ℚ → ℚ) (rhs : ℚ) (x : Float) →
+    S.row (packet (extend (columns ps f) rhs x)) ≡ 2 →
+    Variable (columns ps f) ×
+      ((installed (extend (columns ps f) rhs x) ≡ 𝟘) ↔ (H.row (inlets ps) f ≡ rhs))
+projected ps f rhs x receipt =
+    let proof = certified (columns ps f) rhs x receipt in
+    let scale = scales ps f ∙ H.actual-scales (readings ps) f in
+    (proof.1, (λ h. sym scale ∙ proof.2.0 h, λ h. proof.2.1 (scale ∙ h)))
+
+-- At zero total mass an equation cannot assert a mixture temperature.
+pub mixture : (ps : List Port) (target : ℚ) → 𝟘 < M.weight (inlets ps) →
+    let cs = columns ps (λ t. t - target) in
+    S.row (packet (extend cs 𝟘 S.zero64)) ≡ 2 →
+    Variable cs × ((installed (extend cs 𝟘 S.zero64) ≡ 𝟘) ↔ (M.mixture (inlets ps) ≡ target))
+mixture ps target positive receipt =
+    let eq = projected ps (λ t. t - target) 𝟘 S.zero64 receipt in
+    let law = H.active-mix (inlets ps) target positive in
+    (eq.0, (λ h. law.0 (eq.1.0 h), λ h. eq.1.1 (law.1 h)))
+
+-- A positive fixed withdrawal can be smaller than the total mass. Keep
+-- the material constraints on both sides, including nonnegative inflow.
+pub withdrawal : (ps : List Port) (c end draw duty : ℚ) → 𝟘 < draw →
+    let cs = columns ps (λ t. draw * H.intensity c end t - duty) in
+    let fits = H.Fits (inlets ps) draw in
+    S.row (packet (extend cs 𝟘 S.zero64)) ≡ 2 →
+    Variable cs × ((fits × (installed (extend cs 𝟘 S.zero64) ≡ 𝟘))
+        ↔ (fits × H.Duty (inlets ps) c end draw duty))
+withdrawal ps c end draw duty positive receipt =
+    let eq = projected ps (λ t. draw * H.intensity c end t - duty) 𝟘 S.zero64 receipt in
+    let law = H.with-surplus (inlets ps) c end draw duty positive in
+    (eq.0, (λ h. law.0 (h.0, eq.1.0 h.1),
+            λ h. let row = law.1 h in (row.0, eq.1.1 row.1)))
+
+-- The nonhomogeneous row has a unit anchor for -duty. It models a
+-- full withdrawal only with the separate material equality below.
+pub closed : (ps : List Port) (c end draw duty : ℚ) (x : Float) →
+    𝟘 < M.weight (inlets ps) → draw ≡ M.weight (inlets ps) →
+    let cs = columns ps (H.intensity c end) in
+    S.row (packet (extend cs duty x)) ≡ 2 →
+    Variable cs × ((installed (extend cs duty x) ≡ 𝟘) ↔ H.Duty (inlets ps) c end draw duty)
+closed ps c end draw duty x positive balance receipt =
+    let eq = projected ps (H.intensity c end) duty x receipt in
+    let law = H.full-flow (inlets ps) c end draw duty positive balance in
+    (eq.0, (λ h. law.0 (eq.1.0 h), λ h. eq.1.1 (law.1 h)))

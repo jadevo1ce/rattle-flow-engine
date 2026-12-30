@@ -1,0 +1,130 @@
+-- A sparse forward pass checks every live 64-bit fold. Only the
+-- independent digit audit of the same magnitude can be reused. Map order
+-- and allocation do not enter this invariant.
+use Flow.SparseCheckReceipt as S
+use Flow.ShadowTerms as H
+use Flow.SparseRank as K
+use Flow.PositiveResidues as R
+use RowPlanSpec as P
+use native.Int as Z
+from native.Int use ℤ, nat_abs, of_nat, neg, 𝟘
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-false_iff
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.Option use Option, some, none, none-ne-some, some-injective
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+from std.Logic use ◌≢◌, ◌↔◌
+
+-- The independent reader consumes 32-bit digits, even on a 64-bit host.
+-- Its bytes must refer to the original magnitude, not to the proposed
+-- image. Zero padded high digits are allowed.
+pub digits : (xs : P.Row) (offset n x : ℕ) → offset + n ≤ length xs →
+    R.magnitude xs offset n ≡ x →
+    P.fold xs (offset + n) 32749 n ≡ x % 32749
+digits xs offset n x lim same =
+    R.word-fold xs offset n 32749 lim ∙ ap (◌% 32749) same
+
+pub agree : (xs : P.Row) (offset n x k : ℕ) → offset + n ≤ length xs →
+    R.magnitude xs offset n ≡ x → x < 2 ^ (64 * k) →
+    S.fold x k ≡ P.fold xs (offset + n) 32749 n
+agree xs offset n x k lim same bound =
+    S.words x k bound ∙ sym (digits xs offset n x lim same)
+
+abbrev Cache : Type 0
+Cache = ℕ → Option ℕ
+
+abbrev Valid : Cache → Type 0
+Valid c = (x v : ℕ) → c x ≡ some v → v ≡ x % 32749
+
+abbrev clear : Cache
+clear _ = none
+
+pub cleared : Valid clear
+cleared x v h = absurd (none-ne-some v h)
+
+abbrev add : Cache → ℕ → ℕ → Cache
+add c k v j = cond (eqb j k) (some v) (c j)
+
+cases : {A : Type 0} (D : A → Type 0) (b : Bool) (x y : A) →
+    (b ≡ true → D x) → (b ≡ false → D y) → D (cond b x y)
+cases D true x y l r = l refl
+cases D false x y l r = r refl
+
+pub inserted : (c : Cache) (k v : ℕ) → Valid c → v ≡ k % 32749 →
+    Valid (add c k v)
+inserted c k v ok ev j r =
+    cases (λ q. q ≡ some r → r ≡ j % 32749) (eqb j k) (some v) (c j)
+      (λ h e. sym (some-injective v r e) ∙ ev ∙ ap (◌% 32749) (sym ((eqb-eq-true_iff j k).0 h)))
+      (λ _. ok j r)
+
+-- The allocator declines new slots after 2048 distinct inputs. An
+-- unavailable slot cannot authorize an approximate answer.
+abbrev retain : Cache → Bool → ℕ → ℕ → ℕ → Cache
+retain c active count k v = cond (active && ltb count 2048) (add c k v) c
+
+pub stored : (c : Cache) (active : Bool) (count k v : ℕ) →
+    Valid c → v ≡ k % 32749 → Valid (retain c active count k v)
+stored c active count k v ok ev =
+    cases Valid (active && ltb count 2048) (add c k v) c
+      (λ _. inserted c k v ok ev) (λ _. ok)
+
+pub full : (c : Cache) (count k v j : ℕ) → 2048 ≤ count →
+    retain c true count k v j ≡ c j
+full c count k v j h = rw ((ltb-eq-false_iff count 2048).1 h) refl
+
+pub distinct : (c : Cache) (k v j : ℕ) → j ≢ k → add c k v j ≡ c j
+distinct c k v j ne = rw ((eqb-eq-false_iff j k).1 ne) refl
+
+-- Identity tokens are abstract. A fresh token or a different error epoch
+-- must not read an old image. No token is a miss even on a direct call.
+abbrev lookup : Cache → Bool → ℕ → ℕ → ℕ → Option ℕ
+lookup c same generation now k = cond (same && eqb generation now) (c k) none
+
+pub isolated : (c : Cache) (generation now k : ℕ) →
+    lookup c false generation now k ≡ none
+isolated c generation now k = refl
+
+pub failed : (c : Cache) (generation now k : ℕ) → generation ≢ now →
+    lookup c true generation now k ≡ none
+failed c generation now k ne = rw ((eqb-eq-false_iff generation now).1 ne) refl
+
+pub hit : (c : Cache) (same : Bool) (generation now k v : ℕ) → Valid c →
+    lookup c same generation now k ≡ some v →
+    (same ≡ true) × (generation ≡ now) × (v ≡ k % 32749)
+hit c false generation now k v ok = λ h. absurd (none-ne-some v h)
+hit c true generation now k v ok =
+    cases (λ q. q ≡ some v → (true ≡ true) × (generation ≡ now) × (v ≡ k % 32749))
+      (eqb generation now) (c k) none
+      (λ e h. (refl,(eqb-eq-true_iff generation now).0 e,ok k v h))
+      (λ _ h. absurd (none-ne-some v h))
+
+-- A cached unsigned answer is checked against the current fold every
+-- time. The actual sign is restored only for this occurrence.
+abbrev signed : ℤ → ℕ → ℤ
+signed x r = cond (Z.ltb x 𝟘) (neg (of_nat r)) (of_nat r)
+
+pub fresh : (c : Cache) (x : ℤ) (k v : ℕ) →
+    Valid c → c (nat_abs x) ≡ some v → H.Fits x (64 * k) →
+    (S.fold (nat_abs x) k ≡ v) × (signed x v ≡ K.residue K.modulus x)
+fresh c x k v h cached fit =
+    let equal = S.words (nat_abs x) k fit ∙ sym (h _ _ cached) in
+    (equal,ap (signed x) (sym equal) ∙ S.signed x k fit)
+
+pub checked : (c : Cache) (x : ℤ) (v answer : ℕ) →
+    Valid c → c (nat_abs x) ≡ some v →
+    ((answer ≡ v) ↔ (answer ≡ nat_abs x % 32749))
+checked c x v answer h cached =
+    let p = h _ _ cached in (λ e. e ∙ p,λ e. e ∙ sym p)
+
+pub literal : (c : Cache) (x : ℤ) (k v width : ℕ) →
+    Valid c → c (nat_abs x) ≡ some v → H.Fits x (64 * k) → H.Fits x width →
+    H.Valid (x,width,signed x v)
+literal c x k v width h cached fits small =
+    rw ((fresh c x k v h cached fits).1) (H.literal x width small)
+
+-- Divisibility is not equality. Even an identical remainder cannot
+-- satisfy an exact dictionary key for a different magnitude.
+pub collision : (32751 % 32749 ≡ 2 % 32749) ×
+    (add clear 2 2 32751 ≡ none) × (add clear 32749 0 32749 ≡ some 0)
+collision = (refl,refl,refl)

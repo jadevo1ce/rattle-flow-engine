@@ -1,0 +1,371 @@
+-- The allowance needed to *decide* a plan can exceed its actual charge.
+-- The task key includes all non-budget policy and input data. In particular,
+-- the breakpoint source and terminal selection are fixed for a given base
+-- answer. A is the entire visible answer, not just the objective value.
+use Flow.BudgetReplay as B
+use Flow.AdaptiveReplay as D
+from Flow.BudgetReplay use Budget, Job, Entry, Answer, pending, solved,
+    Publication, release, retry, Fits, Repeatable
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Decide use ℕ_discrete, dec_le
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌↔◌
+from std.Logic.Dec use and
+from std.Path use refl, ap, ap₂, fun_ext, sym, subst, ◌≡◌, ◌∙◌
+
+-- stop false: ineligible or no unique terminal. stop true: a source and
+-- one terminal, but no decisions or unsuccessful freezing. search includes
+-- even a discarded proposal or an unsuccessful certification attempt.
+pub data Path : Type 0 where
+  stop : Bool → Path
+  search : Path
+
+-- replan.available(limit,base,0) = limit - base. For launch codes 0,1,2
+-- the actions are keep, report pending, and only THEN inspect the drivers.
+abbrev pub launch : {A : Type 0} → Path → ℕ → Budget → A → Answer A → Answer A
+launch (stop false) _ cost a _ = solved cost a
+launch (stop true) zero cost a _ = pending cost.0
+launch (stop true) (suc _) cost a _ = solved cost a
+launch search zero cost a _ = pending cost.0
+launch search (suc _) _ _ later = later
+
+-- Read the three postconditions of kernel/replan.launch. Its output 2
+-- authorizes checking the drivers, but does not yet spend a node.
+abbrev pub ready : Path → Bool
+ready (stop w) = w
+ready search = true
+
+abbrev pub dispatch : {A : Type 0} → ℕ → Path → Budget → A → Answer A → Answer A
+dispatch zero _ c a _ = solved c a
+dispatch (suc zero) _ c a _ = pending c.0
+dispatch (suc (suc zero)) (stop _) c a _ = solved c a
+dispatch (suc (suc zero)) search _ _ r = r
+dispatch (suc (suc (suc _))) _ _ _ _ = pending 0
+
+pub receipt : {A : Type 0} (p : Path) (limit left code : ℕ) (c : Budget) (a : A) (r : Answer A) →
+    left ≡ limit - (c.0 + 0) →
+    (code ≡ 0 ↔ ready p ≡ false) → (code ≡ 1 ↔ (ready p ≡ true × left ≡ 0)) →
+    (code ≡ 2 ↔ (ready p ≡ true × 0 < left)) →
+    dispatch code p c a r ≡ launch p (limit - c.0) c a r
+receipt p limit left code c a r amount keep pendingCase openCase =
+    split p (limit - c.0) (omega only amount) keep pendingCase openCase
+  where
+    split : (q : Path) (n : ℕ) → left ≡ n → (code ≡ 0 ↔ ready q ≡ false) →
+        (code ≡ 1 ↔ (ready q ≡ true × left ≡ 0)) →
+        (code ≡ 2 ↔ (ready q ≡ true × 0 < left)) →
+        dispatch code q c a r ≡ launch q n c a r
+    split (stop false) _ _ h _ _ = rw (h.1 refl) refl
+    split (stop true) zero eq _ h _ = rw (h.1 (refl,eq)) refl
+    split search zero eq _ h _ = rw (h.1 (refl,eq)) refl
+    split (stop true) (suc n) eq _ _ h = rw (h.1 (refl,omega only eq)) refl
+    split search (suc n) eq _ _ h = rw (h.1 (refl,omega only eq)) refl
+
+-- No stability is assumed for the later search. It may use the entire
+-- current allowance and return an answer with a different representative.
+pub record Stages (A : Type 0) : Type 0 where
+  pub base : Budget → Answer A
+  pub stable : Repeatable base
+  pub path : A → Path
+  pub later : Budget → Budget → A → Answer A
+
+abbrev pub finish : {A : Type 0} → Stages A → Budget → Answer A → Answer A
+finish p b (pending n) = pending n
+finish p b (solved c a) = launch (p.path a) (b.0 - c.0) c a (p.later b c a)
+
+abbrev pub fresh : {A : Type 0} → Stages A → Budget → Answer A
+fresh p b = finish p b (p.base b)
+
+-- interval false admits the price itself. interval true reserves one
+-- additional node. compare denotes the singleton rule for
+-- numerical proposals and genuine second searches. The fallback allowance
+-- may differ there only with the same ByNodes premise as AdaptiveReplay.
+pub data Rule : Type 0 where
+  interval : Bool → Rule
+  compare : Rule
+
+-- In the store, interval false is the absence of a constraint, interval
+-- true is "reserve", and compare is "same-budget". Reserve is observed
+-- before the driver checks. A numerical proposal or a second solve cannot
+-- later be downgraded, even if the final plan is the old one.
+abbrev pub notice : Rule → Rule → Rule
+notice compare _ = compare
+notice (interval _) r = r
+
+abbrev pub observe : Rule → Path → Rule
+observe prior (stop false) = prior
+observe prior (stop true) = notice prior (interval true)
+observe prior search = notice (notice prior (interval true)) compare
+
+pub numerical : (p : Path) → observe compare p ≡ compare
+numerical (stop false) = refl
+numerical (stop true) = refl
+numerical search = refl
+
+pub searched : (prior : Rule) → observe prior search ≡ compare
+searched compare = refl
+searched (interval _) = refl
+
+pub stoppedRule : (w : Bool) → observe (interval false) (stop w) ≡ interval w
+stoppedRule false = refl
+stoppedRule true = refl
+
+abbrev pub Permits : Rule → ℕ → Budget → Budget → Type 0
+Permits (interval false) old c b = Unit
+Permits (interval true) old c b = suc c.0 ≤ b.0
+Permits compare old c b = old ≡ b.0
+
+abbrev pub permits : (r : Rule) (old : ℕ) (c b : Budget) → Dec (Permits r old c b)
+permits (interval false) old c b = yes tt
+permits (interval true) old c b = dec_le (suc c.0) b.0
+permits compare old c b = ℕ_discrete old b.0
+
+-- A stored solved record supplies its path through the FIRST search.
+-- The no-retry path is determined by the same base answer for this task.
+abbrev pub Evidence : {A : Type 0} → Rule → (Budget → Answer A) → Budget → Budget → A → Type 0
+Evidence {A} (interval w) cold old c a =
+    (p : Stages A) × (cold ≡ fresh p) × (p.base old ≡ solved c a) × (p.path a ≡ stop w)
+Evidence compare cold old c a = D.ByNodes cold
+
+-- Recover the ordinary cost-only rule for a stand-alone fixed solver.
+pub fixed : {A : Type 0} (cold : Budget → Answer A) → Repeatable cold →
+    (old c : Budget) (a : A) → cold old ≡ solved c a → Evidence (interval false) cold old c a
+fixed {A} cold law old c a observed =
+    let p : Stages A = record { base = cold; stable = law; path = λ _. stop false;
+                                   later = λ _ k v. solved k v; } in
+    (p,fun_ext (λ b. same p b (cold b) refl),observed,refl)
+  where
+    same : (p : Stages A) (b : Budget) (ans : Answer A) → p.path ≡ (λ _. stop false) →
+        ans ≡ finish p b ans
+    same p b (pending n) _ = refl
+    same p b (solved c a) h = rw (ap (λ f. f a) h) refl
+
+mod _ {A : Type 0} (cold : Budget → Answer A) (old c b : Budget) (a : A) where
+  -- Fits pays the normal node AND fallback charge. Only now can we use
+  -- stability of the first solver to determine the branch at b.
+  pub recheck : (w : Bool) → Evidence (interval w) cold old c a → Fits c b →
+      cold b ≡ launch (stop w) (b.0 - c.0) c a (solved c a)
+  recheck w proof fit =
+      let p = proof.0 in
+      ap (λ f. f b) proof.1 ∙ ap (finish p b) (p.stable old b c a proof.2 fit)
+      ∙ ap (λ path. launch path (b.0 - c.0) c a (p.later b c a)) proof.3
+      ∙ unused w (b.0 - c.0) (p.later b c a)
+    where
+      unused : (w : Bool) (left : ℕ) (r : Answer A) →
+          launch (stop w) left c a r ≡ launch (stop w) left c a (solved c a)
+      unused false _ _ = refl
+      unused true zero _ = refl
+      unused true (suc _) _ = refl
+
+  pub transfer : (r : Rule) → Evidence r cold old c a → cold old ≡ solved c a →
+      Fits c b → Permits r old.0 c b → cold b ≡ solved c a
+  transfer (interval false) proof seen fit allow = recheck false proof fit
+  transfer (interval true) proof seen fit allow =
+      recheck true proof fit ∙ paid (b.0 - c.0) (omega only allow)
+    where
+      paid : (n : ℕ) → 1 ≤ n → launch (stop true) n c a (solved c a) ≡ solved c a
+      paid zero h = absurd (omega only h)
+      paid (suc _) _ = refl
+  transfer compare proof seen fit allow =
+      D.transfer D.nodes cold proof old b c a (λ i. (allow i,0)) seen fit
+
+  -- At the affordable but excluded endpoint we know more than "miss".
+  -- The cold job must report pending with the base charge, not publish it.
+  pub edge : Evidence (interval true) cold old c a → Fits c b → ¬ (suc c.0 ≤ b.0) →
+      cold b ≡ pending c.0
+  edge proof fit denied =
+      let z : b.0 - c.0 ≡ 0 = omega only denied in
+      recheck true proof fit ∙ ap (λ n. launch (stop true) n c a (solved c a)) z
+
+  pub necessary : Evidence (interval true) cold old c a → Fits c b →
+      cold b ≡ solved c a → suc c.0 ≤ b.0
+  necessary proof fit done = elim (dec_le (suc c.0) b.0) [
+      yes h ↦ h
+    | no bad ↦ absurd (subst complete (sym (edge proof fit bad) ∙ done) tt) ]
+    where
+      complete : Answer A → Type 0
+      complete (pending _) = Unit
+      complete (solved _ _) = ⊥
+
+-- Exact characterization for the launch-only interval. At b = old it
+-- also proves the writing frame had at least one node left. That node
+-- remains in the shared balance, as no second search took place.
+pub intervalIff : {K A : Type 0} (j : Job K A) (old c b : Budget) (a : A) →
+    Evidence (interval true) j.cold old c a → j.cold old ≡ solved c a →
+    (j.cold b ≡ solved c a ↔ (Fits c b × (suc c.0 ≤ b.0)))
+intervalIff j old c b a proof seen =
+    ((λ done. let paid : Fits c b = subst (B.Valid b) done (j.valid b) in
+        (paid,necessary j.cold old c b a proof paid done)),
+     λ ok. transfer j.cold old c b a (interval true) proof seen ok.0 ok.1)
+
+-- A cached tag must describe the same observation as its Origin.
+-- before is only needed in the key for compare. No interval reads it.
+-- An unverified or missing report supplies no candidate to the probe.
+pub record Component (K A : Type 0) : Type 0 where
+  pub job : Job K A
+  pub rule : Rule
+  pub before : ℕ
+
+abbrev pub Provenance : {K A : Type 0} (c : Component K A) (e : Option (Entry K A)) →
+    B.Origin c.job e → Type 0
+Provenance c none _ = Unit
+Provenance c (some e) src = (same : e.task ≡ c.job.task) →
+    (c.before ≡ (src same).0.0) × Evidence c.rule c.job.cold (src same).0 e.cost e.payload
+
+abbrev pub Ready : {K A : Type 0} → Component K A → Type 0
+Ready c = (src : B.Origin c.job c.job.cached) × Provenance c c.job.cached src
+
+abbrev pub save : {K A : Type 0} → Job K A → Rule → Budget → Budget → A → Component K A
+save j r old c a = record {
+    job = record j { cached = some (record { task = j.task; cost = c; payload = a; }); };
+    rule = r; before = old.0;
+  }
+
+pub stored : {K A : Type 0} (j : Job K A) (r : Rule) (old c : Budget) (a : A) →
+    Evidence r j.cold old c a → j.cold old ≡ solved c a → Ready (save j r old c a)
+stored j r old c a proof seen = ((λ _. (old,seen)),λ _. (refl,proof))
+
+-- If an accepted record is written back after replay, the same proof
+-- still describes the base at the new pre-debit budget.
+pub renewed : {K A : Type 0} (j : Job K A) (r : Rule) (old c b : Budget) (a : A) →
+    Evidence r j.cold old c a → j.cold old ≡ solved c a →
+    Fits c b → Permits r old.0 c b → Ready (save j r b c a)
+renewed j r old c b a proof seen fit ok = stored j r b c a (move r proof)
+    (transfer j.cold old c b a r proof seen fit ok)
+  where
+    move : (rule : Rule) → Evidence rule j.cold old c a → Evidence rule j.cold b c a
+    move compare law = law
+    move (interval w) law = (law.0,law.1,law.0.stable old b c a law.2 fit,law.3)
+
+abbrev pub select : {K A : Type 0} → Component K A → Budget → Option (Entry K A) → Option (Entry K A)
+select c b none = none
+select c b (some e) = elim (permits c.rule c.before e.cost b) [ no _ ↦ none | yes _ ↦ some e ]
+
+pub rejected : {K A : Type 0} (c : Component K A) (b : Budget) (e : Entry K A) →
+    ¬ Permits c.rule c.before e.cost b → select c b (some e) ≡ none
+rejected c b e bad = drop (permits c.rule c.before e.cost b)
+  where
+    drop : (d : Dec (Permits c.rule c.before e.cost b)) →
+        (elim d [ no _ ↦ none | yes _ ↦ some e ]) ≡ none
+    drop (no _) = refl
+    drop (yes h) = absurd (bad h)
+
+mod _ {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y)) where
+  -- Select only filters by the extra requirement. Original key equality
+  -- and both costs are checked independently by the existing probe.
+  pub once : (c : Component K A) (b : Budget) (opt : Option (Entry K A)) →
+      (src : B.Origin c.job opt) → Provenance c opt src →
+      B.probe equal c.job b (select c b opt) ≡ c.job.cold b
+  unfolding B.probe
+  once c b none src proof = refl
+  once c b (some e) src proof = choose (permits c.rule c.before e.cost b)
+    where
+      choose : (d : Dec (Permits c.rule c.before e.cost b)) →
+          B.probe equal c.job b (elim d [ no _ ↦ none | yes _ ↦ some e ]) ≡ c.job.cold b
+      choose (no _) = refl
+      choose (yes ok) = elim (and (equal e.task c.job.task) (B.fits e.cost b)) [
+          no bad ↦ B.miss equal c.job b e bad
+        | yes h ↦ let origin = src h.0 in
+            let ready = proof h.0 in
+            B.hit equal c.job b e h ∙ sym (transfer c.job.cold origin.0 e.cost b e.payload
+              c.rule ready.1 origin.1 h.1 (subst (λ n. Permits c.rule n e.cost b) ready.0 ok)) ]
+
+abbrev pub jobs : {K A : Type 0} → List (Component K A) → List (Job K A)
+jobs [] = []
+jobs (c ∷ cs) = c.job ∷ jobs cs
+
+abbrev pub Prepared : {K A : Type 0} → List (Component K A) → Type 0
+Prepared [] = Unit
+Prepared (c ∷ cs) = Ready c × Prepared cs
+
+mod _ {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y)) where
+  -- Test the interval at the balance after every preceding component.
+  -- proceed uses c, not the lower edge of the interval, for its debit.
+  unfoldable pub publish : List (Component K A) → Budget → Publication A
+  publish [] b = release [] b
+  publish (c ∷ cs) b =
+      B.proceed b (B.probe equal c.job b (select c b c.job.cached)) (publish cs)
+
+  pub identical : (cs : List (Component K A)) → Prepared cs → (b : Budget) →
+      publish cs b ≡ B.publish equal false (jobs cs) b
+  unfolding publish B.publish
+  identical [] _ b = refl
+  identical (c ∷ cs) ok b = ap₂ (B.proceed b)
+      (once equal c b c.job.cached ok.0.0 ok.0.1) (fun_ext (identical cs ok.1))
+
+  pub accounted : (cs : List (Component K A)) → Prepared cs → (b : Budget) →
+      B.Accounted b (publish cs b)
+  accounted cs ok b = subst (B.Accounted b) (sym (identical cs ok b))
+      (B.sharedBudget equal false (jobs cs) b)
+
+-- A finished base may consume the whole allowance. Its marker is not
+-- itself a node charge. This also validates the pending result at zero.
+pub validStop : {A : Type 0} (p : Stages A) (w : Bool) → ((a : A) → p.path a ≡ stop w) →
+    (b : Budget) → B.Valid b (p.base b) → B.Valid b (fresh p b)
+validStop {A} p w h b = ok (p.base b)
+  where
+    done : (w : Bool) (n : ℕ) (c : Budget) (a : A) → Fits c b →
+        B.Valid b (launch (stop w) n c a (p.later b c a))
+    done false _ c a fit = fit
+    done true zero c a fit = fit.0
+    done true (suc _) c a fit = fit
+
+    ok : (v : Answer A) → B.Valid b v → B.Valid b (finish p b v)
+    ok (pending n) prior = prior
+    ok (solved c a) prior = rw (h a) (done w (b.0 - c.0) c a prior)
+
+mod _ where
+  unfolding B.fixed B.fits dec_le and ℕ_discrete B.publish B.probe B.proceed B.prepend publish
+
+  abbrev stopped : Stages ℕ
+  stopped = record {
+      base = B.fixed (2,0) 17; stable = B.repeatFixed (2,0) 17; path = λ _. stop true;
+      later = λ _ _ _. pending 0;
+    }
+
+  abbrev first : Job ℕ ℕ
+  first = record {
+      task = 1; cached = none; cold = fresh stopped;
+      valid = λ b. validStop stopped true (λ _. refl) b (B.fixedValid (2,0) 17 b);
+    }
+
+  abbrev entry : Component ℕ ℕ
+  entry = save first (interval true) (9,0) (2,0) 17
+
+  abbrev last : Component ℕ ℕ
+  last = save D.last.job (interval false) (8,0) (2,0) 23
+
+  pub legal : Prepared [ entry,last ]
+  legal =
+      (stored first (interval true) (9,0) (2,0) 17 (stopped,refl,refl,refl) refl,
+       (stored D.last.job (interval false) (8,0) (2,0) 23
+         (fixed D.last.job.cold (B.repeatFixed (2,0) 23) (8,0) (2,0) 23 refl) refl,tt))
+
+  -- Cost alone would issue an answer when launch actually says pending.
+  pub premature : B.publish ℕ_discrete true [ entry.job ] (2,0)
+      ≡ release [ (17,(2,0),2) ] (0,0)
+  premature = refl
+
+  pub excluded : publish ℕ_discrete [ entry ] (2,0) ≡ retry 2 2
+  excluded = identical ℕ_discrete [ entry ] (legal.0,tt) (2,0) ∙ refl
+
+  pub notStable : ¬ Repeatable first.cold
+  notStable repeatable = absurd (subst done (sym (repeatable (9,0) (2,0) (2,0) 17 refl (omega,omega))) tt)
+    where
+      done : Answer ℕ → Type 0
+      done (pending _) = ⊥
+      done (solved _ _) = Unit
+
+  pub edgeHit : select entry (3,0) entry.job.cached ≡ entry.job.cached
+  edgeHit = refl
+
+  -- The fourth node pays for the second component, even after a hit
+  -- with a minimum allowance of three on the first component.
+  pub shared : publish ℕ_discrete [ entry,last ] (4,0)
+      ≡ release [ (17,(2,0),4),(23,(2,0),2) ] (0,0)
+  shared = identical ℕ_discrete [ entry,last ] legal (4,0) ∙ refl
+
+  pub adaptiveMiss : select (save D.water.job compare (11,11) (3,0) 17)
+      (12,12) D.water.job.cached ≡ none
+  adaptiveMiss = refl

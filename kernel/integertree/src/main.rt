@@ -1,0 +1,313 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Quad = (i64, i64, i64, i64);
+type Cost = (Quad, Quad, Quad, Quad);
+// Tag 0: live, 1: impossible, 2: overflow. The final word records a label.
+type State = (usize, Cost, usize);
+// The packet contains (parent,width) per axis and (forbidden,cost)
+// per offer. The remaining node count, prior label and local label
+// form a cursor private to the two native traversals.
+type Axis = (usize, usize);
+type Offer = (usize, Cost);
+type Cursor = (usize, usize, usize);
+// Source, destination, backpointer slot and end-of-row flag.
+type Address = (usize, usize, usize, usize);
+type Table = [State; 513];
+type Links = [usize; 512];
+type Labels = [usize; 64];
+
+fn zero4() -> Quad
+    ensures { result ≡ specs.zero4 }
+{
+    (0,0,0,0)
+}
+
+fn empty(tag: usize) -> State
+    ensures { result ≡ (tag,specs.dead.1,0) }
+{
+    let v = zero4();
+    (tag,(v,v,v,v),0)
+}
+
+fn sum(a: i64, b: i64) -> (usize, i64)
+    ensures { result ≡ specs.sum a b }
+{
+    let s = a as i128 + b as i128;
+    if s < i64::MIN as i128 || s > i64::MAX as i128 { return (2,0); }
+    (0,s as i64)
+}
+
+fn sum4(a: Quad, b: Quad) -> (usize, Quad)
+    ensures { result ≡ specs.sum4 a b }
+{
+    let x = sum(a.0,b.0);
+    let y = sum(a.1,b.1);
+    let z = sum(a.2,b.2);
+    let w = sum(a.3,b.3);
+    if x.0 != 0 || y.0 != 0 || z.0 != 0 || w.0 != 0 { return (2,zero4()); }
+    (0,(x.1,y.1,z.1,w.1))
+}
+
+fn join(a: State, b: State) -> State
+    ensures { result ≡ specs.join a b }
+{
+    if a.0 == 2 || b.0 == 2 { return empty(2); }
+    if a.0 != 0 || b.0 != 0 { return empty(1); }
+    let x = sum4(a.1.0,b.1.0);
+    let y = sum4(a.1.1,b.1.1);
+    let z = sum4(a.1.2,b.1.2);
+    let w = sum4(a.1.3,b.1.3);
+    if x.0 != 0 || y.0 != 0 || z.0 != 0 || w.0 != 0 { return empty(2); }
+    (0,(x.1,y.1,z.1,w.1),b.2)
+}
+
+fn cmp(a: i64, b: i64) -> usize
+    ensures { result ≡ specs.cmp a b }
+{
+    if a < b { 1 } else if a > b { 2 } else { 0 }
+}
+
+fn first(a: usize, b: usize, c: usize, d: usize) -> usize
+    ensures { result ≡ specs.first a b c d }
+{
+    if a != 0 { return a; }
+    if b != 0 { return b; }
+    if c != 0 { return c; }
+    d
+}
+
+fn order4(a: Quad, b: Quad) -> usize
+    ensures { result ≡ specs.order4 a b }
+{
+    first(cmp(a.0,b.0), cmp(a.1,b.1), cmp(a.2,b.2), cmp(a.3,b.3))
+}
+
+fn order(a: Cost, b: Cost) -> usize
+    ensures { result ≡ specs.order a b }
+{
+    first(order4(a.0,b.0), order4(a.1,b.1), order4(a.2,b.2), order4(a.3,b.3))
+}
+
+fn pick(a: State, b: State) -> State
+    ensures { result ≡ specs.pick a b }
+{
+    if a.0 == 2 || b.0 == 2 { return empty(2); }
+    if a.0 == 1 { return b; }
+    if b.0 == 1 { return a; }
+    if order(b.1,a.1) == 1 { b } else { a }
+}
+
+fn row_count(axes: &[Axis], axis: Axis) -> usize
+    ensures bounded { result ≢ 0 → result ≡ specs.rows axes.now axis × result ≤ 8 }
+    ensures present {
+        ((axis.0 ≡ 64) ⊎ (axis.0 < length axes.now)) →
+        specs.rows axes.now axis ≤ 8 → result ≡ specs.rows axes.now axis
+    }
+{
+    if axis.0 == 64 { return 1; }
+    if axis.0 >= axes.len() { return 0; }
+    let width = axes[axis.0].1;
+    if width > 8 { return 0; }
+    width
+}
+
+// Charge complete rectangles before touching any state. A malformed
+// parent must also be rejected when the costs imply infeasibility and
+// there would be no traceback to read that parent.
+fn reserve(axes: &[Axis]) -> usize
+    ensures admitted { result ≢ 0 → result ≡ specs.charge axes.now axes.now × specs.shape axes.now 0 }
+    ensures complete { length axes.now ≤ 64 → specs.shape axes.now 0 → result ≡ specs.charge axes.now axes.now }
+{
+    let mut used = 0usize;
+    let mut i = 0usize;
+    for &axis in axes {
+        if i >= 64 || (axis.0 != 64 && axis.0 >= i) || axis.1 == 0 || axis.1 > 8 { return 0; }
+        let rows = row_count(axes,axis);
+        if rows == 0 { return 0; }
+        used += axis.1 * rows;
+        i += 1;
+    }
+    used
+}
+
+fn advance(q: Cursor, width: usize, rows: usize) -> Cursor
+    requires { 0 < q.0 × q.1 < 8 × q.2 < 8 }
+    ensures { result ≡ specs.advance q width rows }
+{
+    if q.2 + 1 != width { return (q.0,q.1,q.2+1); }
+    if q.1 + 1 != rows { return (q.0,q.1+1,0); }
+    (q.0-1,0,0)
+}
+
+// Only this decoder can select a source, destination, link or end of
+// row. The out-of-range source 512 denotes an invalid cursor.
+fn decode(axes: &[Axis], q: Cursor) -> (Address,Cursor)
+    ensures mapping {
+        result.0.0 < 512 →
+        let a = specs.current axes.now q in
+        result ≡ (specs.address q a,specs.advance q a.1 (specs.rows axes.now a))
+    }
+    ensures slots { result.0.0 < 512 → result.0.1 ≤ 512 × result.0.2 < 512 }
+    ensures complete {
+        0 < q.0 → q.0 ≤ length axes.now → length axes.now ≤ 64 →
+        let a = specs.current axes.now q in
+        ((a.0 ≡ 64) ⊎ (a.0 < length axes.now)) → a.1 ≤ 8 → q.2 < a.1 →
+        specs.rows axes.now a ≤ 8 → q.1 < specs.rows axes.now a → result.0.0 < 512
+    }
+{
+    let bad = ((512usize,0usize,0usize,0usize),q);
+    if q.0 == 0 || q.0 > axes.len() || q.0 > 64 { return bad; }
+    let axis = axes[q.0-1];
+    if axis.0 > 64 || axis.1 > 8 || q.2 >= axis.1 { return bad; }
+    let rows = row_count(axes,axis);
+    if rows == 0 || q.1 >= rows { return bad; }
+    let base = 8*(q.0-1);
+    let last = if q.2 + 1 == axis.1 { 1 } else { 0 };
+    ((base+q.2,8*axis.0+q.1,base+q.1,last),advance(q,axis.1,rows))
+}
+
+// The all-zero table is the neutral forest.
+// The best label is recorded once per group. Overflow is sticky even on
+// an alternative that loses or is disabled by an earlier sibling.
+fn reduce(offers: &[Offer], axes: &[Axis], dp: &mut Table, links: &mut Links) -> bool
+    ensures { result ≡ true → (dp.new,links.new) ≡ specs.walk (specs.program axes.now offers.now) specs.dead dp.old links.old }
+{
+    let mut best = empty(1);
+    let mut q = (axes.len(),0usize,0usize);
+    for &v in offers {
+        let (c,next_q) = decode(axes,q);
+        if c.0 >= 512 || v.0 > 1 {
+            return false;
+        }
+        let entry = join(dp[c.0], (v.0,v.1,q.2));
+        best = pick(best,entry);
+        if c.3 == 1 {
+            let next = join(dp[c.1],best);
+            dp[c.1] = next;
+            links[c.2] = best.2;
+            best = empty(1);
+        }
+        q = next_q;
+    }
+    q.0 == 0
+}
+
+// The parent label indexes the child's minimizing conditional assignment.
+// Parents precede their children, with 64 standing for a component root.
+fn trace(axes: &[Axis], links: &Links, labels: &mut Labels) -> bool
+    requires { length axes.now ≤ 64 }
+    ensures { result ≡ true → labels.new ≡ specs.back (specs.parents axes.now) links.now labels.old 0 }
+{
+    let mut i = 0usize;
+    for &a in axes {
+        let parent = a.0;
+        let mut p = 0usize;
+        if parent != 64 {
+            if parent >= i { return false; }
+            p = labels[parent];
+        }
+        if p >= 8 { return false; }
+        let choice = links[8*i+p];
+        if choice >= 8 || choice >= a.1 { return false; }
+        labels[i] = choice;
+        i += 1;
+    }
+    true
+}
+
+pub fn solve_tree(offers: &[Offer], axes: &[Axis], budget: usize, dp: &mut Table,
+                  links: &mut Links, labels: &mut Labels, values: &mut Cost) -> u32
+    ensures budget_ok { result ≢ 2 → length offers.now ≤ budget × length axes.now ≤ 64 }
+    ensures shape { result ≢ 2 → specs.shape axes.now 0 × length offers.now ≡ specs.charge axes.now axes.now }
+    ensures plan { result ≢ 2 → (dp.new,links.new) ≡ specs.walk (specs.program axes.now offers.now) specs.dead dp.old links.old }
+    ensures status { result ≢ 2 → result ≡ (specs.root dp.new).0 }
+    ensures assignment { result ≡ 0 → labels.new ≡ specs.back (specs.parents axes.now) links.new labels.old 0 }
+    ensures total { result ≡ 0 → values.new ≡ (specs.root dp.new).1 }
+{
+    if axes.is_empty() || axes.len() > 64 || offers.len() > 4096 || offers.len() > budget { return 2; }
+    let count = reserve(axes);
+    if count == 0 || count != offers.len() { return 2; }
+    if !reduce(offers,axes,dp,links) { return 2; }
+    let answer = dp[512];
+    if answer.0 == 1 { return 1; }
+    if answer.0 != 0 { return 2; }
+    if !trace(axes,links,labels) { return 2; }
+    *values = answer.1;
+    0
+}
+
+// Reverse the winner test, retaining an earlier equal score. Overflow
+// is sticky even on losing entries and in unused conditional rows.
+fn challenge(a: State, b: State) -> State
+    ensures { result ≡ specs.pick a b }
+{
+    if a.0 == 2 || b.0 == 2 { return empty(2); }
+    if a.0 != 1 && (b.0 == 1 || order(b.1,a.1) != 1) { return a; }
+    b
+}
+
+fn check_rows(offers: &[Offer], axes: &[Axis], dp: &mut Table, links: &Links) -> bool
+    ensures { result ≡ true → specs.Checked (specs.program axes.now offers.now) specs.dead dp.old links.now dp.new }
+{
+    let mut best = empty(1);
+    let mut q = (axes.len(),0usize,0usize);
+    for &v in offers {
+        let (c,next_q) = decode(axes,q);
+        if c.0 >= 512 || v.0 > 1 {
+            return false;
+        }
+        let offer = join(dp[c.0],(v.0,v.1,q.2));
+        best = challenge(best,offer);
+        if c.3 == 1 {
+            if links[c.2] != best.2 { return false; }
+            let next = join(dp[c.1],best);
+            dp[c.1] = next;
+            best = empty(1);
+        }
+        q = next_q;
+    }
+    q.0 == 0
+}
+
+// Reconstruct the total and the selected vector from the proposed
+// immutable backpointers. A rejected proposal cannot declare a conflict.
+pub fn audit_tree(offers: &[Offer], axes: &[Axis], budget: usize, dp: &mut Table,
+                  links: &Links, labels: &mut Labels, values: &mut Cost) -> u32
+    ensures budget_ok { result ≢ 2 → length offers.now ≤ budget × length axes.now ≤ 64 }
+    ensures shape { result ≢ 2 → specs.shape axes.now 0 × length offers.now ≡ specs.charge axes.now axes.now }
+    ensures plan { result ≢ 2 → specs.Checked (specs.program axes.now offers.now) specs.dead dp.old links.now dp.new }
+    ensures status { result ≢ 2 → result ≡ (specs.root dp.new).0 }
+    ensures assignment { result ≡ 0 → labels.new ≡ specs.back (specs.parents axes.now) links.now labels.old 0 }
+    ensures total { result ≡ 0 → values.new ≡ (specs.root dp.new).1 }
+{
+    if axes.is_empty() || axes.len() > 64 || offers.len() > 4096 || offers.len() > budget { return 2; }
+    let count = reserve(axes);
+    if count == 0 || count != offers.len() { return 2; }
+    if !check_rows(offers,axes,dp,links) { return 2; }
+    let answer = dp[512];
+    if answer.0 == 1 { return 1; }
+    if answer.0 != 0 { return 2; }
+    if !trace(axes,links,labels) { return 2; }
+    *values = answer.1;
+    0
+}
+
+fn main() -> u8 {
+    let z = empty(0);
+    let mut dp = [z;513];
+    let mut links = [0usize;512];
+    let mut labels = [0usize;64];
+    let mut values = z.1;
+    let cells = [(0usize,z.1)];
+    let axes = [(64usize,1usize)];
+    if solve_tree(&cells,&axes,1,&mut dp,&mut links,&mut labels,&mut values) != 0 { return 1; }
+    if labels[0] != 0 { return 2; }
+    let mut fresh = [z;513];
+    if audit_tree(&cells,&axes,1,&mut fresh,&links,&mut labels,&mut values) != 0 { return 3; }
+    links[0] = 1;
+    if audit_tree(&cells,&axes,1,&mut fresh,&links,&mut labels,&mut values) != 2 { return 4; }
+    if solve_tree(&cells,&[(0,1)],1,&mut dp,&mut links,&mut labels,&mut values) != 2 { return 5; }
+    if solve_tree(&cells,&[(64,2)],2,&mut dp,&mut links,&mut labels,&mut values) != 2 { return 6; }
+    0
+}

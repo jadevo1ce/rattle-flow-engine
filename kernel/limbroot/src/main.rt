@@ -1,0 +1,419 @@
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_or };
+
+// Adapt the limbmul row kernel to active prefixes. The input and
+// output arrays have spare capacity for repeated powers.
+fn clear(out: &mut [u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { specs.low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Multiply by the suffix starting at j=start. An all-zero row still
+// initializes its last word, which may be dirty from a previous call.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], m: usize, start: usize)
+    requires { i + m < length out.old × start ≤ m × m ≤ length ys.now }
+    ensures {
+        specs.low out.new (i + m + 1) + specs.power i * a * specs.low ys.now start ≡
+        specs.low out.old (i + m) + specs.power i * a * specs.low ys.now m
+    }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { m } else { start };
+    while j < m {
+        // Inline mac in this hot loop so the compiled Wasm does not
+        // rely on the engine inlining a multi-result call per product.
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[i + j] = carry;
+}
+
+fn multiply(xs: &[u32], n: usize, ys: &[u32], m: usize, out: &mut [u32])
+    requires { n ≤ length xs.now × m ≤ length ys.now × n + m ≤ length out.old }
+    ensures { specs.low out.new (n + m) ≡ specs.low xs.now n * specs.low ys.now m }
+{
+    clear(out, m);
+    let mut i = 0usize;
+    while i < n {
+        add_row(out, i, xs[i], ys, m, 0);
+        i += 1;
+    }
+}
+
+// Proof-only bound on a prefix of u32 digits.
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { specs.low a.now n < specs.power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ specs.low b.now n ≤ specs.low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+fn copy(src: &[u32], dst: &mut [u32], n: usize)
+    requires { n ≤ length src.now × n ≤ length dst.old }
+    ensures equal { specs.low dst.new n ≡ specs.low src.now n }
+    ensures untouched { specs.unread dst.old dst.new n }
+{
+    let mut i = 0usize;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+fn trim(xs: &[u32], size: usize) -> usize
+    requires { 0 < size × size ≤ length xs.now }
+    ensures { 0 < result × result ≤ size × specs.low xs.now result ≡ specs.low xs.now size }
+{
+    let mut i = size;
+    while i > 1 {
+        if xs[i-1] != 0 { return i; }
+        i -= 1;
+    }
+    i
+}
+
+// Zero extension lets the same proved high-to-low comparison handle
+// unequal active sizes, including any stale high words from the last call.
+fn pad(out: &mut [u32], start: usize, end: usize)
+    requires { start ≤ end × end ≤ length out.old }
+    ensures { specs.low out.new end ≡ specs.low out.old start }
+{
+    let mut i = start;
+    while i < end {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Each live x^k has at most 4096+96 bits. Three extra words leave
+// room for a carry and the sum of the two rounded input lengths.
+type Wide = [u32; 134];
+
+fn product(x: &[u32], n: usize, y: &[u32], m: usize, out: &mut Wide) -> usize
+    requires { 0 < n × n ≤ length x.now × 0 < m × m ≤ length y.now × n ≤ 134 × m ≤ 134 }
+    ensures { result ≤ 134 }
+    ensures exact { result ≢ 0 → specs.low out.new result ≡ specs.low x.now n * specs.low y.now m }
+{
+    if n + m > 134 { return 0; }
+    multiply(x, n, y, m, out);
+    trim(out, n + m)
+}
+
+// Extend a binary exponent prefix by squaring. An odd bit also
+// requires one multiply by the base before the next square.
+fn square_next(k: u32, e: u32) -> bool
+    requires { 0 < k × k ≤ e × e ≤ 96 }
+    ensures { result ≡ true → k + k ≤ e }
+{
+    let mut v = e;
+    while v > 2 * k + 1 { v /= 2; }
+    v >= 2 * k
+}
+
+fn power_of(base: &[u32], e: u32, a: &mut Wide, b: &mut Wide) -> usize
+    requires { 0 < length base.now × length base.now ≤ 43 × 0 < e × e ≤ 96 }
+    ensures { result ≤ 134 }
+    ensures exact { result ≢ 0 → specs.low a.new result ≡ specs.raised (specs.value base.now) e }
+{
+    let m = trim(base, base.len());
+    copy(base, a, m);
+    let mut active = m;
+    let mut k = 1u32;
+    while k < e {
+        if square_next(k, e) {
+            let len = product(a, active, a, active, b);
+            if len == 0 { return 0; }
+            copy(b, a, len);
+            active = len;
+            k += k;
+        } else {
+            let len = product(a, active, base, m, b);
+            if len == 0 { return 0; }
+            copy(b, a, len);
+            active = len;
+            k += 1;
+        }
+    }
+    active
+}
+
+fn increment(src: &[u32], dst: &mut [u32]) -> bool
+    requires { length src.now ≡ length dst.old }
+    ensures { result ≡ true → specs.value dst.new ≡ specs.value src.now + 1 }
+{
+    let mut carry = 1u64;
+    let mut i = 0usize;
+    while i < src.len() {
+        let t = src[i] as u64 + carry;
+        dst[i] = (t % 4294967296) as u32;
+        carry = t / 4294967296;
+        i += 1;
+    }
+    carry == 0
+}
+
+fn relative(xs: &[u32], base: &[u32], n: u32) -> u32
+    requires { length xs.now ≤ 128 × length base.now ≡ 43 × 3 ≤ n × n ≤ 96 }
+    ensures less { result ≡ 1 → specs.raised (specs.value base.now) n < specs.value xs.now }
+    ensures equal { result ≡ 2 → specs.raised (specs.value base.now) n ≡ specs.value xs.now }
+    ensures more { result ≡ 3 → specs.value xs.now < specs.raised (specs.value base.now) n }
+{
+    let mut a = [0u32; 134];
+    let mut b = [0u32; 134];
+    let m = power_of(base, n, &mut a, &mut b);
+    if m == 0 { return 0; }
+    let w = if m > xs.len() { m } else { xs.len() };
+    copy(xs, &mut b, xs.len());
+    pad(&mut b, xs.len(), w);
+    pad(&mut a, m, w);
+    if !ge(&a, &b, w) { return 1; }
+    if ge(&b, &a, w) { 2 } else { 3 }
+}
+
+// Check the actual powers. The candidate search is allowed to fail,
+// but cannot claim an inexact answer from an iteration count alone.
+fn certify(xs: &[u32], root: &[u32], n: u32) -> u32
+    requires { length xs.now ≤ 128 × length root.now ≡ 43 × 3 ≤ n × n ≤ 96 }
+    ensures status { result ≤ 2 }
+    ensures exact { result ≡ 1 → specs.raised (specs.value root.now) n ≡ specs.value xs.now }
+    ensures between {
+        result ≡ 2 → specs.raised (specs.value root.now) n < specs.value xs.now
+          × specs.value xs.now < specs.raised (specs.value root.now + 1) n }
+{
+    let pos = relative(xs, root, n);
+    if pos == 2 { return 1; }
+    if pos != 1 { return 0; }
+    let mut next = [0u32; 43];
+    if !increment(root, &mut next) { return 0; }
+    if relative(xs, &next, n) == 3 { 2 } else { 0 }
+}
+
+// Estimate each radix digit from the divisor's most significant word
+// plus one, as in limbdiv. Subtract in place at an offset, so the
+// unconsumed low part never has to move during Newton iteration.
+fn digit(x: u32, y: u32, q: u32, borrow: u32) -> (u32, u32)
+    ensures { x + specs.radix * result.1 ≡ y * q + borrow + result.0 }
+{
+    let p = (y as u64) * (q as u64);
+    let z = (x as u64) + 18446744069414584320 - p - (borrow as u64);
+    ((z % 4294967296) as u32, (4294967295 - z / 4294967296) as u32)
+}
+
+fn subtract(work: &mut Wide, d: &Wide, top: usize, m: usize, k: u32) -> bool
+    requires { 0 < m × m ≤ top × top < 134 }
+{
+    let mut c = 0u32;
+    let start = top - m;
+    for j in 0..m {
+        let (word, carry) = digit(work[start+j], d[j], k, c);
+        work[start+j] = word;
+        c = carry;
+    }
+    if c > work[top] { return false; }
+    work[top] -= c;
+    true
+}
+
+fn fits(work: &Wide, d: &Wide, top: usize, m: usize) -> bool
+    requires { 0 < m × m ≤ top × top < 134 }
+{
+    if work[top] != 0 { return true; }
+    let mut j = m;
+    while j > 0 {
+        j -= 1;
+        let a = work[top - m + j];
+        if a != d[j] { return a > d[j]; }
+    }
+    true
+}
+
+fn quotient_word(work: &mut Wide, d: &Wide, top: usize, m: usize) -> Option<u32>
+    requires { 0 < m × m ≤ top × top < 134 }
+{
+    let lead = d[m-1] as u64;
+    let mut total = 0u64;
+    // The safe underestimate leaves at most half the remaining
+    // quotient digit (rounded up). Refuse an unconfirmed digit.
+    for _i in 0..35usize {
+        let t = (work[top] as u64) * 4294967296 + work[top-1] as u64;
+        let guess = t / (lead + 1);
+        if guess == 0 && !fits(work, d, top, m) { return Some(total as u32); }
+        let k = if guess == 0 { 1u64 } else { guess };
+        if k > 4294967295 || total + k > 4294967295 { return None; }
+        if !subtract(work, d, top, m, k as u32) { return None; }
+        total += k;
+    }
+    None
+}
+
+fn quotient(xs: &[u32], d: &Wide, m: usize, q: &mut [u32; 43]) -> bool
+    requires { length xs.now ≤ 128 × 0 < m × m ≤ 134 }
+{
+    if d[m-1] == 0 { return false; }
+    clear(q, 43);
+    if xs.len() < m { return true; }
+    let mut work = [0u32; 134];
+    copy(xs, &mut work, xs.len());
+    let mut top = xs.len();
+    while top >= m {
+        let Some(z) = quotient_word(&mut work, d, top, m) else { return false; };
+        if top - m < 43 {
+            q[top-m] = z;
+        } else if z != 0 {
+            return false;
+        }
+        top -= 1;
+    }
+    true
+}
+
+fn average(x: &mut [u32], q: &[u32; 43], degree: u32) -> bool
+    requires { length x.old ≡ 43 × 3 ≤ degree × degree ≤ 96 }
+{
+    let n = degree as u64;
+    let mut carry = 0u64;
+    for i in 0..43 {
+        let w = (n - 1) * (x[i] as u64) + (q[i] as u64) + carry;
+        x[i] = (w % 4294967296) as u32;
+        carry = w / 4294967296;
+    }
+    let mut j = 43usize;
+    while j > 0 {
+        j -= 1;
+        let t = carry * 4294967296 + x[j] as u64;
+        let word = t / n;
+        if word > 4294967295 { return false; }
+        x[j] = word as u32;
+        carry = t % n;
+    }
+    true
+}
+
+// For wide inputs use the top ten root bits to avoid the long
+// initial linear phase at high degrees. With h omitted root bits,
+// p^n > floor(v / 2^(n*h)) implies (p*2^h)^n > v. A failed trial
+// simply leaves the original power-of-two upper estimate in place.
+fn prefix(xs: &[u32], width: usize, degree: u32, h: usize) -> u32
+    requires { 0 < width × width ≤ length xs.now × width ≤ 128 × 3 ≤ degree × degree ≤ 96 × h ≤ 1376 }
+    ensures { 512 ≤ result × result ≤ 1024 }
+{
+    let drop = h * (degree as usize);
+    let offset = drop / 32;
+    if offset >= width || width - offset > 32 { return 1024; }
+    let mut top = [0u32; 32];
+    for i in 0..width-offset {
+        let j = offset + i;
+        let a = xs[j] as u64;
+        let b = if j+1 < width { xs[j+1] as u64 } else { 0u64 };
+        let z = (a + b * 4294967296) >> (drop % 32);
+        top[i] = (z % 4294967296) as u32;
+    }
+    let mut base = [0u32; 43];
+    let mut lo = 512u32;
+    let mut hi = 1024u32;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        base[0] = mid;
+        let status = relative(&top, &base, degree);
+        if status == 0 { return 1024; }
+        if status == 3 { hi = mid; } else { lo = mid; }
+    }
+    hi
+}
+
+fn locate(xs: &[u32], x: &mut [u32], degree: u32) -> bool
+    requires { 0 < length xs.now × length xs.now ≤ 128 × length x.old ≡ 43 × 3 ≤ degree × degree ≤ 96 }
+{
+    clear(x, 43);
+    let width = trim(xs, xs.len());
+    let mut high = xs[width-1];
+    if high == 0 { return true; }
+    let mut used = 0usize;
+    while used < 32 && high != 0 {
+        high /= 2;
+        used += 1;
+    }
+    let bits = (width - 1) * 32 + used;
+    let n = degree as usize;
+    let bit = (bits + n - 1) / n;
+    if bit >= 1376 { return false; }
+    if width >= 32 && bit > 10 {
+        let h = bit - 10;
+        let p = prefix(xs, width, degree, h);
+        let place = h / 32;
+        let value = (p as u64) << (h % 32);
+        x[place] = (value % 4294967296) as u32;
+        if place + 1 < 43 { x[place + 1] = (value / 4294967296) as u32; }
+    } else {
+        x[bit / 32] = 1u32 << (bit % 32);
+    }
+    let mut d = [0u32; 134];
+    let mut scratch = [0u32; 134];
+    let mut q = [0u32; 43];
+    // From an upper bound at most 2^ceil(bitlength(v)/n), each oversized
+    // candidate is replaced by floor(((n-1)x + floor(v/x^(n-1)))/n).
+    for _round in 0..110usize {
+        let size = power_of(x, degree-1, &mut d, &mut scratch);
+        if size == 0 || !quotient(xs, &d, size, &mut q) { return false; }
+        if ge(&q, x, 43) { return true; }
+        if !average(x, &q, degree) { return false; }
+    }
+    false
+}
+
+// Status 0 is reserved for invalid shapes or inconclusive arithmetic.
+// Both successful statuses carry an independently checked certificate.
+pub fn limb_root(xs: &[u32], root: &mut [u32], degree: u32) -> u32
+    ensures status { result ≤ 2 }
+    ensures shape {
+        result ≢ 0 → 0 < length xs.now × length xs.now ≤ 128
+           × length root.new ≡ 43 × 3 ≤ degree × degree ≤ 96 }
+    ensures exact { result ≡ 1 → specs.value root.new ^ degree ≡ specs.value xs.now }
+    ensures miss { result ≡ 2 → (t : ℕ) → t ^ degree ≢ specs.value xs.now }
+    ensures between {
+        result ≡ 2 → specs.raised (specs.value root.new) degree < specs.value xs.now
+          × specs.value xs.now < specs.raised (specs.value root.new + 1) degree }
+{
+    if xs.len() == 0 || xs.len() > 128 || root.len() != 43 || degree < 3 || degree > 96 { return 0; }
+    if !locate(xs, root, degree) { return 0; }
+    certify(xs, root, degree)
+}
+
+fn main() -> u8 {
+    let mut out = [8u32; 43];
+    if limb_root(&[27], &mut out, 3) != 1 || out[0] != 3 || out[42] != 0 { return 1; }
+    if limb_root(&[26], &mut out, 3) != 2 || out[0] != 2 { return 2; }
+    if limb_root(&[0], &mut out, 96) != 1 || out[0] != 0 { return 3; }
+    if limb_root(&[0,0,0,1], &mut out, 3) != 1 || out[0] != 0 || out[1] != 1 { return 4; }
+    if limb_root(&[0,0,0,1], &mut out, 96) != 1 || out[0] != 2 { return 5; }
+    if limb_root(&[1], &mut out, 2) != 0 { return 6; }
+    0
+}

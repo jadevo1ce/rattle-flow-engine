@@ -1,0 +1,169 @@
+#![total]
+
+type Term = (i64, u64, u64, u64);
+type Cell = (i64, u64, u64);
+type Fraction = (i64, u64);
+
+fn magnitude(x: i64) -> u64
+    ensures { result ≡ specs.mag x }
+{
+    if x >= 0 { x as u64 } else { (0i128 - x as i128) as u64 }
+}
+
+fn euclid(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.common x y }
+{
+    let mut a = x;
+    let mut b = y;
+    while b > 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn reduce(n: i64, d: u64) -> Option<Fraction>
+    ensures {
+        (x : ℤ) (y : ℕ) → result ≡ Some (x,y) → (x,y) ≡ specs.reduced n d
+    }
+{
+    if d == 0 || d > i64::MAX as u64 { return None; }
+    let g = euclid(magnitude(n), d);
+    if g == 0 || g > i64::MAX as u64 { return None; }
+    Some((n / (g as i64), d / g))
+}
+
+// Form the common denominator by dividing before multiplying. Refuse
+// the whole row when any intermediate is wider than its representation.
+fn plus(a: Cell, b: Cell) -> Option<Fraction>
+    ensures {
+        (x : ℤ) (y : ℕ) → result ≡ Some (x,y) → (x,y) ≡ specs.plus a b
+    }
+{
+    let g = euclid(a.1, b.1);
+    if g == 0 { return None; }
+    let u = b.1 / g;
+    let v = a.1 / g;
+    if u > i64::MAX as u64 || v > i64::MAX as u64 { return None; }
+    let Some(left) = a.0.checked_mul(u as i64) else { return None; };
+    let Some(right) = b.0.checked_mul(v as i64) else { return None; };
+    let Some(n) = left.checked_add(right) else { return None; };
+    let Some(d) = a.1.checked_mul(u) else { return None; };
+    reduce(n, d)
+}
+
+// Zero is the constant axis. Variable i is represented by i+1.
+fn unit(scales: &[u64], code: u64) -> u64
+    requires { code ≤ length scales.now }
+    ensures { result ≡ specs.unit scales.now code }
+{
+    if code == 0 { return 1; }
+    scales[(code - 1) as usize]
+}
+
+fn scale(t: Term, scales: &[u64]) -> Option<Cell>
+    ensures {
+        (x : ℤ) (y k : ℕ) → result ≡ Some (x,y,k) → (x,y,k) ≡ specs.scaled t scales.now
+    }
+{
+    if t.1 == 0 || t.1 > i64::MAX as u64 { return None; }
+    if t.2 > 64 || t.3 > 64 || t.2 > scales.len() as u64 || t.3 > scales.len() as u64 { return None; }
+    let left = unit(scales, t.2);
+    let right = unit(scales, t.3);
+    if left == 0 || right == 0 { return None; }
+    if t.0 == 0 { return Some((0, 1, 0)); }
+    let key = if t.2 >= t.3 { 65 * t.2 + t.3 } else { 65 * t.3 + t.2 };
+    let Some(d) = t.1.checked_mul(left) else { return None; };
+    let Some(den) = d.checked_mul(right) else { return None; };
+    let Some((x,y)) = reduce(t.0, den) else { return None; };
+    Some((x,y,key))
+}
+
+// A slot is only a hint. Even a dirty slot must point inside this row's
+// active prefix and match a live key before it can affect the result.
+// A cancelled term leaves a zero marker. Re-insertion appends at the end.
+fn record(cell: Cell, slots: &mut [u32], out: &mut [Cell], used: usize) -> Option<usize>
+    requires { used < length out.old × used < 8192 }
+    ensures {
+        (k : ℕ) → result ≡ Some k →
+            k ≤ used + 1 × (slots.new, out.new, k) ≡ specs.insert cell (slots.old, out.old, used)
+    }
+{
+    if cell.0 == 0 { return Some(used); }
+    if cell.2 >= slots.len() as u64 { return None; }
+    let key = cell.2 as usize;
+    let j = slots[key] as usize;
+    if j < used {
+        let previous = out[j];
+        if previous.2 == cell.2 && previous.0 != 0 {
+            let Some((n,d)) = plus(previous, cell) else { return None; };
+            out[j] = (n, d, cell.2);
+            return Some(used);
+        }
+    }
+    slots[key] = used as u32;
+    out[used] = cell;
+    Some(used + 1)
+}
+
+fn gather(terms: &[Term], scales: &[u64], slots: &mut [u32], out: &mut [Cell]) -> Option<usize>
+    requires { length terms.now ≤ 8192 × length terms.now ≡ length out.old }
+    ensures {
+        (k : ℕ) → result ≡ Some k → k ≤ length terms.now ×
+            (slots.new, out.new, k) ≡ specs.gather terms.now scales.now slots.old out.old (length terms.now)
+    }
+{
+    let mut i = 0usize;
+    let mut used = 0usize;
+    while i < terms.len() {
+        let Some(cell) = scale(terms[i], scales) else { return None; };
+        let Some(next) = record(cell, slots, out, used) else { return None; };
+        used = next;
+        i += 1;
+    }
+    Some(used)
+}
+
+fn compact(out: &mut [Cell], used: usize) -> usize
+    requires { used ≤ length out.old }
+    ensures { result ≤ used × (out.new, result) ≡ specs.compact out.old used }
+{
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < used {
+        let cell = out[i];
+        if cell.0 != 0 {
+            out[count] = cell;
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+pub fn pack_terms(terms: &[Term], scales: &[u64], slots: &mut [u32], out: &mut [Cell]) -> (bool, usize)
+    ensures {
+        result.0 ≡ true → (result.1 ≤ length terms.now)
+            × (out.new, result.1) ≡ specs.packed terms.now scales.now slots.old out.old
+    }
+{
+    if terms.len() > 8192 || scales.len() > 64 || slots.len() != 4225 || out.len() != terms.len() {
+        return (false, 0);
+    }
+    let Some(used) = gather(terms, scales, slots, out) else { return (false, 0); };
+    (true, compact(out, used))
+}
+
+fn main() -> u8 {
+    let mut slots = [1u32; 4225];
+    let mut out = [(7i64, 9u64, 123u64); 5];
+    let terms = [(2i64,3u64,0u64,1u64), (2,4,0,0), (-2,3,1,0), (5,7,1,1), (1,5,1,0)];
+    let (ok, n) = pack_terms(&terms, &[2], &mut slots, &mut out);
+    if !ok || n != 3 { return 1; }
+    if out[0].0 != 1 || out[0].1 != 2 || out[0].2 != 0 { return 2; }
+    if out[1].0 != 5 || out[1].1 != 28 || out[1].2 != 66 { return 3; }
+    if out[2].0 != 1 || out[2].1 != 10 || out[2].2 != 65 { return 4; }
+    if pack_terms(&terms, &[0], &mut slots, &mut out).0 { return 5; }
+    0
+}

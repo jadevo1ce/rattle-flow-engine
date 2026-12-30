@@ -1,0 +1,575 @@
+-- Host boundary of the fused signed product sum. Keep full words until
+-- the two products have been combined, including the final carry.
+from Flow.MultiDivision use Words, B, value, room
+use LimbFuseSpec as P
+use Flow.LimbFuseValue as V
+use Flow.FieldOps as F
+use Flow.SturmChain as J
+use Flow.LimbPacked as L
+use Flow.LimbCross as C
+use Flow.LimbDigit as D
+use Flow.LimbEstimate as E
+from Prim.Native.Nat use ℕ, zero, suc, min, max, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, nat_abs, of_nat, ◌*◌ as ◌*ᶻ◌, ◌+◌ as ◌+ᶻ◌
+from native.List use length, get_or, length-append, take, drop, take_left, drop_left, replicate
+from native.Decide use dec_lt, ℕ_discrete
+from native.Bool use ltb, leb, eqb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, Bool-discrete, and-eq-true_iff
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Path use ap, ap₂, subst, refl, sym, ◌≡◌, ◌∙◌
+from std.Option use Option, some, none, none-ne-some
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+-- LimbPacked's division call has a 512-word limit. Reuse its actual
+-- writeShort and 1024-bit block traces above that limit as well.
+abbrev pub Stored : ℕ → ℕ → Vec → Type 0
+Stored n w xs = Words xs × (value xs ≡ n) × (0 < length xs) × (length xs ≤ w) × L.Stores n xs
+
+short : (n w : ℕ) → 0 < w → n < 2 ^ 2048 → n < B ^ w → (xs : Vec) × Stored n w xs
+short n w pos tiny small =
+    let h = (L.budget n).0 (omega only tiny) in
+    let bad : w < length h.0 → ⊥ = λ gt.
+        omega only (small,(L.threshold n w h.0 h.1 pos).1 gt) in
+    (h.0,(h.1.0,h.1.1,h.1.2,omega only bad,L.stores 512 n h.0 h.1 h.1.3))
+
+block : (n : ℕ) → n < 2 ^ 1024 →
+    (xs : Vec) × Words xs × (length xs ≡ 32) × (value xs ≡ n)
+block n tiny =
+    let h = (L.budget n).0 (omega only tiny) in
+    let bad : 32 < length h.0 → ⊥ = λ gt.
+        omega only (tiny,(L.threshold n 32 h.0 h.1 omega).1 gt) in
+    let fill = C.padding 32 h.0 (omega only bad) h.1.0 in
+    (C.extend 32 h.0,fill.0,fill.1,fill.2 ∙ h.1.1)
+
+prepend : (n w : ℕ) (xs ys : Vec) → 2 ^ 2048 ≤ n →
+    Words xs → length xs ≡ 32 → value xs ≡ n % 2 ^ 1024 →
+    Stored (n / 2 ^ 1024) w ys → Stored n (w + 32) (xs ++ ys)
+prepend n w xs ys big hx size low hi =
+    let prefix = ap (λ i. take i (xs ++ ys)) (sym size) ∙ take_left xs ys in
+    let suffix = ap (λ i. drop i (xs ++ ys)) (sym size) ∙ drop_left xs ys in
+    let radix = E.space-power xs ∙ ap (B ^◌) size in
+    let eq = D.value-append xs ys ∙ ap₂ ◌+◌ low (ap₂ ◌*◌ radix hi.1)
+               ∙ N.add_comm _ _ ∙ N.div-add-mod n (2 ^ 1024) in
+    (D.words-append xs ys hx hi.0,eq,omega only (length-append xs ys,size),
+     omega only (length-append xs ys,size,hi.3),
+     L.block-left n (xs ++ ys) big (ap value prefix ∙ low)
+        (subst (L.Stores (n / 2 ^ 1024)) (sym suffix) hi.4))
+
+emit : (fuel n : ℕ) → let w = 32 * suc fuel in
+    n < B ^ w → (xs : Vec) × Stored n w xs
+emit zero n fit = short n 32 omega (omega only fit) fit
+emit (suc k) n fit =
+    let w = 32 * suc k in
+    let size = N.mul-suc 32 (suc k) in
+    elim (dec_lt n (2 ^ 2048)) [
+      yes tiny ↦ short n _ omega tiny fit
+    | no big ↦
+        let t = n / 2 ^ 1024 in
+        let e = ap (B ^◌) size ∙ N.pow-add B w 32 in
+        let h : t < B ^ w = (N.div-lt_iff_lt-mul {k = 2 ^ 1024} omega).1
+            (subst (n <◌) e fit) in
+        let lo = block _ (N.mod-lt n omega) in
+        let hi = emit k t h in
+        (lo.0 ++ hi.0,subst (λ j. Stored n j (lo.0 ++ hi.0)) (sym size)
+          (prepend n w lo.0 hi.0 (omega only big) lo.1 lo.2 lo.3 hi.1)) ]
+
+pub codec : (n : ℕ) → (n < 2 ^ 32768) ↔ ((xs : Vec) × Stored n 1024 xs)
+codec n = (emit 31 n, λ q.
+    omega only (q.1.1,room q.0 q.1.0,E.space-power q.0,
+                N.pow-le-pow_right {n = B} omega q.1.3))
+
+-- Pad the longer member of the shorter product first, saturating its
+-- slot before extending the other member. On a tie the first wins.
+abbrev pub first : ℕ → ℕ → ℕ → ℕ
+first l x y = cond (leb y x) (min 1024 (l - y)) (max x (l - 1024))
+
+pub widths : (l x y : ℕ) → x ≤ 1024 → y ≤ 1024 → x + y ≤ l → l ≤ 2048 →
+    let a = first l x y in let b = l - a in
+    (x ≤ a) × (a ≤ 1024) × (y ≤ b) × (b ≤ 1024) × (a + b ≡ l)
+widths l x y hx hy sum top = elim (Bool-discrete (leb y x) true) [
+    yes e ↦ rw e (omega,omega,omega,omega,omega)
+  | no e ↦ let ne : leb y x ≡ false = grind only e in
+      rw ne (omega,omega,omega,omega,omega) ]
+
+abbrev pub Pair : Type 0
+Pair = Vec × Vec
+
+abbrev pub pad : ℕ → Vec → Vec → Pair
+pad l xs ys = let a = first l (length xs) (length ys) in
+    (C.extend a xs,C.extend (l - a) ys)
+
+empty : (ws : Vec) (n : ℕ) → n ≡ length ws → C.extend n ws ≡ ws
+unfolding replicate
+empty ws n e = let k : n - length ws ≡ zero = omega only e in rw k (append-nil ws)
+
+-- extend returns immediately on a full product. The general formula
+-- then places exactly zero padding words in either of its factors.
+pub unchanged : (xs ys : Vec) → length xs ≤ 1024 → length ys ≤ 1024 →
+    pad (length xs + length ys) xs ys ≡ (xs,ys)
+unchanged xs ys x y =
+    let l = length xs + length ys in
+    let h = widths l (length xs) (length ys) x y omega (omega only (x,y)) in
+    let a = first l (length xs) (length ys) in
+    ap₂ (λ p q. (p,q)) (empty xs a (omega only (h.0,h.2,h.4)))
+        (empty ys (l - a) (omega only (h.0,h.2,h.4)))
+
+abbrev pub Fits : ℕ → ℕ → ℕ → Pair → Type 0
+Fits x y l z =
+    Words z.0 × (value z.0 ≡ x) × (0 < length z.0) × (length z.0 ≤ 1024) ×
+    Words z.1 × (value z.1 ≡ y) × (0 < length z.1) × (length z.1 ≤ 1024) ×
+    (length z.0 + length z.1 ≡ l)
+
+pub padding : (x y l : ℕ) (xs ys : Vec) →
+    Stored x 1024 xs → Stored y 1024 ys → length xs + length ys ≤ l → l ≤ 2048 →
+    Fits x y l (pad l xs ys)
+padding x y l xs ys a b lo hi =
+    let f = first l (length xs) (length ys) in
+    let size = widths l _ _ a.3 b.3 lo hi in
+    let p = C.padding f xs size.0 a.0 in
+    let q = C.padding (l - f) ys size.2 b.0 in
+    (p.0,p.2 ∙ a.1,omega only (p.1,size.0,a.2),omega only (p.1,size.1),
+     q.0,q.2 ∙ b.1,omega only (q.1,size.2,b.2),omega only (q.1,size.3),
+     ap₂ ◌+◌ p.1 q.1 ∙ size.4)
+
+abbrev pub Inputs : Type 0
+Inputs = Vec × Vec × Vec × Vec
+
+abbrev pub width : Inputs → ℕ
+width q = max (length q.0 + length q.1) (length q.2 + length q.3)
+
+abbrev pub Packed : ℤ → ℤ → ℤ → ℤ → Inputs → Type 0
+Packed x y z w q = Stored (nat_abs x) 1024 q.0 × Stored (nat_abs y) 1024 q.1 ×
+    Stored (nat_abs z) 1024 q.2 × Stored (nat_abs w) 1024 q.3
+
+abbrev pub Small : ℤ → ℤ → ℤ → ℤ → Type 0
+Small x y z w = (nat_abs x < 2 ^ 32768) × (nat_abs y < 2 ^ 32768) ×
+    (nat_abs z < 2 ^ 32768) × (nat_abs w < 2 ^ 32768)
+
+pub pack : (x y z w : ℤ) → Small x y z w ↔ ((q : Inputs) × Packed x y z w q)
+pack x y z w =
+    ((λ h. let a = (codec _).0 h.0 in let b = (codec _).0 h.1 in
+       let c = (codec _).0 h.2 in let d = (codec _).0 h.3 in
+       ((a.0,b.0,c.0,d.0),(a.1,b.1,c.1,d.1))),
+      λ r. ((codec _).1 (r.0.0,r.1.0),(codec _).1 (r.0.1,r.1.1),
+            (codec _).1 (r.0.2,r.1.2),(codec _).1 (r.0.3,r.1.3)))
+
+abbrev pub Addresses : ℕ → Pair → Pair → Type 0
+Addresses l a b =
+    (4 * length a.0 ≤ 4096) × (4096 + 4 * length a.1 ≤ 8192) ×
+    (8192 + 4 * length b.0 ≤ 12288) × (12288 + 4 * length b.1 ≤ 16384) ×
+    (16384 + 4 * l ≤ 24576) × (24576 + 4 * l ≤ 32768) ×
+    (32768 + 4 * (l + 1) ≤ 40964)
+
+pub layout : (x y z w : ℤ) (q : Inputs) → Packed x y z w q →
+    let l = width q in let a = pad l q.0 q.1 in let b = pad l q.2 q.3 in
+    Fits (nat_abs x) (nat_abs y) l a × Fits (nat_abs z) (nat_abs w) l b × Addresses l a b
+layout x y z w q h =
+    let l = width q in
+    let bound : l ≤ 2048 = omega only (h.0.3,h.1.3,h.2.3,h.3.3) in
+    let a = padding _ _ l q.0 q.1 h.0 h.1 omega bound in
+    let b = padding _ _ l q.2 q.3 h.2 h.3 omega bound in
+    (a,b,(omega only a.3,omega only a.7,omega only b.3,omega only b.7,
+          omega only bound,omega only bound,omega only bound))
+
+-- The carry slot was seeded with 2. Leaving it untouched always
+-- invalidates a nonzero status, even if the low words happen to match.
+abbrev pub Reply : Type 0
+Reply = ℕ × ℕ × ℕ
+
+abbrev pub readback : (l : ℕ) (out : Vec) → Words out → ℕ → Reply
+readback l out typed code = (code,get_or out l 0,(L.read out typed).0)
+
+abbrev pub decode : Reply → ℤ
+decode r = cond (eqb r.0 1) (of_nat r.2) (Z.neg (of_nat r.2))
+
+abbrev pub valid : Reply → Bool
+valid r = ((eqb r.0 1) || (eqb r.0 2 && ltb 0 r.2)) && leb r.1 1
+
+abbrev pub check : ℤ → Reply → Bool
+check target r = valid r && Z.eqb (decode r) target
+
+pub verify : (target : ℤ) (r : Reply) →
+    (check target r ≡ true) ↔
+    (((r.0 ≡ 1) ⊎ ((r.0 ≡ 2) × (0 < r.2))) × (r.1 ≤ 1) × (decode r ≡ target))
+verify target r =
+    let e = Z.eqb-eq-true_iff (decode r) target in
+    ((λ pass.
+       let ok = (and-eq-true_iff (valid r) _).0 pass in
+       (elim (ℕ_discrete r.0 1) [
+          yes pos ↦ inl pos
+        | no other ↦ inr (grind only (ok.0,other),grind only (ok.0,other)) ],
+        grind only ok.0,e.0 ok.1)),
+     λ h. (and-eq-true_iff (valid r) _).1
+        (elim h.0 [
+            inl pos ↦ grind only (pos,h.1)
+          | inr neg ↦ grind only (neg.0,neg.1,h.1) ],e.1 h.2))
+
+pub sentinel : (target : ℤ) (code n : ℕ) → check target (code,2,n) ≡ false
+sentinel target code n = grind only
+
+pub negative-zero : (target : ℤ) (carry : ℕ) → check target (2,carry,0) ≡ false
+negative-zero target carry = refl
+
+-- Status zero declines. A nonzero invalid receipt faults and isolates
+-- the module. Either case leaves the caller on its exact fallback.
+abbrev pub fault : ℤ → Reply → Bool
+fault target r = cond (eqb r.0 0) false (cond (check target r) false true)
+
+pub isolated : (target : ℤ) (r : Reply) →
+    (fault target r ≡ true) ↔ ((r.0 ≢ 0) × (check target r ≡ false))
+isolated target r =
+    ((λ e. ((λ z. absurd (grind only (e,z))),grind only e)),
+     λ h. grind only (h.0,h.1))
+
+abbrev pub select : ℤ → Option Reply → ℤ → ℤ
+select target none fallback = fallback
+select target (some r) fallback = cond (check target r) (decode r) fallback
+
+pub independent : (target : ℤ) (attempt : Option Reply) →
+    select target attempt target ≡ target
+independent target none = refl
+independent target (some r) = elim (Bool-discrete (check target r) true) [
+    yes ok ↦ rw ok ((verify target r).0 ok).2
+  | no bad ↦ let e : check target r ≡ false = grind only bad in rw e refl ]
+
+
+-- The indexed low-prefix decoder in the Rattle postcondition and the
+-- host's balanced readMagnitude agree, including all high zero words.
+power : (n : ℕ) → P.power n ≡ D.power n
+power zero = refl
+power (suc n) = ap (◌* B) (power n)
+
+prefix : (xs : Vec) (i : ℕ) → P.low xs i ≡ D.low xs i
+prefix xs zero = refl
+prefix xs (suc i) = ap₂ ◌+◌ (prefix xs i) (ap (◌* get_or xs i 0) (power i))
+
+pub unsigned : (xs : Vec) → P.value xs ≡ value xs
+unsigned xs = prefix xs (length xs) ∙ L.low-value xs
+
+pub trimmed : (xs : Vec) (typed : Words xs) → (L.read xs typed).0 ≡ P.value xs
+trimmed xs typed = (L.read xs typed).1 ∙ sym (unsigned xs)
+
+pub decoded : (l : ℕ) (out : Vec) (typed : Words out) (code : ℕ) →
+    ((code ≡ 1) ⊎ ((code ≡ 2) × (0 < P.value out))) →
+    decode (readback l out typed code) ≡ V.read out code
+decoded l out typed code tag = elim tag [
+    inl e ↦ rw e (ap of_nat (trimmed out typed))
+  | inr h ↦ rw h.0 (ap Z.neg (ap of_nat (trimmed out typed))) ]
+
+abbrev pub Run : ℤ → ℤ → ℤ → ℤ → Inputs → Vec → Vec → Vec → ℕ → Type 0
+Run x y z w q left right out code =
+    let l = width q in let a = pad l q.0 q.1 in let b = pad l q.2 q.3 in
+    P.Accepted a.0 a.1 b.0 b.1 left right out (V.flag x y) (V.flag z w) code
+
+pub shape : (x y z w : ℤ) (q : Inputs) (left right out : Vec) →
+    let l = width q in let a = pad l q.0 q.1 in let b = pad l q.2 q.3 in
+    Packed x y z w q → length left ≡ l → length right ≡ l → length out ≡ l + 1 →
+    P.Shape a.0 a.1 b.0 b.1 left right out (V.flag x y) (V.flag z w)
+shape x y z w q left right out h len len' extra =
+    let l = layout x y z w q h in let a = l.0 in let b = l.1 in
+    ((a.2,a.6,a.3,a.7,len ∙ sym a.8),(b.2,b.6,b.3,b.7,len' ∙ sym b.8),
+     len ∙ sym len',omega only (extra,len),
+     omega only (V.flags x y),omega only (V.flags z w))
+
+pub exact : (x y z w : ℤ) (q : Inputs) (left right out : Vec) (typed : Words out) (code : ℕ) →
+    Packed x y z w q → Run x y z w q left right out code →
+    let r = readback (width q) out typed code in
+    (decode r ≡ x *ᶻ y +ᶻ z *ᶻ w) × ((code ≡ 1) ⊎ ((code ≡ 2) × (0 < r.2)))
+exact x y z w q left right out typed code loaded h =
+    let l = width q in let a = pad l q.0 q.1 in let b = pad l q.2 q.3 in
+    let fit = layout x y z w q loaded in
+    let result = V.exact x y z w a.0 a.1 b.0 b.1 left right out code
+        (unsigned a.0 ∙ fit.0.1) (unsigned a.1 ∙ fit.0.5)
+        (unsigned b.0 ∙ fit.1.1) (unsigned b.1 ∙ fit.1.5) h in
+    let tag = V.canonical a.0 a.1 b.0 b.1 left right out _ _ code h in
+    (decoded l out typed code tag ∙ result,
+     elim tag [ inl pos ↦ inl pos
+              | inr neg ↦ inr (neg.0,omega only (neg.1,trimmed out typed)) ])
+
+digits : (xs : Vec) → Words xs → V.Digits xs
+digits [] h i lt = absurd (omega only lt)
+digits (x ∷ xs) h zero lt = h.0
+digits (x ∷ xs) h (suc i) lt = digits xs h.1 i (omega only lt)
+
+-- The authoritative digit bound follows from the two input products.
+-- There is no assumption about either scratch buffer's initial contents.
+pub receipt : (x y z w : ℤ) (q : Inputs) (left right out : Vec) (typed : Words out) (code : ℕ) →
+    Packed x y z w q → Run x y z w q left right out code →
+    let target = x *ᶻ y +ᶻ z *ᶻ w in let l = width q in
+    let r = readback l out typed code in
+    (length out ≡ l + 1) × (r.1 ≤ 1) × (r.2 < 2 ^ 65537) ×
+    (check target r ≡ true) × (decode r ≡ target)
+receipt x y z w q left right out typed code loaded h =
+    let l = width q in let a = pad l q.0 q.1 in let b = pad l q.2 q.3 in
+    let fit = layout x y z w q loaded in
+    let da = digits _ fit.0.0 in let db = digits _ fit.0.4 in
+    let dc = digits _ fit.1.0 in let dd = digits _ fit.1.4 in
+    let len = h.0.0.4 ∙ fit.0.8 in
+    let proof = exact x y z w q left right out typed code loaded h in
+    let cap = V.capacity a.0 a.1 b.0 b.1 left right out _ _ code h da db dc dd in
+    let large = V.width a.0 a.1 b.0 b.1 left right out _ _ code h da db dc dd in
+    let top : get_or out l 0 ≤ 1 =
+        subst (λ n. get_or out n 0 ≤ 1) len cap.1 in
+    let bound : (L.read out typed).0 < 2 ^ 65537 =
+        omega only (large,V.magnitude code (P.value out),trimmed out typed) in
+    (omega only (h.0.3,len),top,bound,
+     (verify _ (readback l out typed code)).1 (proof.1,top,proof.0),proof.0)
+
+-- Use the successful and available postconditions together: the actual
+-- host allocation satisfies the former call's input shape, so the kernel
+-- cannot decline it. The sentinel and the host's full replay then pass.
+pub commit : (x y z w : ℤ) (q : Inputs) (u v t left right out : Vec)
+    (typed : Words out) (code : ℕ) →
+    let l = width q in let a = pad l q.0 q.1 in let b = pad l q.2 q.3 in
+    Packed x y z w q → length u ≡ l → length v ≡ l → length t ≡ l + 1 →
+    ((code ≢ 0) ↔ P.Shape a.0 a.1 b.0 b.1 u v t (V.flag x y) (V.flag z w)) →
+    (code ≢ 0 → Run x y z w q left right out code) →
+    let target = x *ᶻ y +ᶻ z *ᶻ w in let r = readback l out typed code in
+    (code ≢ 0) × (check target r ≡ true) × (fault target r ≡ false) ×
+    ((fallback : ℤ) → select target (some r) fallback ≡ target)
+commit x y z w q u v t left right out typed code loaded lu lv lt valid accepted =
+    let nz = valid.1 (shape x y z w q u v t loaded lu lv lt) in
+    let ok = receipt x y z w q left right out typed code loaded (accepted nz) in
+    (nz,ok.3,grind only ok.3,λ fallback. rw ok.3 ok.4)
+
+-- The direct adapter includes zero and 32768-bit inputs. Its production
+-- gate also avoids short/unit products and the existing two-square path.
+abbrev pub fits : ℤ → Bool
+fits x = ltb (nat_abs x) (2 ^ 32768)
+
+abbrev pub large : ℤ → Bool
+large x = leb (2 ^ 1024) (nat_abs x)
+
+abbrev pub regular : ℤ → Bool
+regular x = ltb 1 (nat_abs x) && ltb (nat_abs x) (2 ^ 16384)
+
+abbrev pub gate : Bool → ℤ → ℤ → ℤ → ℤ → Bool
+gate enabled x y z w =
+    enabled && (large x || large y || large z || large w) &&
+    regular x && regular y && regular z && regular w &&
+    not (Z.eqb x y && Z.eqb z w)
+
+-- sumProducts first bypasses the adapters when all four magnitudes
+-- fit the short branch. This cannot hide a checkedLimbFuse candidate.
+abbrev pub bypass : Bool → ℤ → ℤ → ℤ → ℤ → Bool
+bypass enabled x y z w = not enabled ||
+    (ltb (nat_abs x) (2 ^ 512) && ltb (nat_abs y) (2 ^ 512) &&
+     ltb (nat_abs z) (2 ^ 512) && ltb (nat_abs w) (2 ^ 512))
+
+pub skipped : (enabled : Bool) (x y z w : ℤ) →
+    bypass enabled x y z w ≡ true → gate enabled x y z w ≡ false
+skipped enabled x y z w fast = grind only fast
+
+pub cutoff : (x : ℤ) (n : ℕ) →
+    (nat_abs x < n) ↔ (Z.neg (of_nat n) Z.< x) × (x Z.< of_nat n)
+cutoff x n = elim (V.polarity x) [
+    inl pos ↦ ((λ small. (omega (Z.linear,pos.1,small),omega (Z.linear,pos.1,small))),
+               λ limits. omega (Z.linear,pos.1,limits.1))
+  | inr neg ↦ ((λ small. (omega (Z.linear,neg.1,small),omega (Z.linear,neg.1,small))),
+               λ limits. omega (Z.linear,neg.1,limits.0)) ]
+
+pub routed : (enabled minus : Bool) (x y z w : ℤ) → gate enabled x y z w ≡ true →
+    (enabled ≡ true) × (2 ^ 1024 ≤ max (max (nat_abs x) (nat_abs y)) (max (nat_abs z) (nat_abs w))) ×
+    ((x ≡ y) → (z ≡ w) → ⊥) × Small x y (V.third minus z) w
+routed enabled minus x y z w ok =
+    let third : nat_abs (V.third minus z) ≡ nat_abs z = elim minus as
+         (λ b. nat_abs (V.third b z) ≡ nat_abs z) [
+            true ↦ Z.nat_abs-neg z | false ↦ refl ] in
+    (grind only ok,grind only ok,
+     (λ xy zw. absurd (grind only (ok,(Z.eqb-eq-true_iff x y).1 xy,(Z.eqb-eq-true_iff z w).1 zw))),
+     (grind only ok,grind only ok,grind only (ok,third),grind only ok))
+
+abbrev pub direct : Bool → ℤ → ℤ → ℤ → ℤ → Option Reply → ℤ → ℤ
+direct live x y z w attempt fallback =
+    cond (live && fits x && fits y && fits z && fits w)
+        (select (x *ᶻ y +ᶻ z *ᶻ w) attempt fallback) fallback
+
+abbrev pub run : Bool → Bool → Bool → ℤ → ℤ → ℤ → ℤ → Option Reply → ℤ
+run enabled live minus x y z w attempt =
+    let host = V.ordinary minus x y z w in
+    cond (gate enabled x y z w)
+         (direct live x y (V.third minus z) w attempt host) host
+
+pub ready : (enabled minus : Bool) (x y z w : ℤ) → gate enabled x y z w ≡ true →
+    (q : Inputs) × Packed x y (V.third minus z) w q
+ready enabled minus x y z w ok =
+    (pack _ _ _ _).0 (routed enabled minus x y z w ok).3
+
+-- No success contract is assumed here. Invalid codes, traps and arbitrary
+-- decoded words may arrive independently on every operation.
+pub preserved : (enabled live minus : Bool) (x y z w : ℤ) (attempt : Option Reply) →
+    run enabled live minus x y z w attempt ≡ V.ordinary minus x y z w
+preserved enabled live minus x y z w attempt =
+    let host = V.ordinary minus x y z w in
+    let same : select (x *ᶻ y +ᶻ V.third minus z *ᶻ w) attempt host ≡ host =
+        rw (V.difference minus x y z w) (independent host attempt) in
+    let old : direct live x y (V.third minus z) w attempt host ≡ host =
+        rw same (noop _ host) in
+    rw old (noop _ host)
+  where
+    noop : (b : Bool) (a : ℤ) → cond b a a ≡ a
+    noop true a = refl
+    noop false a = refl
+
+pub call : (enabled live minus : Bool) (x y z w : ℤ) (attempt : Option Reply) →
+    V.Call minus x y z w (run enabled live minus x y z w attempt)
+call enabled live minus x y z w attempt =
+    subst (V.Call minus x y z w) (sym (preserved enabled live minus x y z w attempt)) V.fallback
+
+
+-- In particular, a live successful call reaches V.fused directly, with
+-- the signs of the actual adapter inputs and the exact physical slices.
+pub admitted : (minus : Bool) (x y z w : ℤ) (q : Inputs) (left right out : Vec)
+    (typed : Words out) (code : ℕ) →
+    let c = V.third minus z in
+    gate true x y z w ≡ true → Packed x y c w q → Run x y c w q left right out code →
+    let r = readback (width q) out typed code in
+    (check (x *ᶻ y +ᶻ c *ᶻ w) r ≡ true) ×
+    (run true true minus x y z w (some r) ≡ V.read out code) ×
+    V.Call minus x y z w (V.read out code)
+admitted minus x y z w q left right out typed code hot loaded h =
+    let c = V.third minus z in let l = width q in
+    let a = pad l q.0 q.1 in let b = pad l q.2 q.3 in
+    let cap = (routed true minus x y z w hot).3 in
+    let available : true && fits x && fits y && fits c && fits w ≡ true =
+        grind only (cap.0,cap.1,cap.2,cap.3) in
+    let proof = receipt x y c w q left right out typed code loaded h in
+    let order = V.canonical a.0 a.1 b.0 b.1 left right out _ _ code h in
+    let fit = layout x y c w q loaded in
+    (proof.3,rw (hot,available,proof.3) (decoded l out typed code order),
+     V.fused a.0 a.1 b.0 b.1 left right out code
+        (unsigned a.0 ∙ fit.0.1) (unsigned a.1 ∙ fit.0.5)
+        (unsigned b.0 ∙ fit.1.1) (unsigned b.1 ∙ fit.1.5) h)
+
+abbrev pub guard : ℤ → Option ℤ
+guard x = cond (fits x) (some x) none
+
+pub limits : (x : ℤ) → ((guard x ≡ some x) ↔ (nat_abs x < 2 ^ 32768)) ×
+    ((guard x ≡ none) ↔ (2 ^ 32768 ≤ nat_abs x))
+limits x = elim (Bool-discrete (fits x) true) [
+    yes ok ↦
+        let fit : nat_abs x < 2 ^ 32768 = grind only ok in
+        (((λ _. fit),λ _. rw ok refl),
+         ((λ h. absurd (none-ne-some _ (rw ok at (sym h)))),λ hi. absurd (omega only (fit,hi))))
+  | no bad ↦
+        let nofit : fits x ≡ false = grind only bad in
+        let top : 2 ^ 32768 ≤ nat_abs x = grind only nofit in
+        (((λ h. absurd (none-ne-some _ (rw nofit at h))),λ lo. absurd (omega only (lo,top))),
+         ((λ _. top),λ _. rw nofit refl)) ]
+
+pub guarded : (enabled live minus : Bool) (x y z w : ℤ) (attempt : Option Reply) →
+    let a = run enabled live minus x y z w attempt in
+    let b = V.ordinary minus x y z w in
+    (guard a ≡ guard b) × ((guard a ≡ none) ↔ (2 ^ 32768 ≤ nat_abs b))
+guarded enabled live minus x y z w attempt =
+    rw (preserved enabled live minus x y z w attempt) (refl,(limits _).1)
+
+-- Bareiss has an exact division before its range check. Applying guard
+-- to the numerator instead would incorrectly reject large exact minors.
+pub divided : (enabled live : Bool) (attempt : Option Reply) (rs : List V.Row)
+    (cs : List ℕ) (r : V.Row) (k : ℕ) (s : V.Row) (j : ℕ) →
+    V.previous rs cs ≢ Z.𝟘 →
+    let a = run enabled live true (V.entry rs cs s j) (V.entry rs cs r k)
+                (V.entry rs cs s k) (V.entry rs cs r j) attempt in
+    (a ≡ V.previous rs cs *ᶻ V.entry (r ∷ rs) (k ∷ cs) s j) ×
+    (guard (a Z./ V.previous rs cs) ≡ guard (V.entry (r ∷ rs) (k ∷ cs) s j))
+divided enabled live attempt rs cs r k s j nz =
+    let run = call enabled live true (V.entry rs cs s j) (V.entry rs cs r k)
+                 (V.entry rs cs s k) (V.entry rs cs r j) attempt in
+    (V.bareiss rs cs r k s j _ run,ap guard (V.quotient rs cs r k s j _ run nz))
+
+-- Model an independent reply and module state at every coefficient.
+-- Replacing an entry with a disabled or corrupt reply preserves its
+-- value, so the first failing guard, if any, occurs at the same index.
+abbrev pub Stream : Type 0
+Stream = ℕ → Bool × Bool × Option Reply
+
+abbrev sequence : ℕ → (ℕ → ℤ) → J.Poly
+sequence zero f = []
+sequence (suc n) f = f 0 ∷ sequence n (λ j. f (suc j))
+
+indexed : (n : ℕ) (f : ℕ → ℤ) →
+    (length (sequence n f) ≡ n) × ((i : ℕ) → i < n → F.coeff (sequence n f) i ≡ f i)
+indexed zero f = (refl,λ i lt. absurd (omega only lt))
+indexed (suc n) f =
+    let rest = indexed n (λ j. f (suc j)) in (ap suc rest.0,entry rest.1)
+  where
+    entry : ((j : ℕ) → j < n → F.coeff (sequence n (λ k. f (suc k))) j ≡ f (suc j)) →
+        (i : ℕ) → i < suc n → F.coeff (sequence (suc n) f) i ≡ f i
+    entry h zero lt = refl
+    entry h (suc i) lt = h i (omega only lt)
+
+abbrev pub combined : Stream → F.Form → F.Form → J.Poly
+combined s f g = sequence (max (length f.0) (length g.0))
+    (λ i. run (s i).0 (s i).1 false (F.coeff f.0 i) g.1 (F.coeff g.0 i) f.1 (s i).2)
+
+pub sum : (s : Stream) (f g : F.Form) →
+    (combined s f g,f.1 *ᶻ g.1) ≡ F.sum f g
+sum s f g =
+    let row = λ (i : ℕ). run (s i).0 (s i).1 false
+        (F.coeff f.0 i) g.1 (F.coeff g.0 i) f.1 (s i).2 in
+    let ix = indexed (max (length f.0) (length g.0)) row in
+    V.sum f g (combined s f g)
+       (ix.0,λ i lt. subst (V.Call false (F.coeff f.0 i) g.1 (F.coeff g.0 i) f.1)
+         (sym (ix.1 i (omega only (ix.0,lt))))
+            (call (s i).0 (s i).1 false (F.coeff f.0 i) g.1 (F.coeff g.0 i) f.1 (s i).2))
+
+abbrev pub reduce-slot : Stream → J.Poly → J.Poly → ℕ → ℤ → ℤ → ℕ → ℤ
+reduce-slot s p q h a c i = cond (ltb i h) (F.coeff p i *ᶻ a)
+    (run (s i).0 (s i).1 true (F.coeff p i) a c (F.coeff q (i - h)) (s i).2)
+
+abbrev pub lowered : Stream → J.Poly → J.Poly → ℕ → ℤ → ℤ → J.Poly
+lowered s p q h a c = sequence (length p) (reduce-slot s p q h a c)
+
+pub reduction : (s : Stream) (p q : J.Poly) (h : ℕ) (a c : ℤ) →
+    length p ≡ h + length q → V.Reduction p q h a c (lowered s p q h a c)
+reduction s p q h a c size =
+    let ix = indexed (length p) (reduce-slot s p q h a c) in
+    (size,ix.0,λ i lt.
+      let at = ix.1 i (omega only (lt,ix.0)) in
+      ((λ low. let small : ltb i h ≡ true = grind only low in rw (at,small) refl),
+       λ high. let big : ltb i h ≡ false = grind only high in
+        rw (at,big) (call (s i).0 (s i).1 true (F.coeff p i) a c (F.coeff q (i - h)) (s i).2)))
+
+pub cancel : (s : Stream) (p q : J.Poly) (h : ℕ) (a c : ℤ) →
+    length p ≡ h + length q →
+    lowered s (p ++ [ c ]) (q ++ [ a ]) h a c ≡ F.blend a c p (J.shift h q) ++ [ Z.𝟘 ]
+cancel s p q h a c size =
+    V.eliminated p q h a c _ (reduction s _ _ h a c
+       (omega only (size,length-append p [ c ],length-append q [ a ])))
+
+-- Two distinct factors just inside the production cutoff. Equal products
+-- of these factors reach the extra bit under addition, but subtraction
+-- cancels exactly. Neither product is routed to the two-square shortcut.
+pub boundary : (x : ℕ) (r t : Option Reply) → x + 2 ≡ 2 ^ 16384 →
+    let a = of_nat x in let b = of_nat (x + 1) in
+    (gate true a b a b ≡ true) ×
+    (guard (run true true false a b a b r) ≡ none) ×
+    (guard (run true true true a b a b t) ≡ some Z.𝟘)
+boundary x r t limit =
+    let a = of_nat x in let b = of_nat (x + 1) in
+    let distinct : a ≢ b = λ eq. absurd (omega (Z.linear,eq)) in
+    let diff = (Z.eqb-eq-false_iff a b).1 distinct in
+    let active : gate true a b a b ≡ true =
+        grind only (diff,limit,Z.nat_abs-of_nat x,Z.nat_abs-of_nat (x + 1)) in
+    let twice : a *ᶻ b +ᶻ a *ᶻ b ≡ of_nat (x * (x + 1) + x * (x + 1)) =
+        ap₂ ◌+ᶻ◌ (sym (Z.of_nat-mul x (x + 1))) (sym (Z.of_nat-mul x (x + 1)))
+          ∙ sym (Z.of_nat-add _ _) in
+    let eq = ap nat_abs twice ∙ Z.nat_abs-of_nat _ in
+    let plus = run true true false a b a b r in
+    let minus = run true true true a b a b t in
+    let full = ap nat_abs (preserved true true false a b a b r) ∙ eq in
+    let n = ap₂ ◌*◌ limit limit ∙ sym (N.pow-add 2 16384 16384) in
+    let square : (x + 2) * (x + 2) ≡ x * x + x * 2 + 2 * (x + 2) =
+        N.add-mul x 2 (x + 2) ∙ ap (◌+ 2 * (x + 2)) (N.mul-add x x 2) in
+    let x4 : 4 ≤ x = omega only limit in
+    let high : 2 ^ 32768 ≤ nat_abs plus =
+        omega only (n,square,full,N.mul-le-mul_right x x4,N.mul-suc x x,x4) in
+    let zero : minus ≡ Z.𝟘 = omega (Z.linear,preserved true true true a b a b t) in
+    (active,(limits plus).1.1 high,
+     rw zero ((limits Z.𝟘).0.1 (omega only (Z.nat_abs-of_nat 0))))

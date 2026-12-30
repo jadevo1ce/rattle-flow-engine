@@ -1,0 +1,911 @@
+-- Packed certificate rows. The row scales apply to the artificial basis
+-- columns as well as to the visible equation. In particular, a rational
+-- RHS lock never multiplies the artificial column by its denominator.
+use DyadsSpec as D
+use Flow.DyadicUnits as U
+use Flow.DyadicWords as W
+use Flow.PackedSeparation as P
+use Flow.CertificateRoots as C
+use Flow.Simplex as S
+use Flow.SpillOptimalFace as O
+use native.Nat as N
+use native.Int as Z
+use native.Rat as Q
+from Flow.Certificates use On
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, ◌%◌, ◌≤◌, ◌<◌
+from native.Int use ℤ, of_nat, ◌*◌ as ◌*ᶻ◌
+from native.List use set, get_or, length, get_or-append, get_or-append_right, length-map,
+    length-append, get_or-map_of_lt
+from native.Bool use eqb, ltb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Option use Option, none, some
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, true, false, cond, ◌||◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.List use append-nil, List, [], ◌∷◌, ◌++◌, map
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, fun_ext, subst, ◌∙◌
+
+abbrev pub Ids : Type 0
+Ids = List ℕ
+
+-- Auditing a declared minimum does not require computing another minimum.
+-- 1074 is the implicit unit coefficient, including in empty segments.
+abbrev pub hit : Ids → ℕ → ℕ → ℕ → Bool
+hit t b u zero = eqb u 1074
+hit t b u (suc n) = hit t b u n || eqb u (get_or t (b + n) 0 % 4096)
+
+abbrev pub Below : Ids → ℕ → ℕ → ℕ → Type 0
+Below t b u n = (u ≤ 1074) × ((i : ℕ) → i < n → u ≤ get_or t (b + i) 0 % 4096)
+
+pub lower : (t : Ids) (b u n : ℕ) → Below t b u n → u ≤ U.replay t b n
+lower t b u zero h = h.0
+lower t b u (suc n) h =
+    let prev = lower t b u n (h.0,λ i hi. h.1 i (omega only hi)) in
+    omega only (prev,h.1 n omega)
+
+pub attained : (t : Ids) (b u n : ℕ) → Below t b u n →
+    (hit t b u n ≡ true ↔ u ≡ U.replay t b n)
+attained t b u zero h = eqb-eq-true_iff _ _
+attained t b u (suc n) h =
+    let prior : Below t b u n = (h.0,λ i hi. h.1 i (omega only hi)) in
+    let a = lower t b u n prior in let d = h.1 n omega in
+    let ih = attained t b u n prior in
+    let test = eqb-eq-true_iff u (get_or t (b + n) 0 % 4096) in
+    (λ yes.
+       let choices : (hit t b u n ≡ true) ⊎ (eqb u (get_or t (b + n) 0 % 4096) ≡ true) =
+            grind only yes in
+       elim choices [
+          inl first ↦ omega only (d,ih.0 first)
+        | inr last ↦ omega only (a,test.0 last) ],
+     λ eq.
+       let cases : (u ≡ U.replay t b n) ⊎ (u ≡ get_or t (b + n) 0 % 4096) = omega only eq in
+       elim cases [
+          inl first ↦ grind only (ih.1 first)
+        | inr last ↦ grind only (test.1 last) ])
+
+-- Translate the actual low-bit and binary64 product checks, without
+-- assuming the decoder's postcondition.
+abbrev pub Guard : ℕ → ℕ → ℕ → Type 0
+Guard x a tag = (x < 2 ^ 64) × (W.field x < 2047) × (0 < U.abs x) ×
+    U.Guard x (a % 4294967296) (a / 4294967296) tag
+
+pub guarded : (x a tag : ℕ) →
+    Guard x a tag ↔ U.Checked x (a % 4294967296) (a / 4294967296) tag
+guarded x a tag =
+    let m = a % 4294967296 in let h = a / 4294967296 in
+    let law : (a / 4294967296 * 4294967296 + (a % 4294967296)) ≡ a = omega in
+    let good = λ (v : U.Valid x (U.sample m h tag)) (nz : 0 < U.abs x).
+          let e : U.sample m h tag ≡ (a,tag) = ap (λ p. (p,tag)) law in
+          U.measured x (a,tag) (subst (U.Valid x) e v) nz in
+    (λ q. good ((U.audit x m h tag q.0 q.1 q.2 omega).0 q.3) q.2,
+     λ q. (q.0,q.1,q.2,(U.audit x m h tag q.0 q.1 q.2 omega).1 (U.checked _ _ _ _ q)))
+
+-- The receipt is checked against the saved input, not a reread made
+-- after the kernel returns. Only accepted words can appear in the batch.
+abbrev pub Audit : Ids → Ids → Ids → Ids → Ids → Ids → Ids → ℕ → Type 0
+Audit ends xs sent raw m t units i =
+    let u = get_or units i 0 in
+    let b = U.first ends i in let n = U.count ends i in
+    (get_or sent i 0 ≡ get_or ends i 0) × (u ≤ 1074) × (hit t b u n ≡ true) ×
+    ((k : ℕ) → k < n →
+       let j = b + k in let x = get_or xs j 0 in let a = get_or m j 0 in
+       let tag = get_or t j 0 in
+       (get_or raw j 0 ≡ x) × (u ≤ tag % 4096) ×
+         Guard x a tag)
+
+pub audited : (ends xs sent raw m t units : Ids) (i : ℕ) →
+    Audit ends xs sent raw m t units i ↔ U.Receipt ends xs sent raw m t units i
+audited ends xs sent raw m t units i =
+    (λ h. (h.0,h.1,(attained t _ _ _ (h.1,λ k hk. (h.3 k hk).1)).0 h.2,
+            λ k hk. let v = h.3 k hk in (v.0,v.1,(guarded _ _ _).0 v.2)),
+     λ h. (h.0,h.1,(attained t _ _ _ (h.1,λ k hk. (h.3 k hk).1)).1 h.2,
+            λ k hk. let v = h.3 k hk in (v.0,v.1,(guarded _ _ _).1 v.2)))
+
+pub host : (ends xs sent raw m t units : Ids) (i : ℕ) →
+    Audit ends xs sent raw m t units i → U.Result ends xs (U.read m t) units i
+host ends xs sent raw m t units i h = U.host ends xs sent raw m t units i
+    ((audited ends xs sent raw m t units i).0 h)
+
+pub kernel : (ends xs m t units : Ids) → U.Words xs → D.Accepted ends xs m t units →
+    ((j : ℕ) → j < length xs → 0 < U.abs (get_or xs j 0)) →
+    (i : ℕ) → i < length ends → Audit ends xs ends xs m t units i
+kernel ends xs m t units words accepted nonzero i hi =
+    (audited ends xs ends xs m t units i).1 (U.compatible ends xs m t units words accepted nonzero i hi)
+
+-- A connected component visits the original indices in ascending order.
+-- This makes original column numbers valid local positions without a map.
+all : (start n k : ℕ) (f : C.Label) →
+    ((i : ℕ) → start ≤ i → i < start + n → f i ≡ k) →
+    O.pending (C.select f k) (C.ids start n) ≡ C.ids start n
+all start zero k f h = refl
+all start (suc n) k f h =
+    rw ((eqb-eq-true_iff _ _).1 (h start omega omega))
+       (ap (start ∷◌) (all (suc start) n k f (λ i a b. h i (omega only a) (omega only b))))
+
+pub connected : (m n k : ℕ) (f : C.Label) →
+    ((i : ℕ) → i < m + n → f i ≡ k) →
+    (C.rows m f k ≡ C.ids 0 m) × (C.variables m n f k ≡ C.ids 0 n)
+connected m n k f h =
+    (all 0 m k f (λ i _ hi. h i (omega only hi)),
+     all 0 n k (C.columns m f) (λ j _ hj. h (m + j) (omega only hj)))
+
+pub span : (start n : ℕ) → length (C.ids start n) ≡ n
+span start zero = refl
+span start (suc n) = ap suc (span (suc start) n)
+
+pub position : (start n j : ℕ) → j < n → get_or (C.ids start n) j 0 ≡ start + j
+position start zero j h = absurd (omega only h)
+position start (suc n) zero h = sym (N.add-zero start)
+position start (suc n) (suc j) h = position (suc start) n j (omega only h) ∙ (omega)
+
+-- Exactly the physical +0 and -0 bit patterns may be omitted. For a
+-- positive absolute value the verified low limb is odd.
+pub empty : (x : ℕ) (s : U.Sample) → U.Valid x s → C.Empty x ≡ eqb s.0 0
+empty x s h =
+    let cases : (x ≡ 0) ⊎ ((x ≡ 2 ^ 63) ⊎ (0 < U.abs x)) = omega only h.0 in
+    elim cases [
+       inl z ↦
+          let ok = subst (λ w. U.Valid w s) z h in
+          let same = U.unique 0 s (0,0) ok U.zeros.0 in
+          rw (z,same) refl
+     | inr rest ↦ elim rest [
+         inl nz ↦
+            let ok = subst (λ w. U.Valid w s) nz h in
+            let same = U.unique _ s _ ok U.zeros.1 in
+            rw (nz,same) refl
+       | inr live ↦
+            let real = U.measured x s h live in
+            let no : eqb s.0 0 ≡ false = (eqb-eq-false_iff _ _).1 (λ bad. omega only (real.4,bad)) in
+            let pos : eqb x 0 ≡ false = (eqb-eq-false_iff _ _).1 (λ bad. omega only (bad,live)) in
+            let neg : eqb x 9223372036854775808 ≡ false =
+                  (eqb-eq-false_iff _ _).1 (λ bad. omega only (bad,live)) in
+            rw (no,pos,neg) refl ] ]
+
+abbrev pub support : Ids → P.Data → Ids
+support [] a = []
+support (j ∷ js) a =
+    let rest = support js a in cond (C.Empty (a j).0) rest (j ∷ rest)
+
+abbrev pub dense : Ids → P.Data → List U.Sample
+dense js a = map (λ j. (a j).1) js
+
+abbrev pub slots : Ids → P.Data → List P.Slot
+slots js a = map (λ j. (j,(a j).1)) (support js a)
+
+abbrev pub Checked : Ids → P.Data → Type 0
+Checked js a = On js (λ j. U.Valid (a j).0 (a j).1)
+
+pub collected : (start n : ℕ) (a : P.Data) → Checked (C.ids start n) a →
+    slots (C.ids start n) a ≡ P.stream start (dense (C.ids start n) a)
+collected start zero a h = refl
+collected start (suc n) a h =
+    let ih = collected (suc start) n a h.1 in
+    let yes = empty (a start).0 (a start).1 h.0 in
+    let cases : (C.Empty (a start).0 ≡ true) ⊎ (C.Empty (a start).0 ≡ false) = grind in
+    elim cases [
+       inl skip ↦ rw (skip,sym yes,skip) ih
+     | inr take ↦ rw (take,sym yes,take) (ap ((start,(a start).1) ∷◌) ih) ]
+
+pub samples : (n : ℕ) (a : P.Data) → Checked (C.ids 0 n) a →
+    map (λ t. t.1) (slots (C.ids 0 n) a) ≡ U.sparse (dense (C.ids 0 n) a)
+samples n a h = ap (map (λ t. t.1)) (collected 0 n a h) ∙ P.samples 0 (dense (C.ids 0 n) a)
+
+abbrev pub rhs-tail : P.Cell → List U.Sample
+rhs-tail b = cond (C.Empty b.0) [] [ b.1 ]
+
+abbrev pub line : Ids → P.Input → List U.Sample
+line js (P.ordinary a b) = map (λ t. t.1) (slots js a) ++ rhs-tail b
+line js (P.mixed a z d h) = map (λ t. t.1) (slots js a)
+line js (P.wide a z) = []
+
+-- Expose the same dense payload used for exact separation, with the
+-- ordinary target last. No row with a fixed RHS emits its numeric hint.
+ordinary : (js : Ids) (a : P.Data) (b : P.Cell) →
+    U.sparse (dense js a) ++ U.sparse [ b.1 ] ≡ P.payload js (P.ordinary a b)
+ordinary [] a b = refl
+ordinary (j ∷ js) a b =
+    let ih = ordinary js a b in
+    let cases : (eqb (a j).1.0 0 ≡ true) ⊎ (eqb (a j).1.0 0 ≡ false) = grind in
+    elim cases [
+       inl skip ↦ rw skip ih
+     | inr take ↦ rw take (ap ((a j).1 ∷◌) ih) ]
+
+mixed : (js : Ids) (a : P.Data) (z : ℤ) (d : ℕ) (h : 0 < d) →
+    U.sparse (dense js a) ≡ P.payload js (P.mixed a z d h)
+mixed [] a z d h = refl
+mixed (j ∷ js) a z d h =
+    let ih = mixed js a z d h in
+    let cases : (eqb (a j).1.0 0 ≡ true) ⊎ (eqb (a j).1.0 0 ≡ false) = grind in
+    elim cases [
+       inl skip ↦ rw skip ih
+     | inr take ↦ rw take (ap ((a j).1 ∷◌) ih) ]
+
+pub payload : (n : ℕ) (r : P.Input) → P.Checked (C.ids 0 n) r →
+    line (C.ids 0 n) r ≡ P.payload (C.ids 0 n) r
+payload n (P.ordinary a b) h =
+    let z : rhs-tail b ≡ U.sparse [ b.1 ] = rw (empty b.0 b.1 h.1) refl in
+    ap₂ ◌++◌ (samples n a h.0) z ∙ ordinary (C.ids 0 n) a b
+payload n (P.mixed a z d hd) h = samples n a h ∙ mixed (C.ids 0 n) a z d hd
+payload n (P.wide a z) h = refl
+
+-- The unaccelerated component initializes the minimum with the RHS
+-- and zero exponent, then visits the columns. For small tables that
+-- scan also visits the zero entries. Both orders give the same result.
+abbrev pub legacy-scan : ℕ → List U.Sample → ℕ
+legacy-scan u [] = u
+legacy-scan u (s ∷ ss) = legacy-scan (min u (U.index s)) ss
+
+pub least : (u : ℕ) (ss : List U.Sample) → u ≤ 1074 →
+    legacy-scan u ss ≡ min (U.unit ss) u
+least u [] h = omega only h
+least u (s ∷ ss) h = least (min u (U.index s)) ss (omega only h) ∙ (omega)
+
+abbrev pub scalar : P.Data → ℕ → U.Sample
+scalar a j = U.scalar (a j).0
+
+pub original : (js : Ids) (a : P.Data) → Checked js a →
+    dense js a ≡ map (scalar a) js
+original [] a h = refl
+original (j ∷ js) a h = ap₂ ◌∷◌ (U.canonical _ _ h.0) (original js a h.1)
+
+abbrev pub terms : Bool → Ids → P.Data → List U.Sample
+terms small js a = let ss = map (scalar a) js in cond small ss (U.sparse ss)
+
+abbrev pub legacy : Bool → Ids → P.Input → ℕ
+legacy small js (P.ordinary a b) =
+    legacy-scan (min 1074 (U.index (U.scalar b.0))) (terms small js a)
+legacy small js (P.mixed a z d h) = legacy-scan 1074 (terms small js a)
+legacy small js (P.wide a z) = 1074
+
+toggle : (small : Bool) (ss : List U.Sample) →
+    U.unit (cond small ss (U.sparse ss)) ≡ U.unit ss
+toggle true ss = refl
+toggle false ss = U.omit ss
+
+coefficient-unit : (small : Bool) (js : Ids) (a : P.Data) → Checked js a →
+    U.unit (terms small js a) ≡ U.unit (U.sparse (dense js a))
+coefficient-unit small js a h = toggle small (map (scalar a) js) ∙
+    sym (U.omit (dense js a) ∙ ap U.unit (original js a h))
+
+append-unit : (ss ts : List U.Sample) →
+    U.unit (ss ++ ts) ≡ min (U.unit ss) (U.unit ts)
+append-unit [] ts = omega only (U.bound ts)
+append-unit (s ∷ ss) ts = omega only (append-unit ss ts)
+
+pub exponent : (small : Bool) (js : Ids) (r : P.Input) → P.Checked js r →
+    P.unit js r ≡ legacy small js r
+exponent small js (P.ordinary a b) h =
+    let xs = U.sparse (dense js a) in
+    let u = min 1074 (U.index (U.scalar b.0)) in
+    let e = U.omit [ b.1 ] ∙ ap (λ s. U.unit [ s ]) (U.canonical _ _ h.1) in
+    sym (ap U.unit (ordinary js a b)) ∙ append-unit xs (U.sparse [ b.1 ]) ∙
+    ap₂ min (sym (coefficient-unit small js a h.0)) (e ∙ (omega)) ∙
+    sym (least u (terms small js a) (omega))
+exponent small js (P.mixed a z d hd) h =
+    let ss = terms small js a in
+    sym (ap U.unit (mixed js a z d hd)) ∙ sym (coefficient-unit small js a h) ∙
+    (omega only (U.bound ss)) ∙ sym (least 1074 ss omega)
+exponent small js (P.wide a z) h = refl
+
+-- The output stores a dense integer vector, integer RHS and negated
+-- exponent. All-integer inputs have exponent zero, never a positive
+-- exponent. In particular a wide row bypasses all binary64 arithmetic.
+abbrev pub Scaled : Type 0
+Scaled = P.Integers × ℤ × ℕ
+
+abbrev pub scatter : ℕ → ℕ → ℤ → P.Data → P.Integers
+scatter n u d a = P.scatter u d (slots (C.ids 0 n) a) (P.init n [])
+
+abbrev pub target : ℕ → ℕ → List U.Sample → ℤ
+target u k [] = Z.𝟘
+target u k (s ∷ ss) = cond (ltb k (k + length (s ∷ ss))) (U.pack u s) Z.𝟘
+
+abbrev pub unpack : ℕ → ℕ → P.Input → Scaled
+unpack n u (P.ordinary a b) =
+    (scatter n u Z.𝟙 a,target u (length (support (C.ids 0 n) a)) (rhs-tail b),1074 - u)
+unpack n u (P.mixed a z d h) =
+    (scatter n u (of_nat d) a,of_nat (2 ^ (1074 - u)) *ᶻ z,1074 - u)
+unpack n u (P.wide a z) = (map a (C.ids 0 n),z,0)
+
+pub amount : (u : ℕ) (s : U.Sample) → P.amount u s ≡ U.pack u s
+amount u s = elim (ℕ_discrete s.0 0) [
+    yes eq ↦ ap (λ flag. cond flag Z.𝟘 (U.pack u s)) ((eqb-eq-true_iff _ _).1 eq) ∙ sym (U.padded u s eq)
+  | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne) refl ]
+
+pub suffix : (u k : ℕ) (b : P.Cell) → U.Valid b.0 b.1 →
+    target u k (rhs-tail b) ≡ P.amount u b.1
+suffix u k b h =
+    let take : ltb k (k + 1) ≡ true = grind in
+    ap (λ flag. target u k (cond flag [] [ b.1 ])) (empty b.0 b.1 h) ∙
+    by-flag u k b (eqb b.1.0 0) take
+  where
+    by-flag : (u k : ℕ) (b : P.Cell) (f : Bool) → ltb k (k + 1) ≡ true →
+        target u k (cond f [] [ b.1 ]) ≡ cond f Z.𝟘 (U.pack u b.1)
+    by-flag u k b true take = refl
+    by-flag u k b false take = rw take refl
+
+pub restored : (n u : ℕ) (d : ℤ) (a : P.Data) → Checked (C.ids 0 n) a →
+    scatter n u d a ≡ map (λ s. P.amount u s *ᶻ d) (dense (C.ids 0 n) a)
+restored n u d a h =
+    let ss = dense (C.ids 0 n) a in
+    let size : length ss ≡ n = length-map _ _ ∙ span 0 n in
+    ap₂ (P.scatter u d) (collected 0 n a h) (ap (λ k. P.init k []) (sym size)) ∙
+    P.ordered u d ss [] ∙ append-nil _
+
+plain : (js : Ids) (a : P.Data) (u : ℕ) →
+    map (λ s. P.amount u s *ᶻ Z.𝟙) (dense js a) ≡ map (λ j. P.amount u (a j).1) js
+plain [] a u = refl
+plain (j ∷ js) a u = ap₂ ◌∷◌ (Z.mul-one _) (plain js a u)
+
+locked : (js : Ids) (a : P.Data) (u d : ℕ) →
+    map (λ s. P.amount u s *ᶻ of_nat d) (dense js a) ≡
+    map (λ j. P.amount u (a j).1 *ᶻ of_nat d) js
+locked [] a u d = refl
+locked (j ∷ js) a u d = ap ((P.amount u (a j).1 *ᶻ of_nat d) ∷◌) (locked js a u d)
+
+abbrev pub scaled : ℕ → P.Input → Scaled
+scaled n r =
+    let js = C.ids 0 n in let v = P.result js r in
+    (map v.0 js,v.1,1074 - P.unit js r)
+
+pub physical : (n : ℕ) (r : P.Input) (u : ℕ) → P.Checked (C.ids 0 n) r →
+    u ≡ P.unit (C.ids 0 n) r → unpack n u r ≡ scaled n r
+physical n (P.ordinary a b) u h eq =
+    let js = C.ids 0 n in
+    let m = restored n u Z.𝟙 a h.0 ∙ plain js a u in
+    let z = suffix u (length (support js a)) b h.1 in
+    rw (sym eq) (ap₂ (λ xs x. (xs,x,1074 - u)) m z)
+physical n (P.mixed a z d hd) u h eq =
+    let m = restored n u (of_nat d) a h ∙ locked (C.ids 0 n) a u d in
+    rw (sym eq) (ap (λ xs. (xs,of_nat (2 ^ (1074 - u)) *ᶻ z,1074 - u)) m)
+physical n (P.wide a z) u h eq = refl
+
+abbrev pub old-at : Ids → ℕ → P.Input → Scaled
+old-at js u (P.ordinary a b) = (map (λ j. U.pack u (scalar a j)) js,
+                                 U.pack u (U.scalar b.0),1074 - u)
+old-at js u (P.mixed a z d h) = (map (λ j. U.pack u (scalar a j) *ᶻ of_nat d) js,
+                                  of_nat (2 ^ (1074 - u)) *ᶻ z,1074 - u)
+old-at js u (P.wide a z) = (map a js,z,0)
+
+abbrev pub old : Bool → ℕ → P.Input → Scaled
+old small n r =
+    let js = C.ids 0 n in old-at js (legacy small js r) r
+
+aligned : (js : Ids) (a : P.Data) (u : ℕ) (f : ℤ → ℤ) → Checked js a →
+    map (λ j. f (P.amount u (a j).1)) js ≡ map (λ j. f (U.pack u (scalar a j))) js
+aligned [] a u f h = refl
+aligned (j ∷ js) a u f h =
+    let cell = amount u (a j).1 ∙ ap (U.pack u) (U.canonical _ _ h.0) in
+    ap₂ ◌∷◌ (ap f cell) (aligned js a u f h.1)
+
+pub baseline : (small : Bool) (n : ℕ) (r : P.Input) → P.Checked (C.ids 0 n) r →
+    scaled n r ≡ old small n r
+baseline small n (P.ordinary a b) h =
+    let js = C.ids 0 n in let r = P.ordinary a b in let u = P.unit js r in
+    let m = aligned js a u (λ x. x) h.0 in
+    let z = amount u b.1 ∙ ap (U.pack u) (U.canonical _ _ h.1) in
+    ap₂ (λ xs x. (xs,x,1074 - u)) m z ∙ ap (λ v. old-at js v r) (exponent small js r h)
+baseline small n (P.mixed a z d hd) h =
+    let js = C.ids 0 n in let r = P.mixed a z d hd in let u = P.unit js r in
+    let m = aligned js a u (◌*ᶻ of_nat d) h in
+    ap (λ xs. (xs,of_nat (2 ^ (1074 - u)) *ᶻ z,1074 - u)) m ∙
+      ap (λ v. old-at js v r) (exponent small js r h)
+baseline small n (P.wide a z) h = refl
+
+pub exact : (small : Bool) (n : ℕ) (r : P.Input) (u : ℕ) →
+    P.Checked (C.ids 0 n) r → u ≡ U.unit (line (C.ids 0 n) r) →
+    unpack n u r ≡ old small n r
+exact small n r u h eq =
+    physical n r u h (eq ∙ ap U.unit (payload n r h)) ∙ baseline small n r h
+
+-- Physical input to decode_units. The objective is appended as one
+-- more segment, without a target. Empty lines still write their ends.
+abbrev pub words : Ids → P.Input → Ids
+words js (P.ordinary a b) =
+    map (λ j. (a j).0) (support js a) ++ cond (C.Empty b.0) [] [ b.0 ]
+words js (P.mixed a z d h) = map (λ j. (a j).0) (support js a)
+words js (P.wide a z) = []
+
+mapped : (js : Ids) (a : P.Data) → Checked js a →
+    map (λ t. t.1) (slots js a) ≡ map U.scalar (map (λ j. (a j).0) (support js a))
+mapped [] a h = refl
+mapped (j ∷ js) a h =
+    let ih = mapped js a h.1 in
+    let cases : (C.Empty (a j).0 ≡ true) ⊎ (C.Empty (a j).0 ≡ false) = grind in
+    elim cases [
+       inl skip ↦ rw skip ih
+     | inr take ↦ rw take (ap₂ ◌∷◌ (U.canonical _ _ h.0) ih) ]
+
+join : (xs ys : Ids) → map U.scalar xs ++ map U.scalar ys ≡ map U.scalar (xs ++ ys)
+join [] ys = refl
+join (x ∷ xs) ys = ap (U.scalar x ∷◌) (join xs ys)
+
+pub original-line : (js : Ids) (r : P.Input) → P.Checked js r →
+    line js r ≡ map U.scalar (words js r)
+original-line js (P.ordinary a b) h =
+    let tail = cond (C.Empty b.0) [] [ b.0 ] in
+    let cases : (C.Empty b.0 ≡ true) ⊎ (C.Empty b.0 ≡ false) = grind in
+    let rhs : rhs-tail b ≡ map U.scalar tail =
+          elim cases [
+             inl skip ↦ rw skip refl
+           | inr take ↦ rw take (ap (λ s. [ s ]) (U.canonical _ _ h.1)) ] in
+    ap₂ ◌++◌ (mapped js a h.0) rhs ∙ join (map (λ j. (a j).0) (support js a)) tail
+original-line js (P.mixed a z d hd) h = mapped js a h
+original-line js (P.wide a z) h = refl
+
+abbrev pub Rows : Type 0
+Rows = List P.Input
+
+abbrev pub price : P.Data → P.Input
+price c = P.mixed c Z.𝟘 1 omega
+
+abbrev pub batch : Rows → P.Data → Rows
+batch rs c = rs ++ [ price c ]
+
+abbrev pub flat : Ids → Rows → Ids
+flat js [] = []
+flat js (r ∷ rs) = words js r ++ flat js rs
+
+abbrev pub ends : Ids → ℕ → Rows → Ids
+ends js b [] = []
+ends js b (r ∷ rs) =
+    let next = b + length (words js r) in
+    next ∷ ends js next rs
+
+abbrev pub cursor : ℕ → Ids → ℕ → ℕ
+cursor b es zero = b
+cursor b es (suc i) = get_or es i 0
+
+pub count : (js : Ids) (b : ℕ) (rs : Rows) → length (ends js b rs) ≡ length rs
+count js b [] = refl
+count js b (r ∷ rs) = ap suc (count js (b + length (words js r)) rs)
+
+advance : (b k : ℕ) (es : Ids) (i : ℕ) → cursor b (k ∷ es) (suc i) ≡ cursor k es i
+advance b k es zero = refl
+advance b k es (suc i) = refl
+
+start : (es : Ids) (i : ℕ) → U.first es i ≡ cursor 0 es i
+start es zero = refl
+start es (suc i) = refl
+
+pub consumed : (js : Ids) (b : ℕ) (rs : Rows) →
+    cursor b (ends js b rs) (length rs) ≡ b + length (flat js rs)
+consumed js b [] = sym (N.add-zero b)
+consumed js b (r ∷ rs) =
+    let next = b + length (words js r) in
+    let tail = consumed js next rs in
+    let e : cursor b (ends js b (r ∷ rs)) (suc (length rs)) ≡
+            cursor next (ends js next rs) (length rs) = advance b next (ends js next rs) (length rs) in
+    e ∙ tail ∙ (omega only (length-append (words js r) (flat js rs)))
+
+pub finished : (js : Ids) (rs : Rows) →
+    let es = ends js 0 rs in U.first es (length es) ≡ length (flat js rs)
+finished js rs =
+    let law = consumed js 0 rs in
+    rw (count js 0 rs) (start (ends js 0 rs) (length rs) ∙ law ∙ N.zero-add _)
+
+abbrev pub row : Rows → ℕ → P.Input
+row rs i = get_or rs i (P.wide (λ _. Z.𝟘) Z.𝟘)
+
+abbrev pub Stored : Ids → ℕ → Ids → Type 0
+Stored xs b ys = (j : ℕ) → j < length ys → get_or xs (b + j) 0 ≡ get_or ys j 0
+
+head : (xs : Ids) (b : ℕ) (ys rest : Ids) → Stored xs b (ys ++ rest) → Stored xs b ys
+head xs b ys rest h j hj =
+    h j (omega only (hj,length-append ys rest)) ∙ get_or-append ys rest 0 j hj
+
+tail : (xs : Ids) (b : ℕ) (ys rest : Ids) →
+    Stored xs b (ys ++ rest) → Stored xs (b + length ys) rest
+tail xs b ys rest h j hj =
+    let i = length ys + j in
+    let e : b + length ys + j ≡ b + i = omega in
+    let gap : i - length ys ≡ j = omega in
+    ap (λ k. get_or xs k 0) e ∙ h i (omega only (hj,length-append ys rest)) ∙
+      get_or-append_right ys rest 0 i omega ∙ ap (λ k. get_or rest k 0) gap
+
+
+located : (js : Ids) (b : ℕ) (rs : Rows) (xs : Ids) (i : ℕ) →
+    Stored xs b (flat js rs) → i < length rs →
+    let es = ends js b rs in let ys = words js (row rs i) in
+    (cursor b es (suc i) ≡ cursor b es i + length ys) × Stored xs (cursor b es i) ys
+located js b [] xs i h hi = absurd (omega only hi)
+located js b (r ∷ rs) xs zero h hi = (refl,head xs b (words js r) (flat js rs) h)
+located js b (r ∷ rs) xs (suc i) h hi =
+    let ys = words js r in let k = b + length ys in let es = ends js k rs in
+    let ih = located js k rs xs i (tail xs b ys (flat js rs) h) (omega only hi) in
+    rw (advance b k es (suc i),advance b k es i) ih
+
+read : (xs : Ids) (b : ℕ) (ys : Ids) → Stored xs b ys →
+    U.entries (U.source xs) b (length ys) ≡ map U.scalar ys
+read xs b [] h = refl
+read xs b (y ∷ ys) h =
+    let first : get_or xs b 0 ≡ y = ap (λ k. get_or xs k 0) (sym (N.add-zero b)) ∙ h 0 omega in
+    let rest : Stored xs (suc b) ys = λ j hj.
+          let e : suc b + j ≡ b + suc j = omega in
+          ap (λ k. get_or xs k 0) e ∙ h (suc j) (omega only hj) in
+    ap₂ ◌∷◌ (ap U.scalar first) (read xs (suc b) ys rest)
+
+pub segment : (js : Ids) (rs : Rows) (i : ℕ) → i < length rs →
+    P.Checked js (row rs i) →
+    U.row (ends js 0 rs) (U.source (flat js rs)) i ≡ line js (row rs i)
+segment js rs i hi h =
+    let es = ends js 0 rs in let xs = flat js rs in let ys = words js (row rs i) in
+    let slot = located js 0 rs xs i (λ j _. ap (λ k. get_or xs k 0) (N.zero-add j)) hi in
+    let eq = start es i in
+    let w : U.count es i ≡ length ys = omega only (eq,start es (suc i),slot.0) in
+    ap₂ (U.entries (U.source xs)) eq w ∙ read xs (cursor 0 es i) ys slot.1 ∙
+       sym (original-line js (row rs i) h)
+
+-- A single forward cursor consumes the decoded samples. Writing the
+-- support of one row leaves exactly the optional ordinary target.
+abbrev pub consume : ℕ → ℤ → Ids → List U.Sample → P.Integers → P.Integers × List U.Sample
+consume u d [] ss buf = (buf,ss)
+consume u d (j ∷ js) [] buf = (buf,[])
+consume u d (j ∷ js) (s ∷ ss) buf = consume u d js ss (set buf j (U.pack u s *ᶻ d))
+
+pub written : (u : ℕ) (d : ℤ) (js : Ids) (a : P.Data) (ss : List U.Sample) (buf : P.Integers) →
+    let src = map (λ j. (j,(a j).1)) js in
+    consume u d js (map (λ t. t.1) src ++ ss) buf ≡ (P.scatter u d src buf,ss)
+written u d [] a ss buf = refl
+written u d (j ∷ js) a ss buf = written u d js a ss (set buf j (U.pack u (a j).1 *ᶻ d))
+
+abbrev pub decode : ℕ → ℕ → P.Input → List U.Sample → Scaled
+decode n u (P.ordinary a b) ss =
+    let js = support (C.ids 0 n) a in
+    let done = consume u Z.𝟙 js ss (P.init n []) in
+    (done.0,target u (length js) done.1,1074 - u)
+decode n u (P.mixed a z d h) ss =
+    let js = support (C.ids 0 n) a in
+    let done = consume u (of_nat d) js ss (P.init n []) in
+    (done.0,of_nat (2 ^ (1074 - u)) *ᶻ z,1074 - u)
+decode n u (P.wide a z) ss = (map a (C.ids 0 n),z,0)
+
+pub scatter-exact : (n u : ℕ) (r : P.Input) →
+    decode n u r (line (C.ids 0 n) r) ≡ unpack n u r
+scatter-exact n u (P.ordinary a b) =
+    let js = support (C.ids 0 n) a in
+    let h = written u Z.𝟙 js a (rhs-tail b) (P.init n []) in
+    ap (λ t. (t.0,target u (length js) t.1,1074 - u)) h
+scatter-exact n u (P.mixed a z d h) =
+    let js = support (C.ids 0 n) a in
+    let ok = written u (of_nat d) js a [] (P.init n []) in
+    ap (λ t. ((consume u (of_nat d) js t (P.init n [])).0,of_nat (2 ^ (1074 - u)) *ᶻ z,1074 - u))
+      (sym (append-nil _)) ∙
+    ap (λ t. (t.0,of_nat (2 ^ (1074 - u)) *ᶻ z,1074 - u)) ok
+scatter-exact n u (P.wide a z) = refl
+
+abbrev pub received : ℕ → Rows → Ids → Ids → Ids → ℕ → Scaled
+received n rs m t units i =
+    let js = C.ids 0 n in
+    decode n (get_or units i 0) (row rs i) (U.row (ends js 0 rs) (U.read m t) i)
+
+pub receipt : (small : Bool) (n : ℕ) (rs : Rows) (sent raw m t units : Ids) (i : ℕ) →
+    i < length rs → P.Checked (C.ids 0 n) (row rs i) →
+    Audit (ends (C.ids 0 n) 0 rs) (flat (C.ids 0 n) rs) sent raw m t units i →
+    received n rs m t units i ≡ old small n (row rs i)
+receipt small n rs sent raw m t units i hi h ok =
+    let js = C.ids 0 n in let es = ends js 0 rs in let xs = flat js rs in
+    let r = row rs i in let u = get_or units i 0 in
+    let result = host es xs sent raw m t units i ok in
+    let same = segment js rs i hi h in
+    let indexed = U.row es (U.source xs) i in
+    let unit = result.2 ∙ sym (U.legacy indexed) ∙ U.omit indexed ∙ ap U.unit same in
+    ap (decode n u r) (result.1 ∙ same) ∙ scatter-exact n u r ∙ exact small n r u h unit
+
+abbrev pub Prepared : ℕ → Rows → P.Data → Ids → Ids → Ids → Ids → Ids → Type 0
+Prepared n rs c sent raw m t units =
+    let js = C.ids 0 n in let records = batch rs c in
+    let es = ends js 0 records in let xs = flat js records in
+    (length es ≤ 192) × (length xs ≤ 100000) ×
+    ((i : ℕ) → i < length rs → P.Checked js (row rs i)) × Checked js c ×
+    ((i : ℕ) → i < length es → Audit es xs sent raw m t units i)
+
+pub component : (small : Bool) (n : ℕ) (rs : Rows) (c : P.Data) (sent raw m t units : Ids) →
+    Prepared n rs c sent raw m t units →
+    let g = received n (batch rs c) m t units in
+    ((i : ℕ) → i < length rs → g i ≡ old small n (row rs i)) ×
+    (g (length rs) ≡ old small n (price c))
+component small n rs c sent raw m t units h =
+    let js = C.ids 0 n in let records = batch rs c in
+    let size : length records ≡ suc (length rs) = omega only (length-append rs [ price c ]) in
+    let ec = count js 0 records in
+    let each = λ (i : ℕ) (r : P.Input) (hi : i < length records) (eq : row records i ≡ r)
+                 (ok : P.Checked js r).
+          receipt small n records sent raw m t units i hi
+            (subst (P.Checked js) (sym eq) ok) (h.4 i (omega only (hi,ec))) ∙ ap (old small n) eq in
+    let last : row records (length rs) ≡ price c =
+           get_or-append_right rs [ price c ] (P.wide (λ _. Z.𝟘) Z.𝟘) (length rs) omega ∙
+             ap (λ j. get_or [ price c ] j (P.wide (λ _. Z.𝟘) Z.𝟘)) (N.sub_self (length rs)) in
+    (λ i hi. each i (row rs i) (omega only (hi,size))
+          (get_or-append rs [ price c ] (P.wide (λ _. Z.𝟘) Z.𝟘) i hi) (h.2 i hi),
+     each (length rs) (price c) (omega only size) last h.3)
+
+singleton : (ks : Ids) (i : ℕ) → length ks ≡ 1 → S.Present i ks → i ≡ get_or ks 0 0
+singleton [] i h p = absurd p
+singleton (k ∷ []) i h (inl eq) = sym eq
+singleton (k ∷ []) i h (inr bad) = absurd bad
+singleton (k ∷ j ∷ ks) i h p = absurd (omega only h)
+
+pub single : (m n : ℕ) (xs out : Ids) → 0 < m → C.Accepted m n xs out →
+    length (C.keys m n (C.at out)) ≡ 1 →
+    let k = C.at out 0 in
+    (C.rows m (C.at out) k ≡ C.ids 0 m) × (C.variables m n (C.at out) k ≡ C.ids 0 n)
+single m n xs out pos ok one =
+    let f = C.at out in let ks = C.keys m n f in
+    let label = λ (i : ℕ) (hi : i < m + n). singleton ks (f i) one (C.listed m n f i hi) in
+    connected m n (f 0) f (λ i hi. label i hi ∙ sym (label 0 (omega only pos)))
+
+-- The positive multiplier of a mixed equation includes the rational
+-- denominator. The appended artificial column does not. Exact wide
+-- rows and all-zero rows both have shift zero.
+pub equation : (n : ℕ) (r : P.Input) → P.Checked (C.ids 0 n) r →
+    let v = scaled n r in let factor = Q.of_int (P.result (C.ids 0 n) r).2 in
+    (Q.𝟘 Q.< factor) × (Q.of_int v.1 ≡ factor Q.* P.rhs r) ×
+    ((j : ℕ) → j < n → Q.of_int (P.read v.0 j) ≡ factor Q.* P.entry r j)
+equation n r h =
+    let js = C.ids 0 n in let p = P.result js r in let proof = P.physical js r h in
+    (proof.0,proof.1,λ j hj.
+       let slot = get_or-map_of_lt js 0 Z.𝟘 j p.0 (omega only (hj,span 0 n)) in
+       ap Q.of_int slot ∙ pick js j (omega only (hj,span 0 n)) proof.2 ∙
+        ap (λ k. Q.of_int p.2 Q.* P.entry r k) (position 0 n j hj ∙ N.zero-add j))
+  where
+    pick : (js : Ids) (i : ℕ) → i < length js →
+        let p = P.result (C.ids 0 n) r in
+        On js (λ k. Q.of_int (p.0 k) ≡ Q.of_int p.2 Q.* P.entry r k) →
+        let j = get_or js i 0 in Q.of_int (p.0 j) ≡ Q.of_int p.2 Q.* P.entry r j
+    pick [] i hi a = absurd (omega only hi)
+    pick (j ∷ js) zero hi a = a.0
+    pick (j ∷ js) (suc i) hi a = pick js i (omega only hi) a.1
+
+abbrev pub basic : ℕ → ℕ → Scaled → ℕ → ℤ
+basic n i r j = cond (ltb j n) (P.read r.0 j) (cond (eqb j (n + i)) (of_nat (2 ^ r.2)) Z.𝟘)
+
+abbrev pub cost : ℕ → Scaled → ℕ → ℤ
+cost n r j = cond (ltb j n) (P.read r.0 j) Z.𝟘
+
+pub artificial : (n i k : ℕ) (r : Scaled) →
+    (basic n i r (n + k) ≡ cond (eqb i k) (of_nat (2 ^ r.2)) Z.𝟘) ×
+    (cost n r (n + k) ≡ Z.𝟘)
+artificial n i k r =
+    let away : ltb (n + k) n ≡ false = grind in
+    let same : eqb (n + k) (n + i) ≡ eqb i k = grind in
+    rw (away,same) (refl,refl)
+
+pub denominator : (n i : ℕ) (a : P.Data) (z : ℤ) (d : ℕ) (hd : 0 < d) →
+    let r = P.mixed a z d hd in
+    let v = scaled n r in let extra = basic n i v (n + i) in
+    (v.1 ≡ extra *ᶻ z) × ((P.result (C.ids 0 n) r).2 ≡ extra *ᶻ of_nat d)
+denominator n i a z d hd =
+    let v = scaled n (P.mixed a z d hd) in
+    let law = (artificial n i i v).0 in
+    rw (law,(eqb-eq-true_iff i i).1 refl) (refl,refl)
+
+-- Preserve both solve inputs without assuming any order, injectivity
+-- or membership of the candidate basis columns.
+abbrev pub System : Type 0
+System = P.Matrix × P.Integers × P.Matrix × P.Integers × ℕ × Ids
+
+abbrev pub build : ℕ → Ids → Ids → (ℕ → Scaled) → Scaled → System
+build n is basis rows c =
+    let a = λ (i j : ℕ). basic n i (rows i) j in
+    (map (λ i. map (a i) basis) is,
+     map (λ i. (rows i).1) is,
+     map (λ j. map (λ i. a i j) is) basis,
+     map (cost n c) basis,c.2,map (λ i. (rows i).2) is)
+
+row-cong : (n : ℕ) (is basis : Ids) (a b : ℕ → Scaled) (c : Scaled) →
+    On is (λ i. a i ≡ b i) → build n is basis a c ≡ build n is basis b c
+row-cong n is basis a b c h =
+    let rows : (f : ℕ → Scaled → P.Integers) →
+               map (λ i. f i (a i)) is ≡ map (λ i. f i (b i)) is =
+           λ f. change is f h in
+    let normal = rows (λ i r. map (basic n i r) basis) in
+    let dual = ap (λ f. map f basis) (fun_ext (λ j. change is (λ i r. basic n i r j) h)) in
+    let rhs = change is (λ _ r. r.1) h in
+    let sh = change is (λ _ r. r.2) h in
+    rw (normal,dual,rhs,sh) refl
+  where
+    change : (is : Ids) {T : Type 0} (f : ℕ → Scaled → T) →
+        On is (λ i. a i ≡ b i) → map (λ i. f i (a i)) is ≡ map (λ i. f i (b i)) is
+    change [] f h = refl
+    change (i ∷ is) f h = ap₂ ◌∷◌ (ap (f i) h.0) (change is f h.1)
+
+abbrev pub baseline-system : Bool → ℕ → Rows → P.Data → Ids → System
+baseline-system small n rs c basis = build n (C.ids 0 (length rs)) basis
+    (λ i. old small n (row rs i)) (old small n (price c))
+
+abbrev pub proposal : ℕ → Rows → P.Data → Ids → Ids → Ids → Ids → System
+proposal n rs c basis m t units =
+    let g = received n (batch rs c) m t units in
+    build n (C.ids 0 (length rs)) basis g (g (length rs))
+
+pub equivalent : (small : Bool) (n : ℕ) (rs : Rows) (c : P.Data) (basis sent raw m t units : Ids) →
+    Prepared n rs c sent raw m t units →
+    proposal n rs c basis m t units ≡ baseline-system small n rs c basis
+equivalent small n rs c basis sent raw m t units h =
+    let same = component small n rs c sent raw m t units h in
+    let g = received n (batch rs c) m t units in
+    let f = λ (i : ℕ). old small n (row rs i) in
+    row-cong n (C.ids 0 (length rs)) basis g f (g (length rs))
+        (each 0 (length rs) g f (λ i hi. same.0 i (omega only hi))) ∙
+      ap (build n (C.ids 0 (length rs)) basis f) same.1
+  where
+    each : (lo len : ℕ) (a b : ℕ → Scaled) → ((i : ℕ) → i < lo + len → a i ≡ b i) →
+        On (C.ids lo len) (λ i. a i ≡ b i)
+    each lo zero a b same = tt
+    each lo (suc k) a b same = (same lo omega,each (suc lo) k a b (λ i hi. same i (omega only hi)))
+
+-- The caller may refuse for size, locks, memory or any other check.
+-- Neither branch changes the incoming exact-work ledger. This also
+-- permits reusing a prepared scale for a completely different basis.
+abbrev pub Reply : ℕ → Rows → P.Data → Type 0
+Reply n rs c = Option ((sent raw m t units : Ids) × Prepared n rs c sent raw m t units)
+
+abbrev pub select : Bool → (n : ℕ) → (rs : Rows) → (c : P.Data) → Ids → Reply n rs c → System
+select small n rs c basis none = baseline-system small n rs c basis
+select small n rs c basis (some a) = proposal n rs c basis a.2 a.3 a.4
+
+pub fallback : (small : Bool) (n : ℕ) (rs : Rows) (c : P.Data) (basis : Ids) (r : Reply n rs c) →
+    select small n rs c basis r ≡ baseline-system small n rs c basis
+fallback small n rs c basis none = refl
+fallback small n rs c basis (some a) = equivalent small n rs c basis a.0 a.1 a.2 a.3 a.4 a.5
+
+pub retry : {T : Type 0} (small : Bool) (n : ℕ) (rs : Rows) (c : P.Data)
+    (basis : Ids) (cached fresh : Reply n rs c) (solve : System → P.Ledger → T) (budget : P.Ledger) →
+    solve (select small n rs c basis cached) budget ≡ solve (select small n rs c basis fresh) budget
+retry small n rs c basis cached fresh solve budget =
+    ap (λ sys. solve sys budget) (fallback small n rs c basis cached ∙ sym (fallback small n rs c basis fresh))
+
+-- The CSR source itself supplies the finite, nonzero precondition of
+-- the raw decoder compatibility theorem. In particular zero targets
+-- and the hints of wide locks do not require a decode entry.
+abbrev Live : Ids → Type 0
+Live [] = Unit
+Live (x ∷ xs) = (x < 2 ^ 64) × (0 < U.abs x) × Live xs
+
+positive : (x : ℕ) → x < 2 ^ 64 → C.Empty x ≡ false → 0 < U.abs x
+positive x size h =
+    let a : eqb x 0 ≡ false = grind only h in
+    let b : eqb x 9223372036854775808 ≡ false = grind only h in
+    omega only (size,(eqb-eq-false_iff _ _).0 a,(eqb-eq-false_iff _ _).0 b)
+
+active : (js : Ids) (a : P.Data) → Checked js a →
+    Live (map (λ j. (a j).0) (support js a))
+active [] a h = tt
+active (j ∷ js) a h =
+    let ih = active js a h.1 in
+    let cases : (C.Empty (a j).0 ≡ true) ⊎ (C.Empty (a j).0 ≡ false) = grind in
+    elim cases [
+       inl skip ↦ rw skip ih
+     | inr take ↦ rw take (h.0.0,positive _ h.0.0 take,ih) ]
+
+together : (xs ys : Ids) → Live xs → Live ys → Live (xs ++ ys)
+together [] ys hx hy = hy
+together (x ∷ xs) ys hx hy = (hx.0,hx.1,together xs ys hx.2 hy)
+
+live-row : (js : Ids) (r : P.Input) → P.Checked js r → Live (words js r)
+live-row js (P.ordinary a b) h =
+    let cases : (C.Empty b.0 ≡ true) ⊎ (C.Empty b.0 ≡ false) = grind in
+    let tail : Live (cond (C.Empty b.0) [] [ b.0 ]) =
+         elim cases [
+            inl skip ↦ rw skip tt
+          | inr take ↦ rw take (h.1.0,positive _ h.1.0 take,tt) ] in
+    together (map (λ j. (a j).0) (support js a)) (cond (C.Empty b.0) [] [ b.0 ]) (active js a h.0) tail
+live-row js (P.mixed a z d hd) h = active js a h
+live-row js (P.wide a z) h = tt
+
+live-batch : (js : Ids) (rs : Rows) (c : P.Data) →
+    ((i : ℕ) → i < length rs → P.Checked js (row rs i)) → Checked js c → Live (flat js (batch rs c))
+live-batch js [] c h ok = together (words js (price c)) [] (active js c ok) tt
+live-batch js (r ∷ rs) c h ok =
+    together (words js r) (flat js (batch rs c)) (live-row js r (h 0 omega))
+      (live-batch js rs c (λ i hi. h (suc i) (omega only hi)) ok)
+
+inside : (xs : Ids) → Live xs → (j : ℕ) → j < length xs →
+    (get_or xs j 0 < 2 ^ 64) × (0 < U.abs (get_or xs j 0))
+inside [] h j hj = absurd (omega only hj)
+inside (x ∷ xs) h zero hj = (h.0,h.1)
+inside (x ∷ xs) h (suc j) hj = inside xs h.2 j (omega only hj)
+
+pub prepared : (n : ℕ) (rs : Rows) (c : P.Data) (m t units : Ids) →
+    let js = C.ids 0 n in let es = ends js 0 (batch rs c) in let xs = flat js (batch rs c) in
+    ((i : ℕ) → i < length rs → P.Checked js (row rs i)) → Checked js c →
+    D.Accepted es xs m t units → Prepared n rs c es xs m t units
+prepared n rs c m t units h price-ok valid =
+    let js = C.ids 0 n in let es = ends js 0 (batch rs c) in let xs = flat js (batch rs c) in
+    let law = inside xs (live-batch js rs c h price-ok) in
+    (valid.0.1,valid.0.2,h,price-ok,kernel es xs m t units (λ j hj. (law j hj).0) valid
+         (λ j hj. (law j hj).1))
+
+pub execution : (small : Bool) (n : ℕ) (rs : Rows) (c : P.Data) (basis m t units : Ids) →
+    let js = C.ids 0 n in let es = ends js 0 (batch rs c) in let xs = flat js (batch rs c) in
+    ((i : ℕ) → i < length rs → P.Checked js (row rs i)) → Checked js c →
+    D.Accepted es xs m t units → proposal n rs c basis m t units ≡ baseline-system small n rs c basis
+execution small n rs c basis m t units h price-ok valid =
+    let js = C.ids 0 n in let es = ends js 0 (batch rs c) in let xs = flat js (batch rs c) in
+    equivalent small n rs c basis es xs m t units (prepared n rs c m t units h price-ok valid)
+
+-- The checked logical representation is available for every finite input.
+-- Hints on locked targets, and all the hints on wide rows, are irrelevant.
+abbrev pub Finite : ℕ → Type 0
+Finite x = (x < 2 ^ 64) × (W.field x < 2047)
+
+abbrev pub Source : Ids → P.Input → Type 0
+Source js (P.ordinary a b) = On js (λ j. Finite (a j).0) × Finite b.0
+Source js (P.mixed a z d h) = On js (λ j. Finite (a j).0)
+Source js (P.wide a z) = Unit
+
+abbrev pub canonical : P.Input → P.Input
+canonical (P.ordinary a b) = P.ordinary (P.override a (scalar a)) (b.0,U.scalar b.0)
+canonical (P.mixed a z d h) = P.mixed (P.override a (scalar a)) z d h
+canonical (P.wide a z) = P.wide a z
+
+pub finite : (js : Ids) (a : P.Data) → On js (λ j. Finite (a j).0) →
+    Checked js (P.override a (scalar a))
+finite [] a h = tt
+finite (j ∷ js) a h = (U.finite _ h.0.0 h.0.1,finite js a h.1)
+
+same-support : (a : P.Data) (js : Ids) → support js (P.override a (scalar a)) ≡ support js a
+same-support a [] = refl
+same-support a (j ∷ js) = rw (same-support a js) refl
+
+pub canonical-input : (js : Ids) (r : P.Input) → Source js r →
+    P.Checked js (canonical r) × (words js (canonical r) ≡ words js r)
+canonical-input js (P.ordinary a b) h =
+    ((finite js a h.0,U.finite _ h.1.0 h.1.1),rw (same-support a js) refl)
+canonical-input js (P.mixed a z d hd) h = (finite js a h,rw (same-support a js) refl)
+canonical-input js (P.wide a z) h = (tt,refl)
+
+-- The no-target row is the price vector. Its support loop may write
+-- through a map rather than through a preallocated zero-filled array.
+pub objective : (n : ℕ) (c : P.Data) → Checked (C.ids 0 n) c →
+    let p = scaled n (price c) in
+    ((j : ℕ) → j < n → Q.of_int (cost n p j) ≡ Q.of_int (of_nat (2 ^ p.2)) Q.* W.word (c j).0) ×
+    ((j : ℕ) → cost n p (n + j) ≡ Z.𝟘)
+objective n c ok =
+    let p = scaled n (price c) in
+    let factor = of_nat (2 ^ p.2) in
+    let h = equation n (price c) ok in
+    (λ j hj.
+        let real : ltb j n ≡ true = grind only hj in
+        rw real (h.2 j hj ∙ ap (λ x. Q.of_int x Q.* W.word (c j).0) (Z.mul-one factor)),
+     λ j. (artificial n 0 j p).1)
+
+pub wide : (n i : ℕ) (a : ℕ → ℤ) (z : ℤ) →
+    let r = P.wide a z in let v = scaled n r in
+    (line (C.ids 0 n) r ≡ []) × (v.1 ≡ z) × (v.2 ≡ 0) ×
+    ((j : ℕ) → j < n → P.read v.0 j ≡ a j) × (basic n i v (n + i) ≡ Z.𝟙)
+wide n i a z =
+    let js = C.ids 0 n in let v = scaled n (P.wide a z) in
+    (refl,refl,refl,
+     λ j hj. get_or-map_of_lt js 0 Z.𝟘 j a (omega only (hj,span 0 n)) ∙
+       ap a (position 0 n j hj ∙ N.zero-add j),
+     (artificial n i i v).0 ∙ (rw ((eqb-eq-true_iff i i).1 refl) refl))
+
+pub blank : (n i : ℕ) (r : P.Input) → P.Checked (C.ids 0 n) r →
+    line (C.ids 0 n) r ≡ [] →
+    let v = scaled n r in (v.2 ≡ 0) × (basic n i v (n + i) ≡ Z.𝟙)
+blank n i r h missing =
+    let v = scaled n r in
+    let empty = sym (payload n r h) ∙ missing in
+    let none : v.2 ≡ 0 = ap (λ xs. 1074 - U.unit xs) empty in
+    (none,(artificial n i i v).0 ∙ (rw ((eqb-eq-true_iff i i).1 refl,none) refl))
+
+-- Consecutive empty segments, both signed zeros, a nonzero wide lock,
+-- a lock with denominator 3, and a last objective at the binary64 floor.
+abbrev demo : Rows
+demo = [ P.ordinary (λ _. (0,(0,0))) (2 ^ 63,(0,4096)),
+         P.wide (λ _. Z.neg (of_nat 7)) (of_nat 9),
+         P.mixed (λ _. (4602678819172646912,(1,1073))) (of_nat 5) 3 omega ]
+
+pub boundaries :
+    let c : P.Data = λ _. (1,(1,0)) in let js = C.ids 0 1 in let rs = batch demo c in
+    let mixed = scaled 1 (row rs 2) in
+    (ends js 0 rs ≡ [ 0,0,1,2 ]) × (flat js rs ≡ [ 4602678819172646912,1 ]) ×
+    (scaled 1 (row rs 0) ≡ ([ Z.𝟘 ],Z.𝟘,0)) ×
+    (scaled 1 (row rs 1) ≡ ([ Z.neg (of_nat 7) ],of_nat 9,0)) ×
+    (mixed ≡ ([ of_nat 3 ],of_nat 10,1)) ×
+    (basic 1 2 mixed 3 ≡ of_nat 2) ×
+    (scaled 1 (price c) ≡ ([ Z.𝟙 ],Z.𝟘,1074)) ×
+    (hit [] 0 1073 0 ≡ false) × (hit [ 1073 ] 0 1072 1 ≡ false)
+unfolding Z.computes
+boundaries = (refl,refl,refl,refl,refl,refl,refl,refl,refl)

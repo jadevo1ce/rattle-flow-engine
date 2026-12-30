@@ -1,0 +1,405 @@
+-- A finite mixed-integer branch-and-bound transcript. The incumbent
+-- belongs to the root, not necessarily to the subtree currently visited.
+-- Lists name rows from one common table, including newly added cuts.
+use Flow.AffinePricing as A
+use Flow.DualConflict as F
+use Flow.DualBudget as B
+use Flow.DualSplit as D
+from reals.Field.FieldLaws use algebra, reify, ≤_trans
+from reals.Solver.Linear use over, lin
+from reals.Solver.Poly use follows
+use Flow.SeparableGlobal as S
+from Flow.ConvexCertificate use Listed, mv, dot
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Decide use dec_le
+use native.Rat as Q
+use native.Int as Z
+from native.Int use ℤ, ◌+◌ as ◌+ᶻ◌
+from reals.Field.CompleteField use OrderedField, rat, neg, ◌≤◌ as ◌≤ᵣ◌, ◌+◌ as ◌+ᵣ◌
+from std.List use List, ◌∷◌
+from std.Option use Option, none, some, none-ne-some, some_inj
+from std.Logic use Empty, ◌⊎◌, inl, inr, ◌↔◌
+from std.Logic.Dec use and
+from std.Path use ◌≡◌, refl, sym, ap, subst, subst₂
+
+-- Every visited LP node costs one plus the recorded extra work.
+-- A stopped subtree may represent missing certificates, timeouts or
+-- arithmetic failure. It never carries a lower bound.
+mod _ {ℓ} where
+  pub data Tree (I J : Type 0) (X : Type ℓ) : Type ℓ where
+    stopped : Tree I J X
+    impossible : ℕ → Tree I J X
+    bounded : ℕ → Tree I J X
+    integer : ℕ → X → Tree I J X
+    fork : ℕ → I → ℤ → J → J → Tree I J X → Tree I J X → Tree I J X
+
+mod _ {ℓ} {I J : Type 0} {X : Type ℓ} where
+  abbrev pub next : Tree I J X → X → X
+  next stopped x = x
+  next (impossible k) x = x
+  next (bounded k) x = x
+  next (integer k y) x = y
+  next (fork k i f l r s t) x = next t (next s x)
+
+  abbrev pub cost : Tree I J X → ℕ
+  cost stopped = 0
+  cost (impossible k) = suc k
+  cost (bounded k) = suc k
+  cost (integer k y) = suc k
+  cost (fork k i f l r s t) = suc k + cost s + cost t
+
+  abbrev pub Complete : Tree I J X → Type 0
+  Complete stopped = ⊥
+  Complete (impossible k) = Unit
+  Complete (bounded k) = Unit
+  Complete (integer k y) = Unit
+  Complete (fork k i f l r s t) = Complete s × Complete t
+
+  unfoldable pub complete : (t : Tree I J X) → Dec (Complete t)
+  complete stopped = no (λ e. e)
+  complete (impossible k) = yes tt
+  complete (bounded k) = yes tt
+  complete (integer k y) = yes tt
+  complete (fork k i f l r s t) = and (complete s) (complete t)
+
+  abbrev pub Ready : Tree I J X → ℕ → Type 0
+  Ready t b = Complete t × (cost t ≤ b)
+
+  -- The right child inherits only what the left child left unspent.
+  -- Subtraction is guarded even though the implementation uses naturals.
+  pub sequence : (k : ℕ) (i : I) (f : ℤ) (l r : J) (s t : Tree I J X) (b : ℕ) →
+      Ready (fork k i f l r s t) b ↔
+        ((suc k ≤ b) × Ready s (b - suc k) × Ready t (b - suc k - cost s))
+  sequence k i f l r s t b =
+      ((λ h. (omega only h.1, (h.0.0, omega only h.1), (h.0.1, omega only h.1))),
+       λ h. ((h.1.0, h.2.0), omega only (h.0, h.1.1, h.2.1)))
+
+  -- Only the first integer leaf can create an incumbent from none.
+  -- Once one exists, the remaining subtree uses next.
+  abbrev resume : Option X → Option X → Tree I J X → Option X
+  resume none v t = v
+  resume (some x) v t = some (next t x)
+
+  abbrev pub initial : Tree I J X → Option X
+  initial stopped = none
+  initial (impossible k) = none
+  initial (bounded k) = none
+  initial (integer k y) = some y
+  initial (fork k i f l r s t) = resume (initial s) (initial t) t
+
+  abbrev gate : {Y : Type ℓ} (t : Tree I J X) (b : ℕ) → Y → Dec (Ready t b) → Option Y
+  gate t b x (yes fit) = some x
+  gate t b x (no fail) = none
+
+  abbrev attempt : {Y : Type ℓ} → Tree I J X → ℕ → Y → Option Y
+  attempt t b x = gate t b x (and (complete t) (dec_le (cost t) b))
+
+  pub permitted : {Y : Type ℓ} (t : Tree I J X) (b : ℕ) (x y : Y) →
+      attempt t b x ≡ some y ↔ Ready t b × (x ≡ y)
+  permitted t b x y = analyze (and (complete t) (dec_le (cost t) b))
+    where
+      analyze : (d : Dec (Ready t b)) → gate t b x d ≡ some y ↔ Ready t b × (x ≡ y)
+      analyze (yes good) = ((λ e. (good, some_inj.0 e)), λ h. ap some h.1)
+      analyze (no bad) = ((λ e. absurd (none-ne-some y e)), λ h. absurd (bad h.0))
+
+  pub deferred : {Y : Type ℓ} (t : Tree I J X) (b : ℕ) (x : Y) →
+      (¬ Complete t) ⊎ (b < cost t) → attempt t b x ≡ none
+  deferred t b x h = reject (and (complete t) (dec_le (cost t) b))
+    where
+      reject : (d : Dec (Ready t b)) → gate t b x d ≡ none
+      reject (yes fit) = elim h [
+          inl stop ↦ absurd (stop fit.0)
+        | inr overrun ↦ absurd (omega only (fit.1, overrun)) ]
+      reject (no _) = refl
+
+mod _ {ℓ} {R : Type ℓ} ⦃field : OrderedField R⦄ where
+  reverse : (x y : R) → x ≤ᵣ y → neg y ≤ᵣ neg x
+  reverse = over (algebra R) 2 _ λ ρ. simp reify λ h. lin h unfold follows in tt
+
+  mod _ {I J K : Type 0} (cols : List I) (M : J → I → R) (b : J → R)
+      (axes : List I) (is : List K) (c : K → I → R) (constant : K → R) where
+    abbrev pub Rows : List J → (I → R) → Type 0
+    Rows rows y = (j : J) → Listed j rows → mv cols M y j ≤ᵣ b j
+
+    abbrev pub Whole : (I → R) → Type ℓ
+    Whole y = (i : I) → Listed i axes → (k : ℤ) × (y i ≡ rat (Q.of_int k))
+
+    abbrev pub Mixed : List J → (I → R) → Type ℓ
+    Mixed rows y = Rows rows y × Whole y
+
+    abbrev pub score : (I → R) → K → R
+    score x k = dot cols x (c k) +ᵣ constant k
+
+    abbrev pub Better : (I → R) → (I → R) → Type ℓ
+    Better x y = S.Lex is (score x) (score y)
+
+    abbrev pub Below : List J → (I → R) → Type ℓ
+    Below rows x = (y : I → R) → Mixed rows y → Better x y
+
+    abbrev pub Optimum : List J → (I → R) → Type ℓ
+    Optimum rows x = Mixed rows x × Below rows x
+
+    abbrev pub Subset : List J → List J → Type 0
+    Subset active rows = (j : J) → Listed j active → Listed j rows
+
+    -- The priced rows must be actual rows of this node. Inactive
+    -- inequalities are checked separately at the proposed LP point.
+    abbrev pub Active : List J → (I → R) → Type ℓ
+    Active rows x = Rows rows x × (active : List J) × Subset active rows ×
+        (w : K → J → R) × A.certificate active cols M b (λ _. A.bound) is c constant w x
+
+    -- A replay of the scaled integer gap and its constant column is
+    -- also enough. It need not assert tightness for every active row.
+    abbrev pub LP : List J → (I → R) → Type ℓ
+    LP rows x = Active rows x ⊎ B.Point rows cols M b is c constant x
+
+    pub relaxation : (rows : List J) (x : I → R) → LP rows x → B.Best rows cols M b is c constant x
+    relaxation rows x (inl h) =
+        let best = A.optimal h.1 cols M b (λ _. A.bound) is c constant h.3 x h.4 in
+        (h.0, λ y hy. best.1 y (λ j m. record { lower = hy j (h.2 j m) }))
+    relaxation rows x (inr h) = B.optimal rows cols M b is c constant x h
+
+    pub lower : (rows : List J) (x : I → R) → LP rows x →
+        (y : I → R) → Rows rows y → Better x y
+    lower rows x h = (relaxation rows x h).1
+
+    -- A replayable conflict supplies one violated row in addition to
+    -- its pricing rows. All of them must come from this same subproblem.
+    abbrev pub Conflict : List J → Type ℓ
+    Conflict rows = (active : List J) × Subset active rows ×
+        (j : J) × Listed j rows × (d : R) × (p : J → R) ×
+        F.Certificate active cols M b (M j) (b j) d p
+
+    pub empty : (rows : List J) → Conflict rows → (y : I → R) → ¬ Rows rows y
+    empty rows h y hy = F.conflict h.0 cols M b (M h.2) (b h.2) h.4 h.5 h.6 y
+        (λ j m. hy j (h.1 j m)) (hy h.2 h.3)
+
+    -- Split a certified fractional LP coordinate at its signed floor.
+    -- The cut rows have opposite unit normals, as checked by their
+    -- actions on arbitrary vectors. No coverage assumption is needed.
+    abbrev pub Cuts : List J → I → ℤ → J → J → Type ℓ
+    Cuts rows i f l r = Listed i axes ×
+        ((y : I → R) → mv cols M y l ≡ y i) × (b l ≡ rat (Q.of_int f)) ×
+        ((y : I → R) → mv cols M y r ≡ neg (y i)) × (b r ≡ neg (rat (Q.of_int (f +ᶻ Z.𝟙)))) ×
+        (x : I → R) × LP rows x × (u : Q.ℚ) × (x i ≡ rat u) ×
+        (f ≡ Q.floor u) × (Q.of_int f Q.< u)
+
+    extend : (rows : List J) (j : J) (y : I → R) → Mixed rows y →
+        mv cols M y j ≤ᵣ b j → Mixed (j ∷ rows) y
+    extend rows j y hy eq =
+        ((λ k m. elim m [
+            inl e ↦ subst (λ z. mv cols M y z ≤ᵣ b z) (sym e) eq
+          | inr h ↦ hy.0 k h ]), hy.1)
+
+    cover-cuts : (rows : List J) (i : I) (f : ℤ) (l r : J) → Cuts rows i f l r →
+        (y : I → R) → Mixed rows y → Mixed (l ∷ rows) y ⊎ Mixed (r ∷ rows) y
+    cover-cuts rows i f l r cut y hy =
+        let z = hy.1 i cut.0 in
+        elim (D.branch f z.0 (y i) z.1).0 [
+          inl lo ↦ inl (extend rows l y hy (subst₂ ◌≤ᵣ◌ (sym (cut.1 y)) (sym cut.2) lo))
+        | inr hi ↦ inr (extend rows r y hy (subst₂ ◌≤ᵣ◌ (sym (cut.3 y)) (sym cut.4) (reverse _ _ hi))) ]
+
+    -- l and r name the first and second visits, in either order.
+    abbrev pub Split : List J → I → ℤ → J → J → Type ℓ
+    Split rows i f l r = Cuts rows i f l r ⊎ Cuts rows i f r l
+
+    pub cover : (rows : List J) (i : I) (f : ℤ) (l r : J) → Split rows i f l r →
+        (y : I → R) → Mixed rows y → Mixed (l ∷ rows) y ⊎ Mixed (r ∷ rows) y
+    cover rows i f l r (inl cut) y hy = cover-cuts rows i f l r cut y hy
+    cover rows i f l r (inr cut) y hy = elim (cover-cuts rows i f r l cut y hy) [
+        inl hi ↦ inr hi | inr lo ↦ inl lo ]
+
+    pub forget : (rows : List J) (j : J) (y : I → R) → Mixed (j ∷ rows) y → Mixed rows y
+    forget rows j y hy = ((λ k m. hy.0 k (inr m)), hy.1)
+
+    -- The implementation overwrites the RHS of a box row. Adding a
+    -- versioned row to the proof transcript has the same effect when
+    -- the new RHS is smaller and the normal is unchanged.
+    pub tighten : (rows : List J) (old fresh : J) → b fresh ≤ᵣ b old →
+        ((y : I → R) → mv cols M y old ≡ mv cols M y fresh) → (y : I → R) →
+        Mixed (fresh ∷ old ∷ rows) y ↔ Mixed (fresh ∷ rows) y
+    tighten rows old fresh le equal y =
+        ((λ h. extend rows fresh y
+            (forget rows old y (forget (old ∷ rows) fresh y h)) (h.0 fresh (inl refl))),
+         λ h. let hit = h.0 fresh (inl refl) in
+           let prior = subst (◌≤ᵣ b old) (sym (equal y)) (≤_trans _ _ _ hit le) in
+           extend (old ∷ rows) fresh y (extend rows old y (forget rows fresh y h) prior) hit)
+
+    -- Integer updates must be no worse than the incoming incumbent.
+    -- An integral relaxation that loses to the incumbent uses bounded.
+    -- In particular the right certificate is checked against next s x,
+    -- never against a hypothetical optimum of an unfinished sibling.
+    abbrev pub Checked : List J → (I → R) → Tree I J (I → R) → Type ℓ
+    Checked rows x stopped = Unit
+    Checked rows x (impossible k) = Conflict rows
+    Checked rows x (bounded k) = (z : I → R) × LP rows z × Better x z
+    Checked rows x (integer k y) = LP rows y × Whole y × Better y x
+    Checked rows x (fork k i f l r s t) = Split rows i f l r ×
+        Checked (l ∷ rows) x s × Checked (r ∷ rows) (next s x) t
+
+    abbrev pub Keeps : List J → (I → R) → (I → R) → Type ℓ
+    Keeps rows x y = (y ≡ x) ⊎ Mixed rows y
+
+    abbrev pub Result : List J → (I → R) → (I → R) → Type ℓ
+    Result rows x y = Keeps rows x y × Better y x × Below rows y
+
+    pub prune : (rows : List J) (x z : I → R) → LP rows z → Better x z → Below rows x
+    prune rows x z cert le y hy =
+        S.transitive is (score x) (score z) (score y) le (lower rows z cert y hy.0)
+
+    pub update : (rows : List J) (x y : I → R) → LP rows y → Whole y →
+        Better y x → Result rows x y
+    update rows x y cert whole le = (inr ((relaxation rows y cert).0, whole), le, λ z h. lower rows y cert z h.0)
+
+    -- If the second subtree did not adopt a point, its result inherits
+    -- the first subtree's justification, even for ties.
+    inherit : (rows : List J) (l r : J) (x y z : I → R) →
+        Keeps (l ∷ rows) x y → Keeps (r ∷ rows) y z → Keeps rows x z
+    inherit rows l r x y z first last = elim last [
+        inl same ↦ subst (Keeps rows x) (sym same) (elim first [
+            inl keep ↦ inl keep
+          | inr found ↦ inr (forget rows l y found) ])
+      | inr found ↦ inr (forget rows r z found) ]
+
+    pub combine : (rows : List J) (i : I) (f : ℤ) (l r : J) (x y z : I → R) →
+        Split rows i f l r → Result (l ∷ rows) x y → Result (r ∷ rows) y z → Result rows x z
+    combine rows i f l r x y z cut first last =
+        (inherit rows l r x y z first.0 last.0,
+         S.transitive is (score z) (score y) (score x) last.1 first.1,
+         λ v hv. elim (cover rows i f l r cut v hv) [
+            inl lo ↦ S.transitive is (score z) (score y) (score v) last.1 (first.2 v lo)
+          | inr hi ↦ last.2 v hi ])
+
+    -- A completed subtree returns either its input or a point admitted
+    -- by that subtree. In both cases it dominates the input and every
+    -- mixed-integer competitor in the subtree.
+    pub search : (rows : List J) (x : I → R) (t : Tree I J (I → R)) →
+        Checked rows x t → Complete t → Result rows x (next t x)
+    search rows x stopped check done = absurd done
+    search rows x (impossible k) check done =
+        (inl refl, S.reflexive is (score x), λ y hy. absurd (empty rows check y hy.0))
+    search rows x (bounded k) check done =
+        (inl refl, S.reflexive is (score x), prune rows x check.0 check.1 check.2)
+    search rows x (integer k y) check done = update rows x y check.0 check.1 check.2
+    search rows x (fork k i f l r s t) check done =
+        combine rows i f l r x (next s x) (next t (next s x)) check.0
+          (search (l ∷ rows) x s check.1 done.0)
+          (search (r ∷ rows) (next s x) t check.2 done.1)
+
+    pub winner : (rows : List J) (x : I → R) (t : Tree I J (I → R)) →
+        Mixed rows x → Checked rows x t → Complete t → Optimum rows (next t x)
+    winner rows x t feasible check done =
+        let result = search rows x t check done in
+        (elim result.0 [
+            inl keep ↦ subst (Mixed rows) (sym keep) feasible
+          | inr fresh ↦ fresh ], result.2)
+
+    -- A successful replay includes validation of the initial incumbent.
+    -- A failed replay and an unfinished transcript both produce none.
+    abbrev pub Replay : List J → (I → R) → Tree I J (I → R) → Type ℓ
+    Replay rows x t = Mixed rows x × Checked rows x t
+
+    abbrev pub publish : (rows : List J) (x : I → R) (t : Tree I J (I → R)) →
+        ℕ → Option (Replay rows x t) → Option (I → R)
+    publish rows x t limit none = none
+    publish rows x t limit (some ok) = attempt t limit (next t x)
+
+    pub incomplete : (rows : List J) (x : I → R) (t : Tree I J (I → R)) (limit : ℕ)
+        (replay : Option (Replay rows x t)) →
+        (¬ Complete t) ⊎ (limit < cost t) → publish rows x t limit replay ≡ none
+    incomplete rows x t limit none h = refl
+    incomplete rows x t limit (some ok) h = deferred t limit (next t x) h
+
+    pub rejected : (rows : List J) (x : I → R) (t : Tree I J (I → R)) (limit : ℕ) →
+        publish rows x t limit none ≡ none
+    rejected rows x t limit = refl
+
+    pub optimal : (rows : List J) (x : I → R) (t : Tree I J (I → R)) (limit : ℕ)
+        (replay : Option (Replay rows x t)) (y : I → R) → publish rows x t limit replay ≡ some y →
+        Ready t limit × Optimum rows y
+    optimal rows x t limit none y eq = absurd (none-ne-some y eq)
+    optimal rows x t limit (some ok) y eq =
+        let h = (permitted t limit (next t x) y).0 eq in
+        (h.0, subst (Optimum rows) h.1 (winner rows x t ok.0 ok.1 h.0.0))
+
+    pub success : (rows : List J) (x : I → R) (t : Tree I J (I → R)) (limit : ℕ)
+        (ok : Replay rows x t) → Ready t limit →
+        (publish rows x t limit (some ok) ≡ some (next t x)) × Optimum rows (next t x)
+    success rows x t limit ok fit =
+        ((permitted t limit (next t x) (next t x)).1 (fit, refl), winner rows x t ok.0 ok.1 fit.0)
+
+    -- At the root there may be no known feasible point. In that case
+    -- bounded is unavailable until an earlier subtree has supplied one.
+    abbrev Continue : List J → Tree I J (I → R) → Option (I → R) → Type ℓ → Type ℓ
+    Continue rows t none fresh = fresh
+    Continue rows t (some x) fresh = Checked rows x t
+
+    abbrev pub Start : List J → Tree I J (I → R) → Type ℓ
+    Start rows stopped = Unit
+    Start rows (impossible k) = Conflict rows
+    Start rows (bounded k) = Empty
+    Start rows (integer k y) = LP rows y × Whole y
+    Start rows (fork k i f l r s t) = Split rows i f l r × Start (l ∷ rows) s ×
+        Continue (r ∷ rows) t (initial s) (Start (r ∷ rows) t)
+
+    abbrev pub Conclusion : List J → Option (I → R) → Type ℓ
+    Conclusion rows none = (y : I → R) → Mixed rows y → ⊥
+    Conclusion rows (some y) = Optimum rows y
+
+    proceed : (rows : List J) (t : Tree I J (I → R)) (u : Option (I → R)) →
+        (Start rows t → Conclusion rows (initial t)) →
+        Continue rows t u (Start rows t) → Continue rows t u (Conclusion rows (initial t))
+    proceed rows t none fresh h = fresh h
+    proceed rows t (some x) fresh h = h
+
+    join : (rows : List J) (i : I) (f : ℤ) (l r : J) (t : Tree I J (I → R))
+        (u v : Option (I → R)) → Split rows i f l r → Conclusion (l ∷ rows) u →
+        Continue (r ∷ rows) t u (Conclusion (r ∷ rows) v) → Complete t →
+        Conclusion rows (resume u v t)
+    join rows i f l r t none none cut left right done = λ y hy. elim (cover rows i f l r cut y hy) [
+        inl h ↦ left y h
+      | inr h ↦ right y h ]
+    join rows i f l r t none (some z) cut left right done =
+        (forget rows r z right.0, λ y hy. elim (cover rows i f l r cut y hy) [
+            inl h ↦ absurd (left y h)
+          | inr h ↦ right.1 y h ])
+    join rows i f l r t (some x) v cut left right done =
+        let second = search (r ∷ rows) x t right done in
+        let best = combine rows i f l r x x (next t x) cut
+              (inr left.0, S.reflexive is (score x), left.1) second in
+        (elim best.0 [
+            inl keep ↦ subst (Mixed rows) (sym keep) (forget rows l x left.0)
+          | inr fresh ↦ fresh ], best.2)
+
+    pub unseeded : (rows : List J) (t : Tree I J (I → R)) →
+        Start rows t → Complete t → Conclusion rows (initial t)
+    unseeded rows stopped h done = absurd done
+    unseeded rows (impossible k) h done = λ y hy. empty rows h y hy.0
+    unseeded rows (bounded k) h done = elim h [ ]
+    unseeded rows (integer k y) h done =
+        (((relaxation rows y h.0).0, h.1), λ z hz. lower rows y h.0 z hz.0)
+    unseeded rows (fork k i f l r s t) h done =
+        join rows i f l r t (initial s) (initial t) h.0
+          (unseeded (l ∷ rows) s h.1 done.0)
+          (proceed (r ∷ rows) t (initial s) (λ z. unseeded (r ∷ rows) t z done.1) h.2)
+          done.1
+
+    -- The outer option is publication. Only some none claims conflict.
+    abbrev pub report : (rows : List J) (t : Tree I J (I → R)) →
+        ℕ → Option (Start rows t) → Option (Option (I → R))
+    report rows t limit none = none
+    report rows t limit (some ok) = attempt t limit (initial t)
+
+    pub unfinished : (rows : List J) (t : Tree I J (I → R)) (limit : ℕ)
+        (replay : Option (Start rows t)) →
+        (¬ Complete t) ⊎ (limit < cost t) → report rows t limit replay ≡ none
+    unfinished rows t limit none h = refl
+    unfinished rows t limit (some ok) h = deferred t limit (initial t) h
+
+    pub certified : (rows : List J) (t : Tree I J (I → R)) (limit : ℕ)
+        (replay : Option (Start rows t)) (v : Option (I → R)) → report rows t limit replay ≡ some v →
+        Ready t limit × Conclusion rows v
+    certified rows t limit none v eq = absurd (none-ne-some v eq)
+    certified rows t limit (some ok) v eq =
+        let h = (permitted t limit (initial t) v).0 eq in
+        (h.0, subst (Conclusion rows) h.1 (unseeded rows t ok h.0.0))

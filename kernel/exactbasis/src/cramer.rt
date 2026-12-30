@@ -1,0 +1,177 @@
+use crate::minors;
+ghost { use Rattle.exactbasis.specs.Cramer as C };
+ghost { from Rattle.exactbasis.specs.Horner use Bound };
+ghost { from RattleIntegers.Integer use eqb_ℤ };
+
+type Block = (u16, i16, i16, i16, i16);
+type Quad = (i64, i64, i64, i64);
+type Bins = ([Quad; 520], usize);
+
+// The narrow solve has already declined. Only dimensions one through
+// three have a padded 3x3 representation in this path.
+pub fn basis_retry(n: u32) -> bool
+    ensures { result ≡ true ↔ (0 < n × n ≤ 3) }
+{
+    n != 0 && n <= 3
+}
+
+pub fn review_basis_retry(n: u32) -> bool
+    ensures { result ≡ true ↔ (0 < n × n ≤ 3) }
+{
+    n == 1 || n == 2 || n == 3
+}
+
+fn shape(xs: &[Block], ys: &[Block], zs: &[Block]) -> bool
+    ensures { result ≡ true ↔ C.Shape xs.now ys.now zs.now }
+{
+    if xs.len() == 0 || ys.len() == 0 || zs.len() == 0 { return false; }
+    if xs.len() > 174 || ys.len() > 174 || zs.len() > 174 { return false; }
+    xs.len() * ys.len() * zs.len() <= 4096
+}
+
+// 173 full digits consume 2595 bits. Only five more bits are
+// available at the last position, for either input sign.
+fn fits(p: Block) -> bool
+    ensures { result ≡ true ↔ C.Fits p }
+{
+    if p.0 > 173 { return false; }
+    if p.0 < 173 { return true; }
+    p.1 > -32 && p.1 < 32 && p.2 > -32 && p.2 < 32
+        && p.3 > -32 && p.3 < 32 && p.4 > -32 && p.4 < 32
+}
+
+// Up to 4096 signed minors share a bin. Keep every replacement
+// determinant, even when the denominator component vanishes.
+fn add(out: &mut Bins, p: Block, q: Block, r: Block) -> bool
+    ensures { result ≡ true → out.new ≡ C.add out.old p q r }
+{
+    if !fits(p) || !fits(q) || !fits(r) { return false; }
+    let k = (p.0 + q.0 + r.0) as usize;
+    let m = minors(p.1,p.2,p.3,p.4,q.1,q.2,q.3,q.4,r.1,r.2,r.3,r.4);
+    let prior = out.0[k];
+    let Some(d) = prior.0.checked_add(m.0) else { return false; };
+    let Some(x) = prior.1.checked_add(m.1) else { return false; };
+    let Some(y) = prior.2.checked_add(m.2) else { return false; };
+    let Some(z) = prior.3.checked_add(m.3) else { return false; };
+    out.0[k] = (d,x,y,z);
+    if out.1 < k + 1 { out.1 = k + 1; }
+    true
+}
+
+fn third(out: &mut Bins, p: Block, q: Block, zs: &[Block]) -> bool
+    ensures { result ≡ true → out.new ≡ C.third out.old p q zs.now (length zs.now) }
+{
+    let mut i = 0usize;
+    while i < zs.len() {
+        if !add(out, p, q, zs[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn second(out: &mut Bins, p: Block, ys: &[Block], zs: &[Block]) -> bool
+    ensures { result ≡ true → out.new ≡ C.second out.old p ys.now zs.now (length ys.now) }
+{
+    let mut i = 0usize;
+    while i < ys.len() {
+        if !third(out, p, ys[i], zs) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn combine(out: &mut Bins, xs: &[Block], ys: &[Block], zs: &[Block]) -> bool
+    ensures { result ≡ true → out.new ≡ C.combine out.old xs.now ys.now zs.now (length xs.now) }
+{
+    let mut i = 0usize;
+    while i < xs.len() {
+        if !second(out, xs[i], ys, zs) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Bias by 2^62 before division so low digits are in [0,32768)
+// even when a column has borrowed from a later one. The high part
+// is signed again after removing 2^47.
+pub fn split(x: i64, carry: i64, flip: bool) -> Option<(i64, i64)>
+    ensures { (p : ℤ × ℤ) → result ≡ Some p → p ≡ C.split x carry flip }
+    ensures bounds {
+        (p : ℤ × ℤ) → result ≡ Some p →
+        (pos 0 ≤ℤ p.0) × (p.0 <ℤ pos 32768) × Bound p.1 }
+    ensures accepts {
+        (pos 0 -ℤ pos (2 ^ 60)) ≤ℤ x → x ≤ℤ pos (2 ^ 60) →
+        Bound carry → result ≢ None }
+    ensures exact {
+        (p : ℤ × ℤ) → result ≡ Some p →
+        p.0 +ℤ pos 32768 *ℤ p.1 ≡ cond flip (pos 0 -ℤ x) x +ℤ carry }
+{
+    if x < -1152921504606846976 || x > 1152921504606846976 { return None; }
+    if carry < -140737488355328 || carry > 140737488355328 { return None; }
+    let signed = if flip { -x } else { x };
+    let biased = (signed + carry + 4611686018427387904) as u64;
+    Some(((biased % 32768) as i64, (biased / 32768) as i64 - 140737488355328))
+}
+
+fn classify(carry: i64, empty: bool) -> u32
+    ensures { result ≡ C.sign carry empty }
+    ensures width { result ≤ 3 }
+{
+    if carry < 0 { return 3; }
+    if carry == 0 && empty { return 1; }
+    2
+}
+
+type Packet = [Quad; 521];
+
+fn all_zero(empty: bool, digit: i64) -> bool
+    ensures { result ≡ empty && eqb_ℤ digit (pos 0) }
+{
+    empty && digit == 0
+}
+
+fn finish(bins: &[Quad; 520], count: usize, out: &mut Packet, flip: bool) -> u32
+    ensures { result ≢ 0 → (out.new, result) ≡ C.packed out.old bins.now flip count }
+    ensures width { result ≤ 3 }
+{
+    if count > 520 { return 0; }
+    let mut carry = (0i64, 0i64, 0i64, 0i64);
+    let mut empty = true;
+    let mut i = 0usize;
+    while i < count {
+        let c = bins[i];
+        let Some(d) = split(c.0, carry.0, flip) else { return 0; };
+        let Some(x) = split(c.1, carry.1, flip) else { return 0; };
+        let Some(y) = split(c.2, carry.2, flip) else { return 0; };
+        let Some(z) = split(c.3, carry.3, flip) else { return 0; };
+        out[i] = (d.0, x.0, y.0, z.0);
+        carry = (d.1, x.1, y.1, z.1);
+        empty = all_zero(empty, d.0);
+        i += 1;
+    }
+    out[i] = carry;
+    classify(carry.0, empty)
+}
+
+// Zero declines an unsupported packet. The low two bits report a
+// zero determinant (1) or the original orientation (2 or 3). The
+// remaining bits count the digits preceding the signed high carry.
+pub fn cramer_basis(xs: &[Block], ys: &[Block], zs: &[Block], out: &mut Packet) -> u32
+    ensures { result ≢ 0 → C.Outcome xs.now ys.now zs.now out.old out.new result }
+{
+    if !shape(xs,ys,zs) { return 0; }
+    let mut bins = ([(0i64,0i64,0i64,0i64); 520], 0usize);
+    if !combine(&mut bins,xs,ys,zs) { return 0; }
+    let count = bins.1;
+    if count == 0 || count > 520 { return 0; }
+    let code = finish(&bins.0,count,out,false);
+    if code == 0 { return 0; }
+    if code == 3 && finish(&bins.0,count,out,true) != 2 { return 0; }
+    (count as u32) * 4 + code
+}
+
+pub fn review_cramer_basis(xs: &[Block], ys: &[Block], zs: &[Block], out: &mut Packet) -> u32
+    ensures { result ≢ 0 → C.Outcome xs.now ys.now zs.now out.old out.new result }
+{
+    cramer_basis(xs,ys,zs,out)
+}

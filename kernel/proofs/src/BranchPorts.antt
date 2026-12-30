@@ -1,0 +1,654 @@
+-- Driver priorities and spill admission from the same ordered occurrences.
+-- The four comparisons are observations of a rate, preserving signed zeros
+-- and the difference between a nonzero rate and one beyond the spill cutoff.
+from std.Bool use Bool, true, false, not, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.HLevel use Discrete
+from std.Bool use decide, decide_iff
+from native.Decide use ℕ_discrete
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr, ⊎_elim, ◌↔◌, ◌≢◌
+from std.Path use ◌≡◌, refl, ap, subst, sym, ◌∙◌
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-false_iff
+from native.Rat use ℚ, 𝟘, nat, nat_reflects, ≤_refl, nat_mono
+from Flow.Pruning use Listed, Either
+use Flow.MixedSearch as R
+use Flow.LexStages as L
+use Flow.SpillOptimalFace as O
+
+-- material, explicit, vent, demanded, consumed by another fixed/capped
+-- driver, negative, positive, above +eps, below -eps.
+abbrev pub Port : Type 0 → Type 0
+Port M = M × Bool × Bool × Bool × Bool × Bool × Bool × Bool × Bool
+
+mod _ {M : Type 0} where
+  abbrev pub consumesExplicit : List (Port M) → Bool
+  consumesExplicit [] = false
+  consumesExplicit (p ∷ ps) = (p.1 && p.5) || consumesExplicit ps
+
+  abbrev pub surplus : List (Port M) → Bool
+  surplus [] = false
+  surplus (p ∷ ps) = (p.2 && p.5) || surplus ps
+
+  abbrev pub demanded : List (Port M) → Bool
+  demanded [] = false
+  demanded (p ∷ ps) = (p.3 && p.6) || demanded ps
+
+  abbrev pub fixed : List (Port M) → Bool
+  fixed [] = false
+  fixed (p ∷ ps) = (p.4 && p.6) || fixed ps
+
+  abbrev pub supply : Bool → List (Port M) → Bool
+  supply breakpoint ps = consumesExplicit ps || breakpoint ||
+    (surplus ps && not (demanded ps) && not (fixed ps))
+
+  abbrev pub lower : Port M → Bool
+  lower p = p.2 && p.7
+
+  abbrev pub upper : Port M → Bool
+  upper p = p.2 && p.8
+
+  abbrev pub ordered : (Port M → Bool) → List (Port M) → List M
+  ordered keep [] = []
+  ordered keep (p ∷ ps) = cond (keep p) (p.0 ∷ ordered keep ps) (ordered keep ps)
+
+  -- Old priority uses early returns. In particular the fixed and demand
+  -- exceptions only apply to the internal surplus rule.
+  pub priority : (b : Bool) (ps : List (Port M)) →
+      supply b ps ≡ cond (consumesExplicit ps) true
+        (cond b true (surplus ps && not (demanded ps) && not (fixed ps)))
+  priority b ps = grind_qf
+
+  pub order : (test : Port M → Bool) (ps qs : List (Port M)) →
+      ordered test (ps ++ qs) ≡ ordered test ps ++ ordered test qs
+  order test [] qs = refl
+  order test (p ∷ ps) qs = step (test p) (order test ps qs)
+    where
+      step : (b : Bool) → ordered test (ps ++ qs) ≡ ordered test ps ++ ordered test qs →
+          cond b (p.0 ∷ ordered test (ps ++ qs)) (ordered test (ps ++ qs)) ≡
+          cond b (p.0 ∷ ordered test ps) (ordered test ps) ++ ordered test qs
+      step true ih = ap (p.0 ∷◌) ih
+      step false ih = ih
+
+  pub occurrence : (test : Port M → Bool) (ps : List (Port M)) (p : Port M)
+      (qs : List (Port M)) → test p ≡ true →
+      ordered test (ps ++ (p ∷ qs)) ≡ ordered test ps ++ (p.0 ∷ ordered test qs)
+  occurrence test ps p qs take =
+      order test ps (p ∷ qs) ∙ ap (λ b. ordered test ps ++
+        cond b (p.0 ∷ ordered test qs) (ordered test qs)) take
+
+-- Driver IDs have a fixed injective numbering. Counts are observed only
+-- through presence (including zero), never through numerical magnitude.
+-- A recipe stores its ordered own enumerable entries separately from
+-- the outcome of each direct consumer lookup
+-- (rate[m] ?? 0) < 0, as used by the original two scans.
+abbrev pub Rate : Type 0 → Type 0
+Rate M = M × Bool × Bool × Bool × Bool
+
+abbrev pub Recipe : Type 0 → Type 0
+Recipe M = List (Rate M) × (M → Bool)
+
+abbrev pub Driver : Type 0 → Type 0
+Driver M = ℕ × Option ℕ × Option ℕ × List (Recipe M)
+
+abbrev pub Source : Type 0 → Type 0
+Source M = (M → Bool) × (M → Bool) × (M → Bool)
+
+abbrev pub Breaks : Type 0
+Breaks = List (List (List ℕ))
+
+abbrev pub any : {A : Type 0} → (A → Bool) → List A → Bool
+any f [] = false
+any f (x ∷ xs) = f x || any f xs
+
+pub seen : {A : Type 0} (f : A → Bool) (xs : List A) →
+    any f xs ≡ true ↔ ((x : A) × Listed x xs × (f x ≡ true))
+seen f [] = ((λ h. absurd (grind_qf only h)),λ t. absurd t.1)
+seen f (x ∷ xs) =
+    let ih = seen f xs in
+    let step : (any f (x ∷ xs) ≡ true) ↔ ((f x ≡ true) ⊎ (any f xs ≡ true)) = grind_qf in
+    ((λ h. ⊎_elim (λ hx. (x, inl refl, hx))
+      (λ hx. let t = ih.0 hx in (t.0,inr t.1,t.2)) (step.0 h)),
+     λ t. step.1 (⊎_elim (λ e. inl (ap f (sym e) ∙ t.2))
+       (λ q. inr (ih.1 (t.0,q,t.2))) t.1))
+
+abbrev pub recipient : ℕ → Breaks → Bool
+recipient id = any (any (any (eqb id)))
+
+abbrev pub present : Option ℕ → Bool
+present none = false
+present (some _) = true
+
+mod _ {M : Type 0} where
+  abbrev pub qualifies : ℕ → M → Driver M → Bool
+  qualifies id m d = not (eqb d.0 id) &&
+    (present d.1 || present d.2) && any (λ r. r.1 m) d.3
+
+  abbrev pub uses : ℕ → List (Driver M) → M → Bool
+  uses id ds m = any (qualifies id m) ds
+
+  pub consumer : (id : ℕ) (ds : List (Driver M)) (m : M) →
+      uses id ds m ≡ true ↔
+        ((d : Driver M) × Listed d ds × (d.0 ≢ id) ×
+         ((present d.1 ≡ true) ⊎ (present d.2 ≡ true)) ×
+         ((r : Recipe M) × Listed r d.3 × (r.1 m ≡ true)))
+  consumer id ds m =
+      let witness = seen (qualifies id m) ds in
+      ((λ h. let t = witness.0 h in
+        let hit = (flags t.0).0 t.2 in
+        (t.0, t.1, (eqb-eq-false_iff t.0.0 id).0 hit.0, hit.1,
+         (seen (λ r. r.1 m) t.0.3).0 hit.2)),
+       λ t. witness.1 (t.0, t.1, (flags t.0).1 ((eqb-eq-false_iff t.0.0 id).1 t.2,
+         t.3, (seen (λ r. r.1 m) t.0.3).1 t.4)))
+    where
+      flags : (d : Driver M) → qualifies id m d ≡ true ↔
+          ((eqb d.0 id ≡ false) × ((present d.1 ≡ true) ⊎ (present d.2 ≡ true))
+           × (any (λ r. r.1 m) d.3 ≡ true))
+      flags d = grind_qf
+
+  abbrev pub tag : Source M → ℕ → List (Driver M) → Rate M → Port M
+  tag s id ds r = (r.0, s.0 r.0, s.1 r.0, s.2 r.0, uses id ds r.0, r.1, r.2, r.3, r.4)
+
+  abbrev pub pack : (Rate M → Port M) → List (Recipe M) → List (Port M)
+  pack f [] = []
+  pack f (r ∷ rs) = map f r.0 ++ pack f rs
+
+  abbrev pub find : ℕ → List (Driver M) → Option (Driver M)
+  find id [] = none
+  find id (d ∷ ds) = cond (eqb d.0 id) (some d) (find id ds)
+
+  abbrev pub prepare : Source M → List (Driver M) → Breaks → ℕ →
+      Option (Driver M) → Bool × List (Port M)
+  prepare s ds bs id none = (false,[])
+  prepare s ds bs id (some d) = (recipient id bs, pack (tag s id ds) d.3)
+
+  abbrev pub batch : Source M → List (Driver M) → Breaks → ℕ → Bool × List (Port M)
+  batch s ds bs id = prepare s ds bs id (find id ds)
+
+  -- No catch-all for an absent driver, even if the ID is listed as a
+  -- recipient. Later records with that ID cannot shadow the first match.
+  pub missing : (s : Source M) (ds : List (Driver M)) (bs : Breaks) (id : ℕ) →
+      find id ds ≡ none → batch s ds bs id ≡ (false,[])
+  missing s ds bs id absent = ap (prepare s ds bs id) absent
+
+  pub first : (id : ℕ) (before : List (Driver M)) (d : Driver M) (after : List (Driver M)) →
+      any (λ a. eqb a.0 id) before ≡ false → d.0 ≡ id →
+      find id (before ++ (d ∷ after)) ≡ some d
+  first id [] d after gap hit =
+      let same : eqb d.0 id ≡ true = grind_qf in rw same refl
+  first id (x ∷ xs) d after gap hit =
+      let miss : eqb x.0 id ≡ false = grind_qf only gap in
+      rw miss (first id xs d after (grind_qf only gap) hit)
+
+  abbrev pub scan : (Rate M → Bool) → List (Recipe M) → Bool
+  scan f = any (λ r. any f r.0)
+
+  abbrev pub legacy : Source M → List (Driver M) → ℕ → Bool → List (Recipe M) → Bool
+  legacy s ds id recipientHit rs =
+      cond (scan (λ r. r.1 && s.0 r.0) rs) true
+        (cond recipientHit true
+          (scan (λ r. r.1 && s.1 r.0) rs &&
+           not (scan (λ r. r.2 && s.2 r.0) rs) &&
+           not (scan (λ r. r.2 && uses id ds r.0) rs)))
+
+  four : (s : Source M) (ds : List (Driver M)) (id : ℕ) (xs : List (Rate M))
+      (tail : List (Port M)) →
+      let ps = map (tag s id ds) xs ++ tail in
+      (consumesExplicit ps ≡ (any (λ r. r.1 && s.0 r.0) xs || consumesExplicit tail)) ×
+      (surplus ps ≡ (any (λ r. r.1 && s.1 r.0) xs || surplus tail)) ×
+      (demanded ps ≡ (any (λ r. r.2 && s.2 r.0) xs || demanded tail)) ×
+      (fixed ps ≡ (any (λ r. r.2 && uses id ds r.0) xs || fixed tail))
+  four s ds id [] tail = (refl,refl,refl,refl)
+  four s ds id (x ∷ xs) tail =
+      let ih = four s ds id xs tail in
+      (grind_qf only ih.0, grind_qf only ih.1, grind_qf only ih.2, grind_qf only ih.3)
+
+  pub fields : (s : Source M) (ds : List (Driver M)) (id : ℕ) (rs : List (Recipe M)) →
+      let ps = pack (tag s id ds) rs in
+      (consumesExplicit ps ≡ scan (λ r. r.1 && s.0 r.0) rs) ×
+      (surplus ps ≡ scan (λ r. r.1 && s.1 r.0) rs) ×
+      (demanded ps ≡ scan (λ r. r.2 && s.2 r.0) rs) ×
+      (fixed ps ≡ scan (λ r. r.2 && uses id ds r.0) rs)
+  fields s ds id [] = (refl,refl,refl,refl)
+  fields s ds id (r ∷ rs) =
+      let h = four s ds id r.0 (pack (tag s id ds) rs) in
+      let t = fields s ds id rs in
+      (h.0 ∙ ap (any (λ k. k.1 && s.0 k.0) r.0 ||◌) t.0,
+       h.1 ∙ ap (any (λ k. k.1 && s.1 k.0) r.0 ||◌) t.1,
+       h.2 ∙ ap (any (λ k. k.2 && s.2 k.0) r.0 ||◌) t.2,
+       h.3 ∙ ap (any (λ k. k.2 && uses id ds k.0) r.0 ||◌) t.3)
+
+  pub direction : (s : Source M) (ds : List (Driver M)) (bs : Breaks)
+      (id : ℕ) (d : Driver M) → find id ds ≡ some d →
+      let b = batch s ds bs id in supply b.0 b.1 ≡ legacy s ds id (recipient id bs) d.3
+  direction s ds bs id d found =
+      let h = fields s ds id d.3 in
+      let t = pack (tag s id ds) d.3 in
+      ap (λ pair. supply pair.0 pair.1) (ap (prepare s ds bs id) found) ∙
+      priority (recipient id bs) t ∙ (rw (h.0,h.1,h.2,h.3) refl)
+
+-- Insertion-ordered sets. The model keeps the whole list so a membership
+-- proof cannot silently permute old outlets or repeated new materials.
+mod _ {M : Type 0} (eq : Discrete M) where
+  abbrev pub has : List M → M → Bool
+  has xs m = any (λ a. decide (eq m a)) xs
+
+  abbrev pub add : List M → M → List M
+  add old m = cond (has old m) old (old ++ [ m ])
+
+  abbrev pub merge : List M → List M → List M
+  merge old [] = old
+  merge old (m ∷ ms) = merge (add old m) ms
+
+  abbrev pub admit : List M → Bool → List (Port M) → List M
+  admit old side ps = merge old (ordered (cond side lower upper) ps)
+
+  -- Legacy visit loop. The raw entries are traversed in recipe order,
+  -- updating the set immediately for every applicable rate.
+  abbrev pub visit : List M → Bool → (M → Bool) → List (Rate M) → List M
+  visit old side vent [] = old
+  visit old side vent (r ∷ rs) =
+      visit (cond (vent r.0 && cond side r.3 r.4) (add old r.0) old) side vent rs
+
+  abbrev pub original : List M → Bool → (M → Bool) → List (Recipe M) → List M
+  original old side vent [] = old
+  original old side vent (r ∷ rs) = original (visit old side vent r.0) side vent rs
+
+  pub concatenated : (old xs ys : List M) →
+      merge old (xs ++ ys) ≡ merge (merge old xs) ys
+  concatenated old [] ys = refl
+  concatenated old (x ∷ xs) ys = concatenated (add old x) xs ys
+
+  one : (old : List M) (p : Port M) (f : Port M → Bool) (ps : List (Port M)) →
+      merge old (ordered f (p ∷ ps)) ≡ merge (cond (f p) (add old p.0) old) (ordered f ps)
+  one old p f ps = select (f p)
+    where
+      select : (b : Bool) →
+          merge old (cond b (p.0 ∷ ordered f ps) (ordered f ps)) ≡
+          merge (cond b (add old p.0) old) (ordered f ps)
+      select true = refl
+      select false = refl
+
+  entries : (s : Source M) (ds : List (Driver M)) (id : ℕ)
+      (old : List M) (side : Bool) (rs : List (Rate M)) →
+      admit old side (map (tag s id ds) rs) ≡ visit old side s.1 rs
+  entries s ds id old side [] = refl
+  entries s ds id old true (r ∷ rs) =
+      one old (tag s id ds r) lower (map (tag s id ds) rs) ∙
+      entries s ds id (cond (s.1 r.0 && r.3) (add old r.0) old) true rs
+  entries s ds id old false (r ∷ rs) =
+      one old (tag s id ds r) upper (map (tag s id ds) rs) ∙
+      entries s ds id (cond (s.1 r.0 && r.4) (add old r.0) old) false rs
+
+  pub recipes : (s : Source M) (ds : List (Driver M)) (id : ℕ)
+      (old : List M) (side : Bool) (rs : List (Recipe M)) →
+      admit old side (pack (tag s id ds) rs) ≡ original old side s.1 rs
+  recipes s ds id old side [] = refl
+  recipes s ds id old side (r ∷ rs) =
+      let f = cond side lower upper in
+      let head = map (tag s id ds) r.0 in
+      let tail = pack (tag s id ds) rs in
+      ap (merge old) (order f head tail) ∙
+      concatenated old (ordered f head) (ordered f tail) ∙
+      ap (λ acc. admit acc side tail) (entries s ds id old side r.0) ∙
+      recipes s ds id (visit old side s.1 r.0) side rs
+
+  pub spills : (s : Source M) (ds : List (Driver M)) (bs : Breaks)
+      (id : ℕ) (d : Driver M) → find id ds ≡ some d → (old : List M) (side : Bool) →
+      admit old side (batch s ds bs id).1 ≡ original old side s.1 d.3
+  spills s ds bs id d found old side =
+      ap (λ q. admit old side (prepare s ds bs id q).1) found ∙
+      recipes s ds id old side d.3
+
+  push : (xs : List M) (m v : M) →
+      has (xs ++ [ m ]) v ≡ (has xs v || decide (eq v m))
+  push [] m v = grind_qf
+  push (x ∷ xs) m v = grind_qf only (push xs m v)
+
+  pub added : (xs : List M) (m v : M) →
+      has (add xs m) v ≡ (has xs v || decide (eq v m))
+  added xs m v = apply (has xs m) refl
+    where
+      apply : (b : Bool) → has xs m ≡ b →
+          has (cond b xs (xs ++ [ m ])) v ≡ (has xs v || decide (eq v m))
+      apply false _ = push xs m v
+      apply true h =
+          let hit : decide (eq v m) ≡ true → has xs v ≡ true =
+                λ e. ap (has xs) ((decide_iff (eq v m)).0 e) ∙ h in
+          grind_qf only hit
+
+  pub membership : (xs ys : List M) (v : M) →
+      has (merge xs ys) v ≡ (has xs v || has ys v)
+  membership xs [] v = grind_qf
+  membership xs (m ∷ ms) v =
+      membership (add xs m) ms v ∙ (grind_qf only (added xs m v))
+
+  -- Dropping a repeated entry is sound only after an earlier insertion.
+  pub duplicate : (old before : List M) (m : M) (after : List M) →
+      has old m || has before m ≡ true →
+      merge old (before ++ (m ∷ after)) ≡ merge old (before ++ after)
+  duplicate old before m after included =
+      let h = membership old before m ∙ included in
+      concatenated old before (m ∷ after) ∙
+      ap (λ same. merge (cond same (merge old before) (merge old before ++ [ m ])) after) h ∙
+      sym (concatenated old before after)
+
+  -- Test an outlet list against the original set. A successful test
+  -- implies literal list equality after the entire sequence of insertions.
+  abbrev pub covered : List M → List M → Bool
+  covered old [] = true
+  covered old (m ∷ ms) = has old m && covered old ms
+
+  pub unchanged : (old ms : List M) → covered old ms ≡ true ↔ merge old ms ≡ old
+  unchanged old [] = ((λ _. refl), λ _. refl)
+  unchanged old (m ∷ ms) =
+      let ih = unchanged old ms in
+      let stays : has old m ≡ true → merge old (m ∷ ms) ≡ merge old ms =
+            λ h. ap (λ b. merge (cond b old (old ++ [ m ])) ms) h in
+      ((λ h. stays (grind_qf only h) ∙ ih.0 (grind_qf only h)),
+       λ h. let hit : has old m ≡ true =
+                grind_qf only ((sym (ap (λ xs. has xs m) h) ∙ membership old (m ∷ ms) m),
+                    (decide_iff (eq m m)).1 refl) in
+             let tail = ih.1 (sym (stays hit) ∙ h) in grind_qf only (hit,tail))
+
+  -- In spill.stable, the two side flags jointly mean |rate| > eps.
+  -- A pinned driver is skipped by stable below, never by admit itself.
+  abbrev pub settled : List M → List (Port M) → Bool
+  settled old [] = true
+  settled old (p ∷ ps) =
+      (not (p.2 && (p.7 || p.8)) || has old p.0) && settled old ps
+
+  include : (old : List M) (p : Port M) (ms : List M) (b : Bool) →
+      covered old (cond b (p.0 ∷ ms) ms) ≡ ((not b || has old p.0) && covered old ms)
+  include old p ms false = refl
+  include old p ms true = refl
+
+  pair : (old : List M) (ps : List (Port M)) →
+      settled old ps ≡ (covered old (ordered lower ps) && covered old (ordered upper ps))
+  pair old [] = refl
+  pair old (p ∷ ps) = grind_qf only (pair old ps,
+      include old p (ordered lower ps) (lower p), include old p (ordered upper ps) (upper p))
+
+  pub both : (old : List M) (ps : List (Port M)) →
+      settled old ps ≡ true ↔ ((admit old true ps ≡ old) × (admit old false ps ≡ old))
+  both old ps =
+      let a = unchanged old (ordered lower ps) in let b = unchanged old (ordered upper ps) in
+      let h = pair old ps in
+      ((λ q. (a.0 (grind_qf only (h,q)), b.0 (grind_qf only (h,q)))),
+       λ t. grind_qf only (h, a.1 t.0, b.1 t.1))
+
+  abbrev pub stable : List M → (ℕ → Bool) → (ℕ → List (Port M)) → List ℕ → Bool
+  stable old pin table [] = true
+  stable old pin table (i ∷ ids) =
+      (pin i || settled old (table i)) && stable old pin table ids
+
+  -- sharedSearchSpills starts with the whole vent set in the shared
+  -- search. Every tag still tests that very set.
+  shared-row : (s : Source M) (ds : List (Driver M)) (id : ℕ)
+      (old : List M) → ((m : M) → s.1 m ≡ true → has old m ≡ true) →
+      (xs : List (Rate M)) (tail : List (Port M)) → settled old tail ≡ true →
+      settled old (map (tag s id ds) xs ++ tail) ≡ true
+  shared-row s ds id old opens [] tail h = h
+  shared-row s ds id old opens (x ∷ xs) tail h =
+      grind_qf only (opens x.0,shared-row s ds id old opens xs tail h)
+
+  shared-rows : (s : Source M) (ds : List (Driver M)) (id : ℕ)
+      (old : List M) → ((m : M) → s.1 m ≡ true → has old m ≡ true) →
+      (rs : List (Recipe M)) → settled old (pack (tag s id ds) rs) ≡ true
+  shared-rows s ds id old opens [] = refl
+  shared-rows s ds id old opens (r ∷ rs) =
+      shared-row s ds id old opens r.0 (pack (tag s id ds) rs) (shared-rows s ds id old opens rs)
+
+  pub shared : (s : Source M) (ds : List (Driver M)) (bs : Breaks)
+      (old : List M) → ((m : M) → s.1 m ≡ true → has old m ≡ true) →
+      (pin : ℕ → Bool) (ids : List ℕ) →
+      stable old pin (λ id. (batch s ds bs id).1) ids ≡ true
+  shared s ds bs old opens pin [] = refl
+  shared s ds bs old opens pin (i ∷ ids) =
+      let all = current (find i ds) in
+      grind_qf only (all, shared s ds bs old opens pin ids)
+    where
+      current : (found : Option (Driver M)) → settled old (prepare s ds bs i found).1 ≡ true
+      current none = refl
+      current (some d) = shared-rows s ds i old opens d.3
+
+  pub local : (old : List M) (pin : ℕ → Bool) (table : ℕ → List (Port M))
+      (ids : List ℕ) (i : ℕ) (side : Bool) → stable old pin table ids ≡ true →
+      Listed i ids → pin i ≡ false → admit old side (table i) ≡ old
+  local old pin table [] i side h member free = absurd member
+  local old pin table (j ∷ js) i side h member free =
+      ⊎_elim take (λ m. local old pin table js i side (grind_qf only h) m free) member
+    where
+      take : i ≡ j → admit old side (table i) ≡ old
+      take e =
+          let available = sym (ap pin e) ∙ free in
+          let ok = ap (λ k. settled old (table k)) e ∙ (grind_qf only (h,available)) in
+          pick side ((both old (table i)).0 ok)
+        where
+          pick : (d : Bool) → ((admit old true (table i) ≡ old) × (admit old false (table i) ≡ old))
+              → admit old d (table i) ≡ old
+          pick true t = t.0
+          pick false t = t.1
+
+  -- Only splits of originally unpinned axes are covered. An event log
+  -- may contain any number of later splits on the same driver.
+  abbrev pub run : (ℕ → List (Port M)) → List M → List (ℕ × Bool) → List M
+  run table old [] = old
+  run table old (a ∷ rest) = run table (admit old a.1 (table a.0)) rest
+
+abbrev pub Legal : (ℕ → Bool) → List ℕ → List (ℕ × Bool) → Type 0
+Legal pin ids [] = Unit
+Legal pin ids (a ∷ rest) = Listed a.0 ids × (pin a.0 ≡ false) × Legal pin ids rest
+
+mod _ {M : Type 0} (eq : Discrete M) (old : List M)
+    (pin : ℕ → Bool) (table : ℕ → List (Port M)) (ids : List ℕ) where
+  pub descend : stable eq old pin table ids ≡ true →
+      (path : List (ℕ × Bool)) → Legal pin ids path → run eq table old path ≡ old
+  descend h [] ok = refl
+  descend h (a ∷ rest) ok =
+      ap (λ xs. run eq table xs rest) (local eq old pin table ids a.0 a.1 h ok.0 ok.1)
+        ∙ descend h rest ok.2
+
+  -- Changed permissions are a separate mathematical hypothesis from
+  -- objective quality. Constraints retained by solveNode are included
+  -- in parent. Extra restrictions on descendants are allowed.
+  abbrev pub Below : {A : Type 0} → (List M → A → Type 0) → (List (ℕ × Bool) → A → Type 0) → A → Type 0
+  Below parent further x = (path : List (ℕ × Bool)) × Legal pin ids path ×
+      parent (run eq table old path) x × further path x
+
+  -- A proved lexicographic bound and an exact strict gap suffice. A
+  -- preference bit, a floating comparison or a tied bound alone do not.
+  pub prune : {A : Type 0} (fs : List (A → ℚ)) (parent : List M → A → Type 0)
+      (further : List (ℕ × Bool) → A → Type 0) (kept : A → Type 0) (z bound : A) →
+      stable eq old pin table ids ≡ true → kept z → L.Lex fs z bound → ¬ L.Lex fs bound z →
+      ((x : A) → parent old x → L.Lex fs bound x) →
+      O.Same (L.Optimal fs (Either kept (Below parent further))) (L.Optimal fs kept)
+  prune {A} fs parent further kept z bound still kz better strict price x =
+      ((λ h. (⊎_elim (λ k. k)
+         (λ q. absurd (strict (O.transitive fs bound x z (lower-bound x q) (h.1 z (inl kz))))) h.0,
+         λ y k. h.1 y (inl k))),
+       λ h. (inl h.0, λ y. ⊎_elim (h.1 y) (λ q.
+         O.transitive fs x bound y (O.transitive fs x z bound (h.1 z kz) better) (lower-bound y q))))
+    where
+      lower-bound : (y : A) → Below parent further y → L.Lex fs bound y
+      lower-bound y q = price y
+          (subst (λ outlets. parent outlets y) (descend still q.0 q.1) q.2)
+
+-- Full-vector exclusion fixes earlier counts but opens outlets for
+-- the one differing coordinate only. smaller is the upper (≤ k−1)
+-- branch, larger the lower (≥ k+1) one. Decreasing zero has no child
+-- by MixedSearch.Decrease. The budget may stop before covering all paths.
+mod _ {M : Type 0} (eq : Discrete M) (old : List M) (table : ℕ → List (Port M)) where
+  abbrev pub outlets : List ℕ → R.Side → List M
+  outlets [] side = old
+  outlets (i ∷ ids) R.smaller = admit eq old false (table i)
+  outlets (i ∷ ids) R.larger = admit eq old true (table i)
+  outlets (i ∷ ids) (R.later side) = outlets ids side
+
+  pub grows : (ids : List ℕ) (side : R.Side) (m : M) →
+      has eq old m ≡ true → has eq (outlets ids side) m ≡ true
+  grows [] side m hit = hit
+  grows (i ∷ ids) R.smaller m hit = membership eq old (ordered upper (table i)) m ∙ (rw hit refl)
+  grows (i ∷ ids) R.larger m hit = membership eq old (ordered lower (table i)) m ∙ (rw hit refl)
+  grows (i ∷ ids) (R.later side) m hit = grows ids side m hit
+
+  pub pinned : (pin : ℕ → Bool) (ids : List ℕ) (side : R.Side) (k r : ℕ → ℕ) →
+      stable eq old pin table ids ≡ true →
+      ((i : ℕ) → pin i ≡ true → k i ≡ r i) →
+      R.Match k r ids side → outlets ids side ≡ old
+  pinned pin [] side k r locked agree h = absurd h
+  pinned pin (i ∷ ids) R.smaller k r locked agree h =
+      local eq old pin table (i ∷ ids) i false locked (inl refl) (grind_qf only (h,agree i))
+  pinned pin (i ∷ ids) R.larger k r locked agree h =
+      local eq old pin table (i ∷ ids) i true locked (inl refl) (grind_qf only (h,agree i))
+  pinned pin (i ∷ ids) (R.later side) k r locked agree h =
+      pinned pin ids side k r (grind_qf only locked) agree h.1
+
+mod _ {M C : Type 0} (eq : Discrete M)
+    (hard : (C → ℚ) → Type 0) (use-port : (C → ℚ) → M → ℚ) where
+  -- hard contains all retained source rows and inherited bounds on the
+  -- common columns. Closed optional outlets have zero flow.
+  abbrev pub Feasible : List M → (C → ℚ) → Type 0
+  Feasible opened x =
+      hard x × ((m : M) → use-port x m ≢ 𝟘 → has eq opened m ≡ true)
+
+  abbrev pub Child : List M → (ℕ → List (Port M)) → (ℕ → List C) →
+      (ℕ → ℕ) → List ℕ → (C → ℚ) → R.Side → Type 0
+  Child old table columns r ids x side =
+      Feasible (outlets eq old table ids side) x × R.PrefixRows columns x r ids side
+
+  -- Every DIFFERENT feasible integer vector remains covered, even if
+  -- permissions expand. The witness is the unique matching branch,
+  -- independently of which direction was visited first.
+  pub cover : (old : List M) (table : ℕ → List (Port M)) (columns : ℕ → List C)
+      (r : ℕ → ℕ) (ids : List ℕ) (x : C → ℚ) (k : ℕ → ℕ) →
+      R.Integral columns x k → Feasible old x → ¬ R.EqualOn k r ids →
+      (side : R.Side) × Child old table columns r ids x side ×
+        ((other : R.Side) → Child old table columns r ids x other → side ≡ other)
+  cover old table columns r ids x k integral feasible diff =
+      let t = (R.complement k r ids).1 diff in
+      let law = R.prefixRowsExact columns x r k integral ids in
+      (t.0, ((feasible.0, λ m nz. grows eq old table ids t.0 m (feasible.1 m nz)),
+        (law t.0).0 t.1),
+       λ other h. R.uniqueBranch k r ids t.0 other t.1 ((law other).1 h.1))
+
+  -- With a stable outlet set and matching fixed counts, these children
+  -- have exactly the original feasible vectors minus the excluded slice.
+  pub exact : (old : List M) (pin : ℕ → Bool) (table : ℕ → List (Port M))
+      (columns : ℕ → List C) (r : ℕ → ℕ) (ids : List ℕ) (x : C → ℚ) (k : ℕ → ℕ) →
+      R.Integral columns x k → stable eq old pin table ids ≡ true →
+      ((i : ℕ) → pin i ≡ true → k i ≡ r i) →
+      (Feasible old x × (¬ R.EqualOn k r ids)) ↔
+        ((side : R.Side) × Child old table columns r ids x side)
+  exact old pin table columns r ids x k integral stable-ok agree =
+      ((λ h. let t = cover old table columns r ids x k integral h.0 h.1 in (t.0,t.1)),
+       λ t. let ok = (R.prefixRowsExact columns x r k integral ids t.0).1 t.1.1 in
+         let same = pinned eq old table pin ids t.0 k r stable-ok agree ok in
+         (subst (λ opened. Feasible opened x) same t.1.0, (R.complement k r ids).0 (t.0,ok)))
+
+  -- Rejection is an obligation on the entire continuous slice. It can
+  -- be supplied by MixedSearch.rejectByConflict with a covering LP.
+  -- This is a theorem about all children, before any budget truncation.
+  pub exclusion : (old : List M) (pin : ℕ → Bool) (table : ℕ → List (Port M))
+      (columns : ℕ → List C) (r : ℕ → ℕ) (ids : List ℕ)
+      (counts : (C → ℚ) → ℕ → ℕ) (fs : List ((C → ℚ) → ℚ)) →
+      let admitted : (C → ℚ) → Type 0 = λ x. R.Integral columns x (counts x) ×
+          ((i : ℕ) → pin i ≡ true → counts x i ≡ r i) in
+      let parent : (C → ℚ) → Type 0 = λ x. admitted x × Feasible old x in
+      let union : (C → ℚ) → Type 0 = λ x. admitted x × ((side : R.Side) × Child old table columns r ids x side) in
+      stable eq old pin table ids ≡ true → R.Rejected parent counts ids r →
+      O.Same parent union × O.Same (L.Optimal fs parent) (L.Optimal fs union)
+  exclusion old pin table columns r ids counts fs still bad =
+      (same,O.optimal-same fs parent union same)
+    where
+      admitted : (C → ℚ) → Type 0
+      admitted x = R.Integral columns x (counts x) ×
+          ((i : ℕ) → pin i ≡ true → counts x i ≡ r i)
+      parent : (C → ℚ) → Type 0
+      parent x = admitted x × Feasible old x
+      union : (C → ℚ) → Type 0
+      union x = admitted x × ((side : R.Side) × Child old table columns r ids x side)
+      same : O.Same parent union
+      same x = ((λ h. (h.0, (exact old pin table columns r ids x (counts x) h.0.0 still h.0.1).0
+                     (h.1, bad x h))),
+                λ t. (t.0, ((exact old pin table columns r ids x (counts x) t.0.0 still t.0.1).1 t.1).0))
+
+-- Concrete observations. Material 3 occurs twice as a large output
+-- and once as an input, 7 is repeated from the caller's initial set.
+-- Material 9 is a tiny negative input, relevant to scheduling only.
+abbrev pub main : Driver ℕ
+main = (0,none,none,
+    [ ([ (3,false,true,true,false), (7,false,true,true,false),
+         (9,true,false,false,false) ], λ m. eqb m 9),
+      ([ (3,true,false,false,true), (4,false,true,true,false) ], λ m. eqb m 3),
+      ([ (3,false,true,true,false) ], λ _. false) ])
+
+abbrev pub cap-zero : ℕ → Driver ℕ
+cap-zero id = (id,none,some 0,[ ([ (4,true,false,false,true) ], λ m. eqb m 4) ])
+
+abbrev pub sample : Source ℕ
+sample = (λ _. false, λ _. true, λ _. false)
+
+pub repeated :
+    let ps = (batch sample [ main ] [] 0).1 in
+    (ordered lower ps ≡ [ 3,7,4,3 ]) × (ordered upper ps ≡ [ 3 ]) ×
+    (admit ℕ_discrete [ 7,1 ] true ps ≡ [ 7,1,3,4 ]) ×
+    (admit ℕ_discrete [ 7,1 ] false ps ≡ [ 7,1,3 ]) ×
+    (settled ℕ_discrete [ 7,1,3 ] ps ≡ false) ×
+    (settled ℕ_discrete [ 7,1,3,4 ] ps ≡ true)
+unfolding decide ℕ_discrete
+repeated = (refl,refl,refl,refl,refl,refl)
+
+abbrev pub try-upper : Source ℕ → List (Driver ℕ) → Breaks → ℕ → Bool
+try-upper s ds bs i = let b = batch s ds bs i in supply b.0 b.1
+
+pub overrides :
+    let same-id = [ main, cap-zero 0 ] in
+    let other = [ main, cap-zero 1 ] in
+    let demand : Source ℕ = (sample.0, sample.1, eqb 4) in
+    let tiny : Source ℕ = (eqb 9, sample.1, eqb 4) in
+    let bp : Breaks = [ [ [ 0,2 ] ] ] in
+    (try-upper sample same-id [] 0 ≡ true) ×
+    (try-upper sample other [] 0 ≡ false) ×
+    (try-upper demand same-id [] 0 ≡ false) ×
+    (try-upper tiny other [] 0 ≡ true) ×
+    (try-upper demand other bp 0 ≡ true) ×
+    (try-upper demand other bp 2 ≡ false)
+overrides = (refl,refl,refl,refl,refl,refl)
+
+
+-- Counterexample to transferring an old bound across an opening.
+-- Minimize a single exact cost. At this node the idle choice costs 2.
+-- The producing choice costs 0 but needs a new outlet, opened by lower.
+-- A separate retained plan costs 1. Its advantage over the node bound
+-- disappears when that extra column is permitted.
+abbrev pub choices : List ℕ → ℕ → Type 0
+choices ms x = (x ≡ 2) ⊎ ((x ≡ 0) × (has ℕ_discrete ms 3 ≡ true))
+
+abbrev pub trial : ℕ → List (Port ℕ)
+trial i = (batch sample [ main ] [] i).1
+
+abbrev pub unpinned : ℕ → Bool
+unpinned i = false
+
+abbrev pub branch : ℕ → Type 0
+branch = Below ℕ_discrete [] unpinned trial [ 0 ] choices
+    (λ path x. (path ≡ [ (0,true) ]) × (x ≡ 0))
+
+pub expansion :
+    (stable ℕ_discrete [] unpinned trial [ 0 ] ≡ false) ×
+    L.Optimal [ nat ] (choices []) 2 × L.Lex [ nat ] 1 2 × (¬ L.Lex [ nat ] 2 1) ×
+    branch 0 × L.Optimal [ nat ] (λ x. x ≡ 1) 1 ×
+    (¬ L.Optimal [ nat ] (Either (λ x. x ≡ 1) branch) 1)
+unfolding decide ℕ_discrete
+expansion =
+    let child : branch 0 = ([ (0,true) ], (inl refl,refl,tt), inr (refl,refl), (refl,refl)) in
+    (refl,(inl refl,λ y h. ⊎_elim (λ e. subst (L.Lex [ nat ] 2) (sym e) (same 2))
+        (λ t. absurd (grind_qf only t.1)) h),
+     (nat_mono 1 2 omega, λ _. tt), (λ h. omega only (nat_reflects 2 1 h.0)),
+     child,(refl, λ y e. subst (L.Lex [ nat ] 1) (sym e) (same 1)),
+     λ h. omega only (nat_reflects 1 0 (h.1 0 (inr child)).0))
+  where
+    same : (i : ℕ) → L.Lex [ nat ] i i
+    same i = (≤_refl (nat i),λ _. tt)

@@ -1,0 +1,696 @@
+-- The adapter independently replays a proposed square-free certificate.
+-- No successful Wasm status, memory integrity or primality assumption
+-- is needed for soundness. Numbers here are the unsigned integer values
+-- at the adapter boundary. The bounds justify the Number intermediates.
+use SquareFreeSpec as S
+use Flow.SquareFreeChecked as F
+use Flow.SquareFreeResidue as L
+use Flow.ModularSquareFree as M
+use Flow.SturmChain as J
+use Flow.TaylorShiftValue as T
+use Flow.TaylorShiftChecked as W
+use Flow.PowerImage as P
+use Flow.IsolatedImage as I
+use Flow.CadSpecialization as C
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘, rat, ◌+◌ as ◌+ᵣ◌
+from reals.Field.FieldLaws use zero-mul, add-zero
+use native.Rat as Q
+from Flow.CompactBase use ExcludedMiddle
+from Prim.Native.Nat use ℕ, zero, suc, bit_and, shift_right, shift_right-div,
+    ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ
+from native.Bool use leb, leb-eq-true_iff, ltb, eqb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-true_iff
+from native.Gcd use gcd
+from native.List use length, get_or, set, set-get_or, get_or-set-ne
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, and-eq-true_iff, false≢true
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌, ◌↔◌
+from std.Path use ◌≡◌, ◌∙◌, refl, sym, ap, ap₂, subst
+from std.Option use Option, none, some
+from native.Bits use bit_and-two-pow-sub-one
+from native.Decide use dec_lt
+
+-- Only literal 1 and 2 are meaningful codes. Non-natural replies
+-- rejected by the adapter and unobservable calls are represented by none.
+abbrev pub Reply : Type 0
+Reply = Option ℕ
+
+abbrev Vec : Type 0
+Vec = List ℕ
+
+abbrev high : ℕ → ℕ
+high u = shift_right u 16
+
+abbrev low : ℕ → ℕ
+low u = bit_and u 65535
+
+abbrev upper : ℕ → ℕ → ℕ → ℕ → ℕ
+upper x y u v = x * high u + y * high v
+
+abbrev lower : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+lower m x y u v = upper x y u v % m * 65536 + x * low u + y * low v
+
+digits : (u : ℕ) → high u * 65536 + low u ≡ u
+digits u = ap₂ ◌+◌ (ap (◌* 65536) (shift_right-div u 16)) (bit_and-two-pow-sub-one 16 u)
+    ∙ N.div-add-mod' u 65536
+
+decompose : (x u : ℕ) → x * high u * 65536 + x * low u ≡ x * u
+decompose x u = ap (◌+ x * low u) (N.mul_assoc x (high u) 65536)
+    ∙ sym (N.mul-add _ _ _) ∙ ap (x *◌) (digits u)
+
+plus : (m a b c : ℕ) → a % m ≡ b % m → (a + c) % m ≡ (b + c) % m
+plus m a b c h =
+    sym (N.mod-add-mod a m c) ∙ ap (λ z. (z + c) % m) h ∙ N.mod-add-mod b m c
+
+-- The replay uses two unsigned 16-bit pieces and reduces the upper
+-- dot product first. This identity even holds for composite moduli.
+pub split : (m x y u v : ℕ) → lower m x y u v % m ≡ (x * u + v * y) % m
+split m x y u v =
+    let k = upper x y u v in
+    let r : k * 65536 + x * low u + y * low v ≡ x * u + v * y =
+        omega only (N.add-mul (x * high u) (y * high v) 65536,
+           decompose x u,decompose y v,N.mul_comm v y) in
+    plus m _ _ (y * low v) (plus m _ _ (x * low u) (N.mod-mul-mod k 65536 m))
+       ∙ ap (◌% m) r
+
+part : (x u : ℕ) → x ≤ 2147483647 → u ≤ 2147483647 →
+    (x * high u ≤ 2147483647 * 32767) × (x * low u ≤ 2147483647 * 65535)
+part x u hx hu =
+    let a : high u ≤ 32767 = omega only (digits u,hu) in
+    let b : low u ≤ 65535 = omega only (bit_and-two-pow-sub-one 16 u,N.mod-lt u {m = 65536} omega) in
+    (N.mul-le-mul hx a,N.mul-le-mul hx b)
+
+-- Bound the actual pre-reduction numerators, not just the residues.
+pub exact : (m x y u t : ℕ) → 2 ≤ m → m ≤ M.modulus → x < m → y < m → u < m →
+    (upper x y u (m - t) < 2 ^ 47) × (lower m x y u (m - t) < 2 ^ 49)
+exact m x y u t lo hi hx hy hu =
+    let a = part x u (omega only (hi,hx)) (omega only (hi,hu)) in
+    let b = part y (m - t) (omega only (hi,hy)) (omega only hi) in
+    let z = N.mod-lt (upper x y u (m - t)) {m = m} (omega only lo) in
+    (omega only (a.0,b.0),omega only (z,hi,a.1,b.1))
+
+
+abbrev shifted : Vec → ℕ → ℕ → ℕ
+shifted q off k = cond (ltb k off) 0 (S.at q (k - off))
+
+abbrev write : ℕ → Vec → ℕ → ℕ → ℕ → ℕ → Vec
+write m p k y u v =
+    let x = S.at p k in
+    cond (eqb x 0 && eqb y 0) p (set p k (lower m x y u v % m))
+
+pub written : (m : ℕ) (p : Vec) (k y u v : ℕ) →
+    write m p k y u v ≡ set p k ((S.at p k * u + v * y) % m)
+written m p k y u v =
+    let x = S.at p k in
+    let a = ap (set p k) (split m x y u v) in
+    by-flag (eqb x 0 && eqb y 0) refl a
+  where
+    by-flag : (b : Bool) → (eqb (S.at p k) 0 && eqb y 0) ≡ b →
+        let x = S.at p k in let w = set p k (lower m x y u v % m) in
+        let r = set p k ((x * u + v * y) % m) in w ≡ r → cond b p w ≡ r
+    by-flag false z a = a
+    by-flag true z a =
+        let x = S.at p k in
+        let h = (and-eq-true_iff _ _).0 z in
+        let hx = (eqb-eq-true_iff _ _).0 h.0 in let hy = (eqb-eq-true_iff _ _).0 h.1 in
+        let b : x * u + v * y ≡ 0 =
+            ap₂ ◌+◌ (ap (◌* u) hx ∙ N.zero-mul u) (ap (v *◌) hy ∙ N.mul-zero v) in
+        sym (set-get_or p k 0) ∙ ap (set p k) (hx ∙ sym (ap (◌% m) b ∙ N.zero-mod m))
+
+abbrev pub row : ℕ → Vec → Vec → ℕ → ℕ → ℕ → ℕ → Vec
+row m p q off t u zero = p
+row m p q off t u (suc k) =
+    write m (row m p q off t u k) k (shifted q off k) u (m - t)
+
+pub row-law : (m : ℕ) (p q : Vec) (off t u n : ℕ) →
+    row m p q off t u n ≡ F.host-row m p q off t u n
+row-law m p q off t u zero = refl
+row-law m p q off t u (suc k) =
+    ap (λ r. write m r k (shifted q off k) u (m - t)) (row-law m p q off t u k)
+    ∙ written m _ k (shifted q off k) u (m - t)
+
+-- Numbers encountered while updating a genuine active prefix.
+pub range : (m : ℕ) (p q : Vec) (i j t u k : ℕ) → 2 ≤ m → m ≤ M.modulus →
+    F.Valid m p i → F.Valid m q j → j ≤ i → k < i → u < m →
+    let x = S.at (row m p q (i - j) t u k) k in let y = shifted q (i - j) k in
+    (upper x y u (m - t) < 2 ^ 47) × (lower m x y u (m - t) < 2 ^ 49)
+range m p q i j t u k lo hi left right le lt hu =
+    let hx = ap (λ r. S.at r k) (row-law m p q (i - j) t u k) ∙ untouched k omega in
+    let hy : shifted q (i - j) k < m = elim (dec_lt k (i - j)) [
+        yes h ↦ rw ((ltb-eq-true_iff k (i - j)).1 h) (omega only lo)
+      | no h ↦ rw ((ltb-eq-false_iff k (i - j)).1 (omega h))
+          (right.2 (k - (i - j)) (omega only (lt,le,h))) ] in
+    exact m _ _ u t lo hi (subst (◌< m) (sym hx) (left.2 k lt)) hy hu
+  where
+    untouched : (n : ℕ) → n ≤ k → S.at (F.host-row m p q (i - j) t u n) k ≡ S.at p k
+    untouched zero h = refl
+    untouched (suc n) h =
+        let r = F.host-row m p q (i - j) t u n in
+        get_or-set-ne r n k ((S.at r n * u + (m - t) * shifted q (i - j) n) % m)
+          0 (λ e. omega only (e,h)) ∙ untouched n (omega h)
+
+pub derivative : (m : ℕ) (p : Vec) (k : ℕ) → m ≤ M.modulus →
+    k < 96 → S.at p (k + 1) < m → (k + 1) * S.at p (k + 1) < 2 ^ 38
+derivative m p k hi small bounded =
+    let a : k + 1 ≤ 96 = omega only small in
+    let b : S.at p (k + 1) ≤ 2147483647 = omega only (hi,bounded) in
+    omega only (N.mul-le-mul a b)
+
+
+abbrev pub next : ℕ → S.Pair → S.Pair
+next m z =
+    let p = z.0 in let i = z.1 in let q = z.2 in let j = z.3 in
+    let a = S.at p (i - 1) in let b = S.at q (j - 1) in
+    cond (eqb a 0) (p,i - 1,q,j) (cond (eqb b 0) (p,i,q,j - 1)
+        (cond (ltb i j) (p,i,row m q p (j - i) b a j,j - 1)
+                        (row m p q (i - j) a b i,i - 1,q,j)))
+
+pub next-law : (m : ℕ) (z : S.Pair) → next m z ≡ F.host-step m z
+next-law m z =
+    let p = z.0 in let i = z.1 in let q = z.2 in let j = z.3 in
+    let a = S.at p (i - 1) in let b = S.at q (j - 1) in
+    ap₂ (λ l r. cond (eqb a 0) (p,i - 1,q,j) (cond (eqb b 0) (p,i,q,j - 1)
+        (cond (ltb i j) (p,i,r,j - 1) (l,i - 1,q,j))))
+      (row-law m p q (i - j) a b i) (row-law m q p (j - i) b a j)
+
+abbrev constant : ℕ → Vec → ℕ → Bool
+constant m xs i = eqb i 1 && eqb (gcd m (S.at xs 0)) 1
+
+abbrev done : ℕ → S.Pair → Bool
+done m z = constant m z.0 z.1 || constant m z.2 z.3
+
+constant-iff : (m : ℕ) (xs : Vec) (i : ℕ) →
+    (constant m xs i ≡ true) ↔ ((i ≡ 1) × S.Unit m (S.at xs 0))
+constant-iff m xs i =
+    let a = and-eq-true_iff (eqb i 1) (eqb (gcd m (S.at xs 0)) 1) in
+    ((λ h. ((eqb-eq-true_iff _ _).0 (a.0 h).0,(eqb-eq-true_iff _ _).0 (a.0 h).1)),
+     (λ h. a.1 ((eqb-eq-true_iff _ _).1 h.0,(eqb-eq-true_iff _ _).1 h.1)))
+
+either : (a b : Bool) → ((a || b) ≡ true) ↔ ((a ≡ true) ⊎ (b ≡ true))
+either true b = ((λ _. inl refl),(λ _. refl))
+either false b = ((λ h. inr h),(λ h. elim h [ inl bad ↦ absurd (false≢true bad) | inr ok ↦ ok ]))
+
+done-iff : (m : ℕ) (z : S.Pair) → (done m z ≡ true) ↔ S.Accepted m z
+done-iff m z =
+    let a = constant-iff m z.0 z.1 in let b = constant-iff m z.2 z.3 in
+    let u = either (constant m z.0 z.1) (constant m z.2 z.3) in
+    ((λ h. elim (u.0 h) [ inl l ↦ inl (a.0 l) | inr r ↦ inr (b.0 r) ]),
+     (λ h. u.1 (elim h [ inl l ↦ inl (a.1 l) | inr r ↦ inr (b.1 r) ])))
+
+abbrev active : S.Pair → Bool
+active z = leb 2 z.1 && leb 2 z.3
+
+active-iff : (z : S.Pair) → (active z ≡ true) ↔ ((2 ≤ z.1) × (2 ≤ z.3))
+active-iff z =
+    let a = and-eq-true_iff (leb 2 z.1) (leb 2 z.3) in
+    ((λ h. ((leb-eq-true_iff _ _).0 (a.0 h).0,(leb-eq-true_iff _ _).0 (a.0 h).1)),
+     (λ h. a.1 ((leb-eq-true_iff _ _).1 h.0,(leb-eq-true_iff _ _).1 h.1)))
+
+abbrev pub loop : ℕ → S.Pair → ℕ → Bool
+loop m z zero = done m z
+loop m z (suc fuel) = cond (active z) (loop m (next m z) fuel) (done m z)
+
+
+pub trace : (m : ℕ) (z : S.Pair) (fuel : ℕ) → loop m z fuel ≡ true →
+    (k : ℕ) × F.Fallback m z k
+trace m z zero hit = (0,F.exit ((done-iff m z).0 hit))
+trace m z (suc fuel) hit = branch (active z) refl hit (trace m (next m z) fuel)
+  where
+    branch : (flag : Bool) → active z ≡ flag →
+        cond flag (loop m (next m z) fuel) (done m z) ≡ true →
+        (loop m (next m z) fuel ≡ true → (k : ℕ) × F.Fallback m (next m z) k) →
+        (k : ℕ) × F.Fallback m z k
+    branch false h ok _ = (0,F.exit ((done-iff m z).0 ok))
+    branch true h ok recur =
+        let live = (active-iff z).0 h in
+        let child = recur ok in
+        (suc child.0,F.advance live.0 live.1
+            (subst (λ r. F.Fallback m r child.0) (next-law m z) child.1))
+
+
+-- Do not trust a status of 2. Conversely a genuine certificate for the
+-- kernel run must survive the independent loop, even if its last several
+-- steps are stationary. Only the replay can release this result.
+stay : (m : ℕ) (z : S.Pair) → active z ≡ false → S.step m z ≡ z
+stay m z idle = elim (dec_lt z.1 2) [
+    yes lt ↦ rw ((ltb-eq-true_iff _ _).1 lt) refl
+  | no ge ↦ elim (dec_lt z.3 2) [
+      yes lt ↦ rw ((ltb-eq-false_iff z.1 2).1 (omega ge),(ltb-eq-true_iff _ _).1 lt) refl
+    | no gt ↦ absurd (false≢true (sym idle ∙ (active-iff z).1 (omega ge,omega gt))) ] ]
+
+stationary : (m : ℕ) (z : S.Pair) (k : ℕ) → active z ≡ false → S.run m z k ≡ z
+stationary m z zero h = refl
+stationary m z (suc k) h = ap (S.step m) (stationary m z k h) ∙ stay m z h
+
+remove : (m : ℕ) (z : S.Pair) (k : ℕ) →
+    S.run m z (suc k) ≡ S.run m (S.step m z) k
+remove m z zero = refl
+remove m z (suc k) = ap (S.step m) (remove m z k)
+
+pub complete : (m : ℕ) (z : S.Pair) (fuel k : ℕ) → 2 ≤ m → F.Ready m z →
+    k ≤ fuel → S.Accepted m (S.run m z k) → loop m z fuel ≡ true
+complete m z zero zero hm ready le ok = (done-iff m z).1 ok
+complete m z zero (suc k) hm ready le ok = absurd (omega only le)
+complete m z (suc f) zero hm ready le ok = base (active z) refl
+  where
+    base : (b : Bool) → active z ≡ b → cond b (loop m (next m z) f) (done m z) ≡ true
+    base false h = (done-iff m z).1 ok
+    base true h =
+        let high = (active-iff z).0 h in
+        elim ok [ inl a ↦ absurd (omega only (a.0,high.0)) | inr a ↦ absurd (omega only (a.0,high.1)) ]
+complete m z (suc f) (suc k) hm ready le ok =
+    branch (active z) refl (complete m (S.step m z) f k hm (F.step m z hm ready).0
+      (omega only le) (subst (S.Accepted m) (remove m z k) ok))
+  where
+    branch : (b : Bool) → active z ≡ b → loop m (S.step m z) f ≡ true →
+        cond b (loop m (next m z) f) (done m z) ≡ true
+    branch false h _ = (done-iff m z).1 (subst (S.Accepted m) (stationary m z (suc k) h) ok)
+    branch true h recurse =
+        let high = (active-iff z).0 h in
+        ap (λ r. loop m r f) (next-law m z ∙ F.same-step m z ready high.0 high.1) ∙ recurse
+
+
+abbrev pub replay : ℕ → J.Poly → Vec → Bool
+replay m p q =
+    let xs = L.residues m p in let n = length xs in
+    let z = F.initial m xs q in
+    (leb 2 m && leb m M.modulus) &&
+    ((leb 2 n && leb n 97) &&
+    (eqb (length q) (n - 1) &&
+    (eqb (gcd m (S.at xs (n - 1))) 1 &&
+    (ltb 0 (S.at z.2 (n - 2)) && loop m z 192))))
+
+-- Both directions matter. A corrupted positive code by itself makes no
+-- claim even about one root. A successful checked kernel packet does
+-- not require trusting either scratch buffer after the call.
+pub replay-iff : (m : ℕ) (p : J.Poly) (q : Vec) →
+    (replay m p q ≡ true) ↔ S.Certificate m (L.residues m p) q
+replay-iff m p q = (forward,back)
+  where
+    forward : replay m p q ≡ true → S.Certificate m (L.residues m p) q
+    forward h =
+        let a = (and-eq-true_iff _ _).0 h in
+        let b = (and-eq-true_iff _ _).0 a.1 in
+        let c = (and-eq-true_iff _ _).0 b.1 in
+        let d = (and-eq-true_iff _ _).0 c.1 in
+        let e = (and-eq-true_iff _ _).0 d.1 in
+        let u = (and-eq-true_iff _ _).0 a.0 in
+        let v = (and-eq-true_iff _ _).0 b.0 in
+        F.fallback m p q ((leb-eq-true_iff _ _).0 u.0) ((leb-eq-true_iff _ _).0 u.1)
+          ((leb-eq-true_iff _ _).0 v.0,(leb-eq-true_iff _ _).0 v.1,
+           (eqb-eq-true_iff _ _).0 c.0,(eqb-eq-true_iff _ _).0 d.0,
+           (ltb-eq-true_iff _ _).0 e.0,trace m _ 192 e.1)
+
+    back : S.Certificate m (L.residues m p) q → replay m p q ≡ true
+    back h =
+        let xs = L.residues m p in
+        let active-ok = complete m (F.initial m xs q) 192 h.6.0 h.7 (F.ready m xs q h) h.6.1 h.6.2 in
+        let a = (and-eq-true_iff _ _).1 ((leb-eq-true_iff _ _).1 h.7,(leb-eq-true_iff _ _).1 h.8) in
+        let b = (and-eq-true_iff _ _).1 ((leb-eq-true_iff _ _).1 h.0,(leb-eq-true_iff _ _).1 h.1) in
+        let e = (and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 h.5,active-ok) in
+        let d = (and-eq-true_iff _ _).1 ((eqb-eq-true_iff _ _).1 h.3,e) in
+        let c = (and-eq-true_iff _ _).1 ((eqb-eq-true_iff _ _).1 h.2,d) in
+        (and-eq-true_iff _ _).1 (a,(and-eq-true_iff _ _).1 (b,c))
+
+pub packed : (m : ℕ) (p : J.Poly) (q r : Vec) →
+    length r ≡ length p - 1 → S.Certificate m (L.buffer m p) q →
+    replay m p r ≡ true
+packed m p q r fit cert =
+    let orig = L.certificate m p _ q (L.prepare m p cert.7 cert.8) cert in
+    (replay-iff m p r).1 (L.scratch m _ q r (omega only (fit,L.size m p)) orig)
+
+
+-- The fixed replay budget is a proof device. A full 97-slot input
+-- starts with mass 193. Each active update, including either kind of
+-- zero trim, decreases that mass by one. No longer loop is possible.
+abbrev mass : S.Pair → ℕ
+mass z = z.1 + z.3
+
+decrease : (m : ℕ) (z : S.Pair) → active z ≡ true → suc (mass (next m z)) ≡ mass z
+decrease m z h =
+    let live = (active-iff z).0 h in
+    let p = z.0 in let i = z.1 in let q = z.2 in let j = z.3 in
+    let a = S.at p (i - 1) in let b = S.at q (j - 1) in
+    let short : S.Pair = (p,i,row m q p (j - i) b a j,j - 1) in
+    let long : S.Pair = (row m p q (i - j) a b i,i - 1,q,j) in
+    let step = cond (ltb i j) short long in
+    let trim = cond (eqb b 0) (p,i,q,j - 1) step in
+    select (eqb a 0) (p,i - 1,q,j) trim (omega only live.0)
+        (select (eqb b 0) (p,i,q,j - 1) step (omega only live.1)
+          (select (ltb i j) short long (omega only live.1) (omega only live.0)))
+  where
+    select : (b : Bool) (x y : S.Pair) → suc (mass x) ≡ mass z → suc (mass y) ≡ mass z →
+        suc (mass (cond b x y)) ≡ mass z
+    select true x y e _ = e
+    select false x y _ e = e
+
+pub stable : (m : ℕ) (z : S.Pair) (fuel add : ℕ) → mass z ≤ fuel + 3 →
+    loop m z (fuel + add) ≡ loop m z fuel
+stable m z zero zero room = refl
+stable m z zero (suc add) room = ap (loop m z) (N.zero-add (suc add)) ∙ branch (active z) refl
+  where
+    branch : (b : Bool) → active z ≡ b → cond b (loop m (next m z) add) (done m z) ≡ done m z
+    branch false _ = refl
+    branch true h = absurd (omega only (room,((active-iff z).0 h).0,((active-iff z).0 h).1))
+stable m z (suc n) add room =
+    ap (loop m z) (N.suc-add n add) ∙ branch (active z) refl
+      (λ h. stable m (next m z) n add (omega only (room,decrease m z h)))
+  where
+    branch : (b : Bool) → active z ≡ b →
+        (active z ≡ true → loop m (next m z) (n + add) ≡ loop m (next m z) n) →
+        cond b (loop m (next m z) (n + add)) (done m z)
+          ≡ cond b (loop m (next m z) n) (done m z)
+    branch false _ _ = refl
+    branch true h rec = rec h
+
+pub capacity : (m : ℕ) (p : J.Poly) (q : Vec) (extra : ℕ) → length p ≤ 97 →
+    let z = F.initial m (L.residues m p) q in loop m z (192 + extra) ≡ loop m z 192
+capacity m p q extra h = stable m (F.initial m (L.residues m p) q) 192 extra
+    (omega only (h,L.size m p))
+
+
+-- none includes a disabled/missing export and a trapped call. An invalid
+-- code and a 2 disproved by replay also have no usable return. Ordinary
+-- status 1 is different: it declines even in compatibility mode.
+abbrev pub response : Reply → Bool → Option Bool
+response none v = none
+response (some zero) v = none
+response (some (suc zero)) v = some false
+response (some (suc (suc zero))) v = cond v (some true) none
+response (some (suc (suc (suc k)))) v = none
+
+abbrev pub release : Bool → Option Bool → Bool → Bool
+release strict (some v) fallback = v
+release true none fallback = false
+release false none fallback = fallback
+
+abbrev pub decide : Bool → Reply → Bool → Bool
+decide strict code v = release strict (response code v) v
+
+pub missing : (code : Reply) (v : Bool) → response code v ≡ none →
+    (decide true code v ≡ false) × (decide false code v ≡ v)
+missing code v miss = (ap (λ r. release true r v) miss,ap (λ r. release false r v) miss)
+
+-- Arbitrary compatibility data cannot alter strict publication.
+pub independent : (code : Reply) (v fallback : Bool) →
+    release true (response code v) fallback ≡ decide true code v
+independent code v fallback = same (response code v)
+  where
+    same : (r : Option Bool) → release true r fallback ≡ release true r v
+    same none = refl
+    same (some x) = refl
+
+pub inconclusive : (strict v : Bool) → decide strict (some 1) v ≡ false
+inconclusive strict v = refl
+
+pub strict-iff : (code : Reply) (v : Bool) →
+    (decide true code v ≡ true) ↔ ((code ≡ some 2) × (v ≡ true))
+strict-iff code v = (positive code v,λ h. ap₂ (decide true) h.0 h.1)
+  where
+    positive : (r : Reply) (x : Bool) → decide true r x ≡ true → (r ≡ some 2) × (x ≡ true)
+    positive none x h = absurd (false≢true h)
+    positive (some zero) x h = absurd (false≢true h)
+    positive (some (suc zero)) x h = absurd (false≢true h)
+    positive (some (suc (suc zero))) true h = (refl,refl)
+    positive (some (suc (suc zero))) false h = absurd (false≢true h)
+    positive (some (suc (suc (suc k)))) x h = absurd (false≢true h)
+
+pub guarded : (strict : Bool) (code : Reply) (v : Bool) →
+    decide strict code v ≡ true → v ≡ true
+guarded true code v h = ((strict-iff code v).0 h).1
+guarded false none v h = h
+guarded false (some zero) v h = h
+guarded false (some (suc zero)) v h = absurd (false≢true h)
+guarded false (some (suc (suc zero))) true h = refl
+guarded false (some (suc (suc zero))) false h = h
+guarded false (some (suc (suc (suc k)))) v h = h
+
+abbrev pub call : Bool → ℕ → J.Poly → Vec → Reply → Bool
+call strict m p q code = decide strict code (replay m p q)
+
+pub strict-call : (m : ℕ) (p : J.Poly) (q : Vec) (code : Reply) →
+    (call true m p q code ≡ true) ↔ ((code ≡ some 2) × S.Certificate m (L.residues m p) q)
+strict-call m p q code =
+    let h = strict-iff code (replay m p q) in
+    ((λ a. ((h.0 a).0,(replay-iff m p q).0 (h.0 a).1)),
+     (λ a. h.1 (a.0,(replay-iff m p q).1 a.1)))
+
+pub check : (strict : Bool) (m : ℕ) (p : J.Poly) (q : Vec) (code : Reply) →
+    call strict m p q code ≡ true → F.Packet m p (L.buffer m p) q
+check strict m p q code hit =
+    let ok = (replay-iff m p q).0 (guarded strict code (replay m p q) hit) in
+    let store = L.prepare m p ok.7 ok.8 in
+    (store,subst (λ xs. S.Certificate m xs q) (sym ((L.packed m p _ ok.7).0 store)) ok)
+
+
+-- Typed snapshots. The magnitude gate is equivalent to the signed
+-- BigInt endpoint tests used before either call (L.guard).
+abbrev bounded : J.Poly → Bool
+bounded [] = true
+bounded (x ∷ xs) = ltb (Z.nat_abs x) (2 ^ 4096) && bounded xs
+
+abbrev pub admit : J.Poly → Bool
+admit p = (leb 2 (length p) && leb (length p) 97) && bounded p
+
+abbrev pub probe : Bool → ℕ → J.Poly → Vec → Reply → Bool
+probe strict m p q code = admit p && call strict m p q code
+
+pub permits : (m : ℕ) (p : J.Poly) (q : Vec) (code : Reply) →
+    (probe true m p q code ≡ true) ↔
+    ((admit p ≡ true) × ((code ≡ some 2) × S.Certificate m (L.residues m p) q))
+permits m p q code =
+    let a = and-eq-true_iff (admit p) (call true m p q code) in
+    let b = strict-call m p q code in
+    ((λ h. ((a.0 h).0,b.0 (a.0 h).1)),(λ h. a.1 (h.0,b.1 h.1)))
+
+-- First component records whether to retry. The second is the only
+-- result visible to simpleWindow. A successful primary short-circuits.
+abbrev pub route : ℕ → Bool → Bool → Bool × Bool
+route n true second = (false,true)
+route n false second =
+    let retry = leb 9 n && leb n 97 in (retry,retry && second)
+
+abbrev pub window : Bool → J.Poly → Vec → Vec → Reply → Reply → Bool × Bool
+window strict p q r a b =
+    route (length p) (probe strict M.modulus p q a) (probe strict M.alternate p r b)
+
+pub retry : (n : ℕ) (first second : Bool) →
+    ((route n first second).0 ≡ true) ↔ ((first ≡ false) × (9 ≤ n) × (n ≤ 97))
+retry n true second =
+    ((λ h. absurd (false≢true h)),(λ h. absurd (false≢true (sym h.0))))
+retry n false second =
+    let g = and-eq-true_iff (leb 9 n) (leb n 97) in
+    ((λ h. (refl,(leb-eq-true_iff _ _).0 (g.0 h).0,(leb-eq-true_iff _ _).0 (g.0 h).1)),
+     (λ h. g.1 ((leb-eq-true_iff _ _).1 h.1,(leb-eq-true_iff _ _).1 h.2)))
+
+pub success : (n : ℕ) (first second : Bool) →
+    ((route n first second).1 ≡ true) ↔
+    ((first ≡ true) ⊎ (((route n first second).0 ≡ true) × (second ≡ true)))
+success n true second = ((λ _. inl refl),(λ _. refl))
+success n false second =
+    let g = and-eq-true_iff (leb 9 n && leb n 97) second in
+    ((λ h. inr (g.0 h)),(λ h. elim h [ inl bad ↦ absurd (false≢true bad) | inr ok ↦ g.1 ok ]))
+
+-- The independently loaded parameterized export may be available even
+-- after a damaged primary. Its status is arbitrary, not assumed honest.
+pub sources : (p : J.Poly) (q r : Vec) (a b : Reply) →
+    ((window true p q r a b).1 ≡ true) ↔
+    ((admit p ≡ true) ×
+      (((a ≡ some 2) × S.Certificate M.modulus (L.residues M.modulus p) q) ⊎
+        (((window true p q r a b).0 ≡ true) × ((b ≡ some 2) ×
+           S.Certificate M.alternate (L.residues M.alternate p) r))))
+sources p q r a b =
+    let f = probe true M.modulus p q a in let g = probe true M.alternate p r b in
+    let u = success (length p) f g in
+    let x = permits M.modulus p q a in let y = permits M.alternate p r b in
+    ((λ h. elim (u.0 h) [
+        inl hit ↦ ((x.0 hit).0,inl (x.0 hit).1)
+      | inr hit ↦ ((y.0 hit.1).0,inr (hit.0,(y.0 hit.1).1)) ]),
+     (λ h. u.1 (elim h.1 [
+        inl hit ↦ inl (x.1 (h.0,hit))
+      | inr hit ↦ inr (hit.0,y.1 (h.0,hit.1)) ])))
+
+either-window : (n : ℕ) (f g : Bool) → (route n f g).1 ≡ true →
+    (f || (leb 9 n && g)) ≡ true
+either-window n true g h = refl
+either-window n false g h =
+    let u = (and-eq-true_iff (leb 9 n && leb n 97) g).0 h in
+    (and-eq-true_iff _ _).1 (((and-eq-true_iff _ _).0 u.0).0,u.1)
+
+pub sound : (strict : Bool) (p : J.Poly) (q r : Vec) (a b : Reply) →
+    (window strict p q r a b).1 ≡ true → F.Evidence p
+sound strict p q r a b hit =
+    let f = probe strict M.modulus p q a in let g = probe strict M.alternate p r b in
+    F.window-abi p (L.buffer M.modulus p) q (L.buffer M.alternate p) r f g
+       (λ pf. check strict M.modulus p q a ((and-eq-true_iff _ _).0 pf).1)
+       (λ _ _ pg. check strict M.alternate p r b ((and-eq-true_iff _ _).0 pg).1)
+       (either-window (length p) f g hit)
+
+
+negative : (v : Bool) → (v ≡ true → ⊥) → v ≡ false
+negative true h = absurd (h refl)
+negative false _ = refl
+
+pub forged : (strict : Bool) (m : ℕ) (p : J.Poly) (q : Vec) →
+    (S.Certificate m (L.residues m p) q → ⊥) →
+    call strict m p q (some 2) ≡ false
+forged strict m p q no-cert =
+    negative _ λ h. no-cert ((replay-iff m p q).0
+       (guarded strict (some 2) (replay m p q) h))
+
+pub blocked : (p : J.Poly) (q r : Vec) (a b : Reply) →
+    a ≢ some 2 → ((b ≢ some 2) ⊎ (length p < 9)) →
+    (window true p q r a b).1 ≡ false
+blocked p q r a b ha hb =
+    negative _ λ hit. elim ((sources p q r a b).0 hit).1 [
+        inl u ↦ ha u.0
+      | inr v ↦ let next-ok = (retry (length p) _ _).0 v.0 in
+          elim hb [ inl miss ↦ miss v.1.0 | inr short ↦ absurd (omega only (short,next-ok.1)) ] ]
+
+pub repeated : (strict : Bool) (p : J.Poly) (q r : Vec) (a b : Reply) (x : ℝ) →
+    J.eval p x ≡ 𝟘 → J.eval (J.derivative p) x ≡ 𝟘 → (window strict p q r a b).1 ≡ false
+repeated strict p q r a b x root repeated-root =
+    negative _ λ hit. (sound strict p q r a b hit).separate x root repeated-root
+
+-- Reproduction of a degree drop using the signed input 1 - 2147483647 X⁸.
+-- A lying primary, an unavailable primary and an honest inconclusive
+-- primary all give another chance to the independent second channel.
+pub recovered : (q r : Vec) (a : Reply) → length r ≡ 8 →
+    window true F.collision q r a (some 2) ≡ (true,true)
+unfolding Z.computes
+recovered q r a fit =
+    let p = F.collision in
+    let allowed : admit p ≡ true = refl in
+    let loss : probe true M.modulus p q a ≡ false =
+          negative _ λ h. F.primary-loss q ((permits M.modulus p q a).0 h).1.1 in
+    let scratch : Vec = [ 1,2,3,4,5,6,7,8 ] in
+    let alt = L.certificate M.alternate p _ scratch F.retry.0 F.retry.1 in
+    let pass : probe true M.alternate p r (some 2) ≡ true =
+        (permits M.alternate p r (some 2)).1 (allowed,(refl,L.scratch _ _ scratch r fit alt)) in
+    ap₂ (route (length p)) loss pass
+
+pub conservative : (q r : Vec) →
+    (window true F.collision q r none none ≡ (true,false)) × F.Evidence F.collision
+unfolding Z.computes
+conservative q r = (refl,F.retried)
+
+
+-- A refusal need not imply a multiple root. It also cannot certify
+-- that the interval is empty. Only an otherwise successful check
+-- requests the additional 2n²+n. An attempted overspend throws stop.
+abbrev pub fee : ℕ → ℕ
+fee n = 2 * n * n + n
+
+abbrev pub settle : ℕ → Bool → Bool → ℕ → Bool × ℕ
+settle n interval modular remaining =
+    let take = (leb 3 n && leb n 97) && (interval && modular) in
+    (take && leb (fee n) remaining,cond take (fee n) 0)
+
+pub decline : (n remaining : ℕ) (interval : Bool) →
+    settle n interval false remaining ≡ (false,0)
+decline n remaining interval =
+    refuse (leb 3 n && leb n 97) interval
+  where
+    refuse : (a b : Bool) → let k = a && (b && false) in
+        let z : Bool × ℕ = (k && leb (fee n) remaining,cond k (fee n) 0) in z ≡ (false,0)
+    refuse false b = refl
+    refuse true true = refl
+    refuse true false = refl
+
+pub fee-iff : (n remaining : ℕ) (interval modular : Bool) →
+    ((settle n interval modular remaining).0 ≡ true) ↔
+    ((3 ≤ n) × (n ≤ 97) × (interval ≡ true) × (modular ≡ true) × (fee n ≤ remaining))
+fee-iff n remaining interval modular =
+    let size = leb 3 n && leb n 97 in
+    let gate = size && (interval && modular) in
+    let a = and-eq-true_iff gate (leb (fee n) remaining) in
+    let b = and-eq-true_iff size (interval && modular) in
+    let c = and-eq-true_iff (leb 3 n) (leb n 97) in
+    let d = and-eq-true_iff interval modular in
+    ((λ hit. let h = a.0 hit in let k = b.0 h.0 in let s = c.0 k.0 in let w = d.0 k.1 in
+        ((leb-eq-true_iff _ _).0 s.0,(leb-eq-true_iff _ _).0 s.1,w.0,w.1,(leb-eq-true_iff _ _).0 h.1)),
+     (λ h. a.1 (b.1 (c.1 ((leb-eq-true_iff _ _).1 h.0,(leb-eq-true_iff _ _).1 h.1),
+              d.1 (h.2,h.3)),(leb-eq-true_iff _ _).1 h.4)))
+
+pub charged : (n remaining : ℕ) (interval modular : Bool) →
+    (settle n interval modular remaining).0 ≡ true →
+    ((settle n interval modular remaining).1 ≡ fee n) × (fee n ≤ 18915)
+charged n remaining interval modular hit =
+    let live = (fee-iff n remaining interval modular).0 hit in
+    let gate = (leb 3 n && leb n 97) && (interval && modular) in
+    let yes = ((and-eq-true_iff gate (leb (fee n) remaining)).0 hit).0 in
+    (ap (λ b. cond b (fee n) 0) yes,
+      omega only (live.1,N.mul-le-mul (N.mul-le-mul_left 2 live.1) live.1))
+
+-- Apply the validated result to the existing exact interval witness.
+-- The interval guard and crossing remain separate, local obligations.
+pub publish : (em : ExcludedMiddle) (a : ℤ) (b : ℕ) (u : ℤ) (d : ℕ)
+    (p : J.Poly) (c : ℤ) (pad : ℕ) (out : Vec) (strict interval : Bool) (left : ℕ)
+    (q r : Vec) (first second : Reply) →
+    0 < b → 0 < d → T.Input p c → W.Call (J.derivative p) c pad out →
+    (interval ≡ true → P.Away (T.band 160 a b u d c (T.output (J.derivative p) c pad out))) →
+    let n = length p in let ok = (window strict p q r first second).1 in
+    (settle n interval ok left).0 ≡ true →
+    let l = Q.fraction a b in let t = Q.fraction u d in
+    l Q.< t → I.Crossing p l t →
+    F.Evidence p × ((y : ℝ) × I.Witness p l t y) × (left - fee n + fee n ≡ left)
+publish em a b u d p c pad out strict interval left q r first second hb hd input call-ok away hit lt root =
+    let h = (fee-iff (length p) left interval (window strict p q r first second).1).0 hit in
+    (sound strict p q r first second h.3,
+     T.window em a b u d p c pad out hb hd input call-ok (away h.2) lt root,
+     omega only h.4)
+
+
+coefficients : (p : J.Poly) →
+    ((i : ℕ) → i < length p → Z.nat_abs (get_or p i Z.𝟘) < 2 ^ 4096) →
+    bounded p ≡ true
+coefficients [] _ = refl
+coefficients (a ∷ p) h = (and-eq-true_iff _ _).1
+    ((ltb-eq-true_iff _ _).1 (h 0 omega),coefficients p (λ i hi. h (suc i) (omega only hi)))
+
+pub admitted : (p : J.Poly) (c : ℤ) → T.Input p c → admit p ≡ true
+admitted p c input =
+    (and-eq-true_iff _ _).1
+      ((and-eq-true_iff _ _).1 ((leb-eq-true_iff _ _).1 (omega only input.0),(leb-eq-true_iff _ _).1 input.1),
+       coefficients p input.3)
+
+-- For an actual call, the only kernel assumption is its existing
+-- certificate postcondition (both exports). No condition is imposed on
+-- p.new, q.new or equality of the two derivative scratch buffers.
+pub honest : (m : ℕ) (p : J.Poly) (q scratch : Vec) (status : ℕ) →
+    admit p ≡ true → length q ≡ length p - 1 →
+    (status ≡ 2 → S.Certificate m (L.buffer m p) scratch) →
+    (probe true m p q (some status) ≡ true) ↔ (status ≡ 2)
+honest m p q scratch status allowed fit kernel =
+    let h = permits m p q (some status) in
+    ((λ hit. ap decode (h.0 hit).1.0),
+      λ ok. h.1 (allowed,(ap some ok,(replay-iff m p q).0 (packed m p scratch q fit (kernel ok)))))
+  where
+    decode : Reply → ℕ
+    decode none = 0
+    decode (some n) = n
+
+
+-- A concrete simple real root exists even when strict mode has no
+-- receipt. The very same snapshot is accepted with a positive reply.
+pub refusal :
+    let p : J.Poly = [ Z.𝟘,Z.𝟙,Z.𝟙 ] in
+    let q : Vec = [ 0,0 ] in
+    (window true p q q none none ≡ (false,false)) ×
+    (window true p q q (some 2) none ≡ (false,true)) ×
+    (J.eval p 𝟘 ≡ 𝟘) × F.Evidence p
+unfolding Z.computes gcd
+refusal =
+    let p : J.Poly = [ Z.𝟘,Z.𝟙,Z.𝟙 ] in
+    let q : Vec = [ 0,0 ] in
+    let ok : S.Certificate M.modulus (L.residues M.modulus p) q =
+        (omega,omega,refl,refl,L.bounded M.modulus p omega,omega,(2,omega,inl (refl,refl)),omega,omega) in
+    let pass = (permits M.modulus p q (some 2)).1 (refl,(refl,ok)) in
+    let hit = ap (λ v. route (length p) v (probe true M.alternate p q none)) pass in
+    let root : J.eval p 𝟘 ≡ 𝟘 =
+        ap (C.embed Z.𝟘 +ᵣ◌) (zero-mul _) ∙ add-zero _ ∙ ap rat (Q.of_int-of_nat 0) in
+    (refl,hit,root,sound true p q q (some 2) none (ap (λ z. z.1) hit))

@@ -1,0 +1,149 @@
+-- One material at a time. The host supplies its declarations in input
+-- order and the occurrences on fixed or capped drivers. Equal ordinals
+-- denote the same driver ID, even across alternative recipes.
+use TreeControlSpec as T
+use SpillSpec as S
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float, with_sign
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌, refl, ap
+from std.Logic use ◌≢◌
+
+-- A boundary is (export only, has signed limit, signed limit).
+abbrev pub Boundary : Type 0
+Boundary = Bool × Bool × Float
+
+abbrev pub roles : Bool → List Boundary → Bool × Bool
+roles first [] = (false,false)
+roles first (r ∷ rs) =
+    let a = T.boundary_roles first r.0 r.1 r.2 in
+    let b = roles false rs in (a.0 || b.0, a.1 || b.1)
+
+abbrev pub demand : List Boundary → Bool
+demand [] = false
+demand (r ∷ rs) = (r.1 && lt r.2 T.zero64) || demand rs
+
+abbrev pub opening : List Boundary → Bool
+opening [] = false
+opening (r ∷ rs) = not r.0 && (not r.1 || lt T.zero64 r.2)
+
+-- Repeated declarations can establish demand. A second declaration can
+-- never reopen a sealed first boundary for the cleanup counterfactual.
+pub boundaries : (first : Bool) (rows : List Boundary) →
+    roles first rows ≡ (demand rows, first && opening rows)
+boundaries first [] = grind_qf
+boundaries first (r ∷ rs) = rw (boundaries false rs) grind_qf
+
+-- Direct scan for any other driver consuming the material. A signed
+-- zero contributes nothing. Any strictly negative rate suffices.
+abbrev pub elsewhere : ℕ → List T.Consumer → Bool
+elsewhere id [] = false
+elsewhere id (r ∷ rs) =
+    (not (eqb r.1 id) && lt r.0 T.zero64) || elsewhere id rs
+
+abbrev pub available : ℕ → ℕ × ℕ → Bool
+available id s = cond (eqb id s.0) (ltb 1 s.1) (ltb 0 s.1)
+
+step : (id : ℕ) (s : ℕ × ℕ) (r : T.Consumer) →
+    available id (T.add_consumer s r) ≡
+    (available id s || (not (eqb r.1 id) && lt r.0 T.zero64))
+step id s r = grind_qf
+
+-- The compressed result answers all possible exclusions simultaneously.
+-- No uniqueness or ordering assumption on rows is needed.
+pub consumers : (id : ℕ) (s : ℕ × ℕ) (rows : List T.Consumer) →
+    available id (T.consumers s rows) ≡ (available id s || elsewhere id rows)
+consumers id s [] = grind_qf
+consumers id s (r ∷ rs) =
+    rw (consumers id (T.add_consumer s r) rs, step id s r) grind_qf
+
+abbrev pub lookup : ℕ → ℕ × ℕ × ℕ → ℕ
+lookup id p = cond (eqb id p.0) p.1 p.2
+
+pub flags : (id : ℕ) (s v d : Bool) (rows : List T.Consumer) →
+    lookup id (T.branch_ports s v d rows) ≡ T.port_base s v d + cond (elsewhere id rows) 8 0
+flags id s v d rows = grind_qf only (consumers id (0,0) rows)
+
+bits : (s v d f : Bool) →
+    let b = T.port_base s v d + cond f 8 0 in
+    (S.bit b 1 ≡ s) × (S.bit b 2 ≡ v) × (S.bit b 4 ≡ d) × (S.bit b 8 ≡ f)
+bits s v d f = (grind_qf,grind_qf,grind_qf,grind_qf)
+
+-- Link the actual spill kernel's direction update and opening mask to
+-- the individual graph predicates. Its threshold applies to openings
+-- only. The accumulator may already contain other recipe occurrences.
+pub direction : (id : ℕ) (s v d : Bool) (rows : List T.Consumer) (rate : Float) (a : S.Ports) →
+    let port : S.Port = (rate,lookup id (T.branch_ports s v d rows)) in
+    let input = lt rate T.zero64 in let output = lt T.zero64 rate in
+    (S.gather a port ≡ (a.0 || (input && s), a.1 || (input && v),
+        a.2 || (output && d), a.3 || (output && elsewhere id rows))) ×
+    (S.mask port ≡ cond (S.adds true v rate) 1 (cond (S.adds false v rate) 2 0))
+direction id s v d rows rate a =
+    let b = bits s v d (elsewhere id rows) in
+    rw (flags id s v d rows,b.0,b.1,b.2,b.3) (refl,refl)
+
+-- One occurrence consists of its signed rate, supply, vent and demand
+-- membership, and the list of fixed or capped rates for its material.
+abbrev pub Occurrence : Type 0
+Occurrence = Float × Bool × Bool × Bool × List T.Consumer
+
+abbrev pub at : List Occurrence → ℕ → Occurrence
+at xs i = get_or xs i (T.zero64,false,false,false,[])
+
+abbrev pub projected : ℕ → Occurrence → S.Port
+projected id x = (x.0,lookup id (T.branch_ports x.1 x.2 x.3 x.4))
+
+abbrev pub packed : ℕ → List Occurrence → List S.Port
+packed id [] = []
+packed id (x ∷ xs) = projected id x ∷ packed id xs
+
+size : (id : ℕ) (xs : List Occurrence) → length (packed id xs) ≡ length xs
+size id [] = refl
+size id (x ∷ xs) = ap suc (size id xs)
+
+read : (id : ℕ) (xs : List Occurrence) (i : ℕ) → i < length xs →
+    S.port (packed id xs) i ≡ projected id (at xs i)
+read id [] i h = absurd (omega only h)
+read id (x ∷ xs) zero h = refl
+read id (x ∷ xs) (suc i) h = read id xs i (omega only h)
+
+-- Direct predicates on uncompressed ports, without any packed flags.
+abbrev pub facts : ℕ → List Occurrence → ℕ → S.Ports
+facts id xs zero = (false,false,false,false)
+facts id xs (suc i) =
+    let a = facts id xs i in let x = at xs i in
+    let input = lt x.0 T.zero64 in let output = lt T.zero64 x.0 in
+    (a.0 || (input && x.1), a.1 || (input && x.2),
+     a.2 || (output && x.3), a.3 || (output && elsewhere id x.4))
+
+scan : (id : ℕ) (xs : List Occurrence) (n : ℕ) → n ≤ length xs →
+    S.scan (packed id xs) n ≡ facts id xs n
+scan id xs zero h = refl
+scan id xs (suc n) h =
+    let x = at xs n in
+    rw (scan id xs n (omega only h), read id xs n h)
+       (direction id x.1 x.2 x.3 x.4 x.0 (facts id xs n)).0
+
+-- The spill kernel's accepted answer determines both the first child
+-- and every outlet in the original recipe order. In particular, rates
+-- on the two exact thresholds do not create outlets.
+pub branch : (id : ℕ) (xs : List Occurrence) (bp code : ℕ) (masks : List ℕ) →
+    S.Result (packed id xs) bp masks code → code ≢ 0 →
+    let a = facts id xs (length xs) in
+    let floorFirst = eqb bp 1 || a.0 || (a.1 && not a.2 && not a.3) in
+    (code ≡ cond floorFirst 2 1) ×
+    ((i : ℕ) → i < length xs →
+        let x = at xs i in
+        get_or masks i 0 ≡ cond (x.2 && lt S.gap x.0) 1
+            (cond (x.2 && lt x.0 (with_sign true S.gap)) 2 0))
+branch id xs bp code masks issued accepted =
+    let done = issued.1 accepted in
+    let len = size id xs in
+    (rw (done.0,len,scan id xs (length xs) omega) refl,
+     λ i hi. let x = at xs i in
+        let row = direction id x.1 x.2 x.3 x.4 x.0 (false,false,false,false) in
+        rw (done.1 i (omega only (hi,len)),read id xs i hi,row.1) grind_qf)

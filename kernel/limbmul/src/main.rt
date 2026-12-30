@@ -1,0 +1,218 @@
+#![total]
+
+// Each word is in [0, B), B = 2^32. Even the largest product plus the
+// old word and the incoming carry fits exactly in B²-1.
+fn mac(a: u32, b: u32, old: u32, carry: u32) -> (u32, u32)
+    ensures { a * b + old + carry ≡ result.0 + specs.radix * result.1 }
+{
+    let t = (a as u64) * (b as u64) + (old as u64) + (carry as u64);
+    ((t % 4294967296) as u32, (t / 4294967296) as u32)
+}
+
+// Only the first row needs initialization. Every subsequent row replaces
+// the next previously uninitialized word with its outgoing carry.
+fn clear(out: &mut [u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { specs.low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Multiply by the suffix starting at j=start. An all-zero row still
+// initializes its last word, which may be dirty from a previous call.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], start: usize)
+    requires { i + length ys.now < length out.old × start ≤ length ys.now }
+    ensures {
+        specs.low out.new (i + length ys.now + 1) + specs.power i * a * specs.low ys.now start ≡
+        specs.low out.old (i + length ys.now) + specs.power i * a * specs.value ys.now
+    }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { ys.len() } else { start };
+    while j < ys.len() {
+        // Inline mac in this hot loop so the compiled Wasm does not
+        // rely on the engine inlining a multi-result call per product.
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[i + j] = carry;
+}
+
+pub fn multiply(xs: &[u32], ys: &[u32], out: &mut [u32]) -> bool
+    ensures shape { result ≡ true ↔ specs.fits xs.now ys.now out.old }
+    ensures exact { result ≡ true → specs.value out.new ≡ specs.value xs.now * specs.value ys.now }
+{
+    if xs.len() == 0 || ys.len() == 0 || xs.len() > 512 || ys.len() > 512 { return false; }
+    if out.len() != xs.len() + ys.len() { return false; }
+    clear(out, ys.len());
+    let mut i = 0usize;
+    while i < xs.len() {
+        add_row(out, i, xs[i], ys, 0);
+        i += 1;
+    }
+    true
+}
+
+// Only the strict upper triangle. After row i all pairs with the smaller
+// index at most i have been counted exactly once.
+fn cross(xs: &[u32], out: &mut [u32])
+    requires { specs.fits xs.now xs.now out.old }
+    ensures {
+        2 * specs.value out.new + specs.diagonal xs.now (length xs.now)
+            ≡ specs.value xs.now * specs.value xs.now
+    }
+{
+    clear(out, xs.len());
+    let mut i = 0usize;
+    while i < xs.len() {
+        add_row(out, i, xs[i], xs, i + 1);
+        i += 1;
+    }
+}
+
+// Double the cross terms only after the multiply-add passes. Doubling a
+// full product in the inner loop would need a 65-bit intermediate.
+fn pair(x: u32, lo: u32, hi: u32, carry: u32) -> (u32, u32, u32)
+    requires { carry ≤ 2 }
+    ensures bound { result.2 ≤ 2 }
+    ensures exact {
+        2 * (lo + specs.radix * hi) + x * x + carry
+            ≡ result.0 + specs.radix * (result.1 + specs.radix * result.2)
+    }
+{
+    let (a, b) = mac(x, x, 0, 0);
+    let low = 2 * (lo as u64) + (a as u64) + (carry as u64);
+    let high = 2 * (hi as u64) + (b as u64) + low / 4294967296;
+    ((low % 4294967296) as u32, (high % 4294967296) as u32, (high / 4294967296) as u32)
+}
+
+// Each diagonal square occupies the next pair of words. The full square
+// fits in 2n words, so the outgoing carry of the last pair must be zero.
+fn finish(xs: &[u32], out: &mut [u32])
+    requires shape { specs.fits xs.now xs.now out.old }
+    requires cross {
+        2 * specs.value out.old + specs.diagonal xs.now (length xs.now)
+            ≡ specs.value xs.now * specs.value xs.now
+    }
+    ensures { specs.value out.new ≡ specs.value xs.now * specs.value xs.now }
+{
+    let mut i = 0usize;
+    let mut carry = 0u32;
+    while i < xs.len() {
+        let k = i + i;
+        let (lo, hi, high) = pair(xs[i], out[k], out[k + 1], carry);
+        out[k] = lo;
+        out[k + 1] = hi;
+        carry = high;
+        i += 1;
+    }
+}
+
+pub fn square(xs: &[u32], out: &mut [u32]) -> bool
+    ensures shape { result ≡ true ↔ specs.fits xs.now xs.now out.old }
+    ensures exact { result ≡ true → specs.value out.new ≡ specs.value xs.now * specs.value xs.now }
+{
+    if xs.len() == 0 || xs.len() > 512 || out.len() != xs.len() + xs.len() { return false; }
+    cross(xs, out);
+    finish(xs, out);
+    true
+}
+
+// Keep one digit for zero. Extra high zeroes need only be written, never
+// multiplied, even if the widest term in the batch takes 128 words.
+fn used(xs: &[u32]) -> usize
+    requires { 0 < length xs.now }
+    ensures size { 1 ≤ result × result ≤ length xs.now }
+    ensures same { specs.low xs.now result ≡ specs.value xs.now }
+{
+    let mut i = xs.len();
+    while i > 1 {
+        if xs[i - 1] != 0 { return i; }
+        i -= 1;
+    }
+    i
+}
+
+fn short_product(xs: &[u32], ys: &[u32], out: &mut [u32])
+    requires { specs.fits xs.now ys.now out.old }
+    ensures { specs.value out.new ≡ specs.value xs.now * specs.value ys.now }
+{
+    let n = used(xs);
+    let m = used(ys);
+    let size = n + m;
+    let x = &xs[..n];
+    let y = &ys[..m];
+    let dst = &mut out[..size];
+    multiply(x, y, dst);
+    let mut k = size;
+    while k < out.len() {
+        out[k] = 0;
+        k += 1;
+    }
+}
+
+// Compute just one row. Products occupy disjoint output ranges.
+fn one(xs: &[u32], ys: &[u32], out: &mut [u32], w: usize, i: usize)
+    requires shape { specs.BatchShape xs.now ys.now out.old w }
+    requires slot { i < length xs.now / w }
+    ensures current { specs.block out.new (2 * w) i ≡ specs.block xs.now w i * specs.block ys.now w i }
+    ensures before { (j : ℕ) → j < i → specs.block out.new (2 * w) j ≡ specs.block out.old (2 * w) j }
+{
+    let lo = i * w;
+    let hi = lo + w;
+    let start = 2 * lo;
+    let end = 2 * hi;
+    let x = &xs[lo..hi];
+    let y = &ys[lo..hi];
+    let dst = &mut out[start..end];
+    short_product(x, y, dst);
+}
+
+pub fn multiply_rows(xs: &[u32], ys: &[u32], out: &mut [u32], w: usize) -> bool
+    ensures shape { result ≡ true ↔ specs.BatchShape xs.now ys.now out.old w }
+    ensures exact { result ≡ true → specs.Products xs.now ys.now out.new w (length xs.now / w) }
+    ensures refused { result ≡ false → out.new ≡ out.old }
+{
+    if w == 0 || w > 128 { return false; }
+    let n = xs.len() / w;
+    if n == 0 || n > 513 || xs.len() % w != 0 || ys.len() != xs.len() { return false; }
+    prove! { length xs.now ≤ 65664 };
+    if out.len() != 2 * xs.len() { return false; }
+    let mut i = 0usize;
+    while i < n {
+        one(xs, ys, out, w, i);
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut out = [7u32, 7, 7, 7];
+    if !square(&[u32::MAX, u32::MAX], &mut out) { return 1; }
+    if out[0] != 1 || out[1] != 0 || out[2] != u32::MAX - 1 || out[3] != u32::MAX { return 2; }
+    if !multiply(&[1, 2, 3], &[4], &mut out) { return 3; }
+    if out[0] != 4 || out[1] != 8 || out[2] != 12 || out[3] != 0 { return 4; }
+    if !multiply(&[0], &[1, 2, 3], &mut out) { return 5; }
+    if out[0] != 0 || out[1] != 0 || out[2] != 0 || out[3] != 0 { return 6; }
+    if square(&[1], &mut out) { return 7; }
+    if multiply(&[], &[1, 2, 3, 4], &mut out) { return 8; }
+    let mut sparse = [9u32, 9, 9, 9, 9, 9];
+    if !square(&[1, 0, 2], &mut sparse) { return 9; }
+    if sparse[0] != 1 || sparse[1] != 0 || sparse[2] != 4 { return 10; }
+    if sparse[3] != 0 || sparse[4] != 4 || sparse[5] != 0 { return 11; }
+    let mut products = [7u32, 7, 7, 7, 7, 7, 7, 7];
+    if !multiply_rows(&[u32::MAX, 0, 0, 0], &[u32::MAX, 0, 43, 1], &mut products, 2) { return 12; }
+    if products[0] != 1 || products[1] != u32::MAX - 1 || products[2] != 0 || products[3] != 0 { return 13; }
+    if products[4] != 0 || products[5] != 0 || products[6] != 0 || products[7] != 0 { return 14; }
+    if multiply_rows(&[1, 2], &[2, 3], &mut products, 2) { return 15; }
+    if multiply_rows(&[], &[], &mut products, 0) { return 16; }
+    0
+}

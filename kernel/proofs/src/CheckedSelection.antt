@@ -1,0 +1,529 @@
+-- Strict finite-table selection. The outer Option is a receipt, the
+-- inner one is the mathematical set of candidates for one parent state.
+-- Only an accepted computation can report an empty set.
+use Flow.BinaryCycle as B
+use Flow.WideCycleOrder as W
+use Flow.IntegerTree as T
+use Flow.IntegerTreeTables as H
+use Flow.FixedCoordinates as F
+use Flow.GlobalSearchReceipt as G
+use Flow.LexDirection as D
+use native.Int as Z
+from native.Decide use ℕ_discrete
+from Prim.Native.Nat use ℕ, suc, ◌≤◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, none-ne-some, some-ne-none, some_inj, IsSome
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌, ◌≢◌
+from std.Path use ap, subst, sym, refl, ◌≡◌, ◌∙◌
+
+-- The first argument is the incumbent. The caller prepares all signs
+-- comparing the second vector to the first one, even after a decision.
+abbrev pub signs : List ℕ → B.Vec → B.Vec → List ℕ
+signs [] a b = []
+signs (j ∷ ks) a b =
+    cond (Z.eqb (a j) (b j)) 0 (cond (Z.leb (a j) (b j)) 2 1) ∷ signs ks a b
+
+pub valid : (ks : List ℕ) (a b : B.Vec) →
+    (length (signs ks a b) ≡ length ks) × G.Valid (signs ks a b)
+valid [] a b = (refl,tt)
+valid (j ∷ ks) a b =
+    let p = valid ks a b in (ap suc p.0, (grind_qf,p.1))
+
+pub priority : (ks : List ℕ) (a b : B.Vec) →
+    eqb (G.first (signs ks a b)) 1 ≡ cond (W.prefers ks a b) false true
+priority [] a b = refl
+priority (j ∷ ks) a b = grind_qf only (priority ks a b)
+
+abbrev pub codes : List ℕ → B.Slot → B.Slot → List ℕ
+codes ks (some a) (some b) = signs ks a.1 b.1
+codes _ _ _ = []
+
+-- A cycle uses one equality row to gate the *second* candidate.
+-- (=,0,0) encodes as 4 and (=,1,1) as 8. A tree skips dead
+-- candidates entirely, so the live tree comparison has zero rows.
+abbrev pub input : Bool → List ℕ → B.Slot → B.Slot → List ℕ
+input true ks a none = 8 ∷ []
+input true ks a (some b) = 4 ∷ codes ks a (some b)
+input false ks a b = codes ks a b
+
+abbrev pub ticket : List ℕ → B.Slot → B.Slot → G.Triple
+ticket ks a none = (0,0,0)
+ticket ks none (some b) = (1,0,1)
+ticket ks (some a) (some b) =
+    let d = G.first (signs ks a.1 b.1) in (1,d,cond (eqb d 1) 1 0)
+
+abbrev pub choose : B.Slot → B.Slot → G.Triple → B.Slot
+choose a b t = cond (eqb t.2 1) b a
+
+pub first-wins : (ks : List ℕ) (a b : B.Slot) →
+    choose a b (ticket ks a b) ≡ W.pick ks a b
+first-wins ks none none = refl
+first-wins ks (some a) none = refl
+first-wins ks none (some b) = refl
+first-wins ks (some a) (some b) = rw (priority ks a.1 b.1) (go (W.prefers ks a.1 b.1))
+  where
+    go : (p : Bool) → cond (eqb (cond (cond p false true) 1 0) 1) (some b) (some a) ≡
+        cond p (some a) (some b)
+    go true = refl
+    go false = refl
+
+abbrev pub Receipt : Type 0
+Receipt = Option B.Slot
+
+abbrev decide : B.Slot → B.Slot → Option G.Triple → Receipt
+decide a b none = none
+decide a b (some t) = some (choose a b t)
+
+abbrev pub pick : Bool → List ℕ → B.Slot → B.Slot → D.Raw → Receipt
+pick cycle ks a b raw = decide a b (D.read (input cycle ks a b) (ticket ks a b) raw)
+
+pub selected : (cycle : Bool) (ks : List ℕ) (a b : B.Slot) (raw : D.Raw) (v : B.Slot) →
+    (pick cycle ks a b raw ≡ some v) ↔
+    ((raw ≡ some (input cycle ks a b,ticket ks a b)) × (v ≡ W.pick ks a b))
+selected cycle ks a b raw v =
+    let ds = input cycle ks a b in let t = ticket ks a b in
+    (λ h. used (D.read ds t raw) refl h,
+     λ h. rw ((D.replay ds t raw t).1 (h.0,refl),first-wins ks a b,h.1) refl)
+  where
+    used : (r : Option G.Triple) → D.read (input cycle ks a b) (ticket ks a b) raw ≡ r →
+        decide a b r ≡ some v →
+        (raw ≡ some (input cycle ks a b,ticket ks a b)) × (v ≡ W.pick ks a b)
+    used none e h = absurd (none-ne-some v h)
+    used (some u) e h =
+        let ok = (D.replay _ _ _ u).0 e in
+        (ok.0,sym (some_inj.0 h) ∙ ap (choose a b) ok.1 ∙ first-wins ks a b)
+
+-- Every merge must hear from the kernel, even if both predecessor
+-- states are dead. Failure of a predecessor also aborts the merge.
+abbrev pub Safe : B.Slot → Receipt → Type 0
+Safe u none = Unit
+Safe u (some v) = v ≡ u
+
+pub merged : (ks : List ℕ) (a b : B.Slot) (raw : D.Raw) →
+    Safe (W.pick ks a b) (pick true ks a b raw)
+merged ks a b raw = go (pick true ks a b raw) refl
+  where
+    go : (r : Receipt) → pick true ks a b raw ≡ r → Safe (W.pick ks a b) r
+    go none h = tt
+    go (some v) h = ((selected true ks a b raw v).0 h).1
+
+abbrev pub merge : List ℕ → Receipt → Receipt → D.Raw → Receipt
+merge ks (some a) (some b) raw = pick true ks a b raw
+merge _ _ _ _ = none
+
+merge-safe : (ks : List ℕ) (a b : B.Slot) (u v : Receipt) (r : D.Raw) →
+    Safe a u → Safe b v → Safe (W.pick ks a b) (merge ks u v r)
+merge-safe ks a b none v r p q = tt
+merge-safe ks a b (some x) none r p q = tt
+merge-safe ks a b (some x) (some y) r p q = rw (p,q) (merged ks a b r)
+
+pub missed : (ks : List ℕ) (x y : Receipt) → merge ks x y none ≡ none
+missed ks none y = refl
+missed ks (some a) none = refl
+missed ks (some a) (some b) = refl
+
+abbrev move : (ℕ → ℕ) → Bool → B.Vec → Receipt → Receipt
+move push ok v none = none
+move push ok v (some x) = some (W.offer push ok v x)
+
+moved : (push : ℕ → ℕ) (ok : Bool) (v : B.Vec) (x : B.Slot) (r : Receipt) →
+    Safe x r → Safe (W.offer push ok v x) (move push ok v r)
+moved push ok v x none h = tt
+moved push ok v x (some y) h = ap (W.offer push ok v) h
+
+-- Factor order is most recent first, following BinaryCycle. Each
+-- subsequent first/last bit pair consumes a separate receipt.
+abbrev pub Feed : Type 0
+Feed = ℕ → Bool → Bool → D.Raw
+
+abbrev pub layer : List ℕ → Feed → List B.Factor → Bool → Bool → Receipt
+layer ks src [] f l = some (W.initial f l)
+layer ks src (e ∷ es) f l =
+    merge ks (move (W.append l) (e.allowed false l) (e.price false l) (layer ks src es f false))
+             (move (W.append l) (e.allowed true l) (e.price true l) (layer ks src es f true))
+             (src (B.vertices es) f l)
+
+pub prefix : (ks : List ℕ) (src : Feed) (es : List B.Factor) (f l : Bool) →
+    Safe (W.layer ks es f l) (layer ks src es f l)
+prefix ks src [] f l = refl
+prefix ks src (e ∷ es) f l =
+    merge-safe ks _ _ _ _ (src (B.vertices es) f l)
+      (moved (W.append l) (e.allowed false l) (e.price false l) _ _ (prefix ks src es f false))
+      (moved (W.append l) (e.allowed true l) (e.price true l) _ _ (prefix ks src es f true))
+
+abbrev pub Wire : Type 0
+Wire = Feed × D.Raw × D.Raw × D.Raw
+
+abbrev finish : List ℕ → Feed → B.Factor → List B.Factor → Bool → Bool → Receipt
+finish ks src z es f l = move (λ i. i) (z.allowed l f) (z.price l f) (layer ks src es f l)
+
+abbrev pub cycle : List ℕ → Wire → B.Factor → List B.Factor → Receipt
+cycle ks feed z es =
+    let end = finish ks feed.0 z es in
+    merge ks (merge ks (end false false) (end false true) feed.1)
+             (merge ks (end true false) (end true true) feed.2) feed.3
+
+pub complete : (ks : List ℕ) (feed : Wire) (z : B.Factor) (es : List B.Factor) →
+    Safe (W.wide ks z es) (cycle ks feed z es)
+complete ks feed z es = merge-safe ks _ _ _ _ feed.3 (row false feed.1) (row true feed.2)
+  where
+    last : (f l : Bool) → Safe (W.close ks z es f l) (finish ks feed.0 z es f l)
+    last f l = moved _ _ _ _ _ (prefix ks feed.0 es f l)
+    row : (f : Bool) (r : D.Raw) →
+        Safe (W.pick ks (W.close ks z es f false) (W.close ks z es f true))
+          (merge ks (finish ks feed.0 z es f false) (finish ks feed.0 z es f true) r)
+    row f r = merge-safe ks _ _ _ _ r (last f false) (last f true)
+
+pub resolved : (ks : List ℕ) (feed : Wire) (z : B.Factor) (es : List B.Factor) (ans : B.Slot) →
+    cycle ks feed z es ≡ some ans → W.wide ks z es ≡ ans
+resolved ks feed z es ans h =
+    sym (subst (Safe (W.wide ks z es)) h (complete ks feed z es))
+
+pub no-cycle : (ks : List ℕ) (feed : Wire) (z : B.Factor) (es : List B.Factor) →
+    cycle ks feed z es ≡ some none → (m : ℕ) → ¬ B.Legal z es m
+no-cycle ks feed z es h = (W.empty ks z es).0 (resolved ks feed z es none h)
+
+-- Replay of solve_cycle. Its two start bits are independent, as in
+-- B.checked-state. Tag 2 is missing/overflow, tag 0 means checked empty.
+-- The zero claim needs no premise about score/word decoding: even if
+-- they are both zero, the *tag* must match the independent recurrence.
+abbrev pub tag : B.Checked → ℕ
+tag none = 2
+tag (some none) = 0
+tag (some (some _)) = 1
+
+empty-tag : (r : B.Checked) → tag r ≡ 0 → r ≡ some none
+empty-tag none h = absurd omega
+empty-tag (some none) h = refl
+empty-tag (some (some x)) h = absurd omega
+
+erase-empty : (b : B.Vec) (ks : List ℕ) (s : B.Slot) → B.erase b ks s ≡ none → s ≡ none
+erase-empty b ks none h = refl
+erase-empty b ks (some x) h = absurd (some-ne-none _ h)
+
+pub narrow : (ks : List ℕ) (fits : B.Limit) (z : B.Factor) (es : List B.Factor) →
+    let b = B.radix (z ∷ es) in
+    tag (B.narrow b ks fits z es) ≡ 0 → (m : ℕ) → ¬ B.Legal z es m
+narrow ks fits z es ok =
+    let b = B.radix (z ∷ es) in
+    let u = B.erase b ks (B.answer ks z es) in
+    let t = subst (B.agrees u) (empty-tag _ ok) (B.machine b ks fits z es) in
+    (W.empty ks z es).0 (W.equivalent ks z es ∙ erase-empty b ks _ (sym t))
+
+-- Look only at a checked fast status. Any unavailable fast run must
+-- defer to the complete second run, never to a fabricated empty answer.
+abbrev pub Empty : Option ℕ → Receipt → Type 0
+Empty none w = w ≡ some none
+Empty (some t) w = t ≡ 0
+
+abbrev pub Authorized : B.Checked → Option ℕ → Type 0
+Authorized raw none = Unit
+Authorized raw (some t) = (t ≡ tag raw) × (t ≢ 2)
+
+pub blocked : (t : Option ℕ) (raw : B.Checked) →
+    Authorized raw t → tag raw ≡ 2 → ¬ Empty t none
+blocked none raw auth over h = none-ne-some none h
+blocked (some t) raw auth over h = auth.1 (auth.0 ∙ over)
+
+pub charge : (valid : Bool) (budget : ℕ) (ks : List ℕ) (fits : B.Limit) (z : B.Factor)
+    (es : List B.Factor) (t : Option ℕ) (feed : Wire) →
+    B.ready valid es budget ≡ true →
+    Authorized (B.narrow (B.radix (z ∷ es)) ks fits z es) t →
+    Empty t (cycle ks feed z es) →
+    (B.work es ≤ budget) × ((m : ℕ) → ¬ B.Legal z es m)
+charge valid budget ks fits z es none feed ready auth h =
+    (rw (B.schedule es) ((B.reservation valid es budget).0 ready).2,
+     no-cycle ks feed z es h)
+charge valid budget ks fits z es (some t) feed ready auth h =
+    (rw (B.schedule es) ((B.reservation valid es budget).0 ready).2,
+     narrow ks fits z es (sym auth.0 ∙ h))
+
+-- Wide integer-tree fallback. We only skip a comparison for an
+-- already forbidden cell. In particular the first live cell still
+-- requires a receipt, including the zero-priority case.
+abbrev pub Choice : Type 0
+Choice = ℕ × B.Vec
+
+abbrev pub offer : List ℕ → Receipt → B.Slot → D.Raw → Receipt
+offer ks none b r = none
+offer ks (some a) none r = some a
+offer ks (some a) (some b) r = pick false ks a (some b) r
+
+pub required : (ks : List ℕ) (s : Receipt) (b : Choice) →
+    offer ks s (some b) none ≡ none
+required ks none b = refl
+required ks (some a) b = refl
+
+pub stable : (ks : List ℕ) (a b : Choice) (r : D.Raw) (u : B.Slot) →
+    offer ks (some (some a)) (some b) r ≡ some u →
+    B.Lex ks a.1 b.1 → u ≡ some a
+stable ks a b r u ok le =
+    let eq = ((selected false ks (some a) (some b) r u).0 ok).1 in
+    rw (eq,(W.compared ks a.1 b.1).1 le) refl
+
+live-picked : (ks : List ℕ) (a : B.Slot) (b : Choice) → W.pick ks a (some b) ≢ none
+live-picked ks none b = some-ne-none b
+live-picked ks (some a) b = go (W.prefers ks a.1 b.1)
+  where
+    go : (p : Bool) → cond p (some a) (some b) ≢ none
+    go true = some-ne-none a
+    go false = some-ne-none b
+
+vacant : (ks : List ℕ) (s : Receipt) (b : B.Slot) (r : D.Raw) →
+    offer ks s b r ≡ some none ↔ ((s ≡ some none) × (b ≡ none))
+vacant ks none b r = ((λ h. absurd (none-ne-some _ h)),λ h. h.0)
+vacant ks (some a) none r = (λ h. (h,refl),λ h. h.0)
+vacant ks (some a) (some b) r =
+    ((λ h. absurd (live-picked ks a b (sym ((selected false ks a (some b) r none).0 h).1))),
+     λ h. absurd (some-ne-none _ h.1))
+
+abbrev pub visit : List ℕ → (ℕ → D.Raw) → (ℕ → B.Slot) → List ℕ → Receipt → Receipt
+visit ks src cells [] s = s
+visit ks src cells (d ∷ ds) s =
+    visit ks src cells ds (offer ks s (cells d) (src d))
+
+pub abort : (ks : List ℕ) (src : ℕ → D.Raw) (cells : ℕ → B.Slot) (ds : List ℕ) →
+    visit ks src cells ds none ≡ none
+abort ks src cells [] = refl
+abort ks src cells (d ∷ ds) = abort ks src cells ds
+
+pub vacant-row : (ks : List ℕ) (src : ℕ → D.Raw) (cells : ℕ → B.Slot) (ds : List ℕ) (s : Receipt) →
+    visit ks src cells ds s ≡ some none ↔
+      ((s ≡ some none) × ((x : ℕ) → T.Member x ds → cells x ≡ none))
+vacant-row ks src cells [] s = (λ h. (h,λ x p. absurd p),λ h. h.0)
+vacant-row ks src cells (d ∷ ds) s =
+    let a = vacant ks s (cells d) (src d) in
+    let b = vacant-row ks src cells ds (offer ks s (cells d) (src d)) in
+    ((λ h. let u = b.0 h in let v = a.0 u.0 in
+       (v.0, λ x p. elim p [ inl e ↦ ap cells e ∙ v.1 | inr t ↦ u.1 x t ])),
+     λ h. b.1 (a.1 (h.0,h.1 d (inl refl)),λ x p. h.1 x (inr p)))
+
+-- A candidate row in either implementation proves two facts:
+-- it actually finished, and its chosen entry is missing if and only
+-- if every possible label failed a verified constraint.
+abbrev unpack : Receipt → B.Slot
+unpack none = none
+unpack (some s) = s
+
+abbrev pub Screen : List ℕ → (ℕ → B.Slot) → Receipt → Type 0
+Screen ds cells r = IsSome r ×
+    ((unpack r ≡ none) ↔ ((x : ℕ) → T.Member x ds → cells x ≡ none))
+
+pub wide-row : (ks : List ℕ) (src : ℕ → D.Raw) (cells : ℕ → B.Slot) (ds : List ℕ)
+    (s : B.Slot) → visit ks src cells ds (some none) ≡ some s → Screen ds cells (some s)
+wide-row ks src cells ds s h =
+    let gate = vacant-row ks src cells ds (some none) in
+    (tt,(λ e. (gate.0 (h ∙ ap some e)).1, λ p. some_inj.0 (sym h ∙ gate.1 (refl,p))))
+
+-- Verifier for the narrow backpointer. If the selected cell is
+-- forbidden its label must be zero. A live rival must be no cheaper
+-- and, on a tie, must have no smaller label. Scores are exact here:
+-- machine overflow aborts the receipt before this test.
+abbrev pub Beats : List ℕ → ℕ → ℕ → B.Slot → B.Slot → Type 0
+Beats ks l x a none = Unit
+Beats ks l x none (some b) = ⊥
+Beats ks l x (some a) (some b) = B.Lex ks a.1 b.1 × (B.Lex ks b.1 a.1 → l ≤ x)
+
+abbrev pub Confirms : List ℕ → List ℕ → (ℕ → B.Slot) → ℕ → Type 0
+Confirms ks ds cells l = T.Member l ds × (cells l ≡ none → l ≡ 0) ×
+   ((x : ℕ) → T.Member x ds → x ≢ l → Beats ks l x (cells l) (cells x))
+
+pub earlier : (ks ds : List ℕ) (cells : ℕ → B.Slot) (l x : ℕ) (a b : Choice) →
+    Confirms ks ds cells l → T.Member x ds → cells l ≡ some a → cells x ≡ some b →
+    B.Lex ks b.1 a.1 → l ≤ x
+earlier ks ds cells l x a b ok mem ca cb better =
+    elim (ℕ_discrete x l) [
+      yes e ↦ omega
+    | no ne ↦
+      (subst (λ c. Beats ks l x (some a) c) cb
+         (subst (λ c. Beats ks l x c (cells x)) ca (ok.2 x mem ne))).1 better ]
+
+dead-loses : (ks : List ℕ) (l x : ℕ) (s : B.Slot) → Beats ks l x none s → s ≡ none
+dead-loses ks l x none h = refl
+dead-loses ks l x (some b) h = absurd h
+
+pub checked-row : (ks ds : List ℕ) (cells : ℕ → B.Slot) (l : ℕ) →
+    Confirms ks ds cells l → Screen ds cells (some (cells l))
+checked-row ks ds cells l ok =
+    (tt, ((λ h x m. elim (ℕ_discrete x l) [
+        yes e ↦ ap cells e ∙ h
+      | no ne ↦ dead-loses ks l x (cells x) (subst (λ c. Beats ks l x c (cells x)) h (ok.2 x m ne)) ]),
+      λ all. all l ok.0))
+
+abbrev pub Any : List ℕ → (ℕ → B.Slot) → Type 0
+Any ds cells = (x : ℕ) × T.Member x ds × IsSome (cells x)
+
+find : (ds : List ℕ) (cells : ℕ → B.Slot) →
+    Any ds cells ⊎ ((x : ℕ) → T.Member x ds → cells x ≡ none)
+find [] cells = inr (λ x h. absurd h)
+find (d ∷ ds) cells = step (cells d) refl (find ds cells)
+  where
+    step : (q : B.Slot) → cells d ≡ q →
+        Any ds cells ⊎ ((x : ℕ) → T.Member x ds → cells x ≡ none) →
+        Any (d ∷ ds) cells ⊎ ((x : ℕ) → T.Member x (d ∷ ds) → cells x ≡ none)
+    step (some a) h tail = inl (d,inl refl,subst IsSome (sym h) tt)
+    step none h (inl t) = inl (t.0,inr t.1,t.2)
+    step none h (inr t) = inr (λ x m. elim m [ inl e ↦ ap cells e ∙ h | inr r ↦ t x r ])
+
+to-live : (s : B.Slot) → s ≢ none → IsSome s
+to-live none h = absurd (h refl)
+to-live (some a) h = tt
+
+pub occurs : (ds : List ℕ) (cells : ℕ → B.Slot) (r : Receipt) → Screen ds cells r →
+    IsSome (unpack r) ↔ Any ds cells
+occurs ds cells r h =
+    ((λ live. elim (find ds cells) [
+        inl x ↦ x
+      | inr all ↦ absurd (subst IsSome (h.1.1 all) live) ]),
+     λ witness. to-live (unpack r) (λ e. subst IsSome (h.1.0 e witness.0 witness.1) witness.2))
+
+-- Composition over the original forest. A trace stores the complete
+-- per-parent decisions (including off-solution backpointers); the
+-- score of a forest is present precisely when every root can be used.
+abbrev pub Trace : Type 0
+Trace = ℕ → ℕ → Receipt
+
+abbrev score : B.Slot → Option T.Score
+score none = none
+score (some x) = some x.1
+
+abbrev join : Option T.Score → Option T.Score → Option T.Score
+join (some x) (some y) = some (T.plus x y)
+join _ _ = none
+
+joined : (x y : Option T.Score) → IsSome (join x y) ↔ (IsSome x × IsSome y)
+joined none y = (λ h. absurd h,λ h. h.0)
+joined (some x) none = (λ h. absurd h,λ h. h.1)
+joined (some x) (some y) = (λ _. (tt,tt),λ _. tt)
+
+abbrev cell : ℕ → Option T.Score → B.Slot
+cell d none = none
+cell d (some x) = some (d,x)
+
+abbrev pub total : Trace → T.Forest → ℕ → Option T.Score
+total wire T.empty p = some T.nil
+total wire (T.branch v ds c s) p =
+    join (score (unpack (wire v p))) (total wire s p)
+
+abbrev pub local : Trace → T.Table → ℕ → ℕ → T.Forest → ℕ → B.Slot
+local wire tab v p c d = cell d (join (tab v p d) (total wire c d))
+
+abbrev pub Accepted : Trace → T.Table → T.Forest → ℕ → Type 0
+Accepted wire tab T.empty p = Unit
+Accepted wire tab (T.branch v ds c s) p =
+    Screen ds (local wire tab v p c) (wire v p) ×
+    ((d : ℕ) → T.Member d ds → Accepted wire tab c d) × Accepted wire tab s p
+
+pub missing : (wire : Trace) (tab : T.Table) (v : ℕ) (ds : List ℕ) (c s : T.Forest) (p : ℕ) →
+    wire v p ≡ none → ¬ Accepted wire tab (T.branch v ds c s) p
+missing wire tab v ds c s p h ok = subst IsSome h ok.0.0
+
+valued : (x : B.Slot) → IsSome (score x) ↔ IsSome x
+valued none = (λ h. h,λ h. h)
+valued (some b) = (λ h. h,λ h. h)
+
+labeled : (d : ℕ) (x : Option T.Score) → IsSome (cell d x) ↔ IsSome x
+labeled d none = (λ h. h,λ h. h)
+labeled d (some b) = (λ h. h,λ h. h)
+
+pub forest : (wire : Trace) (tab : T.Table) (f : T.Forest) (p : ℕ) →
+    Accepted wire tab f p →
+    IsSome (total wire f p) ↔ ((w : T.Plan f) × T.Valid tab f p w)
+forest wire tab T.empty p ok = (λ _. (tt,tt),λ _. tt)
+forest wire tab (T.branch v ds c s) p ok =
+    let u = unpack (wire v p) in
+    let pair = joined (score u) (total wire s p) in
+    let one = occurs ds (local wire tab v p c) (wire v p) ok.0 in
+    let tail = forest wire tab s p ok.2 in
+    ((λ h.
+        let both = pair.0 h in
+        let a = one.0 ((valued u).0 both.0) in
+        let item = (joined (tab v p a.0) (total wire c a.0)).0 ((labeled a.0 _).0 a.2) in
+        let left = (forest wire tab c a.0 (ok.1 a.0 a.1)).0 item.1 in
+        let right = tail.0 both.1 in
+        ((a.0,left.0,right.0),(a.1,item.0,left.1,right.1))),
+     λ h.
+        let d = h.0.0 in
+        let left = (forest wire tab c d (ok.1 d h.1.0)).1 (h.0.1,h.1.2) in
+        let item = (labeled d _).1 ((joined (tab v p d) (total wire c d)).1 (h.1.1,left)) in
+        pair.1 ((valued u).1 (one.1 (d,h.1.0,item)),tail.1 (h.0.2,h.1.3)))
+
+-- The wide path may stop as soon as one *root* fails. Root order
+-- is immaterial: neither earlier nor later siblings have to have
+-- finished. Only that root and the rows of its own children must
+-- have valid receipts, for every label in the root domain.
+abbrev pub Halted : Trace → T.Table → T.Forest → Type 0
+Halted wire tab T.empty = ⊥
+Halted wire tab (T.branch v ds c s) =
+    (Screen ds (local wire tab v 0 c) (wire v 0) ×
+      ((d : ℕ) → T.Member d ds → Accepted wire tab c d) ×
+      (unpack (wire v 0) ≡ none)) ⊎ Halted wire tab s
+
+pub failed-root : (wire : Trace) (tab : T.Table) (f : T.Forest) →
+    Halted wire tab f → (x : T.Plan f) → ¬ T.Valid tab f 0 x
+failed-root wire tab T.empty defeat x h = absurd defeat
+failed-root wire tab (T.branch v ds c s) (inl bad) x h =
+    let sub = (forest wire tab c x.0 (bad.1 x.0 h.0)).1 (x.1,h.2) in
+    let ok = (joined (tab v 0 x.0) (total wire c x.0)).1 (h.1,sub) in
+    let valid = (labeled x.0 _).1 ok in
+    subst IsSome (bad.0.1.0 bad.2 x.0 h.0) valid
+failed-root wire tab (T.branch v ds c s) (inr bad) x h =
+    failed-root wire tab s bad x.2 h.3
+
+-- Transport feasibility all the way back to the signed source
+-- constraints. No completed optimum or infeasibility witness is
+-- assumed. Screen requires completion and exhaustion at each row.
+-- Its hypotheses are independent of score optimality.
+mod _ (is : List ℕ) (f : T.Forest) (lo hi : H.Point) (w : H.Labels) (par : H.Parent)
+    (owner : H.Row → ℕ) (own : F.Triple → ℕ) (rs : F.Constraints) (gs : F.Goals)
+    (shape : T.Layout par (H.domains w) f none) (distinct : T.Distinct (T.nodes f))
+    (widths : H.Widths (T.nodes f) lo hi w)
+    (includes : (i : ℕ) → w i ≡ 1 → T.Member i (T.nodes f))
+    (indices-r : H.RowScope (T.nodes f) rs) (indices-g : H.GoalScope (T.nodes f) gs)
+    (constraints : H.RowLayout (T.nodes f) w par owner (H.rows lo w rs))
+    (objectives : H.PriceLayout (T.nodes f) w par own (H.goals lo w gs)) where
+
+  pub roots : (wire : Trace) → Accepted wire (H.compile lo w par owner own rs gs) f 0 →
+      IsSome (total wire f 0) ↔ ((y : H.Point) × H.Feasible (T.nodes f) lo hi rs y)
+  roots wire ok =
+    let tab = H.compile lo w par owner own rs gs in
+    let tree = forest wire tab f 0 ok in
+    let encode = H.encode-plan is f lo hi w par owner own rs gs shape distinct widths includes
+          indices-r indices-g constraints objectives in
+    let decode = H.decode-plan is f lo hi w par owner own rs gs shape distinct widths includes
+          indices-r indices-g constraints objectives in
+    ((λ h.
+       let r = tree.0 h in
+       let init : T.Labels = λ _. 0 in
+       let recon = T.replay tab par (H.domains w) f shape distinct r.0 r.1 init in
+       let x = T.write f r.0 init in
+       (H.decode lo x,(decode x recon.0).0)),
+     λ y.
+       let x = H.encode lo y.0 in
+       let proj = T.project tab par (H.domains w) f none shape x in
+       tree.1 (T.read f x,proj.0 (encode y.0 y.1).0))
+
+  pub no-tree : (wire : Trace) → Accepted wire (H.compile lo w par owner own rs gs) f 0 →
+       (total wire f 0 ≡ none) ↔ ((y : H.Point) → ¬ H.Feasible (T.nodes f) lo hi rs y)
+  no-tree wire ok =
+      let t = roots wire ok in
+      (λ e y h. subst IsSome e (t.1 (y,h)), λ bad. empty (total wire f 0) t.0 bad)
+    where
+      empty : (v : Option T.Score) →
+          (IsSome v → (y : H.Point) × H.Feasible (T.nodes f) lo hi rs y) →
+          ((y : H.Point) → ¬ H.Feasible (T.nodes f) lo hi rs y) → v ≡ none
+      empty none give bad = refl
+      empty (some a) give bad = absurd (bad (give tt).0 (give tt).1)
+
+  pub early : (wire : Trace) → Halted wire (H.compile lo w par owner own rs gs) f →
+      (y : H.Point) → ¬ H.Feasible (T.nodes f) lo hi rs y
+  early wire bad y ok =
+      let tab = H.compile lo w par owner own rs gs in
+      let encode = H.encode-plan is f lo hi w par owner own rs gs shape distinct widths includes
+          indices-r indices-g constraints objectives in
+      let x = H.encode lo y in
+      let proj = T.project tab par (H.domains w) f none shape x in
+      failed-root wire tab f bad (T.read f x) (proj.0 (encode y ok).0)

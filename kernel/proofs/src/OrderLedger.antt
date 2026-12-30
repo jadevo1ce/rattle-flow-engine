@@ -1,0 +1,791 @@
+-- Interpret the independently checked signed order packets. Overflow
+-- estimates apply to accepted products. Merely checking the two input
+-- operands before multiplying would not establish those estimates.
+use Flow.OrderWitness as W
+use Flow.OrderSpillBudget as B
+use Flow.OrderSubsets as O
+use Flow.OrderSlices as S
+use Flow.ScaleGap as G
+use Flow.ImportBudget as I
+use Flow.MachineInt as M
+use DiscreteBoxSpec.Ledger as L
+from RattleIntegers.Integer use ◌-ℤ◌, ◌*ℤ◌
+from std.Bool use ◌&&◌, ◌||◌, and-eq-true_iff
+from std.List use ◌++◌
+use RattleIntegers.Integer as J
+use native.Int as Z
+use native.Rat as Q
+from Prim.Native.Nat use ℕ, zero, suc, ◌/◌, ◌%◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌
+from native.Int use ℤ, 𝟘, neg, of_nat, linear, ◌+◌ as ◌+ᶻ◌,
+    ◌-◌ as ◌-ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌≤◌ as ◌≤ᶻ◌
+from native.List use length, length-append
+from native.Decide use dec_lt
+from std.Bool use false≢true
+from native.Bool use leb, leb-eq-true_iff, eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from RattleIeee.Float use Float
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, map
+from std.List.Memᴰ use Memᴰ, cases_cons, not-nil
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, ap₂, subst, sym, ◌∙◌
+
+abbrev pub safe : ℕ
+safe = 9007199254740991
+
+abbrev pub Within : ℕ → ℤ → Type 0
+Within k z = (neg (of_nat (k * safe)) ≤ᶻ z) × (z ≤ᶻ of_nat (k * safe))
+
+abbrev pub Fits : ℤ → Type 0
+Fits z = (neg (of_nat 9223372036854775808) ≤ᶻ z) × (z ≤ᶻ of_nat 9223372036854775807)
+
+abbrev pub Small : List W.Edge → Type 0
+Small [] = Unit
+Small (e ∷ es) = Within 1 (W.flow e) × Small es
+
+abbrev pub Prefixes : ℤ → List W.Edge → Type 0
+Prefixes z [] = Fits z
+Prefixes z (e ∷ es) = Fits z × Prefixes (z -ᶻ W.flow e) es
+
+pub accumulate-safe : (es : List W.Edge) (k : ℕ) (z : ℤ) →
+    k + length es ≤ 192 → Within k z → Small es → Prefixes z es
+accumulate-safe [] k z cap h ok =
+    (omega only (linear,h.0,cap), omega only (linear,h.1,cap))
+accumulate-safe (e ∷ es) k z cap h ok =
+    ((omega only (linear,h.0,cap),omega only (linear,h.1,cap)),
+      accumulate-safe es (suc k) (z -ᶻ W.flow e) omega
+        (omega only (linear,h.0,ok.0.1),omega only (linear,h.1,ok.0.0)) ok.1)
+
+-- The scaled score also fits the exact integer range of binary64.
+pub score-safe : (cost : ℕ) → cost ≤ 32767 →
+    (10000 * cost ≤ safe) × Fits (of_nat (10000 * cost))
+score-safe cost h = (omega,(omega linear,omega linear))
+
+pub unsafe-product :
+    (1025 ≤ safe) × ¬ Fits (W.flow (of_nat safe,1025))
+unsafe-product = (omega,λ h. omega only (linear,h.1))
+
+-- Normalized view of one packet, in the original encounter order.
+-- 'edges' contains the decoded nonzero rate/count pairs; the two
+-- source partitions below deliberately use the same entry list.
+pub record Entry : Type 0 where
+    pub role : ℕ
+    pub edges : List W.Edge
+    pub actual : ℤ
+    pub delivery : ℕ
+    pub fee : ℕ
+
+abbrev pub gross : Entry → O.Port
+gross p = W.gross p.edges
+
+abbrev pub actual : Entry → ℤ
+actual p = p.actual
+
+pub record Checked (p : Entry) : Type 0 where
+    pub valid : p.role ≤ 4
+    pub balance : p.actual ≡ W.accumulate 𝟘 p.edges
+    pub closed : p.role ≡ 0 → p.actual ≡ 𝟘
+    pub minimized : p.role ≡ 1 → p.fee ≡ Z.up p.actual
+    pub blocked : p.role ≡ 2 → p.actual ≤ᶻ 𝟘
+    pub complete : p.role ≡ 3 → p.actual ≡ neg (of_nat p.delivery)
+    pub temporary : p.role ≡ 4 → p.actual ≡ 𝟘
+    pub free : ¬ (p.role ≡ 1) → p.fee ≡ 0
+
+pub conservation : (p : Entry) → Checked p →
+    p.actual ≡ W.deficit (gross p)
+conservation p h = h.balance ∙ W.material 𝟘 p.edges ∙ Z.zero-add _
+
+pub fulfillment : (p : Entry) → Checked p → p.role ≡ 3 →
+    ((gross p).1 ≡ (gross p).0 + p.delivery) ×
+    ((extra : ℕ) → (gross p).1 ≡ (gross p).0 + p.delivery + extra → extra ≡ 0)
+fulfillment p h role =
+    (W.process-all _ _ p.delivery p.actual (conservation p h)).0 (h.complete role)
+
+abbrev pub each : List Entry → Type 0
+each [] = Unit
+each (p ∷ ps) = Checked p × each ps
+
+abbrev pub bill : List Entry → ℕ
+bill [] = 0
+bill (p ∷ ps) = p.fee + bill ps
+
+abbrev pub select : ℕ → List Entry → List Entry
+select i [] = []
+select i (p ∷ ps) = cond (eqb p.role i) (p ∷ select i ps) (select i ps)
+
+abbrev pub ports : ℕ → List Entry → List O.Port
+ports i ps = map gross (select i ps)
+
+abbrev pub values : ℕ → List Entry → List ℤ
+values i ps = map actual (select i ps)
+
+pub replayed : (i : ℕ) (ps : List Entry) → each ps →
+    W.Replayed (ports i ps) (values i ps)
+replayed i [] ok = tt
+replayed i (p ∷ ps) ok = follow (replayed i ps ok.1) (eqb p.role i)
+  where
+    follow : (W.Replayed (ports i ps) (values i ps)) → (b : Bool) → let sub = cond b (p ∷ select i ps) (select i ps) in
+        W.Replayed (map gross sub) (map actual sub)
+    follow ih true = (conservation p ok.0,ih)
+    follow ih false = ih
+
+pub metered : (ps : List Entry) → each ps → bill ps ≡ W.paid (values 1 ps)
+metered [] ok = refl
+metered (p ∷ ps) ok = follow (metered ps ok.1) (eqb p.role 1) refl
+  where
+    follow : (bill ps ≡ W.paid (values 1 ps)) → (b : Bool) → eqb p.role 1 ≡ b →
+        bill (p ∷ ps) ≡ W.paid (map actual (cond b (p ∷ select 1 ps) (select 1 ps)))
+    follow ih true eq = ap₂ ◌+◌ (ok.0.minimized ((eqb-eq-true_iff _ _).0 eq)) ih
+    follow ih false eq = omega only (ok.0.free ((eqb-eq-false_iff _ _).0 eq),ih)
+
+pub outgoing : (ps : List Entry) → each ps → W.Nonpositive (values 2 ps)
+outgoing [] ok = tt
+outgoing (p ∷ ps) ok = follow (outgoing ps ok.1) (eqb p.role 2) refl
+  where
+    follow : (W.Nonpositive (values 2 ps)) → (b : Bool) → eqb p.role 2 ≡ b →
+        W.Nonpositive (map actual (cond b (p ∷ select 2 ps) (select 2 ps)))
+    follow ih true eq = (ok.0.blocked ((eqb-eq-true_iff _ _).0 eq),ih)
+    follow ih false eq = ih
+
+pub zeroed : (ps : List Entry) → each ps → B.Zero (values 4 ps)
+zeroed [] ok = tt
+zeroed (p ∷ ps) ok = follow (zeroed ps ok.1) (eqb p.role 4) refl
+  where
+    follow : (B.Zero (values 4 ps)) → (b : Bool) → eqb p.role 4 ≡ b →
+        B.Zero (map actual (cond b (p ∷ select 4 ps) (select 4 ps)))
+    follow ih true eq = (ok.0.temporary ((eqb-eq-true_iff _ _).0 eq),ih)
+    follow ih false eq = ih
+
+pub shortage : (ps : List Entry) → each ps → bill ps ≡ O.shortage (ports 1 ps)
+shortage ps ok = metered ps ok ∙ W.exact-cost (ports 1 ps) (values 1 ps) (replayed 1 ps ok)
+
+pub subsets : (ps : List Entry) → each ps → (cap : ℕ) →
+    (bill ps ≤ cap) ↔ O.Bounded (ports 1 ps) cap
+subsets ps ok cap = rw (← shortage ps ok) at (O.bound-iff (ports 1 ps) cap)
+
+-- Link the product selected by the host to a reviewed packet. The
+-- source supplies the rate/count partition and its pointwise identity.
+-- It does not need to assert any external balance, fee or sign fact.
+pub record Binding (g : W.Model) (a : W.Pins) (p : Entry) (ps : List Entry) : Type 0 where
+    pub here : Memᴰ p ps
+    pub product : ((p.role ≡ 0) × (g.delivery ≡ 0)) ⊎
+                  ((p.role ≡ 3) × (g.delivery ≡ p.delivery))
+    pub fixed : (gross p).0 ≡ g.fixed
+    pub total : (gross p).1 ≡ S.total a.dim a.assigned
+    pub inputs : g.inputs a.assigned ≡ ports 1 ps
+    pub outputs : g.outputs a.assigned ≡ ports 2 ps
+
+member : (p : Entry) (ps : List Entry) → each ps → Memᴰ p ps → Checked p
+member p [] ok here = absurd (not-nil here)
+member p (q ∷ qs) ok here = elim (cases_cons here) [
+    inl e ↦ rw e ok.0
+  | inr later ↦ member p qs ok.1 later ]
+
+abbrev pub leaf : W.Pins → Entry → List Entry → Float → W.Leaf
+leaf a p ps f = record {
+    pins = a; product = p.actual; imports = values 1 ps; exports = values 2 ps; first = f;
+}
+
+mod _ (g : W.Model) (a : W.Pins) (p : Entry) (ps : List Entry)
+    (link : Binding g a p ps) (ok : each ps) where
+    pub product-net : p.actual ≡ of_nat g.fixed -ᶻ of_nat (S.total a.dim a.assigned)
+    product-net =
+        conservation p (member p ps ok link.here) ∙
+          ap₂ (λ x y. of_nat x -ᶻ of_nat y) link.fixed link.total
+
+    pub delivery-net : p.actual ≡ neg (of_nat g.delivery)
+    delivery-net =
+        let h = member p ps ok link.here in
+        elim link.product [
+          inl e ↦ omega only (linear,h.closed e.0,e.1)
+        | inr e ↦ h.complete e.0 ∙ ap (λ x. neg (of_nat x)) (sym e.1) ]
+
+    -- The exact projection sends score zero as a sentinel. It can
+    -- certify the cost and legality but cannot certify a binary64 score.
+    pub projection : W.Legal g a.dim a.assigned × (W.cost g a.assigned ≡ bill ps)
+    projection =
+        ((((W.process-all _ _ _ _ product-net).0 delivery-net).0,
+          subst W.Outgoing (sym link.outputs)
+            (W.blocked (ports 2 ps) (values 2 ps) (replayed 2 ps ok) (outgoing ps ok))),
+         ap O.shortage link.inputs ∙ sym (shortage ps ok))
+
+    -- Exact decoding of the supplied score, including the positive sign
+    -- on zero, is a separate boundary from integer receipt verification.
+    pub ordinary : W.Matches a → bill ps ≤ 32767 → (s : ℕ) →
+        s ≡ 10000 * bill ps → (f : Float) → G.Exact s f → W.Replay g (leaf a p ps f)
+    ordinary pins cap s scale f exact = record {
+        pins = pins; balance = product-net; closed = delivery-net;
+        inputs = subst (λ ts. W.Replayed ts (values 1 ps)) (sym link.inputs) (replayed 1 ps ok);
+        outputs = subst (λ ts. W.Replayed ts (values 2 ps)) (sym link.outputs) (replayed 2 ps ok);
+        signs = outgoing ps ok;
+        size = omega only (cap,metered ps ok);
+        score = subst (λ n. G.Exact n f) (scale ∙ ap (10000 *◌) (metered ps ok)) exact;
+    }
+
+    pub selected : W.Matches a → bill ps ≤ 32767 → (s : ℕ) →
+        s ≡ 10000 * bill ps → (f : Float) → G.Exact s f → G.Price (W.cost g a.assigned) f
+    selected pins cap s scale f exact =
+        W.selected-price g (leaf a p ps f) (ordinary pins cap s scale f exact)
+
+-- Reuse the zero-outlet theorem over the original source. 'rest' must
+-- include the actual hard constraints and integer restrictions. No count
+-- or selected leaf is imposed on any other feasible plan.
+mod _ {X : Type 0} (rest : X → Type 0) (inputs temporary : X → List O.Port)
+    (w : X) (ps : List Entry) (ok : each ps)
+    (valid : rest w) (source : inputs w ≡ ports 1 ps) (added : temporary w ≡ ports 4 ps) where
+    pub spill : B.Replay rest inputs temporary w
+    spill = record {
+        valid = valid; values = values 1 ps; outlets = values 4 ps;
+        measured = subst (λ ts. W.Replayed ts (values 1 ps)) (sym source) (replayed 1 ps ok);
+        removed = subst (λ ts. W.Replayed ts (values 4 ps)) (sym added) (replayed 4 ps ok);
+        zeroes = zeroed ps ok;
+    }
+
+    pub restored : B.Source rest inputs temporary w × (B.Cost rest inputs temporary w ≡ Q.nat (bill ps)) ×
+        I.Receipt Q.𝟘 (map Q.of_int (values 1 ps)) (Q.nat (bill ps))
+    unfolding spill
+    restored =
+        let r = B.restored rest inputs temporary w spill in
+        let price = ap Q.nat (sym (metered ps ok)) in
+        (r.0,r.1 ∙ price,subst (I.Receipt Q.𝟘 (map Q.of_int (values 1 ps))) price r.2)
+
+-- DiscreteBoxSpec.Ledger is the checker postcondition. A reply is
+-- accepted only if its integer result is pos n. In particular a returned
+-- -1 can never be interpreted as a zero fee or a partial success.
+either : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either true b h = inl refl
+either false b h = inr h
+
+reply : (b : Bool) (v : J.ℤ) (n : ℕ) →
+    cond b v (J.negsuc 0) ≡ J.pos n → (b ≡ true) × (v ≡ J.pos n)
+reply true v n h = (refl,h)
+reply false v n h = absurd (omega only (linear,ap M.value h))
+
+unsigned : (x : J.ℤ) → L.unsigned x ≡ true →
+    (𝟘 ≤ᶻ M.value x) × (M.value x ≤ᶻ of_nat safe)
+unsigned x h =
+    let ok = (and-eq-true_iff (J.leb_ℤ (J.pos 0) x) (J.leb_ℤ x (J.pos safe))).0 h in
+    ((M.leb (J.pos 0) x).0 ok.0,(M.leb x (J.pos safe)).0 ok.1)
+
+amount : (x : J.ℤ) → 𝟘 ≤ᶻ M.value x → M.value x ≡ of_nat (J.positive_part x)
+amount (J.pos n) h = refl
+amount (J.negsuc n) h = absurd (omega linear)
+
+abbrev pub decoded : J.ℤ → J.ℤ → W.Edge
+decoded r x = (M.value r,J.positive_part x)
+
+packet-bound : (d m : J.ℤ) → L.unsigned m ≡ true → Within 1 (M.value (L.flow d m))
+packet-bound d m valid = go (J.eqb_ℤ d (J.negsuc 0)) (unsigned m valid)
+  where
+    go : (b : Bool) → (𝟘 ≤ᶻ M.value m) × (M.value m ≤ᶻ of_nat safe) →
+        Within 1 (M.value (cond b (J.pos 0 -ℤ m) m))
+    go true h =
+        (omega only (linear,h.1,M.sub (J.pos 0) m),omega only (linear,h.0,M.sub (J.pos 0) m))
+    go false h = (omega only (linear,h.0),h.1)
+
+six : (a b c d e f : Bool) → a && b && c && d && e && f ≡ true →
+    (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true) × (e ≡ true) × (f ≡ true)
+six a b c d e f h =
+    let p = (and-eq-true_iff (a && b && c && d && e) f).0 h in
+    let q = (and-eq-true_iff (a && b && c && d) e).0 p.0 in
+    let r = (and-eq-true_iff (a && b && c) d).0 q.0 in
+    let s = (and-eq-true_iff (a && b) c).0 r.0 in
+    let t = (and-eq-true_iff a b).0 s.0 in
+    (t.0,t.1,s.1,r.1,q.1,p.1)
+
+pub edge : (role : ℕ) (r x d m a b u v : J.ℤ) → L.edge role r x d m a b u v ≡ true →
+    (M.value (L.flow d m) ≡ W.flow (decoded r x)) × Within 1 (W.flow (decoded r x))
+edge role r x d m a b u v h =
+    let args = six (L.safe r) (L.unsigned x) (L.unsigned m) (L.direction r d)
+               (J.eqb_ℤ (r *ℤ x) (L.flow d m)) (L.gross role r d m a b u v) h in
+    let nonneg = (unsigned x args.1).0 in
+    let eq = sym ((M.eqb (r *ℤ x) (L.flow d m)).0 args.4) ∙ M.mul r x ∙ ap (M.value r *ᶻ◌) (amount x nonneg) in
+    (eq,subst (Within 1) eq (packet-bound d m args.2))
+
+-- Accumulation in driver order, not in the order of displayed totals.
+abbrev pub rows : List J.ℤ → ℕ → List W.Edge
+rows xs zero = []
+rows xs (suc i) =
+    rows xs i ++ [ decoded (L.word xs (i * 8)) (L.word xs (i * 8 + 1)) ]
+
+snoc : (es : List W.Edge) (e : W.Edge) (z : ℤ) →
+    W.accumulate z (es ++ [ e ]) ≡ W.accumulate z es -ᶻ W.flow e
+snoc [] e z = refl
+snoc (r ∷ es) e z = snoc es e (z -ᶻ W.flow r)
+
+small-snoc : (es : List W.Edge) (e : W.Edge) →
+    Small es → Within 1 (W.flow e) → Small (es ++ [ e ])
+small-snoc [] e h bound = (bound,tt)
+small-snoc (r ∷ es) e h bound = (h.0,small-snoc es e h.1 bound)
+
+pub packet : (xs : List J.ℤ) (role i : ℕ) → L.checked xs role i ≡ true →
+    (M.value (L.net xs i) ≡ W.accumulate 𝟘 (rows xs i)) × Small (rows xs i)
+packet xs role zero h = (refl,tt)
+packet xs role (suc i) h =
+    let j = i * 8 in
+    let w = L.word xs in
+    let e = decoded (w j) (w (j + 1)) in
+    let checks = (and-eq-true_iff (L.checked xs role i)
+          (L.edge role (w j) (w (j + 1)) (w (j + 2)) (w (j + 3)) (w (j + 4))
+             (w (j + 5)) (w (j + 6)) (w (j + 7)))).0 h in
+    let prev = packet xs role i checks.0 in
+    let ok = edge role (w j) (w (j + 1)) (w (j + 2)) (w (j + 3))
+             (w (j + 4)) (w (j + 5)) (w (j + 6)) (w (j + 7)) checks.1 in
+    (M.sub (L.net xs i) (L.flow (w (j + 2)) (w (j + 3))) ∙ ap₂ ◌-ᶻ◌ prev.0 ok.0 ∙ sym (snoc (rows xs i) e 𝟘),
+     small-snoc (rows xs i) e prev.1 ok.1)
+
+-- Keep the precise correspondence between a material reply and the
+-- ordered packet used to derive it. Neither -1 nor the unsigned part
+-- of an arbitrary negative machine integer can instantiate this type.
+abbrev pub entry : List J.ℤ → ℕ → J.ℤ → J.ℤ → ℕ → Entry
+entry xs role z d n = record {
+    role = role; edges = rows xs (length xs / 8); actual = M.value z;
+    delivery = J.positive_part d; fee = n;
+}
+
+row-count : (xs : List J.ℤ) (n : ℕ) → length (rows xs n) ≡ n
+row-count xs zero = refl
+row-count xs (suc i) =
+    let w = L.word xs in
+    let e = decoded (w (i * 8)) (w (i * 8 + 1)) in
+    length-append (rows xs i) [ e ] ∙ omega only (row-count xs i)
+
+role-bound : (r : ℕ) (z d : J.ℤ) → L.port r z d ≡ true → r ≤ 4
+role-bound r z d ok = grind_qf only ok
+
+closed-net : (z d : J.ℤ) → L.port 0 z d ≡ true → M.value z ≡ 𝟘
+closed-net z d ok = (M.eqb z (J.pos 0)).0 (grind_qf only ok)
+
+spill-net : (z d : J.ℤ) → L.port 4 z d ≡ true → M.value z ≡ 𝟘
+spill-net z d ok = (M.eqb z (J.pos 0)).0 (grind_qf only ok)
+
+outgoing-net : (z d : J.ℤ) → L.port 2 z d ≡ true → M.value z ≤ᶻ 𝟘
+outgoing-net z d ok = (M.leb z (J.pos 0)).0 (grind_qf only ok)
+
+complete-net : (z d : J.ℤ) → L.port 3 z d ≡ true →
+    M.value z ≡ neg (of_nat (J.positive_part d))
+complete-net z d ok =
+    let pass = (and-eq-true_iff (L.unsigned d && J.ltb_ℤ (J.pos 0) d)
+          (J.eqb_ℤ z (J.pos 0 -ℤ d))).0 ok in
+    let bound = (and-eq-true_iff (L.unsigned d) (J.ltb_ℤ (J.pos 0) d)).0 pass.0 in
+    let nonneg = amount d (unsigned d bound.0).0 in
+    (M.eqb z (J.pos 0 -ℤ d)).0 pass.1 ∙ M.sub (J.pos 0) d ∙ omega only (linear,nonneg)
+
+charged : (z : J.ℤ) (n : ℕ) → L.charge 1 z ≡ J.pos n → n ≡ Z.up (M.value z)
+charged z n h = go (J.ltb_ℤ (J.pos 0) z) refl h
+  where
+    go : (b : Bool) → J.ltb_ℤ (J.pos 0) z ≡ b →
+        cond b z (J.pos 0) ≡ J.pos n → n ≡ Z.up (M.value z)
+    go true pos e = sym (ap (λ t. Z.up (M.value t)) e ∙ Z.up-of_nat n)
+    go false le e = omega only (linear,ap M.value e,(M.ltb-false (J.pos 0) z).0 le,Z.one_part (M.value z))
+
+free : (r : ℕ) (z : J.ℤ) (n : ℕ) → L.charge r z ≡ J.pos n → ¬ (r ≡ 1) → n ≡ 0
+free r z n h ne =
+    let e : J.pos 0 ≡ J.pos n = rw ((eqb-eq-false_iff r 1).1 ne) at h in
+    omega only (linear,ap M.value e)
+
+pub material : (xs : List J.ℤ) (role : ℕ) (z d : J.ℤ) (fee : ℕ) →
+    L.material xs role z d ≡ J.pos fee →
+    let p = entry xs role z d fee in
+    Checked p × (length xs ≡ length p.edges * 8) × (length p.edges ≤ 192) ×
+    Prefixes 𝟘 p.edges
+material xs role z d fee accepted =
+    let n = length xs / 8 in
+    let u = leb (length xs) 1536 in
+    let v = eqb (length xs % 8) 0 in
+    let eq = J.eqb_ℤ z (L.net xs n) in
+    let ok = reply (u && v && L.safe z && L.port role z d && L.checked xs role n && eq)
+            (L.charge role z) fee accepted in
+    let parts = six u v (L.safe z) (L.port role z d) (L.checked xs role n) eq ok.0 in
+    let shape = (eqb-eq-true_iff (length xs % 8) 0).0 parts.1 in
+    let limit = (leb-eq-true_iff (length xs) 1536).0 parts.0 in
+    let bound : length (rows xs n) ≤ 192 = omega only (row-count xs n,limit) in
+    let replay = packet xs role n parts.4 in
+    let at : (i : ℕ) → role ≡ i → L.port i z d ≡ true =
+        λ i e. subst (λ j. L.port j z d ≡ true) e parts.3 in
+    (record {
+        valid = role-bound role z d parts.3;
+        balance = (M.eqb z (L.net xs n)).0 parts.5 ∙ replay.0;
+        closed = λ e. closed-net z d (at 0 e);
+        minimized = λ e. charged z fee (subst (λ j. L.charge j z ≡ J.pos fee) e ok.1);
+        blocked = λ e. outgoing-net z d (at 2 e);
+        complete = λ e. complete-net z d (at 3 e);
+        temporary = λ e. spill-net z d (at 4 e);
+        free = free role z fee ok.1;
+     },omega only (shape,row-count xs n),bound,
+       accumulate-safe (rows xs n) 0 𝟘 omega (omega linear,omega linear) replay.1)
+
+pub record Raw : Type 0 where
+    pub words : List J.ℤ
+    pub role : ℕ
+    pub actual : J.ℤ
+    pub delivery : J.ℤ
+    pub fee : ℕ
+
+abbrev pub normalize : Raw → Entry
+normalize p = entry p.words p.role p.actual p.delivery p.fee
+
+abbrev pub Reviewed : List Raw → Type 0
+Reviewed [] = Unit
+Reviewed (p ∷ ps) =
+    (L.material p.words p.role p.actual p.delivery ≡ J.pos p.fee) × Reviewed ps
+
+pub review : (ps : List Raw) → Reviewed ps → each (map normalize ps)
+review [] ok = tt
+review (p ∷ ps) ok =
+    ((material p.words p.role p.actual p.delivery p.fee ok.0).0,review ps ok.1)
+
+-- This syntactic binding must come from the adapter. The total kernel
+-- sees only role/fee pairs, so its success alone is not sufficient.
+abbrev pub Pairs : List J.ℤ → ℕ → List Entry → Type 0
+Pairs xs k [] = length xs ≡ k * 2
+Pairs xs k (p ∷ ps) =
+    (L.word xs (k * 2) ≡ J.pos p.role) × (L.word xs (k * 2 + 1) ≡ J.pos p.fee) ×
+    Pairs xs (suc k) ps
+
+pub alignment : (xs : List J.ℤ) (k : ℕ) (ps : List Entry) → Pairs xs k ps →
+    (length xs ≡ (k + length ps) * 2) ×
+    (M.value (L.cost xs (k + length ps)) ≡ M.value (L.cost xs k) +ᶻ of_nat (bill ps))
+alignment xs k [] ok =
+    let eq : k + 0 ≡ k = omega in
+    (omega only ok,ap (λ j. M.value (L.cost xs j)) eq ∙ sym (Z.add-zero _))
+alignment xs k (p ∷ ps) ok =
+    let ih = alignment xs (suc k) ps ok.2 in
+    let kstep : k + length (p ∷ ps) ≡ suc k + length ps = omega in
+    let line = M.add (L.cost xs k) (L.word xs (k * 2 + 1))
+          ∙ ap (λ t. M.value (L.cost xs k) +ᶻ M.value t) ok.1 in
+    (omega only ih.0,
+     ap (λ j. M.value (L.cost xs j)) kstep ∙ ih.1 ∙ omega only (linear,line))
+
+abbrev pub Stage : ℕ → ℕ → ℕ → ℕ → Bool → Type 0
+Stage mode axes score total extra =
+    ((mode ≡ 0) × (2 ≤ axes) × (axes ≤ 4) × (score ≡ 0)) ⊎
+    ((score ≡ 10000 * total) ×
+       (((mode ≡ 1) × (1 ≤ axes) × (axes ≤ 4)) ⊎
+        ((mode ≡ 2) × (axes ≡ 1) × (extra ≡ true))))
+
+stage : (mode axes score n : ℕ) (extra : Bool) →
+    L.stage mode axes extra (J.pos score) (J.pos n) ≡ true → Stage mode axes score n extra
+stage mode axes score n extra h = choose (eqb mode 0) refl h
+  where
+    choose : (b : Bool) → eqb mode 0 ≡ b →
+        cond b (leb 2 axes && leb axes 4 && J.eqb_ℤ (J.pos score) (J.pos 0))
+          (J.eqb_ℤ (J.pos score) (J.pos n *ℤ J.pos 10000) &&
+            ((eqb mode 1 && leb 1 axes && leb axes 4) || (eqb mode 2 && eqb axes 1 && extra))) ≡ true →
+        Stage mode axes score n extra
+    choose true eq pass =
+        let zero = (and-eq-true_iff (leb 2 axes && leb axes 4) (J.eqb_ℤ (J.pos score) (J.pos 0))).0 pass in
+        let cost = (M.eqb (J.pos score) (J.pos 0)).0 zero.1 in
+        inl ((eqb-eq-true_iff mode 0).0 eq,grind_qf only zero.0,grind_qf only zero.0,omega only (linear,cost))
+    choose false eq pass =
+        let a = eqb mode 1 && leb 1 axes && leb axes 4 in
+        let b = eqb mode 2 && eqb axes 1 && extra in
+        let tags = (and-eq-true_iff (J.eqb_ℤ (J.pos score) (J.pos n *ℤ J.pos 10000)) (a || b)).0 pass in
+        let cost = (M.eqb (J.pos score) (J.pos n *ℤ J.pos 10000)).0 tags.0 ∙ M.mul (J.pos n) (J.pos 10000) in
+        inr (omega only (linear,cost,Z.of_nat-mul n 10000),
+            elim (either a b tags.1) [
+              inl e ↦ inl (grind_qf only e,grind_qf only e,grind_qf only e)
+            | inr e ↦ inr (grind_qf only e,grind_qf only e,grind_qf only e) ])
+
+pub total : (xs : List J.ℤ) (ps : List Entry) (score mode axes n : ℕ) →
+    Pairs xs 0 ps → L.total xs (J.pos score) mode axes ≡ J.pos n →
+    (n ≡ bill ps) × (n ≤ 32767) × Stage mode axes score n (L.temporary xs (length xs / 2)) ×
+    (L.valid xs mode (length xs / 2) ≡ true) × (length xs ≤ 4096)
+total xs ps score mode axes n pairs accepted =
+    let count = length xs / 2 in
+    let sum = L.cost xs count in
+    let u = leb (length xs) 4096 in
+    let v = eqb (length xs % 2) 0 in
+    let run = L.valid xs mode count in
+    let lo = J.leb_ℤ (J.pos 0) sum in
+    let hi = J.leb_ℤ sum (J.pos 32767) in
+    let extra = L.temporary xs count in
+    let last = L.stage mode axes extra (J.pos score) sum in
+    let check = reply (u && v && run && lo && hi && last) sum n accepted in
+    let h = six u v run lo hi last check.0 in
+    let aligned = alignment xs 0 ps pairs in
+    let size : count ≡ 0 + length ps = omega only aligned.0 in
+    let calc = ap (λ k. M.value (L.cost xs k)) size ∙ aligned.1 ∙ Z.zero-add _ in
+    let legal = subst (λ t. L.stage mode axes extra (J.pos score) t ≡ true) check.1 h.5 in
+    (omega only (linear,sym (ap M.value check.1) ∙ calc),
+     omega only (linear,(M.leb sum (J.pos 32767)).0 h.4,ap M.value check.1),
+     stage mode axes score n extra legal,h.2,(leb-eq-true_iff (length xs) 4096).0 h.0)
+
+-- Both measured gross columns are required on a breakpoint. An
+-- optional unit pair, when present, must describe the original rate
+-- even when the driver's selected count is zero.
+abbrev pub Pair : J.ℤ → J.ℤ → ℤ → Type 0
+Pair a b z = (M.value a ≡ of_nat (Z.down z)) × (M.value b ≡ of_nat (Z.up z))
+
+incoming : (a b : J.ℤ) (z : ℤ) → z ≤ᶻ 𝟘 →
+    M.value a ≡ neg z → M.value b ≡ 𝟘 → Pair a b z
+incoming a b z sign x y =
+    (omega only (linear,sign,x,Z.one_part z),omega only (linear,sign,y,Z.one_part z))
+
+outward : (a b : J.ℤ) (z : ℤ) → 𝟘 ≤ᶻ z →
+    M.value a ≡ 𝟘 → M.value b ≡ z → Pair a b z
+outward a b z sign x y =
+    (omega only (linear,sign,x,Z.one_part z),omega only (linear,sign,y,Z.one_part z))
+
+pub gross-data : (role : ℕ) (r x d m a b u v : J.ℤ) →
+    ((role ≡ 1) ⊎ (role ≡ 2)) → L.edge role r x d m a b u v ≡ true →
+    Pair a b (W.flow (decoded r x)) × ((L.absent u v ≡ true) ⊎ Pair u v (M.value r))
+gross-data role r x d m a b u v live h =
+    let args = six (L.safe r) (L.unsigned x) (L.unsigned m) (L.direction r d)
+               (J.eqb_ℤ (r *ℤ x) (L.flow d m)) (L.gross role r d m a b u v) h in
+    let nonneg = (unsigned m args.2).0 in
+    let price = (edge role r x d m a b u v h).0 in
+    let on : eqb role 1 || eqb role 2 ≡ true =
+        elim live [ inl e ↦ grind_qf only e | inr e ↦ grind_qf only e ] in
+    let negated = J.ltb_ℤ r (J.pos 0) && J.eqb_ℤ d (J.negsuc 0) in
+    let positive = J.ltb_ℤ (J.pos 0) r && J.eqb_ℤ d (J.pos 1) in
+    elim (either negated positive args.3) [
+      inl pair ↦
+        let dir = (and-eq-true_iff (J.ltb_ℤ r (J.pos 0)) (J.eqb_ℤ d (J.negsuc 0))).0 pair in
+        let signed = (M.ltb r (J.pos 0)).0 dir.0 in
+        let net : M.value (J.pos 0 -ℤ m) ≡ W.flow (decoded r x) = rw dir.1 at price in
+        let mag = M.sub (J.pos 0) m in
+        let unit = J.eqb_ℤ u (J.pos 0 -ℤ r) && J.eqb_ℤ v (J.pos 0) in
+        let showPair = (and-eq-true_iff (J.eqb_ℤ a m && J.eqb_ℤ b (J.pos 0))
+                      (L.absent u v || unit)).0 (rw (on,dir.1) at args.5) in
+        let measured = (and-eq-true_iff (J.eqb_ℤ a m) (J.eqb_ℤ b (J.pos 0))).0 showPair.0 in
+        (incoming a b (W.flow (decoded r x)) (omega only (linear,net,mag,nonneg))
+            ((M.eqb a m).0 measured.0 ∙ omega only (linear,net,mag)) ((M.eqb b (J.pos 0)).0 measured.1),
+         elim (either (L.absent u v) unit showPair.1) [
+           inl absent ↦ inl absent
+         | inr present ↦
+           let fields = (and-eq-true_iff (J.eqb_ℤ u (J.pos 0 -ℤ r)) (J.eqb_ℤ v (J.pos 0))).0 present in
+           inr (incoming u v (M.value r) (Z.≤_of_< signed)
+              ((M.eqb u (J.pos 0 -ℤ r)).0 fields.0 ∙ M.sub (J.pos 0) r ∙ Z.zero-add _)
+              ((M.eqb v (J.pos 0)).0 fields.1)) ])
+    | inr pair ↦
+        let dir = (and-eq-true_iff (J.ltb_ℤ (J.pos 0) r) (J.eqb_ℤ d (J.pos 1))).0 pair in
+        let signed = (M.ltb (J.pos 0) r).0 dir.0 in
+        let one = M.injective d (J.pos 1) ((M.eqb d (J.pos 1)).0 dir.1) in
+        let notneg : J.eqb_ℤ d (J.negsuc 0) ≡ false = rw one refl in
+        let net : M.value m ≡ W.flow (decoded r x) = rw notneg at price in
+        let unit = J.eqb_ℤ u (J.pos 0) && J.eqb_ℤ v r in
+        let showPair = (and-eq-true_iff (J.eqb_ℤ a (J.pos 0) && J.eqb_ℤ b m)
+                       (L.absent u v || unit)).0 (rw (on,notneg) at args.5) in
+        let measured = (and-eq-true_iff (J.eqb_ℤ a (J.pos 0)) (J.eqb_ℤ b m)).0 showPair.0 in
+        (outward a b (W.flow (decoded r x)) (omega only (linear,net,nonneg))
+            ((M.eqb a (J.pos 0)).0 measured.0) ((M.eqb b m).0 measured.1 ∙ net),
+         elim (either (L.absent u v) unit showPair.1) [
+           inl absent ↦ inl absent
+         | inr present ↦
+           let fields = (and-eq-true_iff (J.eqb_ℤ u (J.pos 0)) (J.eqb_ℤ v r)).0 present in
+           inr (outward u v (M.value r) (Z.≤_of_< signed)
+              ((M.eqb u (J.pos 0)).0 fields.0) ((M.eqb v r).0 fields.1)) ]) ]
+
+-- The validity pass precedes addition and caps each unsigned addend.
+-- Even a packet rejected by the final cap has safe checked prefixes.
+fee-range : (mode : ℕ) (r f : J.ℤ) → L.entry mode r f ≡ true →
+    (𝟘 ≤ᶻ M.value f) × (M.value f ≤ᶻ of_nat 32767)
+fee-range mode r f h =
+    ((M.leb (J.pos 0) f).0 (grind_qf only h),(M.leb f (J.pos 32767)).0 (grind_qf only h))
+
+pub cost-safe : (xs : List J.ℤ) (mode n : ℕ) → n ≤ 2048 → L.valid xs mode n ≡ true →
+    (𝟘 ≤ᶻ M.value (L.cost xs n)) × (M.value (L.cost xs n) ≤ᶻ of_nat (n * 32767)) ×
+    Fits (M.value (L.cost xs n))
+cost-safe xs mode zero size ok = (omega linear,omega linear,(omega linear,omega linear))
+cost-safe xs mode (suc i) size ok =
+    let r = L.word xs (i * 2) in
+    let f = L.word xs (i * 2 + 1) in
+    let h = (and-eq-true_iff (L.valid xs mode i) (L.entry mode r f)).0 ok in
+    let prev = cost-safe xs mode i omega h.0 in
+    let bounds = fee-range mode r f h.1 in
+    let seq = M.add (L.cost xs i) f in
+    let low : 𝟘 ≤ᶻ M.value (L.cost xs (suc i)) = omega only (linear,seq,prev.0,bounds.0) in
+    let high : M.value (L.cost xs (suc i)) ≤ᶻ of_nat (suc i * 32767) =
+        omega only (linear,seq,prev.1,bounds.1) in
+    (low,high,(omega only (linear,low),omega only (linear,high,size)))
+
+abbrev pub SpillRoles : List J.ℤ → ℕ → Type 0
+SpillRoles xs n = (i : ℕ) → i < n →
+    (L.word xs (i * 2) ≡ J.pos 1) ⊎ (L.word xs (i * 2) ≡ J.pos 4)
+
+pub spill-roles : (xs : List J.ℤ) (n : ℕ) → L.valid xs 2 n ≡ true → SpillRoles xs n
+spill-roles xs zero ok i hi = absurd omega
+spill-roles xs (suc n) ok i hi =
+    let r = L.word xs (n * 2) in
+    let f = L.word xs (n * 2 + 1) in
+    let h = (and-eq-true_iff (L.valid xs 2 n) (L.entry 2 r f)).0 ok in
+    let valid : J.eqb_ℤ r (J.pos 1) || J.eqb_ℤ r (J.pos 4) ≡ true = grind_qf only h.1 in
+    let here : (r ≡ J.pos 1) ⊎ (r ≡ J.pos 4) =
+        elim (either (J.eqb_ℤ r (J.pos 1)) (J.eqb_ℤ r (J.pos 4)) valid) [
+          inl a ↦ inl (M.injective r (J.pos 1) ((M.eqb r (J.pos 1)).0 a))
+        | inr a ↦ inr (M.injective r (J.pos 4) ((M.eqb r (J.pos 4)).0 a)) ] in
+    elim (dec_lt i n) [
+        yes prev ↦ spill-roles xs n h.0 i prev
+      | no last ↦
+        let eq : i ≡ n = omega in
+        rw eq here ]
+
+abbrev pub HasSpill : List J.ℤ → ℕ → Type 0
+HasSpill xs n = (i : ℕ) × (i < n) × (L.word xs (i * 2) ≡ J.pos 4)
+
+pub has-spill : (xs : List J.ℤ) (n : ℕ) → L.temporary xs n ≡ true → HasSpill xs n
+has-spill xs zero ok = absurd (false≢true ok)
+has-spill xs (suc n) ok =
+    let r = L.word xs (n * 2) in
+    elim (either (L.temporary xs n) (J.eqb_ℤ r (J.pos 4)) ok) [
+       inl prev ↦
+         let ih = has-spill xs n prev in
+         (ih.0,omega only ih.1,ih.2)
+     | inr here ↦ (n,omega,M.injective r (J.pos 4) ((M.eqb r (J.pos 4)).0 here)) ]
+
+-- All raw material receipts and their exact paired total. These
+-- declarations bridge both exported checker results at once.
+pub record Accepted (packets : List Raw) (xs : List J.ℤ) (score mode axes n : ℕ) : Type 0 where
+    pub materials : Reviewed packets
+    pub pairs : Pairs xs 0 (map normalize packets)
+    pub returned : L.total xs (J.pos score) mode axes ≡ J.pos n
+
+pub invoice : (packets : List Raw) (xs : List J.ℤ) (score mode axes n : ℕ) →
+    Accepted packets xs score mode axes n →
+    let ps = map normalize packets in
+    (n ≡ O.shortage (ports 1 ps)) × (n ≤ 32767) ×
+    I.Receipt Q.𝟘 (map Q.of_int (values 1 ps)) (Q.nat n) ×
+    ((cap : ℕ) → (n ≤ cap) ↔ O.Bounded (ports 1 ps) cap)
+invoice packets xs score mode axes n h =
+    let ps = map normalize packets in
+    let ok = review packets h.materials in
+    let fee = total xs ps score mode axes n h.pairs h.returned in
+    let exact = fee.0 ∙ shortage ps ok in
+    let paid = fee.0 ∙ metered ps ok in
+    (exact,fee.1,subst (I.Receipt Q.𝟘 (map Q.of_int (values 1 ps)))
+       (sym (ap Q.nat paid)) (B.receipt (values 1 ps)),
+       λ cap. rw exact (O.bound-iff (ports 1 ps) cap))
+
+pub checked-leaf : (packets : List Raw) (xs : List J.ℤ) (score n : ℕ)
+    (g : W.Model) (a : W.Pins) (p : Entry) (f : Float) →
+    Accepted packets xs score 1 a.dim n → Binding g a p (map normalize packets) →
+    W.Matches a → G.Exact score f →
+    W.Replay g (leaf a p (map normalize packets) f) × G.Price n f
+checked-leaf packets xs score n g a p f h link pins exact =
+    let ps = map normalize packets in
+    let ok = review packets h.materials in
+    let fee = total xs ps score 1 a.dim n h.pairs h.returned in
+    let scale : score ≡ 10000 * n =
+        elim fee.2 [ inl other ↦ absurd (omega only other.0) | inr live ↦ live.0 ] in
+    let full = ordinary g a p ps link ok pins (omega only (fee.0,fee.1))
+               score (scale ∙ ap (10000 *◌) fee.0) f exact in
+    (full,(omega only fee.1,subst (λ i. G.Exact i f) scale exact))
+
+pub checked-projection : (packets : List Raw) (xs : List J.ℤ) (n : ℕ)
+    (g : W.Model) (a : W.Pins) (p : Entry) →
+    Accepted packets xs 0 0 a.dim n → Binding g a p (map normalize packets) →
+    W.Legal g a.dim a.assigned × (W.cost g a.assigned ≡ n) × (n ≤ 32767)
+checked-projection packets xs n g a p h link =
+    let ps = map normalize packets in
+    let fee = total xs ps 0 0 a.dim n h.pairs h.returned in
+    let ok = projection g a p ps link (review packets h.materials) in
+    (ok.0,ok.1 ∙ sym fee.0,fee.1)
+
+pub checked-spill : {X : Type 0} (rest : X → Type 0) (inputs temporary : X → List O.Port)
+    (w : X) (packets : List Raw) (xs : List J.ℤ) (score axes n : ℕ) →
+    Accepted packets xs score 2 axes n →
+    rest w → inputs w ≡ ports 1 (map normalize packets) →
+    temporary w ≡ ports 4 (map normalize packets) →
+    let count = length xs / 2 in
+    (axes ≡ 1) × SpillRoles xs count × HasSpill xs count ×
+    B.Source rest inputs temporary w × (B.Cost rest inputs temporary w ≡ Q.nat n) ×
+    I.Receipt Q.𝟘 (map Q.of_int (values 1 (map normalize packets))) (Q.nat n)
+checked-spill rest inputs temporary w packets xs score axes n h valid source added =
+    let ps = map normalize packets in
+    let fee = total xs ps score 2 axes n h.pairs h.returned in
+    let count = length xs / 2 in
+    let present : (axes ≡ 1) × (L.temporary xs count ≡ true) = elim fee.2 [
+       inl other ↦ absurd (omega only other.0)
+     | inr live ↦ elim live.1 [
+         inl wrong ↦ absurd (omega only wrong.0)
+       | inr spill ↦ (spill.1,spill.2) ] ] in
+    let src = restored rest inputs temporary w ps (review packets h.materials) valid source added in
+    (present.0,spill-roles xs count fee.3,has-spill xs count present.1,src.0,
+     src.1 ∙ ap Q.nat (sym fee.0),(invoice packets xs score 2 axes n h).2)
+
+abbrev pub Row : List J.ℤ → ℕ → ℕ → Type 0
+Row xs role i =
+    let j = i * 8 in
+    let w = L.word xs in
+    L.edge role (w j) (w (j + 1)) (w (j + 2)) (w (j + 3)) (w (j + 4))
+      (w (j + 5)) (w (j + 6)) (w (j + 7)) ≡ true
+
+prefix : (xs : List J.ℤ) (role n : ℕ) → L.checked xs role n ≡ true →
+    (i : ℕ) → i < n → Row xs role i
+prefix xs role zero pass i hi = absurd omega
+prefix xs role (suc n) pass i hi =
+    let j = n * 8 in
+    let w = L.word xs in
+    let h = (and-eq-true_iff (L.checked xs role n)
+         (L.edge role (w j) (w (j + 1)) (w (j + 2)) (w (j + 3)) (w (j + 4))
+           (w (j + 5)) (w (j + 6)) (w (j + 7)))).0 pass in
+    elim (dec_lt i n) [
+        yes prev ↦ prefix xs role n h.0 i prev
+      | no last ↦
+        let eq : i ≡ n = omega in
+        rw eq h.1 ]
+
+-- Every original row, including an unused recipe, is accessible to
+-- edge and gross-data. No predicate on a solver-selected subset suffices.
+pub reviewed-edge : (xs : List J.ℤ) (role : ℕ) (z d : J.ℤ) (fee : ℕ) →
+    L.material xs role z d ≡ J.pos fee →
+    (i : ℕ) → i < length xs / 8 → Row xs role i
+reviewed-edge xs role z d fee accepted =
+    let n = length xs / 8 in
+    let u = leb (length xs) 1536 in
+    let v = eqb (length xs % 8) 0 in
+    let eq = J.eqb_ℤ z (L.net xs n) in
+    let ok = reply (u && v && L.safe z && L.port role z d && L.checked xs role n && eq)
+            (L.charge role z) fee accepted in
+    let parts = six u v (L.safe z) (L.port role z d) (L.checked xs role n) eq ok.0 in
+    prefix xs role n parts.4
+
+-- Rejections are independent of the proposed result and cannot be
+-- rescued by a cheap objective or an otherwise clean measurement.
+pub active-spill : (xs : List J.ℤ) (z d : J.ℤ) (fee : ℕ) →
+    ¬ (M.value z ≡ 𝟘) → ¬ (L.material xs 4 z d ≡ J.pos fee)
+active-spill xs z d fee nonzero pass = nonzero ((material xs 4 z d fee pass).0.temporary refl)
+
+pub over-cap : (packets : List Raw) (xs : List J.ℤ) (score mode axes n : ℕ) →
+    32767 < O.shortage (ports 1 (map normalize packets)) →
+    ¬ Accepted packets xs score mode axes n
+over-cap packets xs score mode axes n high pass =
+    let priced = invoice packets xs score mode axes n pass in
+    omega only (priced.0,priced.1,high)
+
+pub wrong-score : (packets : List Raw) (xs : List J.ℤ) (score mode axes n : ℕ) →
+    ¬ (mode ≡ 0) → ¬ (score ≡ 10000 * n) → ¬ Accepted packets xs score mode axes n
+wrong-score packets xs score mode axes n numeric wrong pass =
+    let fee = total xs (map normalize packets) score mode axes n pass.pairs pass.returned in
+    elim fee.2 [ inl other ↦ numeric other.0 | inr live ↦ wrong live.0 ]
+
+pub negative-score : (xs : List J.ℤ) (k mode axes n : ℕ) →
+    ¬ (L.total xs (J.negsuc k) mode axes ≡ J.pos n)
+negative-score xs k mode axes n accepted =
+    let count = length xs / 2 in
+    let sum = L.cost xs count in
+    let u = leb (length xs) 4096 in
+    let v = eqb (length xs % 2) 0 in
+    let run = L.valid xs mode count in
+    let lo = J.leb_ℤ (J.pos 0) sum in
+    let hi = J.leb_ℤ sum (J.pos 32767) in
+    let extra = L.temporary xs count in
+    let last = L.stage mode axes extra (J.negsuc k) sum in
+    let check = reply (u && v && run && lo && hi && last) sum n accepted in
+    let h = six u v run lo hi last check.0 in
+    let legal = subst (λ t. L.stage mode axes extra (J.negsuc k) t ≡ true) check.1 h.5 in
+    let first : ¬ (J.eqb_ℤ (J.negsuc k) (J.pos 0) ≡ true) =
+        λ e. omega only (linear,(M.eqb (J.negsuc k) (J.pos 0)).0 e) in
+    let second : ¬ (J.eqb_ℤ (J.negsuc k) (J.pos n *ℤ J.pos 10000) ≡ true) =
+        λ e. omega only (linear,(M.eqb (J.negsuc k) (J.pos n *ℤ J.pos 10000)).0 e,
+            M.mul (J.pos n) (J.pos 10000),Z.of_nat-mul n 10000) in
+    grind_qf only (legal,first,second)
+
+-- Keeping rate 7 and count 0 fixed, only the first packet is valid.
+-- The second changes the direction and the third changes the unit output.
+pub idle-driver :
+    let row : J.ℤ → J.ℤ → Bool = λ d v. L.edge 1 (J.pos 7) (J.pos 0) d (J.pos 0)
+                           (J.pos 0) (J.pos 0) (J.pos 0) v in
+    (row (J.pos 1) (J.pos 7) ≡ true) ×
+    (row (J.negsuc 0) (J.pos 7) ≡ false) × (row (J.pos 1) (J.pos 6) ≡ false)
+idle-driver = (refl,refl,refl)

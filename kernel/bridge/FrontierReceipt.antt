@@ -1,0 +1,645 @@
+-- The independent checks in rt/frontier.ts read an immutable host snapshot.
+-- Indices below are in the driver's stable ID order. No claim here turns
+-- a score below INTEGER_TOL into a certificate of integer feasibility.
+use Rattle.frontier.specs.Select as S
+use Rattle.frontier.specs.Select.Correct as C
+use Rattle.frontier.specs.Rounding as R
+use Rattle.frontier.specs.Prefix as P
+use Rattle.frontier.specs.Bound as B
+use Rattle.frontier.specs.Cuts as K
+use Rattle.frontier.specs.Split as F
+use Rattle.frontier.specs.Split.Partition as D
+use Rattle.frontier.specs.Exclusion as E
+use Rattle.frontier.specs.Exclusion.Exact as A
+use Rattle.frontier.specs.Exclusion.Partition as X
+use Rattle.frontier.specs.Exclusion.Ranges as G
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌^◌, ◌<◌, ◌≤◌
+from RattleIeee.Float use Float, fin, inf, nan, binary64, with_sign
+from RattleIeee.Compare use lt, le, eq
+from RattleIeee.Arithmetic use add, sub, toward_positive, toward_negative, toward_zero
+from RattleIntegers.Proofs.Integer use positive_part-add, negative_part-add, magnitude-parts
+from RattleIntegers.Integer use ℤ, pos, negsuc, ◌≤ℤ◌, magnitude
+from RattleSep.Proofs.Ieee.Nan use is_nan-to_whole, is_nan-sub, is_nan-add
+from RattleSep.Proofs.Ieee.Exact use HasValue
+from RattleSep.Proofs.Ieee.Class use NotNan, IsFinite, is_finite, fits as within, finite_no_nan, finite_not_infinite
+from RattleSep.Proofs.Ieee.Chain use lt_of_lt_of_le
+from RattleSep.Proofs.Ieee.Numbers use is_true
+from RattleTriples.Tests use T
+from RattleFloats.Value use HasVal, val
+from RattleFloats.Proofs.FloatOps use abs_val, le_iff, add_val, HasVal-of_HasValue
+from RattleFloats.Proofs.RoundRat use fl-nat
+from RattleFloats.Proofs.Rounding use fl_mono
+from RattleFloats.Proofs.ErrorFree use in_range
+from RattleFloats.Solve.Rat use lin, follows, atom, ring, alike, ◌&◌
+use reals.Rational.Rat as Q
+from RattleFloats.Value use fl, signed
+from reals.Rational.Rat use abs
+use reals.Rational.RatLaws as QL
+use reals.Solver.Order as Ord
+from RattleFloats.Proofs.Whole use int
+from native.List use get_or, length
+from native.Bool use leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+abbrev pub raw : S.Columns → ℕ → Float
+raw xs i = get_or xs.0 i S.zero64
+abbrev pub low : S.Columns → ℕ → Float
+low xs i = get_or xs.1 i S.zero64
+abbrev pub high : S.Columns → ℕ → Float
+high xs i = get_or xs.2 i S.zero64
+abbrev pub snap : S.Columns → ℕ → Float
+snap xs i = F.snapped (raw xs i) (low xs i) (high xs i)
+abbrev pub count : S.Columns → ℕ → Float
+count xs i = R.rounded (raw xs i)
+
+abbrev pub Inputs : S.Columns → Type 0
+Inputs xs = (i : ℕ) → i < length xs.0 →
+    IsFinite (raw xs i) × NotNan (low xs i) × NotNan (high xs i)
+
+-- Snapping is one-sided. A finite value can never be replaced by an
+-- infinity, even for crossed endpoints or missing limits.
+above : (x y : Float) → IsFinite x → F.excess x y ≡ true → IsFinite y
+unfolding is_finite
+above (fin s m e) (inf true) hx h = absurd (grind_qf only h)
+above (fin s m e) (inf false) hx h = absurd (grind_qf only h)
+above _ (nan _ _ _) hx h = absurd (grind_qf only h)
+above _ (fin _ _ _) hx h = tt
+above _ _ hx h = grind_qf
+
+below : (x y : Float) → IsFinite x → F.excess y x ≡ true → IsFinite y
+unfolding is_finite
+below (fin s m e) (inf true) hx h = absurd (grind_qf only h)
+below (fin s m e) (inf false) hx h = absurd (grind_qf only h)
+below _ (nan _ _ _) hx h = absurd (grind_qf only h)
+below _ (fin _ _ _) hx h = tt
+below _ _ hx h = grind_qf
+
+positive : (x : Float) → NotNan x → NotNan (with_sign false x)
+positive (nan _ _ _) h = h
+positive (fin _ _ _) h = tt
+positive (inf _) h = tt
+
+pub score : (x lo hi : Float) → IsFinite x → NotNan (S.fraction x lo hi)
+score x lo hi hx =
+    let v = F.snapped x lo hi in
+    let finite : IsFinite v = grind_qf only (hx,above x hi hx,below x lo hx) in
+    let clean = finite_no_nan v finite in
+    let whole : NotNan (R.rounded v) = grind_qf only
+           (clean,is_nan-to_whole toward_positive binary64 v,
+            is_nan-to_whole toward_negative binary64 v,is_nan-to_whole toward_zero binary64 v) in
+    positive (sub binary64 v (R.rounded v)) (diff v (R.rounded v) finite whole)
+  where
+    diff : (a b : Float) → IsFinite a → NotNan b → NotNan (sub binary64 a b)
+    diff a b good ok = grind_qf only
+       (finite_no_nan a good,ok,finite_not_infinite a good,is_nan-sub binary64 a b)
+
+-- Exactly the acceptance tests: a missing winner checks every score, not
+-- merely the result range. A present one checks ties only to its left.
+abbrev pub Pick : S.Columns → ℕ → Type 0
+Pick xs zero = (j : ℕ) → j < length xs.0 → lt S.tolerance (S.entry xs j) ≡ false
+Pick xs (suc i) =
+    (i < length xs.0) × (le (S.entry xs i) S.tolerance ≡ false) ×
+    ((j : ℕ) → j < length xs.0 → (lt (S.entry xs i) (S.entry xs j) ≡ false) ×
+       (j < i → eq (S.entry xs j) (S.entry xs i) ≡ false))
+
+-- Any competitor at least as good as a qualified winner also qualifies.
+qualified : (x y : Float) → lt S.tolerance x ≡ true → le x y ≡ true →
+    lt S.tolerance y ≡ true
+qualified x y ex hi = is_true _ (lt_of_lt_of_le S.tolerance x y
+     (subst T (sym ex) tt) (subst T (sym hi) tt))
+
+pub replay : (xs : S.Columns) (i : ℕ) → S.Selected xs i → Pick xs i
+replay xs i result = elim result.1 [
+    inl none-left ↦ subst (Pick xs) (sym none-left.0) none-left.2
+  | inr best ↦
+      let k = best.0 in let win = S.entry xs k in
+      let test : (j : ℕ) → j < length xs.0 → (lt win (S.entry xs j) ≡ false) ×
+          (j < k → eq (S.entry xs j) win ≡ false) = λ j hj.
+          let candidate = S.entry xs j in
+          let valid = qualified win candidate best.4 in
+          let no = best.5 j hj in
+          let rule : le win candidate ≡ true →
+              lt win candidate ≡ false × (j < k → lt candidate win ≡ true) =
+              λ h. rw (← best.3) (no (valid h)) in
+          (grind_qf only rule,λ earlier. grind_qf only (rule,earlier)) in
+      subst (Pick xs) (sym best.1) (best.2,grind_qf only best.4,test) ]
+
+pub unique : (xs : S.Columns) (i j : ℕ) → Inputs xs → Pick xs i → Pick xs j → i ≡ j
+unique xs zero zero input a b = refl
+unique xs zero (suc j) input a b =
+    let ok = score (raw xs j) (low xs j) (high xs j) (input j b.0).0 in
+    absurd (grind_qf only (ok,a j b.0,b.1))
+unique xs (suc i) zero input a b =
+    let ok = score (raw xs i) (low xs i) (high xs i) (input i a.0).0 in
+    absurd (grind_qf only (ok,b i a.0,a.1))
+unique xs (suc i) (suc j) input a b =
+    let p = score (raw xs i) (low xs i) (high xs i) (input i a.0).0 in
+    let q = score (raw xs j) (low xs j) (high xs j) (input j b.0).0 in
+    let l = a.2 j b.0 in let r = b.2 i a.0 in
+    grind_qf only (p,q,l.0,l.1,r.0,r.1)
+
+pub choose : (xs : S.Columns) (i : ℕ) → Inputs xs →
+    Pick xs i ↔ (i ≡ (S.prefix xs (length xs.0)).0)
+choose xs i input =
+    let best = S.prefix xs (length xs.0) in
+    let replayed = replay xs best.0 (best.1,C.correct xs (length xs.0)) in
+    (λ h. unique xs i best.0 input h replayed,λ e. subst (Pick xs) (sym e) replayed)
+
+pub split-required : (xs : S.Columns) (i : ℕ) → i < length xs.0 → S.eligible xs i ≡ true →
+    ¬ Pick xs 0
+split-required xs i hi yes-score early = grind_qf only (early i hi,yes-score)
+
+-- The branch split uses snapped values; the complementary partition
+-- below deliberately uses a distinct, unmodified rounded amount.
+abbrev pub Split : S.Columns → ℕ → Float → Float → Type 0
+Split xs i lo hi = Pick xs (suc i) ×
+    (lo ≡ K.endpoint (snap xs i) true) × (hi ≡ K.endpoint (snap xs i) false)
+
+pub cut : (xs : S.Columns) (i : ℕ) (lo hi : Float) → Inputs xs →
+    Split xs i lo hi ↔
+       (suc i ≡ (S.prefix xs (length xs.0)).0) ×
+       (lo ≡ K.endpoint (snap xs i) true) × (hi ≡ K.endpoint (snap xs i) false)
+cut xs i lo hi input =
+    let test = choose xs (suc i) input in
+    (λ h. (test.0 h.0,h.1,h.2),λ h. (test.1 h.0,h.1,h.2))
+
+-- admit compares against the recomputed <= test. In the actual predicate
+-- this is a negated strict comparison, so the NaN preconditions matter.
+abbrev pub fits : Bool → Bool → Float → Float → Float → Bool
+fits true present lo hi v = (not present || lt lo v) && le v (add binary64 hi K.tolerance)
+fits false present lo hi v = (not present || lt v hi) && le lo (add binary64 v K.tolerance)
+
+padded : (x : Float) → NotNan x → NotNan (add binary64 x K.tolerance)
+unfolding is_finite
+padded x hx =
+    let ok : NotNan K.tolerance = tt in
+    let finite : IsFinite K.tolerance = tt in
+    grind_qf only (hx, ok, finite_not_infinite K.tolerance finite, is_nan-add binary64 x K.tolerance)
+
+pub admit : (lower present : Bool) (lo hi v : Float) →
+    NotNan lo → NotNan hi → NotNan v →
+    fits lower present lo hi v ≡ B.accepted lower present lo hi v
+admit true present lo hi v a b c = grind_qf only (c,padded hi b)
+admit false present lo hi v a b c = grind_qf only (a,padded v c)
+
+pub bound : (lower present : Bool) (lo hi v : Float) (code : ℕ) →
+    NotNan lo → NotNan hi → NotNan v →
+    code ≡ cond (fits lower present lo hi v) 1 0 →
+    ((code ≡ 1) ↔ B.Recheck lower present lo hi v) ×
+    (code ≡ 1 → (x : Float) → B.Child lower lo hi v x ↔ B.Intersection lower present lo hi v x)
+bound lower present lo hi v code a b c rec =
+    let stable = admit lower present lo hi v a b c in
+    let same = B.no_repeat lower present lo hi v a b c in
+    let yes : code ≡ 1 → B.accepted lower present lo hi v ≡ true =
+            λ ok. grind_qf only (stable,rec,ok) in
+    ((λ ok. same.0 (yes ok), λ ok. grind_qf only (rec,stable,same.1 ok)),
+     λ ok. B.exact lower present lo hi v (yes ok))
+
+-- The integer search checks adjacency before installing either endpoint.
+-- A floating equality at or above 2^53 is not evidence of a partition.
+pub split : (xs : S.Columns) (i n : ℕ) (lo hi : Float) (supply : Bool) →
+    Inputs xs → Split xs i lo hi → D.Whole hi n → n < 2 ^ 53 →
+    le S.zero64 hi ≡ true → eq lo (add binary64 hi E.one) ≡ true →
+    (suc i ≡ (S.prefix xs (length xs.0)).0) × HasValue lo false (n + 1) 1 ×
+    ((k : ℤ) → D.ExactlyOne
+       (D.Contains (F.upper supply false) (pos (n + 1)) (pos n) k)
+       (D.Contains (F.upper supply true) (pos (n + 1)) (pos n) k))
+split xs i n lo hi supply input got whole safe nonnegative next =
+    let checked = D.root_covers true supply lo hi n whole safe (grind_qf only (nonnegative,next)) in
+    (((cut xs i lo hi input).0 got).0,checked.2,checked.3)
+
+-- The loop accepts only a contiguous prefix. An unsafe value terminates
+-- before generating its neighbor; a safe count outside its old bounds
+-- terminates after that row. No condition is imposed on later values.
+abbrev pub Span : S.Columns → ℕ → Type 0
+Span xs n =
+    (n ≤ length xs.0) ×
+    ((j : ℕ) → j < n → P.code xs j ≢ 0) ×
+    ((j : ℕ) → suc j < n → P.code xs j ≡ 2) ×
+    (n < length xs.0 → P.Prior xs n → P.code xs n ≡ 0)
+
+pub generate : (xs : S.Columns) (n : ℕ) → Span xs n → P.Generated xs n
+generate xs n receipt j =
+    (λ h. (omega only (receipt.0,h),λ i p. receipt.2 i omega,receipt.1 j h),
+     λ h. elim (compare j n) [
+        inl less ↦ less
+      | inr more ↦
+         let zero = receipt.3 (omega only (more,h.0)) (λ i p. h.1 i omega) in
+         let alternatives : (n < j) ⊎ (n ≡ j) = omega only more in
+         elim alternatives [
+            inl larger ↦ absurd (omega only (h.1 n larger,zero))
+          | inr equal ↦ absurd (h.2 (rw (← equal) zero)) ] ])
+  where
+    compare : (a b : ℕ) → a < b ⊎ b ≤ a
+    compare a b = omega
+
+pub span : (xs : S.Columns) (n : ℕ) → Span xs n ↔ P.Generated xs n
+span xs n = (generate xs n, λ h.
+    (grind_qf only (λ (lim : length xs.0 < n). ((h (length xs.0)).0 lim).0),
+     λ i lt. ((h i).0 lt).2,
+     λ i lt. ((h (suc i)).0 lt).1 i omega,
+     λ more prev.
+         let impossible : P.code xs n ≢ 0 → n < n = λ nz. (h n).1 (more,prev,nz) in
+         grind_qf only impossible))
+
+pub complete-span : (xs : S.Columns) (n : ℕ) → Span xs n → P.Prior xs (length xs.0) →
+    n ≡ length xs.0
+complete-span xs n plan ok =
+    let no : n < length xs.0 → n < n = λ h. (generate xs n plan n).1
+        (h,λ i hi. ok i omega,λ z. omega only (z,ok n h)) in
+    grind_qf only (plan.0,no)
+
+-- A neighbor receipt is detached before enqueue can reuse its memory.
+-- UpperFirst determines the first action, never the set of children.
+abbrev pub Row : Type 0
+Row = Float × Float × Float × ℕ
+abbrev pub Endpoint : Row → Bool → Float
+Endpoint r true = r.1
+Endpoint r false = r.2
+abbrev pub Neighbor : S.Columns → ℕ → Bool → Row → Type 0
+Neighbor xs i supply r =
+    (r.0 ≡ count xs i) × (r.1 ≡ add binary64 (count xs i) E.one) ×
+    (r.2 ≡ sub binary64 (count xs i) E.one) × (r.3 ≡ cond supply 1 0)
+
+ends : (xs : S.Columns) (i : ℕ) (supply : Bool) (r : Row) (d : Bool) →
+    Neighbor xs i supply r → Endpoint r d ≡ E.neighbor (count xs i) d
+ends xs i supply r true ok = ok.1
+ends xs i supply r false ok = ok.2
+
+pub neighbor : (xs : S.Columns) (i : ℕ) (supply : Bool) (r : Row) (d : Bool) (k : ℤ) →
+    Neighbor xs i supply r → A.Safe (count xs i) k →
+    HasVal (Endpoint r d) (int (X.endpoint k d)) ×
+    ((x : Float) (v : ℤ) → HasVal x (int v) →
+        A.Admitted (Endpoint r d) x d ↔ X.Side k v d)
+neighbor xs i supply r d k ok safe =
+    rw (ends xs i supply r d ok)
+      (A.exact (count xs i) k d safe, λ x v rep. A.branch_test _ x k v d safe rep)
+
+pub order : (xs : S.Columns) (i : ℕ) (supply : Bool) (r : Row) →
+    Neighbor xs i supply r →
+    D.ExactlyOne (F.upper supply false ≡ true) (F.upper supply true ≡ true) ×
+    (r.3 ≡ cond (F.upper supply false) 1 0)
+order xs i true r ok = ((inl refl,λ a b. grind_qf only b),ok.3)
+order xs i false r ok = ((inr refl,λ a b. grind_qf only a),ok.3)
+
+-- Search-time membership in the current integer box is stronger than
+-- accepting a snapshot of the standalone span/neighbor operation.
+abbrev pub Represents : Option ℤ → Float → Type 0
+Represents none _ = Unit
+Represents (some k) f = HasVal f (int k)
+
+abbrev pub Gate : S.Columns → G.Limits → X.Counts → Type 0
+Gate xs bounds bad = (i : ℕ) → i < length xs.0 →
+    A.Safe (count xs i) (bad i) × (pos 0 ≤ℤ bad i) × G.Region bounds i (bad i)
+
+-- An absent limit is staged as the corresponding infinity.
+abbrev pub Staged : S.Columns → G.Limits → Type 0
+Staged xs bounds = (i : ℕ) → i < length xs.0 →
+    Represents (bounds i true) (low xs i) × Represents (bounds i false) (high xs i) ×
+    (bounds i true ≡ none → low xs i ≡ inf true) ×
+    (bounds i false ≡ none → high xs i ≡ inf false)
+
+absolute : (k : ℤ) → abs (int k) ≡ int (pos (magnitude k))
+absolute (pos n) = Ord.abs_of_nonneg QL.ℚ_algebra _ (QL.//_nonneg n 1)
+absolute (negsuc n) = Ord.abs-neg QL.ℚ_algebra _ ∙ Ord.abs_of_nonneg QL.ℚ_algebra _ (QL.//_nonneg (suc n) 1)
+
+pub magnitude-test : (f : Float) (k : ℤ) → HasVal f (int k) →
+   (le (with_sign false f) (fin false 9007199254740991 (pos 0)) ≡ true) ↔ (magnitude k < 2 ^ 53)
+unfolding val
+magnitude-test f k rep =
+    let abs-rep = abs_val f rep.0 in
+    let same = abs-rep.1 ∙ ap abs rep.1 ∙ absolute k in
+    let test = A.compare (with_sign false f) (fin false 9007199254740991 (pos 0))
+                  (pos (magnitude k)) (pos 9007199254740991) (abs-rep.0,same) (tt,refl) in
+    (λ yes. omega only (test.0 (subst T (sym yes) tt)).by_parts,
+     λ small. is_true _ (test.1 (record { by_parts = omega only small })))
+
+meets-low : (b : Option ℤ) (f x : Float) (k : ℤ) → Represents b f →
+    (b ≡ none → f ≡ inf true) → HasVal x (int k) → G.Meets b true k → le f x ≡ true
+meets-low (some a) f x k stored absent value good =
+    is_true _ ((A.compare f x a k stored value).1 good)
+meets-low none f (fin _ _ _) k stored absent value good = rw (absent refl) refl
+meets-low none f _ k stored absent value good = absurd value.0
+
+meets-high : (b : Option ℤ) (f x : Float) (k : ℤ) → Represents b f →
+    (b ≡ none → f ≡ inf false) → HasVal x (int k) → G.Meets b false k → le x f ≡ true
+meets-high (some a) f x k stored absent value good =
+    is_true _ ((A.compare x f k a value stored).1 good)
+meets-high none f (fin _ _ _) k stored absent value good = rw (absent refl) refl
+meets-high none f _ k stored absent value good = absurd value.0
+
+pub proceed : (xs : S.Columns) (b : G.Limits) (bad : X.Counts) →
+    Staged xs b → Gate xs b bad → P.Prior xs (length xs.0)
+unfolding val
+proceed xs b bad stored gate i hi =
+    let k = bad i in let x = count xs i in let stage = stored i hi in
+    let (safe,nonnegative,inside) = gate i hi in
+    let good = (magnitude-test x k safe.0).1 safe.1 in
+    let poscount = is_true _ ((A.compare S.zero64 x (pos 0) k (tt,refl) safe.0).1 nonnegative) in
+    let over = meets-low (b i true) (low xs i) x k stage.0 stage.2 safe.0 inside.0 in
+    let under = meets-high (b i false) (high xs i) x k stage.1 stage.3 safe.0 inside.1 in
+    rw (good,poscount,over,under) refl
+
+abbrev pub Exclusion : S.Columns → ℕ → (ℕ → Bool) → (ℕ → Row) → Type 0
+Exclusion xs n supply rows = Span xs n ×
+    ((i : ℕ) → i < n → Neighbor xs i (supply i) (rows i))
+
+-- The rejected vector itself is omitted. Every other point of the entire
+-- integer box (including unrepresentably large points) is in exactly one
+-- proposed child domain. No assumptions here concern the child's LP objective.
+pub coverage : (xs : S.Columns) (b : G.Limits) (bad x : X.Counts)
+    (n : ℕ) (supply : ℕ → Bool) (rows : ℕ → Row) →
+    Staged xs b → Gate xs b bad → Exclusion xs n supply rows →
+    X.Inside (length xs.0) (G.Region b) x → ¬ X.Same (length xs.0) bad x →
+    (n ≡ length xs.0) ×
+    ((i : ℕ) × (d : Bool) × (i < n) ×
+       G.Covered (length xs.0) b bad x i d ×
+       HasVal (Endpoint (rows i) d) (int (X.endpoint (bad i) d)) ×
+       ((j : ℕ) (e : Bool) → G.Covered (length xs.0) b bad x j e → (i ≡ j) × (d ≡ e)))
+coverage xs b bad x n supply rows stage gate checked inside other =
+    let m = length xs.0 in
+    let len = complete-span xs n checked.0 (proceed xs b bad stage gate) in
+    let held : X.Inside m (G.Region b) bad = λ i h. ((gate i h).1,(gate i h).2) in
+    let (i,d,here) = G.cover m b bad x held inside other in
+    let index : i < n = rw len here.0.0 in
+    let aligned = neighbor xs i (supply i) (rows i) d (bad i)
+           (checked.1 i index) (gate i here.0.0).0 in
+    (len,(i,d,index,here,aligned.0,λ j e next. G.disjoint m b bad x i j d e here next))
+
+-- Concrete guards that distinguish valid enumerations from premature
+-- publication, a premature empty prefix and the 2^53 boundary.
+pub early-leaf :
+    let xs : S.Columns = ([ fin false 3 (negsuc 0) ], [ S.zero64 ], [ inf false ]) in
+    ¬ Pick xs 0
+early-leaf = split-required ([ fin false 3 (negsuc 0) ],[ S.zero64 ],[ inf false ]) 0 (omega only) refl
+
+pub empty-prefix :
+    let xs : S.Columns = ([ S.zero64 ], [ S.zero64 ], [ inf false ]) in
+    ¬ Span xs 0
+empty-prefix h = absurd (bad (h.3 (omega only) (λ j lt. absurd (omega only lt))))
+  where
+    bad : suc (suc zero) ≡ 0 → ⊥
+    bad h = omega only h
+
+pub unsafe-leaf :
+    let huge = fin false 1 (pos 53) in
+    let xs : S.Columns = ([ huge ], [ S.zero64 ], [ inf false ]) in
+    (F.partitioned true huge huge ≡ true) × Span xs 0 ×
+    ((b : G.Limits) (bad : X.Counts) → ¬ Gate xs b bad)
+unsafe-leaf =
+    let xs : S.Columns = ([ fin false 1 (pos 53) ], [ S.zero64 ], [ inf false ]) in
+    let stuck : P.code xs 0 ≡ 0 = refl in
+    (D.unsafe_count,(span xs 0).1 (P.before xs 0 (λ i h. absurd (omega only h)) (omega only) stuck),
+        λ b bad gate.
+          let safe = (gate 0 (omega only)).0 in
+          let visible = (magnitude-test (count xs 0) (bad 0) safe.0).1 safe.1 in
+          absurd (no visible))
+  where
+    no : false ≡ true → ⊥
+    no h = grind_qf only h
+
+-- Addition of the one-sided tolerance can round back to an integer, but
+-- cannot make it smaller. This also covers the extreme neighbor 2^53.
+pub padding : (x : Float) (n : ℕ) → HasVal x (int (pos n)) → n ≤ 2 ^ 53 →
+    le x (add binary64 x K.tolerance) ≡ true
+unfolding val
+padding x n rep short =
+    let v = val x in let t = val K.tolerance in let q = Q.◌+◌ v t in
+    let z : Q.◌≤◌ Q.𝟘 t = (le_iff S.zero64 K.tolerance tt tt).0 tt in
+    let top : Q.◌≤◌ t Q.𝟙 = (le_iff K.tolerance E.one tt tt).0 tt in
+    let ok = QL.nat_mono n (2 ^ 53) short in
+    let nonneg = QL.//_nonneg n 1 in
+    let a : Q.◌≤◌ v q = lin z (reify atom) unfold follows in tt in
+    let grow : Q.◌≤◌ Q.𝟘 q = lin (nonneg & rep.1 & z) (reify atom) unfold follows in tt in
+    let bound : Q.◌≤◌ q (Q.nat (2 ^ 1020)) =
+        lin (ok & rep.1 & top) (reify atom) unfold follows in tt in
+    let size = subst (λ w. Q.◌≤◌ w (Q.nat (2 ^ 1020))) (sym (Ord.abs_of_nonneg QL.ℚ_algebra q grow)) bound in
+    let r = add_val binary64 x K.tolerance rep.0 tt (in_range q size) in
+    let unchanged = ap (fl binary64) rep.1 ∙ fl-nat binary64 n short ∙ sym rep.1 in
+    let grow = fl_mono binary64 v q a in
+    is_true _ ((le_iff x (add binary64 x K.tolerance) rep.0 r.0).1 (rw (← unchanged,r.1) grow))
+
+abbrev pub Affords : Float → Type 0
+Affords f = (f ≡ inf false) ⊎ ((n : ℕ) × HasVal f (int (pos n)) × (n ≤ 2 ^ 53))
+
+preserves : (x : Float) → Affords x → le x (add binary64 x K.tolerance) ≡ true
+preserves x h = elim h [ inl top ↦ rw top refl | inr fit ↦ padding x fit.0 fit.1 fit.2 ]
+
+le-trans : (x y z : Float) → le x y ≡ true → le y z ≡ true → le x z ≡ true
+le-trans x y z left right =
+    let fails : le x z ≡ false → ⊥ = λ no.
+       let back : T (lt z x) = grind_qf only (left,right,no) in
+       let loop = lt_of_lt_of_le z x y back (subst T (sym left) tt) in
+       grind_qf only (right,loop) in
+    grind_qf only fails
+
+abbrev pub Strict : Bool → Bool → Float → Float → Float → Type 0
+Strict true present lo hi v = (not present || lt lo v) ≡ true
+Strict false present lo hi v = (not present || lt v hi) ≡ true
+
+-- A forged empty/repeat response is detected whenever there is a point
+-- and this would really tighten the chosen side.
+pub nonempty : (lower present : Bool) (lo hi v x : Float) (code : ℕ) →
+    Affords (cond lower hi v) →
+    code ≡ cond (fits lower present lo hi v) 1 0 →
+    Strict lower present lo hi v → B.Intersection lower present lo hi v x → code ≡ 1
+nonempty true present lo hi v x code available rec tight inside =
+    let ok = le-trans v hi _ (le-trans v x hi inside.2 inside.1) (preserves hi available) in
+    rw (tight,ok) at rec
+nonempty false present lo hi v x code available rec tight inside =
+    let ok = le-trans lo v _ (le-trans lo x v inside.0 inside.2) (preserves v available) in
+    rw (tight,ok) at rec
+
+-- u32 admission is a separate, exact comparison. Missing endpoints are
+-- encoded independently of the numerical 0 and 2^32-1 defaults.
+abbrev pub Fast : Bool → Bool → ℕ → ℕ → ℕ → Type 0
+Fast true present lo hi v = (v ≤ hi) × ((cond present 1 0 ≡ zero) ⊎ (lo < v))
+Fast false present lo hi v = (lo ≤ v) × ((cond present 1 0 ≡ zero) ⊎ (v < hi))
+
+abbrev pub fast-test : Bool → Bool → ℕ → ℕ → ℕ → Bool
+fast-test true present lo hi v = leb v hi && (not present || ltb lo v)
+fast-test false present lo hi v = leb lo v && (not present || ltb v hi)
+
+pub fast : (lower present : Bool) (lo hi v code : ℕ) →
+    code ≡ cond (fast-test lower present lo hi v) 1 0 →
+    (code ≡ 1 ↔ Fast lower present lo hi v)
+fast true present lo hi v code checked = grind_qf
+fast false present lo hi v code checked = grind_qf
+
+-- Two witnesses on opposite sides suffice to rule out both kinds of
+-- legitimate refusal, emptiness and a repeat of the old endpoint.
+pub fast-fork : (lo hi h l code : ℕ) (lower present : Bool) →
+    lo ≤ h → h < l → l ≤ hi →
+    code ≡ cond (fast-test lower present lo hi (cond lower l h)) 1 0 → code ≡ 1
+fast-fork lo hi h l code true present a b c receipt =
+    (fast true present lo hi l code receipt).1 (c,inr omega)
+fast-fork lo hi h l code false present a b c receipt =
+    (fast false present lo hi h code receipt).1 (a,inr omega)
+
+pub fork : (lo hi h l : Float) (code : ℕ) (lower present : Bool) →
+    le lo h ≡ true → lt h l ≡ true → le l hi ≡ true →
+    Affords (cond lower hi h) →
+    code ≡ cond (fits lower present lo hi (cond lower l h)) 1 0 → code ≡ 1
+fork lo hi h l code true present a b c range receipt =
+    let back : le l lo ≡ true → le l h ≡ true = λ ok. le-trans l lo h ok a in
+    let prev : lt lo l ≡ true = grind_qf only (a,b,back) in
+    nonempty true present lo hi l l code range receipt (grind_qf only prev)
+        (inr (grind_qf only prev),c,grind_qf only prev)
+fork lo hi h l code false present a b c range receipt =
+    let next = is_true _ (lt_of_lt_of_le h l hi (subst T (sym b) tt) (subst T (sym c) tt)) in
+    nonempty false present lo hi h h code range receipt (grind_qf only next)
+        (a,inr (grind_qf only next),grind_qf only next)
+
+upward : (a b : ℤ) (hi : Option ℤ) → a ≤ℤ b → G.Meets hi false b → G.Meets hi false a
+upward a b none xy g = tt
+upward a b (some k) xy g = record { by_parts = omega only (xy.by_parts,g.by_parts) }
+downward : (a b : ℤ) (lo : Option ℤ) → a ≤ℤ b → G.Meets lo true a → G.Meets lo true b
+downward a b none xy g = tt
+downward a b (some k) xy g = record { by_parts = omega only (xy.by_parts,g.by_parts) }
+
+strict-value : (x y : Float) (a b : ℤ) → HasVal x (int a) → HasVal y (int b) →
+    ¬ (b ≤ℤ a) → lt x y ≡ true
+strict-value x y a b left right gt =
+    let first = (A.compare x x a a left left).1 (record { by_parts = omega }) in
+    let second = (A.compare y y b b right right).1 (record { by_parts = omega }) in
+    let never : le y x ≡ true → ⊥ = λ yes. gt ((A.compare y x b a right left).0 (subst T (sym yes) tt)) in
+    grind_qf only (first,second,never)
+
+-- The old safe count is the witness on the other side. For a legal
+-- integer x in the proposed child, the adjacent endpoint is itself legal,
+-- even if x cannot be represented in binary64. The comparison bound for
+-- a lower cut is the OLD maximum (possibly the +infinity sentinel).
+pub install : (xs : S.Columns) (b : G.Limits) (bad x : X.Counts)
+    (i : ℕ) (d supply present : Bool) (r : Row) (code : ℕ) →
+    Staged xs b → Gate xs b bad → Neighbor xs i supply r →
+    G.Covered (length xs.0) b bad x i d →
+    (d ≡ true → Affords (high xs i)) →
+    code ≡ cond (fits d present (low xs i) (high xs i) (Endpoint r d)) 1 0 →
+    (d ≡ false → le S.zero64 (Endpoint r d) ≡ true) × (code ≡ 1)
+unfolding val
+install xs b bad x i true supply present r code stored gate row covered range receipt =
+    let side = (G.child_iff _ b bad x i true covered.0.0 covered.0.1).0 covered.1 in
+    let (safe,_,held) = gate i side.0 in let s = stored i side.0 in
+    let t = bad i in let v = X.endpoint t true in
+    let exact = (neighbor xs i supply r true t row safe).0 in
+    let lo = meets-low (b i true) _ _ t s.0 s.2 safe.0 held.0 in
+    let ok = upward v (x i) (b i false) side.3 (side.1 i side.0).1.1 in
+    let hi = meets-high (b i false) _ _ v s.1 s.3 exact ok in
+    let gap = strict-value _ _ t v safe.0 exact
+          (λ h. omega only (h.by_parts,positive_part-add t (pos 1),negative_part-add t (pos 1))) in
+    (λ h. absurd (grind_qf only h),fork _ _ _ _ code true present lo gap hi (range refl) receipt)
+install xs b bad x i false supply present r code stored gate row covered range receipt =
+    let side = (G.child_iff _ b bad x i false covered.0.0 covered.0.1).0 covered.1 in
+    let (safe,_,held) = gate i side.0 in let s = stored i side.0 in
+    let t = bad i in let v = X.endpoint t false in
+    let exact = (neighbor xs i supply r false t row safe).0 in
+    let hi = meets-high (b i false) _ _ t s.1 s.3 safe.0 held.1 in
+    let ok = downward (x i) v (b i true) side.3 (side.1 i side.0).1.0 in
+    let lo = meets-low (b i true) _ _ v s.0 s.2 exact ok in
+    let gap = strict-value _ _ v t exact safe.0
+          (λ h. omega only (h.by_parts,positive_part-add t (negsuc 0),negative_part-add t (negsuc 0))) in
+    let nonneg = covered.0.3 refl in
+    let zero = is_true _ ((A.compare S.zero64 _ (pos 0) v (tt,refl) exact).1 nonneg) in
+    let width : magnitude v ≤ 2 ^ 53 = omega only (safe.1,magnitude-parts t,magnitude-parts v,
+                positive_part-add t (negsuc 0),negative_part-add t (negsuc 0)) in
+    (λ _. zero,fork _ _ _ _ code false present lo gap hi (allowed _ v exact nonneg width) receipt)
+  where
+    allowed : (f : Float) (k : ℤ) → HasVal f (int k) → pos 0 ≤ℤ k → magnitude k ≤ 2 ^ 53 → Affords f
+    allowed f (pos n) ok nz w = inr (n,ok,w)
+    allowed f (negsuc n) ok nz w = absurd (omega only nz.by_parts)
+
+-- A counterexample to the incumbent cannot disappear under a complete
+-- exclusion. Prefer may compare full objective vectors, not just counts.
+-- The premise about Same is essential: rounding a relaxation alone does
+-- not certify, refute, or bound any exact plan at the rounded counts.
+mod _ {Plan : Type 0} (counts : Plan → X.Counts) (feasible : Plan → Type 0)
+        (prefer : Plan → Plan → Type 0) where
+  pub incumbent : (xs : S.Columns) (b : G.Limits) (bad : X.Counts)
+      (n : ℕ) (supply : ℕ → Bool) (rows : ℕ → Row) (best : Plan) →
+      Staged xs b → Gate xs b bad → Exclusion xs n supply rows →
+      ((p : Plan) → feasible p → X.Same (length xs.0) bad (counts p) → ¬ prefer p best) →
+      ((i : ℕ) → i < n → (d : Bool) →
+          HasVal (Endpoint (rows i) d) (int (X.endpoint (bad i) d)) →
+          (p : Plan) → feasible p → G.Covered (length xs.0) b bad (counts p) i d →
+          ¬ prefer p best) →
+      (p : Plan) → feasible p → X.Inside (length xs.0) (G.Region b) (counts p) →
+      ¬ prefer p best
+  incumbent xs b bad n supply rows best staged gate accepted point child p legal inside better =
+      let different : ¬ X.Same (length xs.0) bad (counts p) = λ same. point p legal same better in
+      let (_, (i,d,in-range,covered,exact,_)) =
+          coverage xs b bad (counts p) n supply rows staged gate accepted inside different in
+      child i in-range d exact p legal covered better
+
+  pub divided : (xs : S.Columns) (i n : ℕ) (lo hi : Float) (supply : Bool) (best : Plan) →
+      Inputs xs → Split xs i lo hi → D.Whole hi n → n < 2 ^ 53 →
+      le S.zero64 hi ≡ true → eq lo (add binary64 hi E.one) ≡ true →
+      ((second : Bool) → (p : Plan) → feasible p →
+          D.Contains (F.upper supply second) (pos (n + 1)) (pos n) (counts p i) →
+          ¬ prefer p best) →
+      (p : Plan) → feasible p → ¬ prefer p best
+  divided xs i n lo hi supply best input choice whole width nonnegative next child p good =
+      let (_,_,covers) = split xs i n lo hi supply input choice whole width nonnegative next in
+      elim (covers (counts p i)).0 [
+          inl first ↦ child false p good first
+        | inr second ↦ child true p good second ]
+
+-- A word-for-word acceptance test also protects the order in which the
+-- two children are visited. On exhaustion the unspent child is not solved.
+pub skipped-neighbor :
+    let xs : S.Columns = ([ fin false 2 (pos 0) ], [ S.zero64 ], [ inf false ]) in
+    ¬ Neighbor xs 0 true (fin false 2 (pos 0),fin false 4 (pos 0),E.one,1)
+skipped-neighbor wrong =
+    let should : fin false 4 (pos 0) ≡ fin false 3 (pos 0) = wrong.1 in
+    grind_qf only should
+
+abbrev pub amount : Bool → ℕ → ℤ
+amount false n = pos n
+amount true zero = pos zero
+amount true (suc n) = negsuc n
+
+whole-value : (s : Bool) (n : ℕ) → signed s (Q.nat n) ≡ int (amount s n)
+whole-value false n = refl
+whole-value true zero = ring (reify atom) unfold alike in tt
+whole-value true (suc n) = refl
+
+-- Either half-tie is resolved by the same rounding rule used to form
+-- the observed count vector. Its mathematical integer always exists,
+-- even before we know whether the value is a safe integer.
+pub rounded : (s : Bool) (m : ℕ) (e : ℤ) → T (within binary64 (fin s m e)) →
+    (z : ℤ) × HasVal (R.rounded (fin s m e)) (int z)
+rounded s m e representable =
+    let x = fin s m e in
+    let near = R.Nearest.finite_nearest s m e representable in
+    let whole = HasVal-of_HasValue (R.rounded x) s near.0 1 (omega only) near.1 in
+    (amount s near.0,(whole.0,whole.1 ∙ whole-value s near.0))
+
+low-stored : (b : Option ℤ) (f x : Float) (z : ℤ) → Represents b f →
+    HasVal x (int z) → le f x ≡ true → G.Meets b true z
+low-stored none f x z rep ok h = tt
+low-stored (some k) f x z rep ok h = (A.compare f x k z rep ok).0 (subst T (sym h) tt)
+
+high-stored : (b : Option ℤ) (f x : Float) (z : ℤ) → Represents b f →
+    HasVal x (int z) → le x f ≡ true → G.Meets b false z
+high-stored none f x z rep ok h = tt
+high-stored (some k) f x z rep ok h = (A.compare x f z k ok rep).0 (subst T (sym h) tt)
+
+pub gate : (xs : S.Columns) (b : G.Limits) (bad : X.Counts) →
+    Staged xs b →
+    ((i : ℕ) → i < length xs.0 → HasVal (count xs i) (int (bad i))) →
+    Gate xs b bad ↔ P.Prior xs (length xs.0)
+unfolding val
+gate xs b bad stage totals =
+    (proceed xs b bad stage,λ prior i h.
+         let x = count xs i in let z = bad i in let rep = totals i h in
+         let s = stage i h in let yes = prior i h in
+         let ok : le (with_sign false x) (fin false 9007199254740991 (pos 0)) ≡ true =
+             grind_qf only yes in
+         let keep : le S.zero64 x ≡ true = grind_qf only yes in
+         let poscount = (A.compare S.zero64 x (pos 0) z (tt,refl) rep).0 (subst T (sym keep) tt) in
+         ((rep,(magnitude-test x z rep).0 ok),poscount,
+           (low-stored (b i true) (low xs i) x z s.0 rep (grind_qf only yes),
+            high-stored (b i false) (high xs i) x z s.1 rep (grind_qf only yes))))

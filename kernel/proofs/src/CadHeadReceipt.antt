@@ -1,0 +1,650 @@
+-- cadproject returns byte buffers, not certificates of polynomial
+-- equality. Verify each call against the pre-call input snapshot. A
+-- failed page invalidates the entire job, including any derivative.
+use CadProjectSpec as C
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, leb
+from native.Decide use ℕ_discrete, dec_lt, dec_le
+from native.List use length, get_or, get_or-map_of_lt, length-map, get_or-append, get_or-append_right,
+    length-append, set, get_or-set-ne, get_or-set_same, length-set, ext_get_or, take, drop,
+    length-take_of_le, length-drop, take-append-drop, replicate, length-replicate
+from std.List use List, [], ◌∷◌, ◌++◌, map, List-discrete, append-nil
+from std.Bool use Bool, true, false, cond, not, ◌||◌, ◌&&◌
+from std.Option use Option, some, none
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Path use ap, ap₂, refl, sym, subst, ◌≡◌, ◌∙◌
+
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+-- The two slices are the post-call input and output bytes. Bad types,
+-- wrong shape and traps are represented by malformed. Disabled and
+-- malformed both take the local path.
+pub data Raw : Type 0 where
+  disabled : Raw
+  malformed : Raw
+  returned : ℕ → Vec → Vec → Raw
+
+abbrev pub Checked : Vec → ℕ → Vec → Raw → Type 0
+Checked xs want expected (returned code seen out) =
+    (code ≡ want) × (seen ≡ xs) × (out ≡ expected)
+Checked xs want expected disabled = ⊥
+Checked xs want expected malformed = ⊥
+
+pub verify : (xs : Vec) (want : ℕ) (expected : Vec) (r : Raw) → Dec (Checked xs want expected r)
+verify xs want expected disabled = no (λ h. h)
+verify xs want expected malformed = no (λ h. h)
+verify xs want expected (returned code seen out) = elim (ℕ_discrete code want) [
+    no bad ↦ no (λ h. bad h.0)
+  | yes ok ↦ elim (List-discrete ℕ_discrete seen xs) [
+      no bad ↦ no (λ h. bad h.1)
+    | yes same ↦ elim (List-discrete ℕ_discrete out expected) [
+        no bad ↦ no (λ h. bad h.2)
+      | yes eq ↦ yes (ok,same,eq) ] ] ]
+
+abbrev pub bytes : Raw → Vec
+bytes disabled = []
+bytes malformed = []
+bytes (returned code seen out) = out
+
+abbrev pub result : Raw → ℕ
+result disabled = 0
+result malformed = 0
+result (returned code seen out) = code
+
+pub checked : (xs : Vec) (want : ℕ) (expected : Vec) (r : Raw) → Checked xs want expected r →
+    (result r ≡ want) × (bytes r ≡ expected)
+checked xs want expected disabled bad = absurd bad
+checked xs want expected malformed bad = absurd bad
+checked xs want expected (returned code seen out) ok = (ok.0,ok.2)
+
+abbrev pub looks : Raw → ℕ
+looks (returned _ _ _) = 1
+looks disabled = 0
+looks malformed = 0
+
+pub unique : (xs : Vec) (want : ℕ) (expected : Vec) (r : Raw) →
+    Checked xs want expected r ↔ r ≡ returned want xs expected
+unique xs want expected disabled = ((λ h. absurd h),λ h. absurd (omega only (ap looks h)))
+unique xs want expected malformed = ((λ h. absurd h),λ h. absurd (omega only (ap looks h)))
+unique xs want expected (returned code seen out) =
+    ((λ h. rw (h.0,h.1,h.2) refl),λ h. subst (Checked xs want expected) (sym h) (refl,refl,refl))
+
+pub write-all : (old : Vec) (f : ℕ → ℕ) (n : ℕ) → n ≤ length old →
+    (length (C.write old f n) ≡ length old) ×
+    ((i : ℕ) → i < n → get_or (C.write old f n) i 0 ≡ f i)
+write-all old f zero bound = (refl,λ i small. absurd omega)
+write-all old f (suc n) bound =
+    let h = write-all old f n (omega only bound) in
+    let prior = C.write old f n in
+    (length-set prior n (f n) ∙ h.0,λ i low. elim (dec_lt i n) [
+       yes lt ↦ get_or-set-ne prior n i (f n) 0 (λ e. omega only (lt,e)) ∙ h.1 i lt
+     | no last ↦ subst (λ t. get_or (set prior n (f n)) t 0 ≡ f t)
+                     (omega only (low,last)) (get_or-set_same prior n (f n) 0 (omega only (bound,h.0))) ])
+
+abbrev pub range : ℕ → Vec
+range zero = []
+range (suc i) = range i ++ (i ∷ [])
+
+pub indices : (n : ℕ) → (length (range n) ≡ n) ×
+    ((i : ℕ) → i < n → get_or (range n) i 0 ≡ i)
+indices zero = (refl,λ i low. absurd omega)
+indices (suc n) =
+    let h = indices n in
+    (length-append (range n) (n ∷ []) ∙ omega only h.0,λ i low. elim (dec_lt i n) [
+       yes lt ↦ get_or-append (range n) (n ∷ []) 0 i (omega only (lt,h.0)) ∙ h.1 i lt
+     | no last ↦ let e : i - length (range n) ≡ 0 = omega only (last,low,h.0) in
+         get_or-append_right (range n) (n ∷ []) 0 i (omega only (last,h.0)) ∙ rw e omega ])
+
+pub mapped : (f : ℕ → ℕ) (xs ys : Vec) → map f (xs ++ ys) ≡ map f xs ++ map f ys
+mapped f [] ys = refl
+mapped f (x ∷ xs) ys = ap (f x ∷◌) (mapped f xs ys)
+
+-- In projectionHeads we descend, decrementing the count after checking
+-- the current degree. Thus a constant term still affects numericity.
+abbrev pub symbols : Vec → ℕ → ℕ
+symbols xs zero = 0
+symbols xs (suc i) = symbols xs i + cond (eqb (get_or xs i 0) 2) 1 0
+
+abbrev pub current : Bool → ℕ → ℕ → ℕ → ℕ
+current active count i tag =
+    cond (not active || eqb i 0 || eqb tag 0) 0
+      (cond (eqb count 0) 1 (cond (eqb i 1) 2 3))
+
+abbrev pub descending : Vec → ℕ → Bool → ℕ → Vec
+descending xs zero active count = []
+descending xs (suc i) active count =
+    let tag = get_or xs i 0 in
+    let prev = descending xs i (active && not (eqb tag 1)) (count - cond (eqb tag 2) 1 0) in
+    prev ++ [ current active count i tag ]
+
+pub high : (xs : Vec) (n d : ℕ) → n ≤ suc d → C.reachable xs n d
+high xs zero d le = tt
+high xs (suc n) d le = (high xs n d omega,λ _. omega)
+
+pub lower : (xs : Vec) (n d : ℕ) → 0 < d → d < n →
+    C.reachable xs n (d - 1) ↔ (C.reachable xs n d × (get_or xs d 0 ≢ 1))
+lower xs zero d pos h = absurd omega
+lower xs (suc n) d pos h = elim (dec_lt d n) [
+    yes less ↦ let ih = lower xs n d pos less in grind
+  | no last ↦ let e : d ≡ n = omega in rw e (grind (high xs n (n - 1) omega, high xs n n omega)) ]
+
+
+pub total : (xs : Vec) (n d : ℕ) → n ≤ suc d →
+    (symbols xs n ≡ 0) ↔ C.numeric xs n d
+total xs zero d small = ((λ _. tt),λ _. refl)
+total xs (suc n) d small = grind (total xs n d omega)
+
+pub clear : (xs : Vec) (n d : ℕ) → d < n →
+    (symbols xs (suc d) ≡ 0) ↔ C.numeric xs n d
+clear xs zero d lt = absurd omega
+clear xs (suc n) d lt = elim (dec_lt d n) [
+    yes less ↦ grind (clear xs n d less)
+  | no last ↦ let e : d ≡ n = omega in rw e (total xs (suc n) n omega) ]
+
+abbrev pub policy : Vec → ℕ → ℕ
+policy xs = C.degree xs (C.bounds xs (length xs))
+
+pub at-zero : (xs : Vec) (n : ℕ) → 0 < (C.bounds xs n).0
+at-zero xs zero = omega
+at-zero xs (suc n) = grind (at-zero xs n)
+
+pub matching : (xs : Vec) (i : ℕ) (active : Bool) → i < length xs → i < 33 →
+    ((active ≡ true) ↔ C.reachable xs (length xs) i) →
+    current active (symbols xs (suc i)) i (get_or xs i 0) ≡ policy xs i
+matching xs zero active low small guard = grind (at-zero xs (length xs))
+matching xs (suc i) active low small guard =
+    let reach = C.cutoff xs (length xs) (suc i) omega small in
+    grind (reach.0,reach.1,clear xs (length xs) (suc i) low)
+
+pub reverse : (xs : Vec) (n : ℕ) (active : Bool) (count : ℕ) →
+    n ≤ length xs → n ≤ 33 → count ≡ symbols xs n →
+    (0 < n → ((active ≡ true) ↔ C.reachable xs (length xs) (n - 1))) →
+    descending xs n active count ≡ map (policy xs) (range n)
+reverse xs zero active count size small tally guard = refl
+reverse xs (suc d) active count size small tally guard =
+    let tag = get_or xs d 0 in
+    let diff : suc d - 1 ≡ d = omega in let status : (active ≡ true) ↔ C.reachable xs (length xs) d = rw diff at (guard omega) in
+    let step : 0 < d → (active && not (eqb tag 1) ≡ true) ↔ C.reachable xs (length xs) (d - 1) =
+         λ pos. grind only (status,lower xs (length xs) d pos size) in
+    let before = reverse xs d (active && not (eqb tag 1)) (count - cond (eqb tag 2) 1 0)
+        omega omega (grind only tally) step in
+    let entry = matching xs d active size small status in
+    ap₂ ◌++◌ before (ap (λ k. k ∷ []) (ap (λ c. current active c d tag) tally ∙ entry))
+       ∙ sym (mapped (policy xs) (range d) [ d ])
+
+abbrev pub scan : Vec → Vec
+scan xs = descending xs (length xs) true (symbols xs (length xs))
+
+pub correct : (xs : Vec) → length xs ≤ 33 → scan xs ≡ map (policy xs) (range (length xs))
+correct xs small = reverse xs (length xs) true (symbols xs (length xs)) omega small refl
+   (λ positive. ((λ _. high xs (length xs) (length xs - 1) omega),λ _. refl))
+
+-- Public query answers use the checked bytes on acceptance. Failure
+-- selects the independent expansion of the descending host rules.
+abbrev pub choose : Vec → ℕ → Vec → Raw → Vec
+choose xs want expected r = elim (verify xs want expected r) [
+   yes ok ↦ bytes r
+ | no bad ↦ expected ]
+
+pub fixed : (xs : Vec) (want : ℕ) (expected : Vec) (r : Raw) →
+    choose xs want expected r ≡ expected
+fixed xs want expected r = elim (verify xs want expected r) as
+    (λ d. elim d [ yes ok ↦ bytes r | no bad ↦ expected ] ≡ expected) [
+      yes ok ↦ (checked xs want expected r ok).1 | no bad ↦ refl ]
+
+abbrev pub heads : Vec → Raw → Vec
+heads xs r = choose xs 1 (scan xs) r
+
+pub heads-eq : (xs : Vec) (r : Raw) → length xs ≤ 33 →
+    heads xs r ≡ map (policy xs) (range (length xs))
+heads-eq xs r small = fixed xs 1 (scan xs) r ∙ correct xs small
+
+pub head-size : (xs : Vec) (r : Raw) → length xs ≤ 33 → length (heads xs r) ≡ length xs
+head-size xs r small = ap length (heads-eq xs r small) ∙ length-map (range (length xs)) (policy xs)
+    ∙ (indices (length xs)).0
+
+pub head-code : (xs : Vec) (r : Raw) (d : ℕ) → length xs ≤ 33 → d < length xs →
+    get_or (heads xs r) d 0 ≡ C.degree xs (C.bounds xs (length xs)) d
+head-code xs r d small low =
+    let pos = indices (length xs) in
+    ap (λ t. get_or t d 0) (heads-eq xs r small) ∙
+      get_or-map_of_lt (range (length xs)) 0 0 d (policy xs) (omega only (low,pos.0)) ∙
+      ap (policy xs) (pos.1 d low)
+
+pub heads-write : (xs old : Vec) (r : Raw) → length xs ≤ 33 → length xs ≡ length old →
+    heads xs r ≡ C.write old (C.degree xs (C.bounds xs (length xs))) (length xs)
+heads-write xs old r small len =
+    let written = write-all old (policy xs) (length xs) (omega only len) in
+    let size = head-size xs r small in
+    ext_get_or 0 _ _ (size ∙ len ∙ sym written.0) (λ i low.
+      let bound : i < length xs = omega only (low,size) in
+      head-code xs r i small bound ∙ sym (written.1 i bound))
+
+
+-- The host dispatches on degree without decoding a device job. In
+-- particular the two oriented linear cases are not interchangeable.
+abbrev pub dispatch : ℕ → ℕ → ℕ
+dispatch a b = cond (eqb a 1) 1
+    (cond (eqb b 1) 2 (cond (eqb a 2 && eqb b 2) 3 (2 + cond (leb a b) a b)))
+
+pub oriented : (a b : ℕ) → dispatch a b ≡ C.dispatch a b
+oriented a b = grind
+
+abbrev pub derivative : ℕ → ℕ → ℕ
+derivative a mode = cond (eqb mode 0 && ltb 1 a) (dispatch a (a - 1)) 0
+
+pub tangent : (a mode : ℕ) → derivative a mode ≡ C.derivative a mode
+tangent a mode = ap (λ k. cond (eqb mode 0 && ltb 1 a) k 0) (oriented a (a - 1))
+
+abbrev pub key : ℕ → ℕ → ℕ
+key a mode = (a - 1) * 5 + mode
+
+pub cache : (a b mode other : ℕ) → 0 < a → a ≤ 32 → 0 < b → b ≤ 32 →
+    mode ≤ 4 → other ≤ 4 → key a mode ≡ key b other →
+    (a ≡ b) × (mode ≡ other) × (key a mode < 160)
+cache a b mode other ha la hb lb m n e = (omega,omega,omega)
+
+-- Table entries 1..32 correspond to unshared symbolic partners.
+-- The next three regions add numeric, shared, and both flags.
+abbrev pub table : ℕ → ℕ → ℕ → ℕ
+table a mode t =
+    cond (eqb mode 4 || eqb t 0) 0
+      (cond (leb t 32) (dispatch a t)
+        (cond (leb t 64) (cond (eqb mode 0 || eqb mode 2) (dispatch a (t - 32)) 0)
+          (cond (leb t 96) (cond (ltb mode 2) (dispatch a (t - 64)) 0)
+            (cond (eqb mode 0) (dispatch a (t - 96)) 0))))
+
+pub slots : (a mode b : ℕ) → 1 ≤ b → b ≤ 32 → mode ≤ 4 →
+    (table a mode 0 ≡ 0) ×
+    (table a mode b ≡ cond (eqb mode 4) 0 (dispatch a b)) ×
+    (table a mode (32 + b) ≡ cond (eqb mode 0 || eqb mode 2) (dispatch a b) 0) ×
+    (table a mode (64 + b) ≡ cond (ltb mode 2) (dispatch a b) 0) ×
+    (table a mode (96 + b) ≡ cond (eqb mode 0) (dispatch a b) 0)
+slots a mode b positive bounded legal = (grind,grind,grind,grind,grind)
+
+pub compatible : (a mode t : ℕ) → mode ≤ 4 → t ≤ 128 →
+    table a mode t ≡ C.job a mode t
+compatible a mode t legal small =
+    let one = oriented a t in let two = oriented a (t - 32) in
+    let three = oriented a (t - 64) in let four = oriented a (t - 96) in
+    grind
+
+pub partners : (a mode : ℕ) (xs : Vec) → mode ≤ 4 → C.valid xs 128 →
+    map (table a mode) xs ≡ map (C.job a mode) xs
+partners a mode [] legal valid = refl
+partners a mode (x ∷ xs) legal valid =
+    ap₂ ◌∷◌ (compatible a mode x legal valid.0) (partners a mode xs legal valid.1)
+
+pub job-written : (a mode : ℕ) (xs old : Vec) → length xs ≡ length old →
+    map (C.job a mode) xs ≡ C.write old (C.partner xs a mode) (length xs)
+job-written a mode xs old len =
+    let f = C.job a mode in
+    let w = write-all old (C.partner xs a mode) (length xs) (omega only len) in
+    let size = length-map xs f in
+    ext_get_or 0 _ _ (size ∙ len ∙ sym w.0) (λ i low.
+        let in-range : i < length xs = omega only (size,low) in
+        get_or-map_of_lt xs 0 0 i f in-range ∙ sym (w.1 i in-range))
+
+
+-- A page holds the input and output slices together. Even an empty
+-- partner list issues one call so the derivative code can be read.
+abbrev pub split : ℕ → Vec → List Vec
+split zero xs = [ xs ]
+split (suc n) xs = cond (ltb 32768 (length xs))
+   (take 32768 xs ∷ split n (drop 32768 xs)) [ xs ]
+
+abbrev pub pages : Vec → List Vec
+pages xs = split 7 xs
+
+abbrev pub join : List Vec → Vec
+join [] = []
+join (xs ∷ ps) = xs ++ join ps
+
+pub rejoin : (n : ℕ) (xs : Vec) → join (split n xs) ≡ xs
+rejoin zero xs = append-nil xs
+rejoin (suc n) xs = elim (dec_le (length xs) 32768) [
+    yes small ↦ let e : ltb 32768 (length xs) ≡ false = grind only small in
+        rw e (append-nil xs)
+  | no more ↦ let e : ltb 32768 (length xs) ≡ true = grind only more in
+        rw e (ap (take 32768 xs ++◌) (rejoin n (drop 32768 xs)) ∙ take-append-drop 32768 xs) ]
+
+abbrev pub Layout : List Vec → Type 0
+Layout [] = ⊥
+Layout (xs ∷ []) = length xs ≤ 32768
+Layout (xs ∷ ys ∷ rest) = (length xs ≡ 32768) × (0 < length ys) × Layout (ys ∷ rest)
+
+pub layout : (n : ℕ) (xs : Vec) → length xs ≤ suc n * 32768 →
+    let ps = split n xs in
+    Layout ps × (1 ≤ length ps) × (length ps ≤ suc n) ×
+      (0 < length xs → 0 < length (get_or ps 0 []))
+layout zero xs h = (omega,omega,omega,λ z. z)
+layout (suc n) xs h = elim (dec_le (length xs) 32768) [
+    yes small ↦ let e : ltb 32768 (length xs) ≡ false = grind only small in
+        rw e (small,omega,omega,λ z. z)
+  | no more ↦
+        let e : ltb 32768 (length xs) ≡ true = grind only more in
+        let tail = drop 32768 xs in
+        let ih = layout n tail (omega only (h,length-drop 32768 xs)) in
+        let first = length-take_of_le 32768 xs (omega only more) in
+        let next = ih.3 (omega only (more,length-drop 32768 xs)) in
+        rw e (push (split n tail) first ih.0 next,omega,omega only ih.2,λ z. omega only first) ]
+  where
+    push : (ps : List Vec) → length (take 32768 xs) ≡ 32768 →
+        Layout ps → 0 < length (get_or ps 0 []) → Layout (take 32768 xs ∷ ps)
+    push [] size bad next = absurd bad
+    push (ys ∷ rest) size ok next = (size,next,ok)
+
+pub partition : (xs : Vec) → length xs ≤ 262144 →
+    (join (pages xs) ≡ xs) × Layout (pages xs) ×
+    (1 ≤ length (pages xs)) × (length (pages xs) ≤ 8)
+partition xs bound =
+    let h = layout 7 xs bound in (rejoin 7 xs,h.0,h.1,h.2)
+
+abbrev pub append-page : Vec → Option (ℕ × Vec) → Option (ℕ × Vec)
+append-page ys none = none
+append-page ys (some (d,zs)) = some (d,ys ++ zs)
+
+-- A validated last page supplies the single derivative code. Earlier
+-- pages must match it, but supply only the partner bytes. No partial
+-- vector escapes if even the last readback is wrong.
+mod _ (a mode : ℕ) where
+  abbrev pub expected : Vec → Vec
+  expected = map (table a mode)
+
+  abbrev pub ticket : Vec → Raw → Type 0
+  ticket xs r = Checked xs (1 + derivative a mode) (expected xs) r
+
+  abbrev pub batch : List Vec → List Raw → Option (ℕ × Vec)
+  batch [] rs = none
+  batch (_ ∷ _) [] = none
+  batch (xs ∷ []) (r ∷ rs) =
+      elim (verify xs (1 + derivative a mode) (expected xs) r) [
+        no bad ↦ none | yes ok ↦ some (result r - 1,bytes r) ]
+  batch (xs ∷ ys ∷ ps) (r ∷ rs) =
+      elim (verify xs (1 + derivative a mode) (expected xs) r) [
+        no bad ↦ none | yes ok ↦ append-page (bytes r) (batch (ys ∷ ps) rs) ]
+
+  abbrev pub receive : Vec → List Raw → Option (ℕ × Vec)
+  receive xs rs = batch (pages xs) rs
+
+  abbrev pub fallback : Vec → ℕ × Vec
+  fallback xs = (derivative a mode,expected xs)
+
+  abbrev pub use-or : Vec → Option (ℕ × Vec) → ℕ × Vec
+  use-or xs none = fallback xs
+  use-or xs (some v) = v
+
+  abbrev pub jobs : Vec → List Raw → ℕ × Vec
+  jobs xs rs = use-or xs (receive xs rs)
+
+
+  abbrev pub All : List Vec → List Raw → Type 0
+  All [] rs = ⊥
+  All (_ ∷ _) [] = ⊥
+  All (xs ∷ []) (r ∷ rs) = ticket xs r
+  All (xs ∷ ys ∷ ps) (r ∷ rs) = ticket xs r × All (ys ∷ ps) rs
+
+  pub data Audit (ps : List Vec) (rs : List Raw) : Option (ℕ × Vec) → Type 0 where
+    abort : ¬ All ps rs → Audit ps rs none
+    passed : All ps rs → Audit ps rs (some (fallback (join ps)))
+
+  pub audit : (ps : List Vec) (rs : List Raw) → Audit ps rs (batch ps rs)
+  audit [] rs = abort (λ bad. bad)
+  audit (xs ∷ ps) [] = abort (λ bad. bad)
+  audit (xs ∷ []) (r ∷ rs) = last (verify xs (1 + derivative a mode) (expected xs) r)
+    where
+      last : (d : Dec (ticket xs r)) → Audit [ xs ] (r ∷ rs)
+          (elim d [ no bad ↦ none | yes ok ↦ some (result r - 1,bytes r) ])
+      last (no bad) = abort bad
+      last (yes ok) =
+          let h = checked xs (1 + derivative a mode) (expected xs) r ok in
+          let hit : result r - 1 ≡ derivative a mode = omega only h.0 in
+          let same : bytes r ≡ expected (join [ xs ]) = h.1 ∙ ap expected (sym (append-nil xs)) in
+          rw (hit,same) (passed ok)
+  audit (xs ∷ ys ∷ ps) (r ∷ rs) =
+      step (verify xs (1 + derivative a mode) (expected xs) r) (batch (ys ∷ ps) rs) (audit (ys ∷ ps) rs)
+    where
+      step : (d : Dec (ticket xs r)) (tail : Option (ℕ × Vec)) → Audit (ys ∷ ps) rs tail →
+          Audit (xs ∷ ys ∷ ps) (r ∷ rs) (elim d [
+            no bad ↦ none | yes ok ↦ append-page (bytes r) tail ])
+      step (no bad) tail h = abort (λ w. bad w.0)
+      step (yes ok) _ (abort bad) = abort (λ w. bad w.1)
+      step (yes ok) _ (passed good) =
+          let h = checked xs (1 + derivative a mode) (expected xs) r ok in
+          let e = mapped (table a mode) xs (join (ys ∷ ps)) in
+          let next : Audit (xs ∷ ys ∷ ps) (r ∷ rs)
+              (some (derivative a mode,bytes r ++ expected (join (ys ∷ ps)))) =
+                rw h.1 (rw (sym e) (passed (ok,good))) in
+          next
+
+  pub complete : (xs : Vec) (rs : List Raw) → jobs xs rs ≡ fallback xs
+  complete xs rs = finish (receive xs rs) (audit (pages xs) rs)
+    where
+      finish : (v : Option (ℕ × Vec)) → Audit (pages xs) rs v → use-or xs v ≡ fallback xs
+      finish none (abort bad) = refl
+      finish _ (passed ok) = ap fallback (rejoin 7 xs)
+
+  pub jobs-eq : (xs : Vec) (rs : List Raw) → mode ≤ 4 → C.valid xs 128 →
+      jobs xs rs ≡ (C.derivative a mode,map (C.job a mode) xs)
+  jobs-eq xs rs legal valid = complete xs rs ∙
+      ap₂ (λ d ys. (d,ys)) (tangent a mode) (partners a mode xs legal valid)
+
+  pub jobs-write : (xs old : Vec) (rs : List Raw) → mode ≤ 4 → C.valid xs 128 →
+      length xs ≡ length old →
+      jobs xs rs ≡ (C.derivative a mode,C.write old (C.partner xs a mode) (length xs))
+  jobs-write xs old rs legal valid len =
+      jobs-eq xs rs legal valid ∙ ap (λ z. (C.derivative a mode,z)) (job-written a mode xs old len)
+
+
+-- The caller requires a nonzero top degree. The kernel itself accepts
+-- trailing zeroes. Keep the weaker machine precondition explicit.
+abbrev pub Shape : Vec → Vec → Type 0
+Shape xs old = (2 ≤ length xs) × (length xs ≤ 33) ×
+    (length xs ≡ length old) × C.valid xs 2
+
+abbrev pub Offered : Vec → Vec → Type 0
+Offered xs old = Shape xs old × (0 < get_or xs (length xs - 1) 0)
+
+abbrev pub Heads : Vec → Vec → ℕ → Vec → Type 0
+Heads xs old code out = ((code ≡ 1) ↔ Shape xs old) ×
+    (code ≡ 1 → out ≡ C.write old (policy xs) (length xs))
+
+pub head-receipt : (xs old seen out : Vec) (code : ℕ) → Shape xs old →
+    Checked xs 1 (scan xs) (returned code seen out) ↔
+      ((seen ≡ xs) × Heads xs old code out)
+head-receipt xs old seen out code shape =
+    let e = sym (fixed xs 1 (scan xs) disabled) ∙ heads-write xs old disabled shape.1 shape.2 in
+    ((λ h. (h.1,(((λ _. shape),λ _. h.0),λ _. h.2 ∙ e))),
+     λ h. let ret = h.1.0.1 shape in (ret,h.0,h.1.1 ret ∙ sym e))
+
+pub policy-law : (xs : Vec) (r : Raw) (d : ℕ) → 0 < d → d < length xs → length xs ≤ 33 →
+    let code = get_or (heads xs r) d 0 in
+    (0 < code ↔ (0 < get_or xs d 0 × C.reachable xs (length xs) d)) ×
+    (code ≡ 1 ↔ (0 < code × C.numeric xs (length xs) d))
+policy-law xs r d positive low small =
+    rw (head-code xs r d small low) (C.head_policy xs d positive omega)
+
+pub codes : (xs : Vec) (r : Raw) (d : ℕ) → d < length xs → length xs ≤ 33 →
+    let code = get_or (heads xs r) d 0 in
+    (code ≤ 3) × (code ≡ 2 ↔ (1 < code × d ≡ 1)) ×
+    (code ≡ 3 ↔ (1 < code × 1 < d))
+codes xs r d low small = rw (head-code xs r d small low) (grind (at-zero xs (length xs)))
+
+abbrev pub Domain : ℕ → ℕ → Vec → Vec → Type 0
+Domain a mode xs old =
+    (0 < a) × (a ≤ 32) × (mode ≤ 4) × (length xs ≤ 262144) ×
+    (length xs ≡ length old) × C.valid xs 128
+
+abbrev pub Jobs : ℕ → ℕ → Vec → Vec → ℕ → Vec → Type 0
+Jobs a mode xs old code out =
+    ((0 < code) ↔ Domain a mode xs old) ×
+    (0 < code → code ≡ 1 + C.derivative a mode) ×
+    (0 < code → out ≡ C.write old (C.partner xs a mode) (length xs))
+
+pub job-receipt : (a mode : ℕ) (xs old seen out : Vec) (code : ℕ) →
+    Domain a mode xs old → ticket a mode xs (returned code seen out) ↔
+       ((seen ≡ xs) × Jobs a mode xs old code out)
+job-receipt a mode xs old seen out code domain =
+    let d = ap (1 +◌) (tangent a mode) in
+    let w = partners a mode xs domain.2 domain.5 ∙ job-written a mode xs old domain.4 in
+    ((λ h. (h.1,(((λ _. domain),λ _. omega only h.0),λ _. h.0 ∙ d,λ _. h.2 ∙ w))),
+     λ h. let ret = h.1.0.1 domain in
+         (h.1.1 ret ∙ sym d,h.0,h.1.2 ret ∙ sym w))
+
+-- Byte representability is a consequence of the declared shape.
+-- In particular sentinels cannot survive validation as a valid code.
+pub bounds : (a mode t : ℕ) → a ≤ 32 → mode ≤ 4 → t ≤ 128 →
+    (1 + derivative a mode ≤ 35) × (table a mode t ≤ 34)
+bounds a mode t ha legal small =
+    rw (tangent a mode,compatible a mode t legal small) grind
+
+pub split-valid : (xs : Vec) (k m : ℕ) → C.valid xs m →
+    C.valid (take k xs) m × C.valid (drop k xs) m
+split-valid xs zero m valid = (tt,valid)
+split-valid [] (suc k) m valid = (tt,tt)
+split-valid (x ∷ xs) (suc k) m valid =
+    let ih = split-valid xs k m valid.1 in ((valid.0,ih.0),ih.1)
+
+abbrev pub ValidPages : List Vec → Type 0
+ValidPages [] = Unit {0}
+ValidPages (xs ∷ ps) = C.valid xs 128 × ValidPages ps
+
+pub grouped : (xs : Vec) (n : ℕ) → C.valid xs 128 → ValidPages (split n xs)
+grouped xs zero valid = (valid,tt)
+grouped xs (suc n) valid =
+    let h = split-valid xs 32768 128 valid in
+    let q = grouped (drop 32768 xs) n h.1 in
+    cases (ltb 32768 (length xs)) q
+  where
+    cases : (flag : Bool) → ValidPages (split n (drop 32768 xs)) →
+        ValidPages (cond flag (take 32768 xs ∷ split n (drop 32768 xs)) [ xs ])
+    cases false q = (valid,tt)
+    cases true q = let h = split-valid xs 32768 128 valid in
+       (h.0,q)
+
+
+-- Exact Rattle postconditions on the two disjoint byte slices after
+-- poisoning the destination. A successful readback must also show that
+-- the source still agrees with the immutable host descriptors.
+abbrev pub blank : Vec → Vec
+blank xs = replicate (length xs) 255
+
+abbrev pub Ran : ℕ → ℕ → Vec → Raw → Type 0
+Ran a mode xs (returned code seen out) =
+    (seen ≡ xs) × Jobs a mode xs (blank xs) code out
+Ran a mode xs disabled = ⊥
+Ran a mode xs malformed = ⊥
+
+abbrev pub Issued : ℕ → ℕ → List Vec → List Raw → Type 0
+Issued a mode [] rs = ⊥
+Issued a mode (_ ∷ _) [] = ⊥
+Issued a mode (xs ∷ []) (r ∷ rs) = Ran a mode xs r
+Issued a mode (xs ∷ ys ∷ ps) (r ∷ rs) = Ran a mode xs r × Issued a mode (ys ∷ ps) rs
+
+mod _ (a mode : ℕ) (lo : 0 < a) (hi : a ≤ 32) (legal : mode ≤ 4) where
+  pub page : (xs : Vec) (r : Raw) → length xs ≤ 32768 → C.valid xs 128 →
+      (2 * length xs ≤ 65536) × (ticket a mode xs r ↔ Ran a mode xs r)
+  page xs disabled small valid = (omega,((λ h. h),λ h. h))
+  page xs malformed small valid = (omega,((λ h. h),λ h. h))
+  page xs (returned code seen out) small valid =
+      (omega,job-receipt a mode xs (blank xs) seen out code
+        (lo,hi,legal,omega,sym (length-replicate (length xs) 255),valid))
+
+  pub receipts : (ps : List Vec) (rs : List Raw) → Layout ps → ValidPages ps →
+      All a mode ps rs ↔ Issued a mode ps rs
+  receipts [] rs bad valid = absurd bad
+  receipts (_ ∷ _) [] layout valid = ((λ h. h),λ h. h)
+  receipts (xs ∷ []) (r ∷ rs) size valid = (page xs r size valid.0).1
+  receipts (xs ∷ ys ∷ ps) (r ∷ rs) size valid =
+      let h = (page xs r (omega only size.0) valid.0).1 in
+      let k = receipts (ys ∷ ps) rs size.2 valid.1 in
+      ((λ w. (h.0 w.0,k.0 w.1)),λ w. (h.1 w.0,k.1 w.1))
+
+  pub release : (xs : Vec) (rs : List Raw) → length xs ≤ 262144 → C.valid xs 128 →
+      Issued a mode (pages xs) rs ↔
+      receive a mode xs rs ≡ some (C.derivative a mode,map (C.job a mode) xs)
+  release xs rs size valid =
+      let checked = receipts (pages xs) rs (partition xs size).1 (grouped xs 7 valid) in
+      let rule = jobs-eq a mode xs rs legal valid in
+      let code = sym (complete a mode xs rs) ∙ rule in
+      let same = ap (fallback a mode) (rejoin 7 xs) ∙ code in
+      receipt checked same (receive a mode xs rs) (audit a mode (pages xs) rs)
+    where
+      tag : Option (ℕ × Vec) → ℕ
+      tag none = 0
+      tag (some v) = 1
+      receipt : (All a mode (pages xs) rs ↔ Issued a mode (pages xs) rs) →
+          fallback a mode (join (pages xs)) ≡ (C.derivative a mode,map (C.job a mode) xs) →
+          (v : Option (ℕ × Vec)) → Audit a mode (pages xs) rs v →
+          Issued a mode (pages xs) rs ↔ v ≡ some (C.derivative a mode,map (C.job a mode) xs)
+      receipt law e none (abort bad) = ((λ ok. absurd (bad (law.1 ok))),λ h. absurd (omega only (ap tag h)))
+      receipt law e _ (passed ok) = ((λ _. ap some e),λ _. law.0 ok)
+
+  pub discard : (xs : Vec) (rs : List Raw) → length xs ≤ 262144 → C.valid xs 128 →
+      ¬ Issued a mode (pages xs) rs → receive a mode xs rs ≡ none
+  discard xs rs size valid bad =
+      let law = receipts (pages xs) rs (partition xs size).1 (grouped xs 7 valid) in
+      dropped (λ ok. bad (law.0 ok)) (receive a mode xs rs) (audit a mode (pages xs) rs)
+    where
+      dropped : ¬ All a mode (pages xs) rs → (v : Option (ℕ × Vec)) →
+          Audit a mode (pages xs) rs v → v ≡ none
+      dropped no-hit none (abort h) = refl
+      dropped no-hit _ (passed h) = absurd (no-hit h)
+
+
+-- Prefix counts remain in the exact integer domain of the adapter.
+-- Removing a symbolic entry cannot underflow, including at degree zero.
+pub counted : (xs : Vec) (n : ℕ) → symbols xs n ≤ n
+counted xs zero = omega
+counted xs (suc n) = grind (counted xs n)
+
+pub decrement : (xs : Vec) (n : ℕ) → n < length xs → length xs ≤ 33 →
+    let seen = symbols xs (suc n) in let tag = get_or xs n 0 in
+    (seen ≤ 33) × (tag ≡ 2 → (0 < seen) × (seen - 1 ≡ symbols xs n)) ×
+      (tag ≢ 2 → seen ≡ symbols xs n)
+decrement xs n low small = grind (counted xs (suc n))
+
+-- A nonzero tag at the leading position is always admitted as a head.
+pub leading : (xs old : Vec) (r : Raw) → Offered xs old →
+    let i = length xs - 1 in
+    (0 < get_or (heads xs r) i 0) × (get_or (heads xs r) 0 0 ≡ 0)
+leading xs old r shape =
+    let size = shape.0.0 in
+    let small = shape.0.1 in
+    let zeroed = head-code xs r 0 small (omega only size) in
+    let i = length xs - 1 in
+    let admitted = policy-law xs r i (omega only size) (omega only size) small in
+    (admitted.0.1 (shape.1,high xs (length xs) i omega),
+     grind only (zeroed,at-zero xs (length xs)))
+
+-- The consumer visits the derivative at most once, including when
+-- zero partners or eight pages are presented. No two pages contribute
+-- separate derivatives to the job record.
+pub once : (a mode : ℕ) (xs : Vec) (rs : List Raw) → mode ≤ 4 → C.valid xs 128 →
+    let plan = jobs a mode xs rs in
+    (plan.0 ≡ C.derivative a mode) ×
+    (0 < plan.0 ↔ (mode ≡ 0 × 1 < a)) ×
+    (length plan.1 ≡ length xs) ×
+    ((i : ℕ) → i < length xs → get_or plan.1 i 0 ≡ C.partner xs a mode i)
+once a mode xs rs legal valid =
+    rw (jobs-eq a mode xs rs legal valid)
+      (refl,grind,length-map xs (C.job a mode),
+       λ i low. get_or-map_of_lt xs 0 0 i (C.job a mode) low)
+
+pub no-partners : (a mode : ℕ) (r : Raw) →
+    (pages [] ≡ [ [] ]) ×
+    (receive a mode [] [ r ] ≡ some (derivative a mode,[]) ↔ ticket a mode [] r)
+no-partners a mode r = (refl,law (verify [] (1 + derivative a mode) [] r))
+  where
+    flag : Option (ℕ × Vec) → ℕ
+    flag none = 0
+    flag (some value) = 1
+    actual : Dec (ticket a mode [] r) → Option (ℕ × Vec)
+    actual d = elim d [ no bad ↦ none | yes ok ↦ some (result r - 1,bytes r) ]
+    law : (d : Dec (ticket a mode [] r)) →
+        actual d ≡ some (derivative a mode,[]) ↔ ticket a mode [] r
+    law (no bad) = ((λ e. absurd (omega only (ap flag e))),λ h. absurd (bad h))
+    law (yes ok) =
+        let h = checked [] (1 + derivative a mode) [] r ok in
+        ((λ _. ok),λ _. rw h.1 (ap (λ t. some (t,[])) (omega only h.0)))

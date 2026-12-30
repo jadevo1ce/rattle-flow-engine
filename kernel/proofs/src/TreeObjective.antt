@@ -1,0 +1,144 @@
+-- The queue, bound and candidate readers see the same eleven binary64
+-- words. Earlier LP pricing and the driver amounts have separate receipts.
+use TreeControlSpec as T
+use Flow.StageCommitReplay as C
+from Prim.Native.Nat use ℕ
+from native.Decide use ℕ_discrete
+from native.List use length
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Float use Float, binary64, fin, canonicalize, neg
+from RattleIntegers.Integer use pos
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.HLevel use Discrete, ×_discrete
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, ◌∙◌
+
+-- 'has' is the presence of LP prices, 'cut' of a breakpoint supply.
+-- The two driver reductions are distance and sum, in driver order.
+pub record Input : Type 0 where
+    pub has : Bool
+    pub cut : Bool
+    pub imported : Float
+    pub excess : Float
+    pub residual : Float
+    pub fair : Float
+    pub total : Float
+    pub source : Float
+    pub entities : Float
+    pub activity : Float
+    pub sink : Float
+    pub cost : Float
+    pub low : Float
+    pub all : Float
+    pub distance : Float
+    pub sum : Float
+
+abbrev pub Triple : Type 0
+Triple = ℕ × (ℕ × ℕ)
+
+abbrev pub bits : Float → ℕ
+bits = to_bits binary64
+
+abbrev pub triple : Input → Triple
+triple x =
+    let a = T.objective x.has x.cut x.fair x.total x.low x.all x.cost x.sum in
+    (bits a.0,(bits a.1,bits a.2))
+
+-- Only the normalized keys change units. The readback predicate is on
+-- finite binary64 words, so the two signs of zero stay distinguishable.
+abbrev pub supply : Bool → Float → Float → ℕ
+supply scaled price metric =
+    bits (cond scaled (div binary64 price (fin false 625 (pos 4))) (canonicalize (neg metric)))
+
+abbrev pub expected : Input → Triple
+expected x =
+    (supply (x.has && x.cut) x.fair x.low,
+     (supply (x.has && x.cut) x.total x.all, bits (cond x.has x.cost x.sum)))
+
+pub kernel : (x : Input) → triple x ≡ expected x
+kernel x = go x.has x.cut
+  where
+    go : (a b : Bool) →
+        let t = T.objective a b x.fair x.total x.low x.all x.cost x.sum in
+        let v : Triple = (bits t.0,(bits t.1,bits t.2)) in v ≡
+          (supply (a && b) x.fair x.low,(supply (a && b) x.total x.all,bits (cond a x.cost x.sum)))
+    go false b = refl
+    go true false = refl
+    go true true = refl
+
+abbrev pub test : Discrete Triple
+test = ×_discrete ℕ_discrete (×_discrete ℕ_discrete ℕ_discrete)
+
+-- Missing, malformed, nonfinite and trapped replies have no triple.
+abbrev pub read : Input → Option Triple → Option Triple
+read x = C.check test (expected x)
+
+pub honest : (x : Input) → read x (some (triple x)) ≡ some (triple x)
+honest x = rw (kernel x) (C.honest test (expected x))
+
+pub closed : (x : Input) (z : Triple) →
+    (read x none ≡ none) × (z ≢ triple x → read x (some z) ≡ none)
+closed x z = (refl, λ bad. C.reject test (expected x) z (λ h. bad (h ∙ sym (kernel x))))
+
+abbrev pub retained : Input → Float → ℕ
+retained x y = cond x.has (bits y) 0
+
+-- Assign the returned fields in the order read by priority.fields, not
+-- the enumeration order of the object. Reference is always recomputed.
+abbrev pub pack : Input → Triple → List ℕ
+pack x t =
+    [ retained x x.imported, retained x x.excess, retained x x.residual,
+     t.0, t.1.0, retained x x.source, retained x x.entities, retained x x.activity,
+     bits x.distance, retained x x.sink, t.1.1 ]
+
+abbrev pub original : Input → List ℕ
+original x =
+    cond x.has
+      [ bits x.imported, bits x.excess, bits x.residual, supply x.cut x.fair x.low,
+       supply x.cut x.total x.all, bits x.source, bits x.entities, bits x.activity,
+       bits x.distance, bits x.sink, bits x.cost ]
+      [ 0,0,0,bits (canonicalize (neg x.low)),bits (canonicalize (neg x.all)),0,0,0,
+       bits x.distance,0,bits x.sum ]
+
+pub ordered : (x : Input) (raw : Option Triple) (t : Triple) →
+    read x raw ≡ some t → (length (pack x t) ≡ 11) × (pack x t ≡ original x)
+ordered x raw t accepted =
+    let h = C.accepted test (expected x) raw t accepted in
+    (refl,ap (pack x) h ∙ go x.has refl)
+  where
+    go : (b : Bool) → x.has ≡ b → pack x (expected x) ≡ original x
+    go false h = rw h refl
+    go true h = rw h refl
+
+-- Any pairwise consumer sees the same words and any count tail. This
+-- needs no transitivity assumption about the floating comparison.
+pub compare : {A : Type 0} (f : List ℕ → List ℕ → A)
+    (x y : Input) (rx ry : Option Triple) (tx ty : Triple) (a b : List ℕ) →
+    read x rx ≡ some tx → read y ry ≡ some ty →
+    f (pack x tx ++ a) (pack y ty ++ b) ≡ f (original x ++ a) (original y ++ b)
+compare f x y rx ry tx ty a b hx hy =
+    ap₂ (λ p q. f (p ++ a) (q ++ b)) (ordered x rx tx hx).1 (ordered y ry ty hy).1
+
+-- Exact IEEE examples. Candidate prices -2 and -2.00001 compare within
+-- 1e-9, and relaxation prices -4 and -4.001 are unequal but within 1e-7.
+-- Multiplication by the rounded reciprocal crosses BOTH upper margins.
+abbrev pub edge : Float → Float → Float → Type 0
+edge x y t =
+    let d = T.normalized in
+    let m = mul binary64 (of_bits binary64 4547007122018943789) in
+    (eq (d x) (d y) ≡ false) ×
+    (lt (d x) (sub binary64 (d y) t) ≡ false) ×
+    (lt (add binary64 (d y) t) (d x) ≡ false) ×
+    (lt (add binary64 (m y) t) (m x) ≡ true)
+
+pub candidate-edge : edge (fin true 1 (pos 1))
+    (of_bits binary64 13835058077800161849) (of_bits binary64 4472406533629990549)
+candidate-edge = (refl,refl,refl,refl)
+
+pub bound-edge : edge (fin true 1 (pos 2))
+    (of_bits binary64 13839562780809441051) (of_bits binary64 4502148214488346440)
+bound-edge = (refl,refl,refl,refl)

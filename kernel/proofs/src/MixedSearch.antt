@@ -1,0 +1,414 @@
+-- Mixed-integer search. Recipe activities are rational and may be fractional.
+-- Integrality applies only to their sum per selected driver. All other
+-- constraints, including inherited bounds and spill permissions, stay in P.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌
+from native.Decide use dec_le, dec_lt
+from native.Rat use
+    ℚ, 𝟘, 𝟙, nat, nat_mono, nat_reflects, whole_part, whole_part-≤, <-whole_part,
+    ◌≤◌ as ◌≤ᵣ◌, ◌<◌ as ◌<ᵣ◌, ◌+◌, ≤_trans, ≤_antisymm, ≤_of_≡, total,
+    ◌//◌, computes, ℚ_discrete, //_nonneg, add-zero
+from std.Bool use Bool, decide, decide_iff, false, true
+from std.Logic.Dec use and
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌, ⊎_elim
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Flow.Certificates use Primal, Dual, dot, weak_duality, ConflictCert, infeasible
+from Flow.Pruning use
+    Either, Minimum, Pool, Listed, allTies, noFeasible, Report, finished, exhausted,
+    Tree, Feasible, Bounds, searchTree, Occurs, leafDomain, nodes, split, leaf, certifyBounds
+
+unfoldable pub activity : {C : Type 0} → List C → (C → ℚ) → ℚ
+activity [] x = 𝟘
+activity (c ∷ cs) x = x c + activity cs x
+
+-- Any number of selected drivers, each with its own list of recipes.
+abbrev pub Integral : {D C : Type 0} →
+    (D → List C) → (C → ℚ) → (D → ℕ) → Type 0
+Integral {D} recipes x k = (d : D) → activity (recipes d) x ≡ nat (k d)
+
+pub uniqueCount : {D C : Type 0} (recipes : D → List C) (x : C → ℚ)
+    (k l : D → ℕ) → Integral recipes x k → Integral recipes x l →
+    (d : D) → k d ≡ l d
+uniqueCount recipes x k l hk hl d =
+    let e = sym (hk d) ∙ hl d in
+    omega only (nat_reflects (k d) (l d) (≤_of_≡ _ _ e),
+                nat_reflects (l d) (k d) (≤_of_≡ _ _ (sym e)))
+
+-- The inequalities passed to the LP are on the continuous sum, not on
+-- any individual recipe. Their integer restrictions form an exact partition.
+abbrev pub Low : ℕ → ℚ → Type 0
+Low n v = v ≤ᵣ nat n
+
+abbrev pub High : ℕ → ℚ → Type 0
+High n v = nat (suc n) ≤ᵣ v
+
+pub disjoint : (n : ℕ) (v : ℚ) → Low n v → High n v → ⊥
+disjoint n v lo hi =
+    omega only (nat_reflects (suc n) n (≤_trans _ v _ hi lo))
+
+pub partition : (n k : ℕ) (v : ℚ) → v ≡ nat k → Low n v ⊎ High n v
+partition n k v e = elim (dec_le k n) [
+    yes h ↦ inl (subst (Low n) (sym e) (nat_mono k n h))
+  | no h ↦ inr (subst (High n) (sym e) (nat_mono (suc n) k omega))
+  ]
+
+-- For a genuinely fractional nonnegative relaxation, the upper child
+-- starts at floor(v*) + 1. Both branches exclude the relaxed point.
+pub progress : (v : ℚ) → 𝟘 ≤ᵣ v → v ≢ nat (whole_part v) →
+    (¬ (Low (whole_part v) v)) × (¬ (High (whole_part v) v))
+progress v pos ne =
+    ((λ lo. ne (≤_antisymm _ _ lo (whole_part-≤ v pos))), <-whole_part v)
+
+mod _ {D C : Type 0} (recipes : D → List C) (P : (C → ℚ) → Type 0) where
+  abbrev pub Mixed : (C → ℚ) → Type 0
+  Mixed x = P x × ((k : D → ℕ) × Integral recipes x k)
+
+  -- The relaxed point selects the split. It need not itself be feasible
+  -- or optimal to cover every feasible integer plan in this parent.
+  pub branch : (d : D) (relax x : C → ℚ) →
+      let n = whole_part (activity (recipes d) relax) in
+      Mixed x ↔ ((Mixed x × Low n (activity (recipes d) x)) ⊎
+                 (Mixed x × High n (activity (recipes d) x)))
+  branch d relax x =
+      ((λ h. ⊎_elim (λ lo. inl (h, lo)) (λ hi. inr (h, hi))
+          (partition (whole_part (activity (recipes d) relax))
+            (h.1.0 d) (activity (recipes d) x) (h.1.1 d))),
+       ⊎_elim (λ t. t.0) (λ t. t.0))
+
+-- Excluding one count vector. A path records the first different index
+-- and which strict side it takes. Earlier coordinates are fixed exactly.
+pub data Side : Type 0 where
+  smaller : Side
+  larger : Side
+  later : Side → Side
+
+mod _ {D : Type 0} (k r : D → ℕ) where
+  abbrev pub EqualOn : List D → Type 0
+  EqualOn [] = Unit
+  EqualOn (d ∷ ds) = (k d ≡ r d) × EqualOn ds
+
+  abbrev pub Match : List D → Side → Type 0
+  Match [] path = ⊥
+  Match (d ∷ ds) smaller = k d < r d
+  Match (d ∷ ds) larger = r d < k d
+  Match (d ∷ ds) (later path) = k d ≡ r d × Match ds path
+
+  abbrev pub Other : List D → Type 0
+  Other ds = (path : Side) × Match ds path
+
+  pub firstDifference : (ds : List D) → EqualOn ds ⊎ Other ds
+  firstDifference [] = inl tt
+  firstDifference (d ∷ ds) = elim (dec_lt (k d) (r d)) [
+      yes h ↦ inr (smaller, h)
+    | no h ↦ elim (dec_lt (r d) (k d)) [
+        yes g ↦ inr (larger, g)
+      | no g ↦ ⊎_elim (λ eq. inl (omega, eq))
+                      (λ t. inr (later t.0, (omega, t.1))) (firstDifference ds)
+      ]
+    ]
+
+  pub excludes : (ds : List D) → EqualOn ds → Other ds → ⊥
+  excludes [] eq t = t.1
+  excludes (d ∷ ds) eq (smaller, h) = omega eq.0
+  excludes (d ∷ ds) eq (larger, h) = omega eq.0
+  excludes (d ∷ ds) eq (later path, h) = excludes ds eq.1 (path, h.1)
+
+  pub uniqueBranch : (ds : List D) (a b : Side) → Match ds a → Match ds b → a ≡ b
+  uniqueBranch [] a b h g = absurd h
+  uniqueBranch (d ∷ ds) smaller smaller h g = refl
+  uniqueBranch (d ∷ ds) smaller larger h g = absurd omega
+  uniqueBranch (d ∷ ds) smaller (later b) h g = absurd (omega g.0)
+  uniqueBranch (d ∷ ds) larger smaller h g = absurd omega
+  uniqueBranch (d ∷ ds) larger larger h g = refl
+  uniqueBranch (d ∷ ds) larger (later b) h g = absurd (omega g.0)
+  uniqueBranch (d ∷ ds) (later a) smaller h g = absurd (omega h.0)
+  uniqueBranch (d ∷ ds) (later a) larger h g = absurd (omega h.0)
+  uniqueBranch (d ∷ ds) (later a) (later b) h g =
+      ap later (uniqueBranch ds a b h.1 g.1)
+
+  pub complement : (ds : List D) → Other ds ↔ ¬ (EqualOn ds)
+  complement ds =
+      ((λ t eq. excludes ds eq t), λ bad. ⊎_elim (λ eq. absurd (bad eq)) (λ t. t) (firstDifference ds))
+
+-- Translate a first-difference path back into the actual LP rows.
+-- A strict decrease from zero has no child. No saturating subtraction
+-- is used as an upper bound for that case.
+abbrev pub Decrease : ℕ → ℚ → Type 0
+Decrease zero v = ⊥
+Decrease (suc m) v = Low m v
+
+decreaseRow : (k r : ℕ) (v : ℚ) → v ≡ nat k → (k < r) ↔ Decrease r v
+decreaseRow k zero v e = ((λ h. absurd omega), absurd)
+decreaseRow k (suc m) v e =
+    ((λ h. subst (Low m) (sym e) (nat_mono k m omega)),
+     λ h. omega only (nat_reflects k m (subst (Low m) e h)))
+
+mod _ {D C : Type 0} (recipes : D → List C) (x : C → ℚ) (r : D → ℕ) where
+  abbrev pub PrefixRows : List D → Side → Type 0
+  PrefixRows [] path = ⊥
+  PrefixRows (d ∷ ds) smaller = Decrease (r d) (activity (recipes d) x)
+  PrefixRows (d ∷ ds) larger = High (r d) (activity (recipes d) x)
+  PrefixRows (d ∷ ds) (later path) =
+      (activity (recipes d) x ≡ nat (r d)) × PrefixRows ds path
+
+  pub prefixRowsExact : (k : D → ℕ) → Integral recipes x k →
+      (ds : List D) (path : Side) → Match k r ds path ↔ PrefixRows ds path
+  prefixRowsExact k h [] path = (absurd, absurd)
+  prefixRowsExact k h (d ∷ ds) smaller =
+      decreaseRow (k d) (r d) (activity (recipes d) x) (h d)
+  prefixRowsExact k h (d ∷ ds) larger =
+      ((λ g. subst (High (r d)) (sym (h d)) (nat_mono (suc (r d)) (k d) g)),
+       λ g. nat_reflects (suc (r d)) (k d) (subst (High (r d)) (h d) g))
+  prefixRowsExact k h (d ∷ ds) (later path) =
+      ((λ t. (h d ∙ ap nat t.0, (prefixRowsExact k h ds path).0 t.1)),
+       λ t. let e = sym (h d) ∙ t.0 in
+         (omega only (nat_reflects (k d) (r d) (≤_of_≡ _ _ e),
+                      nat_reflects (r d) (k d) (≤_of_≡ _ _ (sym e))),
+          (prefixRowsExact k h ds path).1 t.1))
+
+-- A failed point check is insufficient. Excluding r requires refuting
+-- the entire slice, including every continuous plan at those counts.
+mod _ {A D : Type 0} (P : A → Type 0) (counts : A → D → ℕ)
+    (ds : List D) (r : D → ℕ) where
+  abbrev pub Rejected : Type 0
+  Rejected = (x : A) → P x → EqualOn (counts x) r ds → ⊥
+
+  abbrev pub Children : A → Type 0
+  Children x = P x × Other (counts x) r ds
+
+  pub prefixCover : Rejected → (x : A) → P x ↔ Children x
+  prefixCover bad x =
+      ((λ h. (h, (complement (counts x) r ds).1 (bad x h))), λ t. t.0)
+
+  pub prefixTies : (s : A → ℕ) → Rejected → (x : A) →
+      Minimum s P x ↔ Minimum s Children x
+  prefixTies s bad x =
+      ((λ t. ((prefixCover bad x).0 t.0, λ y hy. t.1 y hy.0)),
+       λ t. (t.0.0, λ y hy. t.1 y ((prefixCover bad y).0 hy)))
+
+  -- A Farkas witness for any relaxation covering this fixed-count slice
+  -- discharges the rejection obligation. The relaxation can use extra columns.
+  pub rejectByConflict : {R C : Type 0} (rows : List R) (cols : List C)
+      (matrix : R → C → ℚ) (rhs y : R → ℚ) (lift : A → C → ℚ) →
+      ((x : A) → P x → EqualOn (counts x) r ds → Primal rows cols matrix rhs (lift x)) →
+      ConflictCert rows cols matrix rhs y → Rejected
+  rejectByConflict rows cols matrix rhs y lift covers bad x px eq =
+      infeasible rows cols matrix rhs y bad (lift x) (covers x px eq)
+
+-- Q is the entire branch being discarded, P is everything kept.
+-- A lower bound on a smaller domain cannot be used after permissions
+-- expand unless it is proved valid there too. Equality must not cut.
+abbrev pub Best : {A : Type 0} → (A → ℚ) → (A → Type 0) → A → Type 0
+Best {A} score F x = F x × ((y : A) → F y → score x ≤ᵣ score y)
+
+mod _ {A : Type 0} (P Q : A → Type 0) (score : A → ℚ) where
+  pub strictCut : (z : A) → P z → (b : ℚ) → score z <ᵣ b →
+      ((x : A) → Q x → b ≤ᵣ score x) →
+      (x : A) → Best score (Either P Q) x ↔ Best score P x
+  strictCut z hz b gap lower x =
+      ((λ t. (⊎_elim (λ px. px)
+          (λ qx. absurd (gap (≤_trans _ _ _ (lower x qx) (t.1 z (inl hz))))) t.0,
+          λ y py. t.1 y (inl py))),
+       λ t. (inl t.0, λ y. ⊎_elim (t.1 y)
+          (λ qy. ≤_trans _ _ _ (t.1 z hz)
+            (≤_trans _ _ _ (total b (score z) gap) (lower y qy)))))
+
+  -- Exact rational certificate. The same columns represent the objective
+  -- for every branch candidate. Extra rows may encode previous locks.
+  pub dualCut : {R C : Type 0} (rows : List R) (cols : List C)
+      (matrix : R → C → ℚ) (rhs : R → ℚ) (cost : C → ℚ)
+      (lift : A → C → ℚ) (y : R → ℚ) →
+      ((x : A) → Q x → Primal rows cols matrix rhs (lift x)) →
+      ((x : A) → Q x → dot cols (lift x) cost ≡ score x) →
+      Dual rows cols matrix cost y → (z : A) → P z → score z <ᵣ dot rows y rhs →
+      (x : A) → Best score (Either P Q) x ↔ Best score P x
+  dualCut rows cols matrix rhs cost lift y covers prices cert z hz gap =
+      strictCut z hz (dot rows y rhs) gap (λ x qx.
+        subst (λ t. dot rows y rhs ≤ᵣ t) (prices x qx)
+          (weak_duality rows cols matrix rhs cost (lift x) y (covers x qx) cert))
+
+-- A finite search over count vectors B can represent infinitely many
+-- mixed plans A. Each admissible vector has a certified attainable value.
+-- Only the finite set of these values needs order-preserving integer ranks.
+pub record Fibers {A B : Type 0} (P : A → Type 0) (key : A → B) (score : A → ℚ)
+    (active : B → Type 0) (value : B → ℚ) (rank : B → ℕ) : Type 0 where
+  pub cover : (x : A) → P x → active (key x)
+  pub hit : (b : B) → active b → (x : A) × P x × (key x ≡ b) × (score x ≡ value b)
+  pub lower : (x : A) → P x → value (key x) ≤ᵣ score x
+  pub order : (b c : B) → active b → active c → (rank b ≤ rank c) ↔ (value b ≤ᵣ value c)
+
+-- Construct the continuous lower-bound field from one dual per count
+-- vector, with the exact primal embedding for all plans in that slice.
+pub fiberBounds : {A B R C : Type 0} (P : A → Type 0) (key : A → B) (score : A → ℚ)
+    (rows : List R) (cols : List C) (matrix : B → R → C → ℚ) (rhs : B → R → ℚ)
+    (cost : B → C → ℚ) (lift : A → C → ℚ) (y : B → R → ℚ) →
+    ((x : A) → P x → Primal rows cols (matrix (key x)) (rhs (key x)) (lift x)) →
+    ((x : A) → P x → dot cols (lift x) (cost (key x)) ≡ score x) →
+    ((x : A) → P x → Dual rows cols (matrix (key x)) (cost (key x)) (y (key x))) →
+    (x : A) → P x → dot rows (y (key x)) (rhs (key x)) ≤ᵣ score x
+fiberBounds P key score rows cols matrix rhs cost lift y primal prices dual x px =
+    subst (λ t. dot rows (y (key x)) (rhs (key x)) ≤ᵣ t) (prices x px)
+      (weak_duality rows cols (matrix (key x)) (rhs (key x)) (cost (key x))
+        (lift x) (y (key x)) (primal x px) (dual x px))
+
+mod _ {A B : Type 0} {P : A → Type 0} {key : A → B} {score : A → ℚ}
+    {active : B → Type 0} {value : B → ℚ} {rank : B → ℕ}
+    (h : Fibers P key score active value rank) where
+  belowVector : (x : A) → Best score P x → (b : B) → active b → score x ≤ᵣ value b
+  belowVector x best b ok =
+      let w = h.hit b ok in subst (λ q. score x ≤ᵣ q) w.3 (best.1 w.0 w.1)
+
+  pub mixedMinimum : (x : A) → Best score P x ↔
+      (P x × Minimum rank active (key x) × (score x ≡ value (key x)))
+  mixedMinimum x =
+      ((λ t. (t.0, (h.cover x t.0, λ b ok.
+        (h.order (key x) b (h.cover x t.0) ok).1
+          (≤_trans _ _ _ (h.lower x t.0) (belowVector x t b ok))),
+        ≤_antisymm _ _ (belowVector x t (key x) (h.cover x t.0)) (h.lower x t.0))),
+       λ t. (t.0, λ y py.
+        ≤_trans _ _ _ (≤_of_≡ _ _ t.2)
+          (≤_trans _ _ _ ((h.order (key x) (key y) t.1.0 (h.cover y py)).0
+            (t.1.1 (key y) (h.cover y py))) (h.lower y py))))
+
+  -- Membership is checked on the entire original plan. Every plan in a
+  -- winning vector with the same continuous optimum is retained.
+  pub mixedTies : (pool : Pool rank active) (x : A) → Best score P x ↔
+      (P x × Listed (key x) pool.0 × (score x ≡ value (key x)))
+  mixedTies pool x =
+      ((λ t. let m = (mixedMinimum x).0 t in (m.0, (allTies pool (key x)).1 m.1, m.2)),
+       λ t. (mixedMinimum x).1 (t.0, (allTies pool (key x)).0 t.1, t.2))
+
+-- The reporting layer cannot promote an exhausted run into either kind
+-- of conclusion, regardless of whether it already found a feasible vector.
+pub data Status (B : Type 0) : Type 0 where
+  incomplete : List B → Status B
+  conflict : Status B
+  optimum : B → List B → Status B
+
+unfoldable pub closed : {B : Type 0} → List B → Status B
+closed [] = conflict
+closed (b ∷ bs) = optimum b bs
+
+unfoldable pub status : {B : Type 0} {rank : B → ℕ} {active : B → Type 0} {fuel n : ℕ} →
+    Report rank active fuel n → Status B
+status (finished rest less spent pool) = closed pool.0
+status (exhausted short bs sound) = incomplete bs
+
+pub noBudget : {B : Type 0} {rank : B → ℕ} {active : B → Type 0} {n : ℕ}
+    (r : Report rank active zero n) → (bs : List B) × status r ≡ incomplete bs
+unfolding status
+noBudget (finished rest less spent pool) = absurd omega
+noBudget (exhausted short bs sound) = (bs, refl)
+
+mod _ {A B : Type 0} (P : A → Type 0) (key : A → B) (score : A → ℚ)
+    (value : B → ℚ) where
+  abbrev pub Claims : ℕ → ℕ → Status B → Type 0
+  Claims fuel n (incomplete bs) =
+      (fuel < n) × ((b : B) → Listed b bs → (x : A) × P x × key x ≡ b)
+  Claims fuel n conflict = (x : A) → P x → ⊥
+  Claims fuel n (optimum b bs) =
+      ((x : A) × Best score P x × key x ≡ b) ×
+      ((x : A) → Best score P x ↔
+        (P x × Listed (key x) (b ∷ bs) × (score x ≡ value (key x))))
+
+  mod _ {active : B → Type 0} {rank : B → ℕ}
+      (h : Fibers P key score active value rank) where
+    completed : (fuel n : ℕ) (pool : Pool rank active) → Claims fuel n (closed pool.0)
+    unfolding closed
+    completed fuel n ([], sound) = λ x px. noFeasible sound (key x) (h.cover x px)
+    completed fuel n (b ∷ bs, sound) =
+        let w = h.hit b (sound.sound b (inl refl)).0 in
+        let ls = mixedTies h (b ∷ bs, sound) in
+        ((w.0, (ls w.0).1 (w.1, inl w.2, w.3 ∙ sym (ap value w.2)), w.2), ls)
+
+    pub verified : {fuel n : ℕ} (r : Report rank active fuel n) → Claims fuel n (status r)
+    unfolding status
+    verified {fuel} {n} (finished rest less spent pool) = completed fuel n pool
+    verified (exhausted short bs sound) =
+        (short, λ b hit. let w = h.hit b (sound b hit) in (w.0, w.1, w.2))
+
+  -- End-to-end on a finite tree of count vectors. The branch ordering
+  -- and number of pruned subtrees do not affect the status guarantees.
+  pub budgetContract : (rank : B → ℕ) (F : B → Type 0) (test : (b : B) → Dec (F b))
+      (t : Tree B) (bounds : Bounds rank F t) (fuel : ℕ) →
+      Fibers P key score F value rank → ((b : B) → F b → Occurs t b) →
+      Claims fuel (nodes t) (status (searchTree rank F test t bounds fuel))
+  budgetContract rank F test t bounds fuel h covers =
+      verified {active = Feasible F t} {rank = rank} (record {
+        cover = λ x px. (leafDomain F t (key x)).1
+          (covers (key x) (h.cover x px), h.cover x px);
+        hit = λ b ok. h.hit b ((leafDomain F t b).0 ok).1;
+        lower = h.lower;
+        order = λ b c hb hc. h.order b c ((leafDomain F t b).0 hb).1 ((leafDomain F t c).0 hc).1;
+      }) (searchTree rank F test t bounds fuel)
+
+-- Two recipes on one driver. One or two whole machines are legal.
+-- Cost is total activity. Every nonnegative split of one is optimal,
+-- including two half-loads even though neither recipe is integral.
+mod _ where
+  abbrev Plan : Type 0
+  Plan = ℕ × (Bool → ℚ)
+
+  abbrev count : Plan → ℕ
+  count x = x.0
+
+  abbrev cost : Plan → ℚ
+  cost x = activity [ false, true ] x.1
+
+  abbrev available : ℕ → Type 0
+  available b = (1 ≤ b) × (b ≤ 2)
+
+  abbrev legal : Plan → Type 0
+  legal x = available x.0 × (𝟘 ≤ᵣ x.1 false) × (𝟘 ≤ᵣ x.1 true) × (cost x ≡ nat x.0)
+
+  abbrev single : ℕ → Bool → ℚ
+  single n false = nat n
+  single n true = 𝟘
+
+  continuous : Fibers legal count cost available nat (λ n. n)
+  unfolding activity
+  continuous = record {
+    cover = λ x h. h.0;
+    hit = λ n h.
+      let e = ap (λ t. nat n + t) (add-zero 𝟘) ∙ add-zero (nat n) in
+      ((n, single n), (h, //_nonneg n 1, //_nonneg 0 1, e), refl, e);
+    lower = λ x h. ≤_of_≡ _ _ (sym h.3);
+    order = λ b c hb hc. (nat_mono b c, nat_reflects b c);
+  }
+
+  allSplits : (x : Plan) → Best cost legal x ↔ (legal x × x.0 ≡ 1)
+  allSplits x =
+      ((λ h. let w = (mixedMinimum continuous x).0 h in
+         (h.0, omega only (w.1.1 1 (omega, omega), h.0.0.0))),
+       λ w. (mixedMinimum continuous x).1
+         (w.0, (w.0.0, λ n hn. omega only (w.1, hn.0)), w.0.3))
+
+  abbrev halves : Plan
+  halves = (1, λ r. 1 // 2)
+
+  exactSum : decide (ℚ_discrete (cost halves) 𝟙) ≡ true
+  unfolding computes activity decide
+  exactSum = refl
+
+  fractionalTie : Best cost legal halves
+  fractionalTie =
+      (allSplits halves).1 (((omega, omega), //_nonneg 1 2, //_nonneg 1 2,
+        (decide_iff (ℚ_discrete (cost halves) 𝟙)).0 exactSum), refl)
+
+  abbrev alternatives : Tree ℕ
+  alternatives = split 0 (leaf 1) (leaf 2)
+
+  coverBoth : (n : ℕ) → available n → Occurs alternatives n
+  coverBoth n h = elim (dec_le n 1) [
+    yes lo ↦ inl (omega h.0) | no hi ↦ inr (omega h.1) ]
+
+  abbrev test : (n : ℕ) → Dec (available n)
+  test n = and (dec_le 1 n) (dec_le n 2)
+
+  bounds : Bounds (λ n. n) available alternatives
+  bounds = certifyBounds (λ n. n) available alternatives (omega, omega, tt, tt)
+
+  anyBudget : (fuel : ℕ) → Claims legal count cost nat fuel (nodes alternatives)
+      (status (searchTree (λ n. n) available test alternatives bounds fuel))
+  anyBudget fuel = budgetContract legal count cost nat (λ n. n) available test
+      alternatives bounds fuel continuous coverBoth

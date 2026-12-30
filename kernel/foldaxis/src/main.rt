@@ -1,0 +1,151 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Box = (i64,i64);
+type Equation = (u32,u32,i64,i64,i64);
+type State = (u32,u32);
+type Coeff = (i64,i64,i64);
+
+fn boxes(bs: &[Box], fs: &[u32]) -> bool
+    requires { length fs.now ≡ length bs.now }
+    ensures { result ≡ true → specs.Boxes bs.now fs.now (length bs.now) }
+{
+    let mut i = 0usize;
+    while i < bs.len() {
+        let x = bs[i];
+        if x.0 > x.1 || fs[i] > 1 { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn product(a: i64, b: i64) -> i128
+    ensures {
+        result ≡ a *ℤ b
+        × (pos 0 -ℤ pos 85070591730234615865843651857942052864 ≤ℤ result)
+        × (result ≤ℤ pos 85070591730234615865843651857942052864)
+    }
+{
+    a as i128 * b as i128
+}
+
+// Test a*x = -(b*t+c) without dividing or negating a narrow signed word.
+// The endpoints swap order when the coefficient of x is negative.
+fn within(x: Box, a: i64, b: i64, c: i64, t: i64) -> bool
+    ensures { result ≡ specs.within x a b c t }
+{
+    let l = a as i128 * x.0 as i128;
+    let h = a as i128 * x.1 as i128;
+    let v = 0i128 - (product(b,t) + c as i128);
+    if l <= h { l <= v && v <= h } else { h <= v && v <= l }
+}
+
+fn test(bs: &[Box], fs: &[u32], i: usize, j: usize, a: i64, b: i64, c: i64) -> bool
+    requires { i < length bs.now × j < length bs.now × length fs.now ≡ length bs.now }
+    ensures { result ≡ specs.test bs.now fs.now i j a b c }
+{
+    if fs[i] != 0 { return false; }
+    let x = bs[i];
+    if x.0 >= x.1 { return false; }
+    let y = bs[j];
+    within(x,a,b,c,y.0) && within(x,a,b,c,y.1)
+}
+
+fn step(bs: &[Box], fs: &[u32], e: Equation, idx: usize, prev: State) -> Option<State>
+    requires { length bs.now ≤ 64 × length fs.now ≡ length bs.now × idx < 512 }
+    ensures {
+        (s : specs.State) → result ≡ Some s →
+         specs.valid (length bs.now) e × s ≡ specs.step bs.now fs.now e idx prev
+    }
+{
+    let i = e.0 as usize;
+    let j = e.1 as usize;
+    if i >= j || j >= bs.len() || e.2 == 0 || e.3 == 0 { return None; }
+    if prev.0 < e.1 + 1 && test(bs,fs,j,i,e.3,e.2,e.4) {
+        return Some((e.1 + 1,3 + idx as u32 * 2));
+    }
+    if prev.0 < e.0 + 1 && test(bs,fs,i,j,e.2,e.3,e.4) {
+        return Some((e.0 + 1,2 + idx as u32 * 2));
+    }
+    Some(prev)
+}
+
+// Each equation is (i,j,a,b,c) with i < j. Code zero requests a retry.
+// One means no admissible axis. The other codes are 2+2*row+side,
+// with side 0 for i and 1 for j. Even a malformed suffix rejects.
+pub fn fold_axis(bs: &[Box], fs: &[u32], es: &[Equation]) -> u32
+    ensures shape { result ≢ 0 → specs.shape bs.now fs.now es.now }
+    ensures exact { result ≢ 0 → result ≡ (specs.scan bs.now fs.now es.now (length es.now)).1 }
+{
+    if bs.len() == 0 || bs.len() > 64 || fs.len() != bs.len() || es.len() > 512 { return 0; }
+    if !boxes(bs,fs) { return 0; }
+    let mut best = (0u32,1u32);
+    let mut i = 0usize;
+    while i < es.len() {
+        let Some(s) = step(bs,fs,es[i],i,best) else { return 0; };
+        best = s;
+        i += 1;
+    }
+    best.1
+}
+
+fn combine(d: i64, y: i64, k: i64, x: i64) -> Option<i64>
+    ensures { (z : ℤ) → result ≡ Some z → z ≡ d *ℤ y +ℤ k *ℤ x }
+{
+    let v = d as i128 * y as i128;
+    let t = k as i128 * x as i128;
+    let Some(z) = v.checked_add(t) else { return None; };
+    if z < i64::MIN as i128 || z > i64::MAX as i128 { return None; }
+    Some(z as i64)
+}
+
+fn merge(d: i64, k: i64, c: i64, row: Coeff) -> Option<Box>
+    ensures { (v : specs.Box) → result ≡ Some v → v ≡ specs.merge d k c row }
+{
+    let Some(y) = combine(d,row.1,k,row.0) else { return None; };
+    let Some(z) = combine(d,row.2,c,row.0) else { return None; };
+    Some((y,z))
+}
+
+// Substitute d*x = k*y + c in every affected constraint. The positive
+// denominator preserves inequality direction. Discard both output
+// buffers on failure, even when some earlier coefficients have fit.
+pub fn fold_rows(d: i64, k: i64, c: i64, cs: &[Coeff], extras: &mut [i64], out: &mut [Box]) -> bool
+    ensures shape { result ≡ true → specs.batch d k c cs.now extras.old out.old }
+    ensures exact {
+        result ≡ true →
+          out.new ≡ specs.write d k c cs.now out.old (length cs.now)
+          × extras.new ≡ specs.scale d extras.old (length extras.old)
+    }
+{
+    if d <= 0 || k == 0 || cs.len() > 512 || extras.len() > 8192 || out.len() != cs.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < cs.len() {
+        let Some(v) = merge(d,k,c,cs[i]) else { return false; };
+        out[i] = v;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < extras.len() {
+        let Some(z) = d.checked_mul(extras[j]) else { return false; };
+        extras[j] = z;
+        j += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let bs = [(0i64,4i64),(0,6),(-5,1)];
+    let fs = [1u32,0,0];
+    let es = [(0u32,1u32,3i64,-2i64,0i64),(1,2,1,1,-1),(1,2,-1,-1,1)];
+    if fold_axis(&bs,&fs,&es) != 5 { return 1; }
+    let cs = [(3i64,2i64,-1i64),(i64::MIN,i64::MIN,0)];
+    let mut out = [(0i64,0i64);2];
+    let mut extras = [4i64,-2i64];
+    if !fold_rows(1,-1,1,&cs,&mut extras,&mut out) { return 2; }
+    if out[0].0 != -1 || out[0].1 != 2 || out[1].0 != 0 || out[1].1 != i64::MIN { return 3; }
+    if fold_rows(2,1,1,&cs,&mut extras,&mut out) { return 4; }
+    0
+}

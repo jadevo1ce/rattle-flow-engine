@@ -1,0 +1,1875 @@
+-- The sparse integer solver uses a different scaling rule from
+-- Bareiss. A row with zero in the pivot column keeps all its entries.
+-- On active rows both products and their difference must fit. The
+-- right-hand side is always column n, including in support and width.
+use Flow.SparsePlan as P
+use SparsePlanSpec as G
+use Flow.SparseExact as E
+from Flow.Certificates use apply_rows, dot, dot_zero
+from Prim.Native.Nat use ℕ, zero, suc, max, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, bit_and, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff,
+    ltb, ltb-eq-true_iff, ltb-eq-false_iff, leb, leb-eq-true_iff, leb-eq-false_iff
+from native.Decide use ℕ_discrete
+from native.Bits use test_bit, test_bit-bit_and, bit_and-le_left
+from native.List use length, length-append
+use native.Int as Z
+from native.Int use ℤ, nat_abs, linear, ◌+◌ as ◌+ᶻ◌, ◌<◌ as ◌<ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌
+use native.Rat as Q
+from native.Rat use ℚ, of_int
+from std.Bool use Bool, true, false, cond, decide, decide_iff, ◌&&◌,
+    and-eq-true_iff, true≢false, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, ap, ap₂, fun_ext, refl, sym, subst, ◌∙◌
+
+-- A swap operates on physical row positions, not on column numbers.
+pub at-j : (j p : ℕ) → P.swap j p j ≡ p
+at-j j p = rw ((eqb-eq-true_iff j j).1 refl) refl
+
+pub at-p : (j p : ℕ) → P.swap j p p ≡ j
+at-p j p = elim (ℕ_discrete p j) [
+    yes e ↦ rw e (at-j j j)
+  | no e ↦ rw ((eqb-eq-false_iff p j).1 e,(eqb-eq-true_iff p p).1 refl) refl ]
+
+pub self : (j p i : ℕ) → i ≢ j → i ≢ p → P.swap j p i ≡ i
+self j p i l r = rw ((eqb-eq-false_iff i j).1 l,(eqb-eq-false_iff i p).1 r) refl
+
+pub involution : (j p i : ℕ) → P.swap j p (P.swap j p i) ≡ i
+involution j p i = elim (ℕ_discrete i j) [
+    yes e ↦ subst (λ k. P.swap j p (P.swap j p k) ≡ k) (sym e)
+      (ap (P.swap j p) (at-j j p) ∙ at-p j p)
+  | no a ↦ elim (ℕ_discrete i p) [
+        yes e ↦ subst (λ k. P.swap j p (P.swap j p k) ≡ k) (sym e)
+             (ap (P.swap j p) (at-p j p) ∙ at-j j p)
+      | no b ↦ rw (self j p i a b) (self j p i a b) ] ]
+
+pub tail : (n j p i : ℕ) → j ≤ p → p < n → j ≤ i → i < n →
+    (j ≤ P.swap j p i) × (P.swap j p i < n)
+tail n j p i jp pn ji hi = elim (ℕ_discrete i j) [
+    yes e ↦ rw (ap (P.swap j p) e ∙ at-j j p) (jp,pn)
+  | no a ↦ elim (ℕ_discrete i p) [
+        yes e ↦ rw (ap (P.swap j p) e ∙ at-p j p) (omega,omega)
+      | no b ↦ rw (self j p i a b) (ji,hi) ] ]
+
+pub record Job : Type 0 where
+  pub p : ℕ
+  pub on : ℕ → Bool
+  pub hit : ℕ → ℕ → Bool
+  pub g : ℕ → ℤ
+  pub u : ℕ → ℤ
+  pub v : ℕ → ℤ
+
+abbrev pub Prefix : ℕ → ℕ → P.Matrix → Type 0
+Prefix n j a = (i k : ℕ) → j ≤ i → i < n → k < j → a i k ≡ Z.𝟘
+
+abbrev pub swapped : ℕ → Job → P.Matrix → P.Matrix
+swapped j t a i k = a (P.swap j t.p i) k
+
+abbrev pub active : ℕ → ℕ → Job → ℕ → Bool
+active n j t i = ltb j i && ltb i n && t.on i
+
+abbrev pub visit : ℕ → ℕ → Job → ℕ → ℕ → Bool
+visit n j t i k = ltb j k && leb k n && t.hit i k
+
+abbrev pub combine : ℤ → ℤ → ℤ → ℤ → ℤ
+combine u v x y = u *ᶻ x -ᶻ v *ᶻ y
+
+-- The scratch mask is consumed only for active rows. The write to
+-- column j is explicit. Union bits are visited strictly to its right.
+abbrev pub write : ℕ → ℕ → Job → P.Matrix → P.Matrix
+write n j t a i k =
+    let x = swapped j t a i k in
+    cond (active n j t i)
+       (cond (eqb k j) Z.𝟘
+         (cond (visit n j t i k) (combine (t.u i) (t.v i) x (a t.p k)) x)) x
+
+-- Divisibility is witnessed by the actual two quotients. No gcd
+-- maximality is needed. These equations force g, u and v nonzero.
+abbrev pub Ratios : ℕ → ℕ → Job → P.Matrix → Type 0
+Ratios n j t a = (i : ℕ) → active n j t i ≡ true →
+    (t.u i *ᶻ t.g i ≡ a t.p j) × (t.v i *ᶻ t.g i ≡ swapped j t a i j)
+
+abbrev pub Ready : ℕ → ℕ → Job → P.Matrix → Type 0
+Ready n j t a = P.Schedule n j t.p a t.on t.hit × Ratios n j t a
+
+pub zero-pair : (u v : ℤ) → combine u v Z.𝟘 Z.𝟘 ≡ Z.𝟘
+zero-pair u v = rw (Z.mul-zero u,Z.mul-zero v) (Z.add-neg Z.𝟘)
+
+pub shared : (u v g x y : ℤ) →
+    u *ᶻ g ≡ y → v *ᶻ g ≡ x → combine u v x y ≡ Z.𝟘
+shared u v g x y up vf =
+    let h = ap (λ a. u *ᶻ a) (sym vf) ∙ Z.mul_left_comm u v g ∙ ap (λ a. v *ᶻ a) up in
+    rw h (Z.add-neg (v *ᶻ y))
+
+pub active-bounds : (n j : ℕ) (t : Job) (i : ℕ) →
+    active n j t i ≡ true → (j < i) × (i < n) × (t.on i ≡ true)
+active-bounds n j t i h =
+    ((ltb-eq-true_iff j i).0 (grind_qf only h),
+     (ltb-eq-true_iff i n).0 (grind_qf only h),grind_qf only h)
+
+pub visit-bounds : (n j : ℕ) (t : Job) (i k : ℕ) →
+    visit n j t i k ≡ true → (j < k) × (k ≤ n) × (t.hit i k ≡ true)
+visit-bounds n j t i k h =
+    ((ltb-eq-true_iff j k).0 (grind_qf only h),
+     (leb-eq-true_iff k n).0 (grind_qf only h),grind_qf only h)
+
+pub untouched : (n j : ℕ) (t : Job) (a : P.Matrix) (i : ℕ) →
+    active n j t i ≡ false → write n j t a i ≡ swapped j t a i
+untouched n j t a i off = fun_ext λ k. rw off refl
+
+mod _ (n j : ℕ) (t : Job) (a : P.Matrix)
+      (h : Ready n j t a) where
+
+  pub rows : (i : ℕ) → j < i → i < n →
+      (active n j t i ≡ true) ↔ (swapped j t a i j ≢ Z.𝟘)
+  rows i below inside =
+      let k = h.0.3 i below inside in
+      ((λ e. k.0 (active-bounds n j t i e).2),λ nz.
+          rw ((ltb-eq-true_iff _ _).1 below,(ltb-eq-true_iff _ _).1 inside) (k.1 nz))
+
+  pub columns : (i k : ℕ) → active n j t i ≡ true → j < k → k ≤ n →
+      (visit n j t i k ≡ true) ↔
+      ((swapped j t a i k ≢ Z.𝟘) ⊎ (a t.p k ≢ Z.𝟘))
+  columns i k on right inside =
+      let r = active-bounds n j t i on in
+      let b = h.0.4 i k r.0 r.1 r.2 right inside in
+      ((λ e. b.0 (visit-bounds n j t i k e).2),λ nz.
+          rw ((ltb-eq-true_iff _ _).1 right,(leb-eq-true_iff _ _).1 inside) (b.1 nz))
+
+  pub skipped : (i k : ℕ) → active n j t i ≡ true → j < k → k ≤ n →
+      visit n j t i k ≡ false →
+      (swapped j t a i k ≡ Z.𝟘) × (a t.p k ≡ Z.𝟘)
+  skipped i k on right inside off =
+      let cover = (columns i k on right inside).1 in
+      (elim (Z.ℤ_discrete (swapped j t a i k) Z.𝟘) [
+           yes z ↦ z | no nz ↦ absurd (true≢false (sym (cover (inl nz)) ∙ off)) ],
+       elim (Z.ℤ_discrete (a t.p k) Z.𝟘) [
+           yes z ↦ z | no nz ↦ absurd (true≢false (sym (cover (inr nz)) ∙ off)) ])
+
+  pub multipliers : (i : ℕ) → active n j t i ≡ true →
+      (t.g i ≢ Z.𝟘) × (t.u i ≢ Z.𝟘) × (t.v i ≢ Z.𝟘)
+  multipliers i on =
+      let e = h.1 i on in
+      let b = active-bounds n j t i on in
+      let nz = (rows i b.0 b.1).0 on in
+      ((λ z. h.0.2 (sym e.0 ∙ ap (λ r. t.u i *ᶻ r) z ∙ Z.mul-zero _)),
+       (λ z. h.0.2 (sym e.0 ∙ ap (λ r. r *ᶻ t.g i) z ∙ Z.zero-mul _)),
+       λ z. nz (sym e.1 ∙ ap (λ r. r *ᶻ t.g i) z ∙ Z.zero-mul _))
+
+  pub trailing : (i k : ℕ) → active n j t i ≡ true → j < k → k ≤ n →
+      write n j t a i k ≡ combine (t.u i) (t.v i) (swapped j t a i k) (a t.p k)
+  trailing i k on right inside =
+      let miss = (eqb-eq-false_iff k j).1 (λ e. omega only (e,right)) in
+      let b : (visit n j t i k ≡ true) ⊎ (visit n j t i k ≡ false) = grind_qf in
+      elim b [
+          inl live ↦ rw (on,miss,live) refl
+        | inr off ↦ let z = skipped i k on right inside off in
+            rw (on,miss,off,z.0,z.1) (sym (zero-pair _ _)) ]
+
+  pub cleared : (i : ℕ) → j < i → i < n → write n j t a i j ≡ Z.𝟘
+  cleared i below inside =
+      let b : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+      elim b [
+          inl on ↦ rw (on,(eqb-eq-true_iff j j).1 refl) refl
+        | inr off ↦ ap (λ row. row j) (untouched n j t a i off)
+            ∙ elim (Z.ℤ_discrete (swapped j t a i j) Z.𝟘) [
+                 yes z ↦ z
+               | no nz ↦ absurd (true≢false (sym ((rows i below inside).1 nz) ∙ off)) ] ]
+
+  pub old-zeros : (i k : ℕ) → Prefix n j a → j ≤ i → i < n → k < j →
+      (swapped j t a i k ≡ Z.𝟘) × (a t.p k ≡ Z.𝟘)
+  old-zeros i k prefix ji inside left =
+      let r = tail n j t.p i h.0.0 h.0.1 ji inside in
+      (prefix _ _ r.0 r.1 left,prefix _ _ h.0.0 h.0.1 left)
+
+  pub preserve : (i k : ℕ) → Prefix n j a → j < i → i < n → k < j →
+      write n j t a i k ≡ Z.𝟘
+  preserve i k prefix below inside left =
+      let z = (old-zeros i k prefix (omega only below) inside left).0 in
+      let skip : visit n j t i k ≡ false =
+            rw ((ltb-eq-false_iff j k).1 (omega only left)) refl in
+      let miss = (eqb-eq-false_iff k j).1 (λ e. omega only (e,left)) in
+      let b : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+      elim b [ inl on ↦ rw (on,miss,skip) z | inr off ↦ rw off z ]
+
+  pub prefix-step : Prefix n j a → Prefix n (suc j) (write n j t a)
+  prefix-step prefix i k below inside left = elim (ℕ_discrete k j) [
+       yes e ↦ rw e (cleared i (omega only below) inside)
+     | no nz ↦ preserve i k prefix (omega only below) inside (omega only (left,nz)) ]
+
+  -- After the swap the pivot row is retained. All previous pivots
+  -- are untouched, for either value of the scratch flag on those rows.
+  pub leading : (i : ℕ) → i ≤ j → write n j t a i ≡ swapped j t a i
+  leading i top = untouched n j t a i (rw ((ltb-eq-false_iff j i).1 top) refl)
+
+  pub diagonal : write n j t a j j ≢ Z.𝟘
+  diagonal e = h.0.2 (sym (ap (λ r. r j) (leading j omega) ∙ ap (λ r. a r j) (at-j j t.p)) ∙ e)
+
+  pub active-cell : (i k : ℕ) → Prefix n j a → active n j t i ≡ true → k ≤ n →
+      write n j t a i k ≡ combine (t.u i) (t.v i) (swapped j t a i k) (a t.p k)
+  active-cell i k prefix on inside =
+      let b = active-bounds n j t i on in
+      let e = h.1 i on in
+      elim (ℕ_discrete k j) [
+          yes same ↦ rw same (cleared i b.0 b.1 ∙ sym (shared _ _ _ _ _ e.0 e.1))
+        | no ne ↦
+          let cuts : (k < j) ⊎ (j < k) = grind_qf only ne in
+          elim cuts [
+             inr right ↦ trailing i k on right inside
+           | inl left ↦
+                let z = old-zeros i k prefix (omega only b.0) b.1 left in
+                preserve i k prefix b.0 b.1 left ∙
+                  sym (rw (z.0,z.1) (zero-pair _ _)) ] ]
+
+-- Count emitted nonzero cells, not union bits. Exact cancellation
+-- lowers the next width and must remove the corresponding mask bit.
+abbrev pub is-zero : ℤ → Bool
+is-zero x = decide (Z.ℤ_discrete x Z.𝟘)
+abbrev pub survives : ℕ → ℕ → Job → P.Matrix → ℕ → ℕ → Bool
+survives n j t a i k = visit n j t i k &&
+    cond (is-zero (combine (t.u i) (t.v i) (swapped j t a i k) (a t.p k))) false true
+
+abbrev pub count : ℕ → (ℕ → Bool) → ℕ
+count zero f = 0
+count (suc k) f = count k f + cond (f k) 1 0
+
+abbrev pub mask : ℕ → ℕ → Job → P.Matrix → ℕ → ℕ → Bool
+mask n j t a i k =
+    cond (active n j t i) (survives n j t a i k)
+      (cond (is-zero (swapped j t a i k)) false true)
+
+abbrev pub widths : ℕ → ℕ → Job → P.Matrix → (ℕ → ℕ) → ℕ → ℕ
+widths n j t a old i =
+    cond (active n j t i) (count (suc n) (survives n j t a i)) (old (P.swap j t.p i))
+
+abbrev pub Accurate : ℕ → P.Matrix → (ℕ → ℕ) → Type 0
+Accurate n a old = (i : ℕ) → i < n → old i ≡ P.width n (a i)
+
+pub size-limit : (k : ℕ) (row : ℕ → ℤ) → P.size k row ≤ k
+size-limit zero row = omega
+size-limit (suc k) row =
+    let ih = size-limit k row in
+    let b : (is-zero (row k) ≡ true) ⊎ (is-zero (row k) ≡ false) = grind_qf in
+    elim b [ inl e ↦ rw e (omega only ih) | inr e ↦ rw e (omega only ih) ]
+
+pub same-count : (k : ℕ) (row : ℕ → ℤ) (f : ℕ → Bool) →
+    ((i : ℕ) → i < k → f i ≡ cond (is-zero (row i)) false true) →
+    count k f ≡ P.size k row
+same-count zero row f matches = refl
+same-count (suc k) row f matches =
+    let ih = same-count k row f (λ i h. matches i (omega only h)) in
+    let b : (is-zero (row k) ≡ true) ⊎ (is-zero (row k) ≡ false) = grind_qf in
+    elim b [
+        inl e ↦ rw (ih,matches k omega,e) refl
+      | inr e ↦ rw (ih,matches k omega,e) refl ]
+
+mod _ (n j : ℕ) (t : Job) (a : P.Matrix) (h : Ready n j t a)
+      (prefix : Prefix n j a) where
+
+  pub absent : (i k : ℕ) → active n j t i ≡ true → k ≤ n → visit n j t i k ≡ false →
+      write n j t a i k ≡ Z.𝟘
+  absent i k on inside off =
+      let b = active-bounds n j t i on in
+      let ord : (k < suc j) ⊎ (j < k) = grind_qf in
+      elim ord [
+          inl left ↦ prefix-step n j t a h prefix i k (omega only b.0) b.1 left
+        | inr right ↦
+            let z = skipped n j t a h i k on right inside off in
+            trailing n j t a h i k on right inside ∙ rw (z.0,z.1) (zero-pair _ _) ]
+
+  pub support : (i k : ℕ) → k ≤ n →
+      mask n j t a i k ≡ cond (is-zero (write n j t a i k)) false true
+  support i k inside =
+      let b : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+      let c : (visit n j t i k ≡ true) ⊎ (visit n j t i k ≡ false) = grind_qf in
+      elim b [
+          inr off ↦ rw off refl
+        | inl on ↦ elim c [
+              inl live ↦ rw (active-cell n j t a h i k prefix on inside,on,live) refl
+            | inr miss ↦
+                let z = absent i k on inside miss in
+                rw (z,on,miss,(decide_iff (Z.ℤ_discrete Z.𝟘 Z.𝟘)).1 refl) refl ] ]
+
+  pub recompute : (old : ℕ → ℕ) → Accurate n a old →
+      Accurate n (write n j t a) (widths n j t a old)
+  recompute old correct i hi =
+      let b : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+      let jp = h.0.0 in let pn = h.0.1 in
+      let bounded : P.swap j t.p i < n =
+            elim (ℕ_discrete i j) [
+                yes e ↦ rw (ap (P.swap j t.p) e ∙ at-j j t.p) pn
+              | no nj ↦ elim (ℕ_discrete i t.p) [
+                    yes e ↦ rw (ap (P.swap j t.p) e ∙ at-p j t.p) (omega only (jp,pn))
+                  | no np ↦ rw (self j t.p i nj np) hi ] ] in
+      elim b [
+          inr off ↦ rw (untouched n j t a i off,off) (correct _ bounded)
+        | inl on ↦
+            let matches : (k : ℕ) → k < suc n →
+                    survives n j t a i k ≡ cond (is-zero (write n j t a i k)) false true =
+                  λ k hk. let e : mask n j t a i k ≡ survives n j t a i k = rw on refl in
+                         sym e ∙ support i k (omega only hk) in
+            let eq : widths n j t a old i ≡ count (suc n) (survives n j t a i) = rw on refl in
+            eq ∙ same-count (suc n) (write n j t a i) (survives n j t a i) matches ]
+
+-- A fused cell may omit two explicit product checks only when the
+-- factor preconditions imply both strict bounds. Check the final
+-- difference on either path, even when the products have opposite signs.
+abbrev pub Fits : ℕ → ℤ → Type 0
+Fits limit z = nat_abs z < limit
+
+abbrev pub Products : ℕ → ℤ → ℤ → ℤ → ℤ → Type 0
+Products limit u v x y = Fits limit (u *ᶻ x) × Fits limit (v *ᶻ y)
+
+abbrev pub SafeCell : ℕ → ℤ → ℤ → ℤ → ℤ → Type 0
+SafeCell limit u v x y = Products limit u v x y × Fits limit (combine u v x y)
+
+abbrev pub Fused : ℕ → ℤ → ℤ → ℤ → ℤ → Type 0
+Fused limit u v x y =
+    (2 ^ 16384 ≤ limit) × Fits (2 ^ 8192) u × Fits (2 ^ 8192) v ×
+    Fits (2 ^ 8192) x × Fits (2 ^ 8192) y
+
+abbrev pub Check : ℕ → ℤ → ℤ → ℤ → ℤ → Type 0
+Check limit u v x y =
+    (Fused limit u v x y ⊎ Products limit u v x y) × Fits limit (combine u v x y)
+
+pub product : (k : ℕ) (a b : ℤ) → Fits k a → Fits k b → Fits (k * k) (a *ᶻ b)
+product k a b h t =
+    let l = N.mul-le-mul_right {m = nat_abs a} {n = k} (nat_abs b) (omega only h) in
+    let r = N.mul-lt-mul_of_pos_left {k = k} t (omega only h) in
+    rw (Z.nat_abs-mul a b) (omega only (l,r))
+
+pub fused-products : (limit : ℕ) (u v x y : ℤ) →
+    Fused limit u v x y → Products limit u v x y
+fused-products limit u v x y h =
+    let l = product (2 ^ 8192) u x h.1 h.3 in
+    let r = product (2 ^ 8192) v y h.2 h.4 in
+    let square : 2 ^ 8192 * 2 ^ 8192 ≤ limit = rw (← N.pow-add 2 8192 8192) h.0 in
+    (omega only (l,square),omega only (r,square))
+
+pub check : (limit : ℕ) (u v x y : ℤ) → Check limit u v x y ↔ SafeCell limit u v x y
+check limit u v x y =
+   ((λ h. (elim h.0 [ inl f ↦ fused-products limit u v x y f | inr p ↦ p ],h.1)),
+    λ h. (inr h.0,h.1))
+
+pub fits-zero : (limit : ℕ) → 0 < limit → Fits limit Z.𝟘
+fits-zero limit pos = rw (Z.nat_abs-of_nat 0) pos
+
+pub zero-safe : (limit : ℕ) (u v : ℤ) → 0 < limit → SafeCell limit u v Z.𝟘 Z.𝟘
+zero-safe limit u v pos =
+    let z = fits-zero limit pos in
+    ((rw (Z.mul-zero u) z,rw (Z.mul-zero v) z),rw (zero-pair u v) z)
+
+-- Both policies leave zero-factor rows alone. The comparison is with
+-- the original traversal of k = j+1 .. n on the rows actually changed.
+abbrev pub Guards : ℕ → ℕ → ℕ → Job → P.Matrix → Type 0
+Guards limit n j t a =
+    (i k : ℕ) → active n j t i ≡ true → visit n j t i k ≡ true →
+      Check limit (t.u i) (t.v i) (swapped j t a i k) (a t.p k)
+
+abbrev pub DenseGuards : ℕ → ℕ → ℕ → Job → P.Matrix → Type 0
+DenseGuards limit n j t a =
+    (i k : ℕ) → active n j t i ≡ true → j < k → k ≤ n →
+      SafeCell limit (t.u i) (t.v i) (swapped j t a i k) (a t.p k)
+
+pub budget : (limit n j : ℕ) (t : Job) (a : P.Matrix) → Ready n j t a →
+    0 < limit → Guards limit n j t a ↔ DenseGuards limit n j t a
+budget limit n j t a h pos =
+    ((λ checks i k on jk kn.
+        let c : (visit n j t i k ≡ true) ⊎ (visit n j t i k ≡ false) = grind_qf in
+        elim c [
+            inl live ↦ (check _ _ _ _ _).0 (checks i k on live)
+          | inr off ↦ let z = skipped n j t a h i k on jk kn off in
+                rw (z.0,z.1) (zero-safe _ _ _ pos) ]),
+      λ dense i k on live.
+        let b = visit-bounds n j t i k live in
+        (check _ _ _ _ _).1 (dense i k on b.0 b.1))
+
+-- In the one-product paths checking only the returned cell is exact.
+-- For x = 0 the negation preserves the magnitude even for v*y < 0.
+pub left-only : (limit : ℕ) (u v x : ℤ) → 0 < limit →
+    (combine u v x Z.𝟘 ≡ u *ᶻ x) × (Fits limit (u *ᶻ x) ↔ Check limit u v x Z.𝟘)
+left-only limit u v x pos =
+    let e : combine u v x Z.𝟘 ≡ u *ᶻ x =
+         rw (Z.mul-zero v) (ap (λ z. Z.◌+◌ (u *ᶻ x) z) Z.neg-zero ∙ Z.add-zero _) in
+    (e,((λ a. (inr (a,rw (Z.mul-zero v) (fits-zero limit pos)),rw e a)),
+        λ a. subst (Fits limit) e a.1))
+
+pub right-only : (limit : ℕ) (u v y : ℤ) → 0 < limit →
+    (combine u v Z.𝟘 y ≡ Z.neg (v *ᶻ y)) ×
+    (Fits limit (Z.neg (v *ᶻ y)) ↔ Check limit u v Z.𝟘 y)
+right-only limit u v y pos =
+    let e : combine u v Z.𝟘 y ≡ Z.neg (v *ᶻ y) =
+         rw (Z.mul-zero u) (Z.zero-add _) in
+    (e,((λ a. (inr (rw (Z.mul-zero u) (fits-zero limit pos),
+                      subst (◌< limit) (Z.nat_abs-neg _) a),rw e a)),
+        λ a. subst (Fits limit) e a.1))
+
+-- Extend finite rows by zero outside [0,n). Columns above n are
+-- never included in the matrix product. Clipping there makes the
+-- columnwise theorem extensional without assumptions on array padding.
+abbrev pub clip : ℕ → ℕ → ℕ
+clip n k = cond (leb k n) k n
+
+pub clipped : (n k : ℕ) → clip n k ≤ n
+clipped n k =
+    let e : (leb k n ≡ true) ⊎ (leb k n ≡ false) = grind_qf in
+    elim e [ inl a ↦ rw a ((leb-eq-true_iff _ _).0 a) | inr b ↦ rw b omega ]
+
+abbrev pub view : ℕ → P.Matrix → ℕ → ℕ → ℚ
+view n a i k = cond (ltb i n) (of_int (a i (clip n k))) Q.𝟘
+
+pub inside : (n : ℕ) (a : P.Matrix) (i k : ℕ) → i < n → k ≤ n →
+    view n a i k ≡ of_int (a i k)
+inside n a i k hi hk = rw ((ltb-eq-true_iff _ _).1 hi,(leb-eq-true_iff _ _).1 hk) refl
+
+abbrev pub cols : ℕ → List ℕ
+cols zero = []
+cols (suc k) = k ∷ cols k
+
+abbrev pub rhs : ℕ → P.Matrix → ℕ → ℚ
+rhs n a i = view n a i n
+
+abbrev pub Solves : ℕ → P.Matrix → (ℕ → ℚ) → Type 0
+Solves n a x = apply_rows (cols n) (view n a) x ≡ rhs n a
+
+pub swap-view : (n j : ℕ) (t : Job) (a : P.Matrix) → j ≤ t.p → t.p < n →
+    (i : ℕ) → view n (swapped j t a) i ≡ view n a (P.swap j t.p i)
+swap-view n j t a jp pn i =
+    let cases : (i < j) ⊎ ((j ≤ i) × (i < n)) ⊎ (n ≤ i) = grind_qf in
+    elim cases [
+        inl left ↦ fun_ext λ k. rw (self j t.p i (λ e. omega) (λ e. omega)) refl
+      | inr later ↦ elim later [
+            inl b ↦
+                let lt = (tail n j t.p i jp pn b.0 b.1).1 in
+                fun_ext λ k. rw ((ltb-eq-true_iff _ _).1 b.1,(ltb-eq-true_iff _ _).1 lt) refl
+          | inr after ↦ fun_ext λ k. rw (self j t.p i (λ e. omega) (λ e. omega)) refl ] ]
+
+pub exchange : (n j : ℕ) (t : Job) (a : P.Matrix) → j ≤ t.p → t.p < n →
+    (x : ℕ → ℚ) → Solves n a x ↔ Solves n (swapped j t a) x
+exchange n j t a jp pn x =
+    let law = swap-view n j t a jp pn in
+    let backward : (i : ℕ) → view n (swapped j t a) (P.swap j t.p i) ≡ view n a i =
+          λ i. law (P.swap j t.p i) ∙ ap (view n a) (involution j t.p i) in
+    ((λ h. fun_ext λ i. ap (dot (cols n) x) (law i)
+       ∙ ap (λ f. f (P.swap j t.p i)) h ∙ sym (ap (λ row. row n) (law i))),
+     λ h. fun_ext λ i. sym (ap (dot (cols n) x) (backward i))
+       ∙ ap (λ f. f (P.swap j t.p i)) h ∙ ap (λ row. row n) (backward i))
+
+pub nz : (z : ℤ) → z ≢ Z.𝟘 → of_int z ≢ Q.𝟘
+nz z nonzero e = nonzero (Q.of_int_inj (e ∙ sym (Q.of_int-of_nat 0)))
+
+abbrev pub first : ℕ → ℕ → Job → ℕ → ℚ
+first n j t i = cond (active n j t i) (of_int (t.u i)) (of_int Z.𝟙)
+
+abbrev pub second : ℕ → ℕ → Job → ℕ → ℚ
+second n j t i = cond (active n j t i) (of_int (t.v i)) Q.𝟘
+
+pub encoded : (u v x y : ℤ) →
+    of_int (combine u v x y) ≡ E.mix false (of_int u) (of_int v) (of_int x) (of_int y)
+encoded u v x y =
+    Q.of_int-sub (u *ᶻ x) (v *ᶻ y) ∙
+    ap₂ Q.◌-◌ (Q.of_int-mul u x) (Q.of_int-mul v y)
+
+mod _ (n j : ℕ) (t : Job) (a : P.Matrix) (h : Ready n j t a) where
+
+  pub reversible : (i : ℕ) → first n j t i ≢ Q.𝟘
+  reversible i =
+      let b : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+      elim b [
+          inl e ↦ rw e (nz _ (multipliers n j t a h i e).1)
+        | inr e ↦ rw e (nz _ (λ x. Z.zero-ne-one (sym x))) ]
+
+  abbrev pub operation : E.RowOperation ℕ
+  operation = E.combine j (first n j t) (second n j t) reversible
+
+  pub must-mix : (i : ℕ) → active n j t i ≡ true →
+      E.unchanged ℕ_discrete j (second n j t) i ≡ false
+  must-mix i on =
+      let b = (active-bounds n j t i on).0 in
+      let neq : i ≢ j = λ e. omega only (b,e) in
+      let neq' : second n j t i ≢ Q.𝟘 = rw on (nz _ (multipliers n j t a h i on).2) in
+      let a1 = decide (ℕ_discrete i j) in let a2 = E.zero (second n j t i) in
+      let c1 : (a1 ≡ true) ⊎ (a1 ≡ false) = grind_qf in
+      let c2 : (a2 ≡ true) ⊎ (a2 ≡ false) = grind_qf in
+      elim c1 [
+          inl e ↦ absurd (neq ((decide_iff (ℕ_discrete i j)).0 e))
+        | inr e ↦ elim c2 [
+              inl f ↦ absurd (neq' ((decide_iff (Q.ℚ_discrete _ _)).0 f))
+            | inr f ↦ rw (e,f) refl ] ]
+
+  pub simulate : Prefix n j a → (i k : ℕ) →
+      view n (write n j t a) i k ≡
+       E.transform ℕ_discrete operation (λ r. view n (swapped j t a) r k) i
+  simulate prefix i k =
+      let b : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+      elim b [
+          inr off ↦
+            let e : view n (write n j t a) i k ≡ view n (swapped j t a) i k =
+                ap (λ row. cond (ltb i n) (of_int (row (clip n k))) Q.𝟘)
+                   (untouched n j t a i off) in
+            e ∙ sym (E.skip_entire_row ℕ_discrete j (first n j t) (second n j t) reversible
+                  (λ r. view n (swapped j t a) r k) i (rw off refl))
+        | inl on ↦
+            let r = active-bounds n j t i on in
+            let ready = (ltb-eq-true_iff i n).1 r.1 in
+            let pivot = (ltb-eq-true_iff j n).1 (omega only (r.0,r.1)) in
+            let value = active-cell n j t a h i (clip n k) prefix on (clipped n k) in
+            let read : view n (write n j t a) i k ≡ of_int (write n j t a i (clip n k)) =
+                    rw ready refl in
+            read ∙ ap of_int value ∙ encoded _ _ _ _ ∙
+                sym (rw (must-mix i on,on,ready,pivot,at-j j t.p) refl) ]
+
+  pub solution : Prefix n j a → (x : ℕ → ℚ) →
+      Solves n a x ↔ Solves n (write n j t a) x
+  solution prefix x =
+      let b = swapped j t a in
+      let ordered = exchange n j t a h.0.0 h.0.1 x in
+      let arithmetic = E.row_operation_iff ℕ_discrete (cols n) operation (view n b) (rhs n b) x in
+      let matrix : view n (write n j t a) ≡
+                  E.transform_matrix ℕ_discrete operation (view n b) =
+               fun_ext λ i. fun_ext λ k. simulate prefix i k in
+      let target : rhs n (write n j t a) ≡ E.transform ℕ_discrete operation (rhs n b) =
+               fun_ext λ i. simulate prefix i n in
+      let equal = ap (λ m. apply_rows (cols n) m x) matrix in
+      ((λ proof. equal ∙ arithmetic.0 (ordered.0 proof) ∙ sym target),
+       λ proof. ordered.1 (arithmetic.1 (sym equal ∙ proof ∙ target)))
+
+-- Reconstruct a physical mask by words. The pivot word is reset,
+-- even for j % 32 = 31. Previous words and inactive rows retain
+-- the permuted input bits. The final word has no live padding.
+abbrev pub repack : ℕ → ℕ → Job → P.Matrix → G.Vec → ℕ → ℕ → Bool
+repack n j t a ms i k =
+    let input = G.live k n ms (P.swap j t.p i) in
+    cond (active n j t i)
+        (cond (ltb (k / 32) (j / 32)) input (survives n j t a i k)) input
+
+abbrev pub Rebuilt : ℕ → ℕ → Job → P.Matrix → G.Vec → G.Vec → G.Vec → G.Vec → Type 0
+Rebuilt n j t a ws ms ws' ms' =
+    ((i : ℕ) → i < n → G.at ws' i ≡ widths n j t a (G.at ws) i) ×
+    ((i k : ℕ) → i < n → k / 32 < G.words n → G.live k n ms' i ≡ repack n j t a ms i k)
+
+pub exact-bit : (z : ℤ) → (cond (is-zero z) false true ≡ true) ↔ z ≢ Z.𝟘
+exact-bit z =
+    let p = decide_iff (Z.ℤ_discrete z Z.𝟘) in
+    let split : (is-zero z ≡ true) ⊎ (is-zero z ≡ false) = grind_qf in
+    elim split [
+        inl e ↦ ((λ h. absurd (false≢true (rw e at h))),λ ne. absurd (ne (p.0 e)))
+      | inr e ↦ ((λ h eq. true≢false (sym (p.1 eq) ∙ e)),λ ne. rw e refl) ]
+
+pub range : (n j p i : ℕ) → j ≤ p → p < n → i < n → P.swap j p i < n
+range n j p i jp pn hi =
+    let cases : (i < j) ⊎ (j ≤ i) = grind_qf in
+    elim cases [
+        inl left ↦ rw (self j p i (λ e. omega) (λ e. omega)) hi
+      | inr right ↦ (tail n j p i jp pn right hi).1 ]
+
+mod _ (n j : ℕ) (t : Job) (a : P.Matrix) (ws ms : G.Vec)
+      (h : Ready n j t a) (prefix : Prefix n j a) (fit : P.Encoded n a ws ms) where
+
+  pub physical : (i k : ℕ) → i < n → k ≤ n →
+      (repack n j t a ms i k ≡ true) ↔ write n j t a i k ≢ Z.𝟘
+  physical i k hi hk =
+      let raw = fit.1 _ k (range n j t.p i h.0.0 h.0.1 hi) hk in
+      let s = support n j t a h prefix i k hk in
+      let b : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+      let q = ltb (k / 32) (j / 32) in
+      let c : (q ≡ true) ⊎ (q ≡ false) = grind_qf in
+      elim b [
+          inr off ↦ rw off raw
+        | inl on ↦ elim c [
+             inr touched ↦
+               let e : repack n j t a ms i k ≡ mask n j t a i k = rw (on,touched) refl in
+               rw (e,s) (exact-bit _)
+           | inl left ↦
+               let l : k < j = omega only ((ltb-eq-true_iff _ _).0 left) in
+               let b = active-bounds n j t i on in
+               let old = (old-zeros n j t a h i k prefix (omega only b.0) hi l).0 in
+               let cleared = preserve n j t a h i k prefix b.0 hi l in
+               let eq : repack n j t a ms i k ≡ G.live k n ms (P.swap j t.p i) =
+                        rw (on,left) refl in
+               ((λ bit. absurd ((raw.0 (sym eq ∙ bit)) old)),
+                λ ne. absurd (ne cleared)) ] ]
+
+  pub next-input : (ws' ms' : G.Vec) → P.NoPadding n ms →
+      Rebuilt n j t a ws ms ws' ms' →
+      P.Encoded n (write n j t a) ws' ms' × P.NoPadding n ms'
+  next-input ws' ms' pad after =
+      (((λ i hi. after.0 i hi ∙ recompute n j t a h prefix (G.at ws) fit.0 i hi),
+        λ i k hi hk. rw (after.1 i k hi (omega only hk)) (physical i k hi hk)),
+       λ i k hi nk word.
+          let skip = pad _ k (range n j t.p i h.0.0 h.0.1 hi) nk word in
+          let off : visit n j t i k ≡ false =
+             let e = (leb-eq-false_iff k n).1 nk in grind_qf only e in
+          let dead : survives n j t a i k ≡ false = rw off refl in
+          after.1 i k hi word ∙ (grind_qf only (skip,dead)))
+
+pub valid : (n : ℕ) (a : P.Matrix) (ws ms : G.Vec) → n ≡ length ws →
+    P.Encoded n a ws ms → G.Valid ws n
+valid n a ws ms len h = go n omega
+  where
+    go : (k : ℕ) → k ≤ n → G.Valid ws k
+    go zero le = refl
+    go (suc i) le =
+        let e = h.0 i (omega only le) in let b = size-limit (suc n) (a i) in
+        (go i (omega only le),omega only (b,e,len))
+
+abbrev pub reword : ℕ → ℕ → Job → P.Matrix → G.Vec → ℕ → ℕ → ℕ
+reword n j t a ms i w =
+    let old = G.word n ms (P.swap j t.p i) w in
+    cond (active n j t i)
+       (cond (ltb w (j / 32)) old (P.pack w (survives n j t a i) (suc n))) old
+
+abbrev pub Packed : ℕ → ℕ → Job → P.Matrix → G.Vec → G.Vec → G.Vec → G.Vec → Type 0
+Packed n j t a ws ms ws' ms' =
+    ((i : ℕ) → i < n → G.at ws' i ≡ widths n j t a (G.at ws) i) ×
+    ((i w : ℕ) → i < n → w < G.words n → G.word n ms' i w ≡ reword n j t a ms i w)
+
+pub reworded : (n j : ℕ) (t : Job) (a : P.Matrix) (ms : G.Vec) (i k : ℕ) →
+    test_bit (reword n j t a ms i (k / 32)) (k % 32) ≡ repack n j t a ms i k
+reworded n j t a ms i k =
+    let row : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+    let pos = ltb (k / 32) (j / 32) in
+    let word : (pos ≡ true) ⊎ (pos ≡ false) = grind_qf in
+    elim row [
+        inr off ↦ rw off refl
+      | inl on ↦ elim word [
+          inl left ↦ rw (on,left) refl
+        | inr right ↦
+            let limb = P.unpack-word (k / 32) (survives n j t a i) (suc n) k refl in
+            let b : (k ≤ n) ⊎ (n < k) = grind_qf in
+            rw (on,right,limb)
+              (elim b [
+                 inl a ↦ rw ((ltb-eq-true_iff k (suc n)).1 (omega only a)) refl
+               | inr b ↦
+                   let no : visit n j t i k ≡ false =
+                        let z = (leb-eq-false_iff k n).1 b in grind_qf only z in
+                   rw ((ltb-eq-false_iff k (suc n)).1 (omega only b),no) refl ]) ] ]
+
+pub rebuild : (n j : ℕ) (t : Job) (a : P.Matrix) (ws ms ws' ms' : G.Vec) →
+    Ready n j t a → P.Words n ms → Packed n j t a ws ms ws' ms' →
+    Rebuilt n j t a ws ms ws' ms' × P.Words n ms'
+rebuild n j t a ws ms ws' ms' h good after =
+    ((after.0,λ i k hi hw. ap (λ word. test_bit word (k % 32)) (after.1 i _ hi hw)
+                              ∙ reworded n j t a ms i k),
+     λ i w hi hw.
+        let bound = good _ w (range n j t.p i h.0.0 h.0.1 hi) hw in
+        let width = P.word-limit w (survives n j t a i) (suc n) in
+        rw (after.1 i w hi hw) (grind_qf only (bound,width)))
+
+-- Charge one update per emitted pair of row and column positions. This
+-- counts active cells, not a claimed bound on wall time or limb work.
+abbrev pub work : ℕ → ℕ → Job → ℕ → ℕ
+work n j t zero = 0
+work n j t (suc i) = work n j t i +
+    cond (active n j t i) (count (suc n) (visit n j t i)) 0
+
+pub right-count : (j b : ℕ) (f : ℕ → Bool) →
+    ((k : ℕ) → f k ≡ true → j < k) → count b f ≤ b - suc j
+right-count j zero f onlyRight = omega
+right-count j (suc k) f onlyRight =
+    let h = right-count j k f onlyRight in
+    let split : (f k ≡ true) ⊎ (f k ≡ false) = grind_qf in
+    elim split [
+        inl e ↦ rw e (omega only (h,onlyRight k e))
+      | inr e ↦ rw e (omega only h) ]
+
+pub row-count : (n j : ℕ) (t : Job) →
+    count n (active n j t) ≤ n - suc j
+row-count n j t = right-count j n (active n j t) (λ i h. (active-bounds n j t i h).0)
+
+pub cost : (n j : ℕ) (t : Job) → work n j t n ≤ (n - suc j) * (n - j)
+cost n j t =
+    let k = go n in
+    let h = N.mul-le-mul_right (n - j) (row-count n j t) in omega only (k,h)
+  where
+    go : (b : ℕ) → work n j t b ≤ count b (active n j t) * (n - j)
+    go zero = rw (N.zero-mul (n - j)) omega
+    go (suc i) =
+        let earlier = go i in
+        let bound = right-count j (suc n) (visit n j t i)
+                          (λ k e. (visit-bounds n j t i k e).0) in
+        let split : (active n j t i ≡ true) ⊎ (active n j t i ≡ false) = grind_qf in
+        elim split [
+            inl e ↦ rw (e,N.add-mul (count i (active n j t)) 1 (n - j),N.one-mul (n - j))
+                        (omega only (earlier,bound))
+          | inr e ↦ rw e (omega only earlier) ]
+
+pub workspace : (n : ℕ) → n ≤ 512 →
+    (G.words n ≤ 17) × (n * G.stride n ≤ 9216) × (4 * (2 * (n * G.stride n) + 2) ≤ 73736)
+workspace n bound =
+    let w : G.words n ≤ 17 = omega only bound in
+    let s : G.stride n ≤ 18 = omega only w in
+    let h = N.mul-le-mul bound s in (w,h,omega only h)
+
+
+-- Receipts store exactly the input-independent Rattle buffers,
+-- the two signed quotients and the next pair of mutable host buffers.
+pub record Frame : Type 0 where
+  pub before : G.Vec
+  pub code : ℕ
+  pub out : G.Vec
+  pub gcd : ℕ → ℤ
+  pub left : ℕ → ℤ
+  pub right : ℕ → ℤ
+  pub nextWidths : G.Vec
+  pub nextMasks : G.Vec
+
+abbrev pub decode : ℕ → Frame → Job
+decode n f = record {
+    p = G.at f.out 0; on = P.active n f.out; hit = P.supported n f.out;
+    g = f.gcd; u = f.left; v = f.right;
+  }
+
+abbrev pub Receipt : ℕ → ℕ → ℕ → P.Matrix → G.Vec → G.Vec → Frame → Type 0
+Receipt limit n j a ws ms f =
+    (length ws ≡ n) × (P.Contract j ws ms f.before f.code f.out ⊎
+        P.Verified n j ws ms f.code f.out) × (2 ≤ f.code) ×
+    Ratios n j (decode n f) a × Guards limit n j (decode n f) a ×
+    Packed n j (decode n f) a ws ms f.nextWidths f.nextMasks
+
+pub checked : (limit n j : ℕ) (a : P.Matrix) (ws ms : G.Vec) (f : Frame) →
+    P.Encoded n a ws ms → Receipt limit n j a ws ms f →
+    P.First n j a (decode n f).p × Ready n j (decode n f) a ×
+    P.Rows n j ms (decode n f).p n (G.at f.out 1) f.out ×
+    (j + G.at f.out 1 < n)
+checked limit n j a ws ms f fit r =
+    elim r.1 [
+      inr verified ↦ elim (P.host n j a ws ms f.code f.out fit verified) [
+         inl singular ↦ absurd (omega only (singular.0,r.2))
+       | inr success ↦ (success.2,(success.4,r.3),success.3,success.1) ]
+    | inl contract ↦
+      let accepted : (length ws ≤ 512) × P.Success (length ws) j a ms f.before f.code f.out =
+       elim (P.checked j a ws ms f.before f.code f.out
+                  (subst (λ k. P.Encoded k a ws ms) (sym r.0) fit) contract) [
+           inl refused ↦ absurd (omega only (refused.0,r.2))
+         | inr handled ↦ elim handled.1 [
+               inl singular ↦ absurd (omega only (singular.0,r.2))
+             | inr success ↦ (handled.0.1,success) ] ] in
+      let p = subst (λ k. P.Success k j a ms f.before f.code f.out) r.0 accepted.1 in
+      (p.1,(p.2,r.3),p.3.4,p.3.2) ]
+
+-- A failed schedule or a failed arithmetic check emits no frame.
+-- The empty log is complete only at column n. This covers n = 0
+-- without requiring any Wasm call on an empty matrix.
+abbrev pub Trace : ℕ → ℕ → ℕ → P.Matrix → G.Vec → G.Vec → List Frame → Type 0
+Trace limit n j a ws ms [] = j ≡ n
+Trace limit n j a ws ms (f ∷ fs) =
+    Receipt limit n j a ws ms f ×
+    Trace limit n (suc j) (write n j (decode n f) a) f.nextWidths f.nextMasks fs
+
+abbrev pub jobs : ℕ → List Frame → List Job
+jobs n [] = []
+jobs n (f ∷ fs) = decode n f ∷ jobs n fs
+
+abbrev pub Legal : ℕ → ℕ → ℕ → P.Matrix → List Job → Type 0
+Legal limit n j a [] = j ≡ n
+Legal limit n j a (t ∷ ts) =
+    P.First n j a t.p × Ready n j t a × Guards limit n j t a ×
+    Legal limit n (suc j) (write n j t a) ts
+
+pub decoded : (limit n j : ℕ) (a : P.Matrix) (ws ms : G.Vec) (fs : List Frame) →
+    Prefix n j a → P.Encoded n a ws ms → P.NoPadding n ms → P.Words n ms →
+    Trace limit n j a ws ms fs → Legal limit n j a (jobs n fs)
+decoded limit n j a ws ms [] prefix fit pad words tr = tr
+decoded limit n j a ws ms (f ∷ fs) prefix fit pad words tr =
+    let ok = checked limit n j a ws ms f fit tr.0 in
+    let t = decode n f in
+    let packed = rebuild n j t a ws ms f.nextWidths f.nextMasks ok.1 words tr.0.5 in
+    let next = next-input n j t a ws ms ok.1 prefix fit f.nextWidths f.nextMasks pad packed.0 in
+    (ok.0,ok.1,tr.0.4,
+      decoded limit n (suc j) (write n j t a) f.nextWidths f.nextMasks fs
+        (prefix-step n j t a ok.1 prefix) next.0 next.1 packed.1 tr.1)
+
+abbrev pub advance : ℕ → ℕ → P.Matrix → List Job → P.Matrix
+advance n j a [] = a
+advance n j a (t ∷ ts) = advance n (suc j) (write n j t a) ts
+
+abbrev pub spent : ℕ → ℕ → List Job → ℕ
+spent n j [] = 0
+spent n j (t ∷ ts) = work n j t n + spent n (suc j) ts
+
+abbrev pub Audited : ℕ → ℕ → ℕ → P.Matrix → List Job → Type 0
+Audited limit n j a [] = j ≡ n
+Audited limit n j a (t ∷ ts) =
+    P.First n j a t.p × Ready n j t a × DenseGuards limit n j t a ×
+    Audited limit n (suc j) (write n j t a) ts
+
+pub limits : (limit n j : ℕ) (a : P.Matrix) (ts : List Job) →
+    0 < limit → Legal limit n j a ts ↔ Audited limit n j a ts
+limits limit n j a [] pos = ((λ h. h),λ h. h)
+limits limit n j a (t ∷ ts) pos =
+    let ih = limits limit n (suc j) (write n j t a) ts pos in
+    ((λ h. (h.0,h.1,(budget limit n j t a h.1 pos).0 h.2,ih.0 h.3)),
+     λ h. (h.0,h.1,(budget limit n j t a h.1 pos).1 h.2,ih.1 h.3))
+
+abbrev pub Triangle : ℕ → P.Matrix → Type 0
+Triangle j a = (i : ℕ) → i < j → (a i i ≢ Z.𝟘) × ((k : ℕ) → k < i → a i k ≡ Z.𝟘)
+
+pub extend : (n j : ℕ) (t : Job) (a : P.Matrix) → Ready n j t a → Prefix n j a →
+    Triangle j a → Triangle (suc j) (write n j t a)
+extend n j t a ready prefix upper i hi = elim (ℕ_discrete i j) [
+    yes e ↦
+        let top : write n j t a j ≡ a t.p =
+             leading n j t a ready j omega ∙ ap a (at-j j t.p) in
+        rw e (diagonal n j t a ready,λ k hk.
+            ap (λ row. row k) top ∙ prefix t.p k ready.0.0 ready.0.1 hk)
+  | no ne ↦
+        let lt : i < j = omega only (hi,ne) in
+        let unchanged = leading n j t a ready i (omega only lt)
+                ∙ ap a (self j t.p i ne (λ e. omega only (e,lt,ready.0.0))) in
+        let h = upper i lt in
+        ((λ z. h.0 (sym (ap (λ row. row i) unchanged) ∙ z)),
+          λ k hk. ap (λ row. row k) unchanged ∙ h.1 k hk) ]
+
+abbrev pub Finished : ℕ → ℕ → P.Matrix → List Job → Type 0
+Finished n j a ts =
+    (length ts + j ≡ n) × (spent n j ts ≤ length ts * (n * n)) ×
+    Triangle n (advance n j a ts) ×
+    ((x : ℕ → ℚ) → Solves n a x ↔ Solves n (advance n j a ts) x)
+
+pub sequence : (limit n j : ℕ) (a : P.Matrix) (ts : List Job) →
+    Prefix n j a → Triangle j a → Legal limit n j a ts → Finished n j a ts
+sequence limit n j a [] prefix upper done = (omega,omega,rw (← done) upper,λ x. ((λ h. h),λ h. h))
+sequence limit n j a (t ∷ ts) prefix upper ok =
+    let h = ok.1 in
+    let ih = sequence limit n (suc j) (write n j t a) ts
+                (prefix-step n j t a h prefix) (extend n j t a h prefix upper) ok.3 in
+    let bound = N.mul-le-mul {n₁ = n - suc j} {m₁ = n - j} {n₂ = n} {m₂ = n} omega omega in
+    let step = cost n j t in
+    (omega only ih.0, rw (N.suc-mul (length ts) (n * n)) (omega only (ih.1,bound,step)),
+     ih.2,λ x. let e = solution n j t a h prefix x in
+        ((λ y. (ih.3 x).0 (e.0 y)),λ y. e.1 ((ih.3 x).1 y)))
+
+-- This is the actual innermost bit loop, including the first-word
+-- mask. The OR accumulator is built only from nonzero differences.
+pub emitted : (n j : ℕ) (a : P.Matrix) (ws ms : G.Vec) (f : Frame) →
+    P.Encoded n a ws ms → P.NoPadding n ms → P.Words n ms →
+    (decode n f).p < n → P.Rows n j ms (decode n f).p n (G.at f.out 1) f.out →
+    (r w : ℕ) → r < G.at f.out 1 → P.first-word j ≤ w → w < G.words n →
+    let i = P.row n f.out r in let t = decode n f in
+    let bits = P.keep j w (P.block n f.out r w) in
+    let retain = λ (k : ℕ). cond (is-zero (combine (t.u i) (t.v i)
+                         (swapped j t a i k) (a t.p k))) false true in
+    P.store w retain 0 (P.enumerate 32 bits) ≡ reword n j t a ms i w
+emitted n j a ws ms f fit pad words hp rows r w hr first hw =
+    let i = P.row n f.out r in let t = decode n f in
+    let retain = λ (k : ℕ). cond (is-zero (combine (t.u i) (t.v i)
+                         (swapped j t a i k) (a t.p k))) false true in
+    let slot = rows.0 r hr in
+    let on : active n j t i ≡ true =
+       rw ((ltb-eq-true_iff _ _).1 slot.0,(ltb-eq-true_iff _ _).1 slot.1)
+          (P.lookup n j ms t.p f.out rows r hr).0 in
+    let le : ltb w (j / 32) ≡ false = (ltb-eq-false_iff _ _).1 (omega only first) in
+    P.repacked n j a ws ms t.p f.out fit pad words hp rows r w hr first hw retain
+       ∙ sym (rw (on,le) refl)
+
+-- Back substitution reads the intersection of two supports, in
+-- increasing order. Unsolved positions and the RHS have no solved
+-- bit. Check every nonzero product and every successive residual.
+abbrev pub Vec : Type 0
+Vec = ℕ → ℤ
+
+pub record State : Type 0 where
+  pub d : ℤ
+  pub x : Vec
+  pub bit : ℕ → Bool
+
+abbrev pub live : ℤ → Bool
+live a = cond (is-zero a) false true
+
+abbrev pub int-dot : ℕ → Vec → Vec → ℤ
+int-dot zero row x = Z.𝟘
+int-dot (suc k) row x = row k *ᶻ x k +ᶻ int-dot k row x
+
+abbrev pub Bits : ℕ → State → Type 0
+Bits n s = ((k : ℕ) → k < n → (s.bit k ≡ true) ↔ (s.x k ≢ Z.𝟘)) ×
+           ((k : ℕ) → n ≤ k → s.bit k ≡ false)
+
+abbrev pub Partial : ℕ → ℕ → P.Matrix → State → Type 0
+Partial n i a s = (Z.𝟘 <ᶻ s.d) × Bits n s ×
+    ((k : ℕ) → k < i → s.x k ≡ Z.𝟘) ×
+    ((r : ℕ) → i ≤ r → r < n → int-dot n (a r) s.x ≡ a r n *ᶻ s.d)
+
+abbrev pub empty : State
+empty = record { d = Z.𝟙; x = λ k. Z.𝟘; bit = λ k. false; }
+
+pub initial : (n : ℕ) (a : P.Matrix) → Partial n n a empty
+initial n a =
+    (Z.zero-lt-one,((λ k hk. ((λ e. absurd (false≢true e)),λ ne. absurd (ne refl))),λ k ge. refl),
+     (λ k hk. refl),λ r ge lt. absurd (omega only (ge,lt)))
+
+abbrev pub intersect : Vec → State → ℕ → Bool
+intersect row s k = live (row k) && s.bit k
+
+pub back-index : (n i : ℕ) (a : P.Matrix) (s : State) → Partial n (suc i) a s →
+    (k : ℕ) → (intersect (a i) s k ≡ true) ↔
+    ((i < k) × (k < n) × (a i k ≢ Z.𝟘) × (s.x k ≢ Z.𝟘))
+back-index n i a s h k =
+    ((λ e.
+        let p = (and-eq-true_iff _ _).0 e in
+        let order : (k < n) ⊎ (n ≤ k) = grind_qf in
+        let inside : k < n = elim order [
+          inl hk ↦ hk
+        | inr ge ↦ absurd (true≢false (sym p.1 ∙ h.1.1 k ge)) ] in
+        let nz = (h.1.0 k inside).0 p.1 in
+        let cmp : (k < suc i) ⊎ (i < k) = grind_qf in
+        (elim cmp [ inl x ↦ absurd (nz (h.2 k x)) | inr x ↦ x ],
+         inside,(exact-bit _).0 p.0,nz)),
+     λ p. (and-eq-true_iff _ _).1 ((exact-bit _).1 p.2,(h.1.0 k p.1).1 p.3))
+
+pub skip-product : (n : ℕ) (s : State) (row : Vec) (k : ℕ) → Bits n s → k < n →
+    intersect row s k ≡ false → row k *ᶻ s.x k ≡ Z.𝟘
+skip-product n s row k bits hk off =
+    elim (Z.ℤ_discrete (row k) Z.𝟘) [
+        yes z ↦ rw z (Z.zero-mul _)
+      | no nz ↦ elim (Z.ℤ_discrete (s.x k) Z.𝟘) [
+            yes z ↦ rw z (Z.mul-zero _)
+          | no nx ↦ absurd (true≢false (sym ((and-eq-true_iff _ _).1
+                    ((exact-bit _).1 nz,(bits.0 k hk).1 nx)) ∙ off)) ] ]
+
+abbrev pub value : ℕ → Vec → State → ℤ → ℤ
+value zero row s initialValue = initialValue
+value (suc k) row s initialValue =
+    let b = value k row s initialValue in
+    cond (intersect row s k) (b -ᶻ row k *ᶻ s.x k) b
+
+abbrev pub BackGuard : ℕ → ℕ → Vec → State → ℤ → Type 0
+BackGuard limit zero row s z = Fits limit z
+BackGuard limit (suc k) row s z =
+    BackGuard limit k row s z × (intersect row s k ≡ true →
+        Fits limit (row k *ᶻ s.x k) × Fits limit (value (suc k) row s z))
+
+pub back-step : (n k : ℕ) (row : Vec) (s : State) (z : ℤ) → Bits n s → k < n →
+    value (suc k) row s z ≡ value k row s z -ᶻ row k *ᶻ s.x k
+back-step n k row s z bits hk =
+    let c : (intersect row s k ≡ true) ⊎ (intersect row s k ≡ false) = grind_qf in
+    elim c [
+        inl e ↦ rw e refl
+      | inr e ↦ rw (e,skip-product n s row k bits hk e) (omega linear) ]
+
+-- Every omitted zero would have left the accumulator in budget.
+pub guarded-prefix : (limit n k : ℕ) (row : Vec) (s : State) (z : ℤ) →
+    Bits n s → k ≤ n → BackGuard limit k row s z →
+    Fits limit (value k row s z) ×
+    ((j : ℕ) → j < k → Fits limit (row j *ᶻ s.x j) × Fits limit (value (suc j) row s z))
+guarded-prefix limit n zero row s z bits le guard = (guard,λ j lt. absurd (omega only lt))
+guarded-prefix limit n (suc k) row s z bits le guard =
+    let ih = guarded-prefix limit n k row s z bits (omega only le) guard.0 in
+    let split : (intersect row s k ≡ true) ⊎ (intersect row s k ≡ false) = grind_qf in
+    let step : Fits limit (row k *ᶻ s.x k) × Fits limit (value (suc k) row s z) =
+       elim split [
+          inl live ↦ guard.1 live
+        | inr off ↦
+            (rw (skip-product n s row k bits (omega only le) off)
+                (fits-zero limit (omega only ih.0)),rw off ih.0) ] in
+    (step.1,λ j lt. elim (ℕ_discrete j k) [
+         yes e ↦ rw e step
+       | no ne ↦ ih.1 j (omega only (lt,ne)) ])
+
+pub residual : (n k : ℕ) (row : Vec) (s : State) (z : ℤ) → Bits n s → k ≤ n →
+    value k row s z +ᶻ int-dot k row s.x ≡ z
+residual n zero row s z bits le = Z.add-zero _
+residual n (suc k) row s z bits le =
+    let ih = residual n k row s z bits (omega only le) in
+    let step = back-step n k row s z bits (omega only le) in
+    rw step (omega only (linear,ih))
+
+abbrev pub remainder : ℕ → ℕ → P.Matrix → State → ℤ
+remainder n i a s = value n (a i) s (a i n *ᶻ s.d)
+
+-- If the residual is zero, neither the denominator nor the solved
+-- support changes. Otherwise the signed divisor has the diagonal's
+-- sign. The two exact divisions determine the positive rescale and
+-- the newly solved numerator.
+abbrev pub Quotients : ℤ → ℤ → ℤ → ℤ → Type 0
+Quotients diagonal residual factor answer =
+    ((residual ≡ Z.𝟘) × (factor ≡ Z.𝟙) × (answer ≡ Z.𝟘)) ⊎
+    ((d : ℤ) × (residual ≢ Z.𝟘) ×
+      (((Z.𝟘 <ᶻ diagonal) × (Z.𝟘 <ᶻ d)) ⊎ ((diagonal <ᶻ Z.𝟘) × (d <ᶻ Z.𝟘))) ×
+      (factor *ᶻ d ≡ diagonal) × (answer *ᶻ d ≡ residual))
+
+pub quotient-positive : (f d : ℤ) → Z.𝟘 <ᶻ d → Z.𝟘 <ᶻ f *ᶻ d → Z.𝟘 <ᶻ f
+quotient-positive f d pos mul =
+    Z.lt_of_mul-lt-mul_right {a = Z.𝟘} {b = f} {c = d}
+      (rw (Z.zero-mul d) mul) (omega linear)
+
+pub quotients : (p z f q : ℤ) → Quotients p z f q →
+    (Z.𝟘 <ᶻ f) × (p *ᶻ q ≡ z *ᶻ f) × ((q ≡ Z.𝟘) ↔ (z ≡ Z.𝟘))
+quotients p z f q h = elim h [
+    inl k ↦ (rw k.1 Z.zero-lt-one,rw (k.0,k.2,Z.mul-zero p,Z.zero-mul _) refl,
+               ((λ e. k.0),λ e. k.2))
+  | inr k ↦
+      let d = k.0 in
+      let pos : Z.𝟘 <ᶻ f = elim k.2 [
+            inl signs ↦ quotient-positive f d signs.1 (rw k.3 signs.0)
+          | inr signs ↦ quotient-positive f (Z.neg d) (omega only (linear,signs.1))
+                          (rw (Z.mul-neg f d,k.3) (omega only (linear,signs.0))) ] in
+      let law = Z.mul_comm p q ∙ ap (λ a. q *ᶻ a) (sym k.3)
+                  ∙ Z.mul_left_comm q f d ∙ ap (λ a. f *ᶻ a) k.4 ∙ Z.mul_comm f z in
+      (pos,law,((λ e. sym k.4 ∙ ap (λ a. a *ᶻ d) e ∙ Z.zero-mul d),
+               λ e. absurd (k.1 e))) ]
+
+abbrev pub rescale : State → ℤ → ℕ → ℤ
+rescale s f k = cond (s.bit k) (s.x k *ᶻ f) (s.x k)
+
+abbrev pub push : ℕ → State → ℤ → ℤ → State
+push i s f q = record {
+    d = s.d *ᶻ f;
+    x = λ k. cond (eqb k i) q (rescale s f k);
+    bit = λ k. cond (eqb k i) (live q) (s.bit k);
+  }
+
+pub rescaled : (n : ℕ) (s : State) (f : ℤ) (k : ℕ) → Bits n s → k < n →
+    rescale s f k ≡ s.x k *ᶻ f
+rescaled n s f k bits hk = elim (Z.ℤ_discrete (s.x k) Z.𝟘) [
+     yes e ↦ rw (e,Z.zero-mul f) (grind_qf)
+   | no ne ↦ rw ((bits.0 k hk).1 ne) refl ]
+
+pub positive-nz : (f : ℤ) → Z.𝟘 <ᶻ f → f ≢ Z.𝟘
+positive-nz f p e = omega linear
+
+pub still-live : (x f : ℤ) → Z.𝟘 <ᶻ f → (x *ᶻ f ≢ Z.𝟘) ↔ (x ≢ Z.𝟘)
+still-live x f pos =
+    ((λ nz e. nz (ap (λ a. a *ᶻ f) e ∙ Z.zero-mul f)),
+     λ ne z. positive-nz f pos (Z.eq-zero_of_mul-eq-zero ne z))
+
+pub pushed-bits : (n i : ℕ) (s : State) (f q : ℤ) → Bits n s → i < n →
+    Z.𝟘 <ᶻ f → Bits n (push i s f q)
+pushed-bits n i s f q bits hi pos =
+    ((λ k hk. elim (ℕ_discrete k i) [
+          yes e ↦ rw ((eqb-eq-true_iff _ _).1 e) (exact-bit q)
+        | no ne ↦
+           let t = still-live (s.x k) f pos in
+           let same = rescaled n s f k bits hk in
+           rw ((eqb-eq-false_iff _ _).1 ne)
+             ((λ b. subst (λ z. z ≢ Z.𝟘) (sym same) (t.1 ((bits.0 k hk).0 b))),
+              λ x. (bits.0 k hk).1 (t.0 (λ e. x (same ∙ e)))) ]),
+     λ k ge. rw ((eqb-eq-false_iff k i).1 (λ e. omega only (ge,e,hi))) (bits.1 k ge))
+
+-- The common rescale multiplies the whole dot product, including
+-- implicit zeros. Only the just-solved coordinate adds a new term.
+pub pushed-dot : (n i : ℕ) (s : State) (f q : ℤ) (row : Vec) →
+    Bits n s → s.x i ≡ Z.𝟘 → i < n →
+    int-dot n row (push i s f q).x ≡ int-dot n row s.x *ᶻ f +ᶻ row i *ᶻ q
+pushed-dot n i s f q row bits zeroAt hi =
+    let e = go n omega in rw ((ltb-eq-true_iff _ _).1 hi) at e
+  where
+    gain : ℕ → ℤ
+    gain k = cond (ltb i k) (row i *ᶻ q) Z.𝟘
+
+    go : (k : ℕ) → k ≤ n →
+        int-dot k row (push i s f q).x ≡ int-dot k row s.x *ᶻ f +ᶻ gain k
+    go zero bound = rw (Z.zero-mul f,(ltb-eq-false_iff i 0).1 omega,Z.add-zero _) refl
+    go (suc k) bound =
+        let ih = go k (omega only bound) in
+        let law = Z.add-mul (row k *ᶻ s.x k) (int-dot k row s.x) f in
+        elim (ℕ_discrete k i) [
+            yes eq ↦
+                let h1 = (ltb-eq-false_iff i k).1 (omega only eq) in
+                let h2 = (ltb-eq-true_iff i (suc k)).1 (omega only eq) in
+                let z : s.x k ≡ Z.𝟘 = ap s.x eq ∙ zeroAt in
+                rw (ih,law,z,Z.mul-zero _,Z.zero-mul _,h1,h2,
+                    (eqb-eq-true_iff _ _).1 eq,eq) (omega linear)
+          | no ne ↦
+                let t : gain (suc k) ≡ gain k =
+                      let split : (k < i) ⊎ (i < k) = grind_qf only ne in
+                      elim split [
+                          inl h ↦ rw ((ltb-eq-false_iff i k).1 (omega only h),
+                                      (ltb-eq-false_iff i (suc k)).1 (omega only h)) refl
+                        | inr h ↦ rw ((ltb-eq-true_iff i k).1 h,
+                                      (ltb-eq-true_iff i (suc k)).1 (omega only h)) refl ] in
+                rw (ih,law,(eqb-eq-false_iff _ _).1 ne,rescaled n s f k bits (omega only bound),
+                    Z.mul_assoc _ _ _,t) (sym (Z.add_assoc _ _ _)) ]
+
+abbrev pub Growth : ℕ → ℕ → State → ℤ → Type 0
+Growth limit n s f = f ≢ Z.𝟙 →
+    Fits limit (s.d *ᶻ f) × ((j : ℕ) → j < n → s.bit j ≡ true → Fits limit (s.x j *ᶻ f))
+
+abbrev pub Step : ℕ → ℕ → ℕ → P.Matrix → State → ℤ → ℤ → Type 0
+Step limit n i a s f q =
+    BackGuard limit n (a i) s (a i n *ᶻ s.d) × Growth limit n s f ×
+    Quotients (a i i) (remainder n i a s) f q
+
+pub scale-all : (limit n : ℕ) (s : State) (f : ℤ) → Bits n s → Growth limit n s f →
+    f ≢ Z.𝟙 → (j : ℕ) → j < n → Fits limit (s.x j *ᶻ f)
+scale-all limit n s f bits check changed j hk = elim (Z.ℤ_discrete (s.x j) Z.𝟘) [
+    yes z ↦ rw (z,Z.zero-mul f) (fits-zero limit (omega only (check changed).0))
+  | no nz ↦ (check changed).1 j hk ((bits.0 j hk).1 nz) ]
+
+pub solved : (limit n i : ℕ) (a : P.Matrix) (s : State) (f q : ℤ) →
+    i < n → Triangle n a → Partial n (suc i) a s → Step limit n i a s f q →
+    Partial n i a (push i s f q)
+solved limit n i a s f q hi upper before step =
+    let z = remainder n i a s in
+    let qr = quotients (a i i) z f q step.2 in
+    let law = residual n n (a i) s (a i n *ᶻ s.d) before.1 omega in
+    let changed : (r : ℕ) → int-dot n (a r) (push i s f q).x ≡
+           int-dot n (a r) s.x *ᶻ f +ᶻ a r i *ᶻ q =
+        λ r. pushed-dot n i s f q (a r) before.1 (before.2 i omega) hi in
+    let identity : int-dot n (a i) s.x *ᶻ f +ᶻ a i i *ᶻ q ≡ a i n *ᶻ (s.d *ᶻ f) =
+        ap (λ v. int-dot n (a i) s.x *ᶻ f +ᶻ v) qr.1
+        ∙ Z.add_comm _ _ ∙ sym (Z.add-mul _ _ f)
+        ∙ ap (λ v. v *ᶻ f) law ∙ Z.mul_assoc _ _ _ in
+    (Z.mul-pos before.0 qr.0,pushed-bits n i s f q before.1 hi qr.0,
+     (λ k hk.
+        let clear = before.2 k (omega only hk) in
+        rw ((eqb-eq-false_iff k i).1 (λ e. omega only (hk,e)))
+           (rescaled n s f k before.1 (omega only (hi,hk)) ∙ rw clear (Z.zero-mul f))),
+     λ r ge hr. elim (ℕ_discrete r i) [
+         yes e ↦ rw e (changed i ∙ identity)
+       | no ne ↦
+          let old = before.3 r (omega only (ge,ne)) hr in
+          let zero = (upper r hr).1 i (omega only (ge,ne)) in
+          changed r ∙ rw (zero,Z.zero-mul q,Z.add-zero _,old) (Z.mul_assoc _ _ _) ])
+
+-- Recurse on the number of outstanding coordinates. A failed
+-- divisibility, budget or diagonal check cannot furnish a step.
+abbrev pub Back : ℕ → ℕ → ℕ → P.Matrix → State → State → Type 0
+Back limit n zero a s out = s ≡ out
+Back limit n (suc i) a s out =
+    (f : ℤ) × (q : ℤ) × Step limit n i a s f q × Back limit n i a (push i s f q) out
+
+pub backsolve : (limit n k : ℕ) (a : P.Matrix) (s out : State) →
+    k ≤ n → Triangle n a → Partial n k a s → Back limit n k a s out → Partial n 0 a out
+backsolve limit n zero a s out le upper before done = subst (Partial n 0 a) done before
+backsolve limit n (suc i) a s out le upper before run =
+    let next = solved limit n i a s run.0 run.1 (omega only le) upper before run.2 in
+    backsolve limit n i a (push i s run.0 run.1) out (omega only le) upper next run.3
+
+-- Actual intersection used by the backwards loop. The first word
+-- needs no additional masking. The solved set already excludes the
+-- current column and every earlier column as well as the RHS.
+abbrev pub BackCell : ℕ → ℕ → P.Matrix → State → ℕ → ℕ → Type 0
+BackCell n i a s w b =
+    let k = 32 * w + b in
+    (b < 32) × (i < k) × (k < n) × (a i k ≢ Z.𝟘) × (s.x k ≢ Z.𝟘)
+
+abbrev pub intersection : ℕ → ℕ → G.Vec → State → ℕ → ℕ
+intersection n i ms s w = bit_and (G.word n ms i w) (P.pack w s.bit n)
+
+pub back-bit : (n i : ℕ) (a : P.Matrix) (s : State) (ws ms : G.Vec) →
+    P.Encoded n a ws ms → Partial n (suc i) a s → i < n →
+    (w b : ℕ) → b < 32 →
+    (test_bit (intersection n i ms s w) b ≡ true) ↔ BackCell n i a s w b
+back-bit n i a s ws ms fit state hi w b lt =
+    let k = 32 * w + b in
+    let p = P.index w b lt in
+    let eq : test_bit (intersection n i ms s w) b ≡
+                 (G.live k n ms i && (ltb k n && s.bit k)) =
+            test_bit-bit_and _ _ b ∙ ap₂ ◌&&◌
+                (sym (rw (p.0,p.1) refl))
+                (rw p.1 at (P.unpack-word w s.bit n k p.0)) in
+    rw eq
+      ((λ on.
+          let h = (and-eq-true_iff _ _).0 on in
+          let j = (and-eq-true_iff _ _).0 h.1 in
+          let kn = (ltb-eq-true_iff _ _).0 j.0 in
+          let nz = (fit.1 i k hi (omega only kn)).0 h.0 in
+          let visit : intersect (a i) s k ≡ true =
+                     (and-eq-true_iff _ _).1 ((exact-bit _).1 nz,j.1) in
+          let q = (back-index n i a s state k).0 visit in
+          (lt,q.0,kn,nz,q.3)),
+       λ h. (and-eq-true_iff _ _).1
+             ((fit.1 i k hi (omega only h.2)).1 h.3,
+               (and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 h.2,(state.1.0 k h.2).1 h.4)))
+
+pub back-scan : (n i : ℕ) (a : P.Matrix) (s : State) (ws ms : G.Vec) →
+    P.Encoded n a ws ms → P.Words n ms → Partial n (suc i) a s → i < n →
+    (w : ℕ) → w < G.words n →
+    let bits = intersection n i ms s w in let xs = P.enumerate 32 bits in
+    P.Exact bits xs × ((b : ℕ) → P.Listed xs b ↔ BackCell n i a s w b) ×
+    ((b : ℕ) → P.Listed xs b → P.first-word i ≤ w)
+back-scan n i a s ws ms fit words state hi w hw =
+    let le = bit_and-le_left (G.word n ms i w) (P.pack w s.bit n) in
+    let exact = P.word-scan (intersection n i ms s w) (omega only (le,words i w hi hw)) in
+    let bits = back-bit n i a s ws ms fit state hi w in
+    (exact,(λ b.
+       ((λ marked. let q = (exact.2 b).0 marked in (bits b q.0).0 q.1),
+        λ x. (exact.2 b).1 (x.0,(bits b x.0).1 x))),
+     λ b marked. let q = (exact.2 b).0 marked in
+            let h = (bits b q.0).0 q.1 in omega only (h.0,h.1))
+
+-- The lazy path checks the largest logical numerator before pushing
+-- each factor. An attained maximum, not merely an upper estimate,
+-- makes the check equivalent in both directions to the eager policy.
+abbrev pub Peak : ℕ → State → ℕ → Type 0
+Peak n s p =
+    ((k : ℕ) → k < n → nat_abs (s.x k) ≤ p) ×
+    ((p ≡ 0) ⊎ ((k : ℕ) × (k < n) × (nat_abs (s.x k) ≡ p)))
+
+abbrev pub PeakGrowth : ℕ → State → ℤ → ℕ → Type 0
+PeakGrowth limit s f p =
+    f ≢ Z.𝟙 → Fits limit (s.d *ᶻ f) × (p * nat_abs f < limit)
+
+pub peak-test : (limit n : ℕ) (s : State) (f : ℤ) (p : ℕ) →
+    Bits n s → Peak n s p → PeakGrowth limit s f p ↔ Growth limit n s f
+peak-test limit n s f p bits peak =
+    ((λ h diff. let g = h diff in
+       (g.0,λ k hk on.
+          let mul = N.mul-le-mul_right (nat_abs f) (peak.0 k hk) in
+          rw (Z.nat_abs-mul _ _) (omega only (g.1,mul)))),
+     λ h diff.
+        let pos : 0 < limit = omega only (h diff).0 in
+        ((h diff).0,elim peak.1 [
+             inl e ↦ rw (e,N.zero-mul _) pos
+           | inr y ↦ let r = scale-all limit n s f bits h diff y.0 y.1 in
+                    rw (← y.2,← Z.nat_abs-mul _ _) r ]))
+
+pub peak-step : (n i : ℕ) (s : State) (f q : ℤ) (p : ℕ) →
+    Bits n s → i < n → s.x i ≡ Z.𝟘 → Peak n s p →
+    Peak n (push i s f q) (max (p * nat_abs f) (nat_abs q))
+peak-step n i s f q p bits hi z peak =
+    let old = p * nat_abs f in
+    let kept : (k : ℕ) → k < n → k ≢ i →
+             nat_abs ((push i s f q).x k) ≡ nat_abs (s.x k) * nat_abs f =
+        λ k hk ne. rw ((eqb-eq-false_iff k i).1 ne,rescaled n s f k bits hk)
+                       (Z.nat_abs-mul _ _) in
+    let fresh : nat_abs ((push i s f q).x i) ≡ nat_abs q =
+           rw ((eqb-eq-true_iff i i).1 refl) refl in
+    let cmp : (old ≤ nat_abs q) ⊎ (nat_abs q < old) = grind_qf in
+    ((λ k hk. elim (ℕ_discrete k i) [
+         yes e ↦ rw (e,fresh) (N.le-max_right _ _)
+       | no ne ↦
+            let le = N.mul-le-mul_right (nat_abs f) (peak.0 k hk) in
+            rw (kept k hk ne) (omega only (le,N.le-max_left old (nat_abs q))) ]),
+     elim cmp [
+         inl lt ↦ inr (i,hi,fresh ∙ sym (N.max-eq_right lt))
+       | inr gt ↦
+           let nonzero : p ≢ 0 = λ e. let er : old ≡ 0 = rw e (N.zero-mul _) in
+                                        omega only (er,gt) in
+           elim peak.1 [
+               inl e ↦ absurd (nonzero e)
+             | inr a ↦
+                 let ne : a.0 ≢ i = λ e. nonzero (sym a.2 ∙ ap (λ k. nat_abs (s.x k)) e
+                                              ∙ ap nat_abs z ∙ Z.nat_abs-of_nat 0) in
+                 inr (a.0,a.1,kept a.0 a.1 ne ∙ ap (λ r. r * nat_abs f) a.2
+                                ∙ sym (N.max-eq_left (omega only gt))) ] ])
+
+pub factor-guard : (p z f q : ℤ) → Quotients p z f q → Z.𝟙 Z.≤ f
+factor-guard p z f q h = omega only (linear,(quotients p z f q h).0)
+
+pub new-fits : (limit n i : ℕ) (a : P.Matrix) (s : State) (f q : ℤ) →
+    Bits n s → Step limit n i a s f q → Fits limit q
+new-fits limit n i a s f q bits step =
+    let bound = (guarded-prefix limit n n (a i) s (a i n *ᶻ s.d) bits omega step.0).0 in
+    elim step.2 [
+        inl skip ↦ rw skip.2 (fits-zero limit (omega only bound))
+      | inr div ↦
+           let nz : div.0 ≢ Z.𝟘 =
+                λ e. div.1 (sym div.4 ∙ ap (λ d. q *ᶻ d) e ∙ Z.mul-zero _) in
+           let small = N.le-mul_of_pos_right (nat_abs q) (Z.nat_abs-pos nz) in
+           let size = sym (Z.nat_abs-mul q div.0) ∙ ap nat_abs div.4 in
+           omega only (bound,small,size) ]
+
+-- Factors appear in chronological order. A stamp k records that the
+-- first k factors have already been paid. The right-fold below also
+-- models the final backwards pass computing all suffix products.
+abbrev pub suffix : List ℤ → ℕ → ℤ
+suffix [] k = Z.𝟙
+suffix (f ∷ fs) zero = suffix fs 0 *ᶻ f
+suffix (f ∷ fs) (suc k) = suffix fs k
+
+abbrev pub Positive : List ℤ → Type 0
+Positive [] = zero ≡ zero
+Positive (f ∷ fs) = (Z.𝟘 <ᶻ f) × Positive fs
+
+abbrev pub load : List ℤ → ℕ → ℤ → ℤ
+load [] k x = x
+load (f ∷ fs) zero x = load fs 0 (x *ᶻ f)
+load (f ∷ fs) (suc k) x = load fs k x
+
+abbrev pub Paid : ℕ → List ℤ → ℕ → ℤ → Type 0
+Paid limit [] k x = zero ≡ zero
+Paid limit (f ∷ fs) zero x = Fits limit (x *ᶻ f) × Paid limit fs 0 (x *ᶻ f)
+Paid limit (f ∷ fs) (suc k) x = Paid limit fs k x
+
+pub settled : (fs : List ℤ) (k : ℕ) (x : ℤ) → load fs k x ≡ x *ᶻ suffix fs k
+settled [] k x = sym (Z.mul-one x)
+settled (f ∷ fs) zero x = settled fs 0 (x *ᶻ f) ∙ Z.mul_right_comm x f (suffix fs 0)
+                          ∙ Z.mul_assoc x (suffix fs 0) f
+settled (f ∷ fs) (suc k) x = settled fs k x
+
+pub stamped : (fs : List ℤ) → suffix fs (length fs) ≡ Z.𝟙
+stamped [] = refl
+stamped (f ∷ fs) = stamped fs
+
+pub suffix-positive : (fs : List ℤ) (k : ℕ) → Positive fs → Z.𝟘 <ᶻ suffix fs k
+suffix-positive [] k h = Z.zero-lt-one
+suffix-positive (f ∷ fs) zero h = Z.mul-pos (suffix-positive fs 0 h.1) h.0
+suffix-positive (f ∷ fs) (suc k) h = suffix-positive fs k h.1
+
+pub small : (limit : ℕ) (x f : ℤ) → Z.𝟘 <ᶻ f → Fits limit (x *ᶻ f) → Fits limit x
+small limit x f pos bound =
+    let mul = N.le-mul_of_pos_right (nat_abs x) (Z.nat_abs-pos (positive-nz f pos)) in
+    omega only (bound,mul,Z.nat_abs-mul x f)
+
+-- The largest suffix is the whole denominator, which was checked
+-- on each push. No suffix computation may be rejected earlier.
+pub suffix-bound : (limit : ℕ) (fs : List ℤ) (k : ℕ) → Positive fs →
+    Fits limit (suffix fs 0) → Fits limit (suffix fs k)
+suffix-bound limit [] k pos cap = cap
+suffix-bound limit (f ∷ fs) zero pos cap = cap
+suffix-bound limit (f ∷ fs) (suc k) pos cap =
+    suffix-bound limit fs k pos.1 (small limit (suffix fs 0) f pos.0 cap)
+
+pub payment : (limit : ℕ) (fs : List ℤ) (k : ℕ) (x : ℤ) → Positive fs →
+    Fits limit (load fs k x) → Paid limit fs k x
+payment limit [] k x pos cap = refl
+payment limit (f ∷ fs) (suc k) x pos cap = payment limit fs k x pos.1 cap
+payment limit (f ∷ fs) zero x pos cap =
+    let rest = x *ᶻ f in
+    let final = subst (Fits limit) (settled fs 0 rest) cap in
+    (small limit rest (suffix fs 0) (suffix-positive fs 0 pos.1) final,
+     payment limit fs 0 rest pos.1 cap)
+
+pub append-suffix : (fs : List ℤ) (k : ℕ) (g : ℤ) → k ≤ length fs →
+    suffix (fs ++ [ g ]) k ≡ suffix fs k *ᶻ g
+append-suffix [] zero g le = refl
+append-suffix [] (suc k) g le = absurd (omega only le)
+append-suffix (f ∷ fs) zero g le =
+    ap (λ x. x *ᶻ f) (append-suffix fs 0 g omega) ∙ Z.mul_right_comm (suffix fs 0) g f
+append-suffix (f ∷ fs) (suc k) g le = append-suffix fs k g (omega only le)
+
+pub append-positive : (fs : List ℤ) (g : ℤ) → Positive fs → Z.𝟘 <ᶻ g →
+    Positive (fs ++ [ g ])
+append-positive [] g h pos = (pos,refl)
+append-positive (f ∷ fs) g h pos = (h.0,append-positive fs g h.1 pos)
+
+abbrev pub grow : List ℤ → ℤ → List ℤ
+grow fs f = cond (decide (Z.ℤ_discrete f Z.𝟙)) fs (fs ++ [ f ])
+
+pub extends : (fs : List ℤ) (f : ℤ) → Positive fs → Z.𝟘 <ᶻ f →
+    Positive (grow fs f) × (length fs ≤ length (grow fs f)) ×
+    (length (grow fs f) ≤ suc (length fs)) ×
+    ((k : ℕ) → k ≤ length fs → suffix (grow fs f) k ≡ suffix fs k *ᶻ f)
+extends fs f before pos =
+    let d = decide (Z.ℤ_discrete f Z.𝟙) in
+    let branch : (d ≡ true) ⊎ (d ≡ false) = grind_qf in
+    elim branch [
+        inl one ↦ let e = (decide_iff (Z.ℤ_discrete f Z.𝟙)).0 one in
+            rw one (before,omega,omega,λ k le. rw e (sym (Z.mul-one _)))
+      | inr diff ↦
+            let len = length-append fs [ f ] in
+            rw diff (append-positive fs f before pos,omega only len,
+                     omega only len,λ k le. append-suffix fs k f le) ]
+
+pub record Storage : Type 0 where
+  pub raw : Vec
+  pub stamp : ℕ → ℕ
+  pub factors : List ℤ
+  pub peak : ℕ
+
+abbrev pub blank : Storage
+blank = record { raw = λ k. Z.𝟘; stamp = λ k. 0; factors = []; peak = 0; }
+
+abbrev pub decode-cell : Storage → ℕ → ℤ
+decode-cell d k = d.raw k *ᶻ suffix d.factors (d.stamp k)
+
+-- If no factor has been pushed, the initial denominator 1 need not
+-- have been tested. This matters when a caller's exclusive limit is 1.
+abbrev pub Represents : ℕ → ℕ → State → Storage → Type 0
+Represents limit n s d =
+    (s.d ≡ suffix d.factors 0) × Positive d.factors × Peak n s d.peak ×
+    (d.peak < limit) × (0 < length d.factors → Fits limit s.d) ×
+    ((k : ℕ) → k < n → (d.stamp k ≤ length d.factors) × (decode-cell d k ≡ s.x k))
+
+pub start : (limit n : ℕ) → 0 < limit → Represents limit n empty blank
+start limit n pos =
+    (refl,refl,((λ k lt. rw (Z.nat_abs-of_nat 0) omega),inl refl),pos,
+     (λ h. absurd (omega only h)),λ k lt. (omega,Z.mul-one _))
+
+-- Demanding a coordinate replays the pending suffix in order.
+-- Each intermediate check passes since the logical value fits.
+pub materialize : (limit n : ℕ) (s : State) (d : Storage) → Represents limit n s d →
+    (k : ℕ) → k < n →
+    (load d.factors (d.stamp k) (d.raw k) ≡ s.x k) ×
+    Paid limit d.factors (d.stamp k) (d.raw k)
+materialize limit n s d rep k hk =
+    let e = settled d.factors (d.stamp k) (d.raw k) ∙ (rep.5 k hk).1 in
+    let inside : Fits limit (s.x k) = omega only (rep.2.0 k hk,rep.3) in
+    (e,payment limit d.factors (d.stamp k) (d.raw k) rep.1 (rw e inside))
+
+-- Each read touches just its own slot. Refreshing a set of reads at
+-- once has the same effect, even if some stamps were already current.
+abbrev pub refresh : Storage → (ℕ → Bool) → Storage
+refresh d read = record {
+    raw = λ k. cond (read k) (load d.factors (d.stamp k) (d.raw k)) (d.raw k);
+    stamp = λ k. cond (read k) (length d.factors) (d.stamp k);
+    factors = d.factors; peak = d.peak;
+  }
+
+pub refreshed : (limit n : ℕ) (s : State) (d : Storage) (read : ℕ → Bool) →
+    Represents limit n s d → Represents limit n s (refresh d read)
+refreshed limit n s d read h =
+    (h.0,h.1,h.2,h.3,h.4,λ k hk.
+       let split : (read k ≡ true) ⊎ (read k ≡ false) = grind_qf in
+       elim split [
+           inr off ↦ rw off (h.5 k hk)
+         | inl on ↦
+              let e = (materialize limit n s d h k hk).0 in
+              rw on (omega,rw (stamped d.factors,Z.mul-one _) e) ])
+
+abbrev pub deposit : Storage → ℕ → ℤ → ℤ → Storage
+deposit d i f q = record {
+    raw = λ k. cond (eqb k i) q (d.raw k);
+    stamp = λ k. cond (eqb k i) (length (grow d.factors f)) (d.stamp k);
+    factors = grow d.factors f;
+    peak = max (d.peak * nat_abs f) (nat_abs q);
+  }
+
+pub deposit-cell : (limit n i : ℕ) (s : State) (d : Storage) (f q : ℤ) →
+    Represents limit n s d → Bits n s → Z.𝟘 <ᶻ f → (k : ℕ) → k < n →
+    let d' = deposit d i f q in
+    (d'.stamp k ≤ length d'.factors) × (decode-cell d' k ≡ (push i s f q).x k)
+deposit-cell limit n i s d f q rep bits pos k hk =
+    let stack = extends d.factors f rep.1 pos in
+    let saved = rep.5 k hk in
+    elim (ℕ_discrete k i) [
+        yes e ↦ rw ((eqb-eq-true_iff _ _).1 e)
+              (omega,rw (stamped (grow d.factors f)) (Z.mul-one q))
+      | no ne ↦
+           let x = d.raw k in let extra = suffix d.factors (d.stamp k) in
+           let law = ap (λ y. x *ᶻ y) (stack.3 _ saved.0) ∙ sym (Z.mul_assoc x extra f)
+                  ∙ ap (λ v. v *ᶻ f) saved.1 ∙ sym (rescaled n s f k bits hk) in
+           rw ((eqb-eq-false_iff _ _).1 ne) (omega only (saved.0,stack.1),law) ]
+
+pub deposit-correct : (limit n i : ℕ) (s : State) (d : Storage) (f q : ℤ) →
+    Represents limit n s d → Bits n s → i < n → s.x i ≡ Z.𝟘 → Z.𝟘 <ᶻ f →
+    PeakGrowth limit s f d.peak → Fits limit q →
+    Represents limit n (push i s f q) (deposit d i f q)
+deposit-correct limit n i s d f q h bits hi z pos guard fits =
+    let g = extends d.factors f h.1 pos in
+    let caps : (d.peak * nat_abs f < limit) ×
+              (0 < length (grow d.factors f) → Fits limit (s.d *ᶻ f)) =
+         elim (Z.ℤ_discrete f Z.𝟙) [
+            yes e ↦ let same = (decide_iff (Z.ℤ_discrete f Z.𝟙)).1 e in
+                    rw (same,e,Z.nat_abs-of_nat 1,N.mul-one _,Z.mul-one _) (h.3,h.4)
+          | no ne ↦ ((guard ne).1,λ more. (guard ne).0) ] in
+    (ap (λ v. v *ᶻ f) h.0 ∙ sym (g.3 0 omega),g.0,peak-step n i s f q d.peak bits hi z h.2,
+     omega only (caps.0,fits),caps.1,deposit-cell limit n i s d f q h bits pos)
+
+-- Read the refreshed physical array using the same intersection.
+-- Values outside that intersection are allowed to be stale.
+abbrev pub accessed : Vec → State → Storage → State
+accessed row s d = record {
+    d = s.d; x = (refresh d (intersect row s)).raw; bit = s.bit;
+  }
+
+pub read-prefix : (limit n k : ℕ) (row : Vec) (s : State) (d : Storage) (z : ℤ) →
+    Represents limit n s d → k ≤ n →
+    let r = accessed row s d in
+    (value k row r z ≡ value k row s z) ×
+    (BackGuard limit k row r z ↔ BackGuard limit k row s z)
+read-prefix limit n zero row s d z rep le = (refl,((λ h. h),λ h. h))
+read-prefix limit n (suc k) row s d z rep le =
+    let r = accessed row s d in
+    let ih = read-prefix limit n k row s d z rep (omega only le) in
+    let term : intersect row s k ≡ true → row k *ᶻ r.x k ≡ row k *ᶻ s.x k =
+       λ on. ap (λ v. row k *ᶻ v) (rw on (materialize limit n s d rep k (omega only le)).0) in
+    let cmp : (intersect row s k ≡ true) ⊎ (intersect row s k ≡ false) = grind_qf in
+    let v : value (suc k) row r z ≡ value (suc k) row s z =
+         elim cmp [ inl on ↦ rw on (ap₂ ◌-ᶻ◌ ih.0 (ap (λ x. row k *ᶻ x) (materialize limit n s d rep k (omega only le)).0)) | inr off ↦ rw off ih.0 ] in
+    (v,((λ h. (ih.1.0 h.0,λ on.
+                   (subst (Fits limit) (term on) (h.1 on).0,subst (Fits limit) v (h.1 on).1))),
+        λ h. (ih.1.1 h.0,λ on.
+                   (subst (Fits limit) (sym (term on)) (h.1 on).0,
+                    subst (Fits limit) (sym v) (h.1 on).1))))
+
+abbrev pub LazyStep : ℕ → ℕ → ℕ → P.Matrix → State → Storage → ℤ → ℤ → Type 0
+LazyStep limit n i a s d f q =
+    let r = accessed (a i) s d in
+    BackGuard limit n (a i) r (a i n *ᶻ s.d) × PeakGrowth limit s f d.peak ×
+    Quotients (a i i) (remainder n i a r) f q
+
+pub lazy-step : (limit n i : ℕ) (a : P.Matrix) (s : State) (d : Storage) (f q : ℤ) →
+    Bits n s → Represents limit n s d → LazyStep limit n i a s d f q ↔ Step limit n i a s f q
+lazy-step limit n i a s d f q bits rep =
+    let casts = read-prefix limit n n (a i) s d (a i n *ᶻ s.d) rep omega in
+    let growth = peak-test limit n s f d.peak bits rep.2 in
+    let cast = λ (z : ℤ). Quotients (a i i) z f q in
+    ((λ h. (casts.1.0 h.0,growth.0 h.1,subst cast casts.0 h.2)),
+      λ h. (casts.1.1 h.0,growth.1 h.1,subst cast (sym casts.0) h.2))
+
+abbrev pub postpone : ℕ → P.Matrix → State → Storage → ℤ → ℤ → Storage
+postpone i a s d f q =
+    let loaded = refresh d (intersect (a i) s) in
+    cond (is-zero q) loaded (deposit loaded i f q)
+
+pub idle : (n i : ℕ) (s : State) → Bits n s → i < n → s.x i ≡ Z.𝟘 →
+    push i s Z.𝟙 Z.𝟘 ≡ s
+idle n i s bits hi z =
+    let updated = push i s Z.𝟙 Z.𝟘 in
+    let xx : updated.x ≡ s.x = fun_ext λ k.
+       elim (ℕ_discrete k i) [
+           yes e ↦ rw ((eqb-eq-true_iff _ _).1 e,e) (sym z)
+         | no ne ↦
+             let v : (s.bit k ≡ true) ⊎ (s.bit k ≡ false) = grind_qf in
+             rw ((eqb-eq-false_iff _ _).1 ne)
+                  (elim v [ inl b ↦ rw b (Z.mul-one _) | inr b ↦ rw b refl ]) ] in
+    let bb : updated.bit ≡ s.bit = fun_ext λ k.
+       elim (ℕ_discrete k i) [
+           yes e ↦
+              let b : (s.bit i ≡ true) ⊎ (s.bit i ≡ false) = grind_qf in
+              elim b [
+                 inl on ↦ absurd ((bits.0 i hi).0 on z)
+               | inr off ↦ rw ((eqb-eq-true_iff _ _).1 e,e,off,
+                               (decide_iff (Z.ℤ_discrete Z.𝟘 Z.𝟘)).1 refl) refl ]
+         | no ne ↦ rw ((eqb-eq-false_iff _ _).1 ne) refl ] in
+    let build : ℤ → Vec → (ℕ → Bool) → State =
+              λ den num flags. record { d = den; x = num; bit = flags; } in
+    ap (λ v. build v updated.x updated.bit) (Z.mul-one s.d) ∙ ap₂ (build s.d) xx bb
+
+pub postponed : (limit n i : ℕ) (a : P.Matrix) (s : State) (d : Storage) (f q : ℤ) →
+    i < n → Partial n (suc i) a s → Represents limit n s d → LazyStep limit n i a s d f q →
+    Represents limit n (push i s f q) (postpone i a s d f q) ×
+    (length (postpone i a s d f q).factors ≤ suc (length d.factors))
+postponed limit n i a s d f q hi before rep check =
+    let exact = (lazy-step limit n i a s d f q before.1 rep).0 check in
+    let loaded = refresh d (intersect (a i) s) in
+    let paid = refreshed limit n s d (intersect (a i) s) rep in
+    let qr = quotients (a i i) (remainder n i a s) f q exact.2 in
+    let old = before.2 i omega in
+    let split : (is-zero q ≡ true) ⊎ (is-zero q ≡ false) = grind_qf in
+    elim split [
+        inl skip ↦
+          let z = (decide_iff (Z.ℤ_discrete q Z.𝟘)).0 skip in
+          let one : f ≡ Z.𝟙 = elim exact.2 [
+               inl h ↦ h.1 | inr div ↦ absurd (div.1 (qr.2.0 z)) ] in
+          let stays : postpone i a s d f q ≡ loaded = rw skip refl in
+          let hold = ap₂ (push i s) one z ∙ idle n i s before.1 hi old in
+          let witness = subst (λ b. Represents limit n b loaded) (sym hold) paid in
+          (subst (Represents limit n (push i s f q)) (sym stays) witness,
+           subst (λ v. length v.factors ≤ suc (length d.factors)) (sym stays) omega)
+      | inr save ↦
+          let put = deposit-correct limit n i s loaded f q paid before.1 hi old qr.0
+                                 check.1 (new-fits limit n i a s f q before.1 exact) in
+          rw save (put,(extends d.factors f rep.1 qr.0).2) ]
+
+abbrev pub LazyBack : ℕ → ℕ → ℕ → P.Matrix → State → Storage → State → Storage → Type 0
+LazyBack limit n zero a s d out paid = (s ≡ out) × (d ≡ paid)
+LazyBack limit n (suc i) a s d out paid =
+    (f : ℤ) × (q : ℤ) × LazyStep limit n i a s d f q ×
+       LazyBack limit n i a (push i s f q) (postpone i a s d f q) out paid
+
+-- The stamp counter fits the same dimension bound as the logical
+-- solve. A deferred step never buys extra range in the caller budget.
+pub eager : (limit n k : ℕ) (a : P.Matrix) (s : State) (d : Storage)
+    (out : State) (paid : Storage) → k ≤ n → Triangle n a → Partial n k a s →
+    Represents limit n s d → LazyBack limit n k a s d out paid →
+    Back limit n k a s out × Represents limit n out paid ×
+    (length paid.factors ≤ length d.factors + k)
+eager limit n zero a s d out paid le upper part rep done =
+    (done.0,rw (← done.0,← done.1) rep,rw (← done.1) omega)
+eager limit n (suc i) a s d out paid le upper part rep run =
+    let f = run.0 in let q = run.1 in
+    let step = (lazy-step limit n i a s d f q part.1 rep).0 run.2 in
+    let next = solved limit n i a s f q (omega only le) upper part step in
+    let carry = postponed limit n i a s d f q (omega only le) part rep run.2 in
+    let ih = eager limit n i a (push i s f q) (postpone i a s d f q) out paid
+               (omega only le) upper next carry.0 run.3 in
+    ((f,q,step,ih.0),ih.1,omega only (carry.1,ih.2))
+
+pub defer : (limit n k : ℕ) (a : P.Matrix) (s : State) (d : Storage)
+    (out : State) → k ≤ n → Triangle n a → Partial n k a s →
+    Represents limit n s d → Back limit n k a s out →
+    (paid : Storage) × LazyBack limit n k a s d out paid
+defer limit n zero a s d out le upper part rep done = (d,(done,refl))
+defer limit n (suc i) a s d out le upper part rep run =
+    let f = run.0 in let q = run.1 in
+    let step = (lazy-step limit n i a s d f q part.1 rep).1 run.2 in
+    let next = solved limit n i a s f q (omega only le) upper part run.2 in
+    let carry = postponed limit n i a s d f q (omega only le) part rep step in
+    let ih = defer limit n i a (push i s f q) (postpone i a s d f q) out
+               (omega only le) upper next carry.0 run.3 in
+    (ih.0,(f,q,step,ih.1))
+
+-- Suffix products are taken once, then applied to nonzero unstamped
+-- entries at publication. This path also handles all-zero solutions.
+abbrev pub flush : Storage → ℕ → ℤ
+flush d k =
+    cond (ltb (d.stamp k) (length d.factors) && live (d.raw k)) (decode-cell d k) (d.raw k)
+
+pub final-cell : (limit n : ℕ) (s : State) (d : Storage) → Represents limit n s d →
+    (k : ℕ) → k < n → (flush d k ≡ s.x k) × Fits limit (flush d k)
+final-cell limit n s d h k hk =
+    let saved = h.5 k hk in
+    let paid : flush d k ≡ decode-cell d k =
+       let cmp : (d.stamp k < length d.factors) ⊎ (d.stamp k ≡ length d.factors) =
+                       grind_qf only saved.0 in
+       elim cmp [
+           inr fresh ↦ rw ((ltb-eq-false_iff _ _).1 (omega only fresh),fresh,stamped _) (sym (Z.mul-one _))
+         | inl due ↦
+             let on = (ltb-eq-true_iff _ _).1 due in
+             elim (Z.ℤ_discrete (d.raw k) Z.𝟘) [
+                yes z ↦ rw (z,Z.zero-mul _) (grind_qf)
+              | no ne ↦ rw (on,(exact-bit _).1 ne) refl ] ] in
+    let eq = paid ∙ saved.1 in
+    (eq,rw eq (omega only (h.2.0 k hk,h.3)))
+
+pub all-suffixes : (limit n : ℕ) (s : State) (d : Storage) → Represents limit n s d →
+    (k : ℕ) → k < length d.factors → Fits limit (suffix d.factors k)
+all-suffixes limit n s d h k hk =
+    suffix-bound limit d.factors k h.1 (subst (Fits limit) h.0 (h.4 (omega only hk)))
+
+-- Relate the recovered integer vector to the rational semantics used
+-- by SparseExact. Outside the matrix both sides of a row are zero.
+abbrev pub IntegerRows : ℕ → P.Matrix → State → Type 0
+IntegerRows n a s = (i : ℕ) → i < n → int-dot n (a i) s.x ≡ a i n *ᶻ s.d
+
+abbrev pub point : State → ℕ → ℚ
+point s j = Q.◌*◌ (Q.inv (of_int s.d)) (of_int (s.x j))
+
+pub int-product : (n k : ℕ) (a : P.Matrix) (x : Vec) (i : ℕ) →
+    k ≤ n → i < n →
+    of_int (int-dot k (a i) x) ≡ dot (cols k) (λ j. of_int (x j)) (view n a i)
+unfolding dot
+int-product n zero a x i le hi = Q.of_int-of_nat 0
+int-product n (suc k) a x i le hi =
+    let ih = int-product n k a x i (omega only le) hi in
+    let product = Q.of_int-mul (a i k) (x k) ∙ Q.mul_comm _ _
+             ∙ ap (Q.◌*◌ (of_int (x k))) (sym (inside n a i k hi (omega only le))) in
+    Q.of_int-add _ _ ∙ ap₂ Q.◌+◌ product ih
+
+pub projected : (n : ℕ) (a : P.Matrix) (s : State) → Z.𝟘 <ᶻ s.d →
+    IntegerRows n a s ↔ Solves n a (point s)
+projected n a s pos =
+    let z = nz s.d (positive-nz _ pos) in
+    let row = λ (i : ℕ). view n a i in let x = λ (j : ℕ). of_int (s.x j) in
+    let cast : (i : ℕ) → i < n →
+           of_int (int-dot n (a i) s.x) ≡ E.eval (E.pack (cols n) (row i)) x =
+        λ i hi. int-product n n a s.x i omega hi ∙ sym (E.sparse_dot _ _ _) in
+    let rhs' : (i : ℕ) → i < n → of_int (a i n *ᶻ s.d) ≡ Q.◌*◌ (rhs n a i) (of_int s.d) =
+        λ i hi. Q.of_int-mul _ _ ∙
+                 ap (λ v. Q.◌*◌ v (of_int s.d)) (sym (inside n a i n hi omega)) in
+    let test = λ (i : ℕ). E.scaled_row (cols n) (row i) x (rhs n a i) (of_int s.d) z in
+    ((λ eq. fun_ext λ i.
+        let cmp : (i < n) ⊎ (n ≤ i) = grind_qf in
+        elim cmp [
+            inl hi ↦ (test i).0 (sym (cast i hi) ∙ ap of_int (eq i hi) ∙ rhs' i hi)
+          | inr outside ↦
+               let empty-row : row i ≡ (λ k. Q.𝟘) =
+                         fun_ext λ k. rw ((ltb-eq-false_iff _ _).1 outside) refl in
+               ap (dot (cols n) (point s)) empty-row ∙ dot_zero _ _
+                  ∙ sym (ap (λ f. f n) empty-row) ]),
+     λ h i hi. Q.of_int_inj (cast i hi ∙ (test i).1 (ap (λ f. f i) h) ∙ sym (rhs' i hi)))
+
+pub transfer : (limit n : ℕ) (a : P.Matrix) (ts : List Job) (out : State) →
+    Legal limit n 0 a ts → Back limit n n (advance n 0 a ts) empty out →
+    (Z.𝟘 <ᶻ out.d) × IntegerRows n a out × Solves n a (point out)
+transfer limit n a ts out legal back =
+    let pre : Prefix n 0 a = λ i k ge hi lt. absurd (omega only lt) in
+    let tri : Triangle 0 a = λ i hi. absurd (omega only hi) in
+    let end = sequence limit n 0 a ts pre tri legal in
+    let upper = advance n 0 a ts in
+    let s = backsolve limit n n upper empty out omega end.2 (initial n upper) back in
+    let exact = (projected n upper out s.0).0 (λ i hi. s.3 i omega hi) in
+    let original = (end.3 (point out)).1 exact in
+    (s.0,(projected n a out s.0).1 original,original)
+
+-- This is a successful-trace theorem. It does not infer infeasibility
+-- from a singular pivot, a declined schedule or a rejected budget.
+-- Original rows remain available to the independent caller check.
+pub certificate : (limit n : ℕ) (a : P.Matrix) (ws ms : G.Vec) (fs : List Frame)
+    (out : State) → 0 < limit → P.Initial n a ws ms →
+    Trace limit n 0 a ws ms fs → Back limit n n (advance n 0 a (jobs n fs)) empty out →
+    Audited limit n 0 a (jobs n fs) × Finished n 0 a (jobs n fs) ×
+    (Z.𝟘 <ᶻ out.d) × IntegerRows n a out × Solves n a (point out)
+certificate limit n a ws ms fs out pos input trace back =
+    let pre : Prefix n 0 a = λ i k ge hi lt. absurd (omega only lt) in
+    let tri : Triangle 0 a = λ i hi. absurd (omega only hi) in
+    let stored = P.initial n a ws ms input in
+    let ok = decoded limit n 0 a ws ms fs pre stored.0 stored.1 stored.2 trace in
+    let done = transfer limit n a (jobs n fs) out ok back in
+    ((limits limit n 0 a (jobs n fs) pos).0 ok,
+     sequence limit n 0 a (jobs n fs) pre tri ok,done.0,done.1,done.2)
+
+pub agree-on : (k : ℕ) (x y row : Vec) →
+    ((j : ℕ) → j < k → x j ≡ y j) → int-dot k row x ≡ int-dot k row y
+agree-on zero x y row eq = refl
+agree-on (suc k) x y row eq =
+    ap₂ ◌+ᶻ◌ (ap (λ a. row k *ᶻ a) (eq k omega))
+        (agree-on k x y row (λ j lt. eq j (omega only lt)))
+
+abbrev pub published : Storage → State
+published d = record {
+    d = suffix d.factors 0;
+    x = flush d;
+    bit = λ k. live (flush d k);
+  }
+
+pub release : (limit n : ℕ) (a : P.Matrix) (out : State) (d : Storage) →
+    Represents limit n out d → Z.𝟘 <ᶻ out.d → IntegerRows n a out →
+    let result = published d in
+    (Z.𝟘 <ᶻ result.d) × IntegerRows n a result × Solves n a (point result)
+release limit n a out d rep pos ok =
+    let result = published d in
+    let positive : Z.𝟘 <ᶻ result.d = subst (Z.𝟘 <ᶻ◌) rep.0 pos in
+    let same : (k : ℕ) → k < n → result.x k ≡ out.x k =
+             λ k hk. (final-cell limit n out d rep k hk).0 in
+    let eq : IntegerRows n a result = λ i hi.
+           agree-on n result.x out.x (a i) same ∙ ok i hi ∙ ap (λ z. a i n *ᶻ z) rep.0 in
+    (positive,eq,(projected n a result positive).0 eq)
+
+-- Connect the chronological factor stack, the Rattle receipt stream
+-- and the final output. The caller can still re-evaluate the original
+-- equations without trusting the solve, masks or arithmetic backend.
+pub lazy-certificate : (limit n : ℕ) (a : P.Matrix) (ws ms : G.Vec) (fs : List Frame)
+    (out : State) (d : Storage) → 0 < limit → P.Initial n a ws ms →
+    Trace limit n 0 a ws ms fs →
+    LazyBack limit n n (advance n 0 a (jobs n fs)) empty blank out d →
+    let ts = jobs n fs in let result = published d in
+    Audited limit n 0 a ts × Finished n 0 a ts ×
+    (length d.factors ≤ n) × ((k : ℕ) → k < length d.factors → Fits limit (suffix d.factors k)) ×
+    ((k : ℕ) → k < n → (result.x k ≡ out.x k) × Fits limit (result.x k)) ×
+    (Z.𝟘 <ᶻ result.d) × IntegerRows n a result × Solves n a (point result)
+lazy-certificate limit n a ws ms fs out d pos input trace back =
+    let pre : Prefix n 0 a = λ i k ge hi lt. absurd (omega only lt) in
+    let tri : Triangle 0 a = λ i hi. absurd (omega only hi) in
+    let stored = P.initial n a ws ms input in
+    let ok = decoded limit n 0 a ws ms fs pre stored.0 stored.1 stored.2 trace in
+    let ts = jobs n fs in
+    let done = sequence limit n 0 a ts pre tri ok in
+    let upper = advance n 0 a ts in
+    let proof = eager limit n n upper empty blank out d omega done.2
+                           (initial n upper) (start limit n pos) back in
+    let exact = transfer limit n a ts out ok proof.0 in
+    let checked = release limit n a out d proof.1 exact.0 exact.1 in
+    ((limits limit n 0 a ts pos).0 ok,done,omega only proof.2,
+      all-suffixes limit n out d proof.1,final-cell limit n out d proof.1,
+      checked.0,checked.1,checked.2)
+
+-- The final widths and row masks are still exact when back
+-- substitution starts, including when the last pivot has no work.
+abbrev pub buffers : G.Vec → G.Vec → List Frame → G.Vec × G.Vec
+buffers ws ms [] = (ws,ms)
+buffers ws ms (f ∷ fs) = buffers f.nextWidths f.nextMasks fs
+
+pub layout : (limit n j : ℕ) (a : P.Matrix) (ws ms : G.Vec) (fs : List Frame) →
+    Prefix n j a → P.Encoded n a ws ms → P.NoPadding n ms → P.Words n ms →
+    Trace limit n j a ws ms fs →
+    let out = buffers ws ms fs in let upper = advance n j a (jobs n fs) in
+    P.Encoded n upper out.0 out.1 × P.NoPadding n out.1 × P.Words n out.1
+layout limit n j a ws ms [] prefix fit pad words trace = (fit,pad,words)
+layout limit n j a ws ms (f ∷ fs) prefix fit pad words trace =
+    let ok = checked limit n j a ws ms f fit trace.0 in let t = decode n f in
+    let packed = rebuild n j t a ws ms f.nextWidths f.nextMasks ok.1 words trace.0.5 in
+    let next = next-input n j t a ws ms ok.1 prefix fit f.nextWidths f.nextMasks pad packed.0 in
+    layout limit n (suc j) (write n j t a) f.nextWidths f.nextMasks fs
+        (prefix-step n j t a ok.1 prefix) next.0 next.1 packed.1 trace.1
+
+pub final-scan : (limit n : ℕ) (a : P.Matrix) (ws ms : G.Vec) (fs : List Frame) →
+    P.Initial n a ws ms → Trace limit n 0 a ws ms fs →
+    (i : ℕ) (s : State) → i < n →
+    let upper = advance n 0 a (jobs n fs) in let out = buffers ws ms fs in
+    Partial n (suc i) upper s → (w : ℕ) → w < G.words n →
+    let bits = intersection n i out.1 s w in let xs = P.enumerate 32 bits in
+    P.Exact bits xs × ((b : ℕ) → P.Listed xs b ↔ BackCell n i upper s w b) ×
+    ((b : ℕ) → P.Listed xs b → P.first-word i ≤ w)
+final-scan limit n a ws ms fs input trace i s hi state =
+    let pre : Prefix n 0 a = λ i k ge hi lt. absurd (omega only lt) in
+    let start = P.initial n a ws ms input in
+    let final = layout limit n 0 a ws ms fs pre start.0 start.1 start.2 trace in
+    let b = buffers ws ms fs in
+    back-scan n i (advance n 0 a (jobs n fs)) s b.0 b.1 final.0 final.2 state hi
+
+-- Uniqueness is on physical columns only. Two successful replays,
+-- with potentially different normalizations, cannot disagree there.
+pub cancel-add : (a b c : ℚ) → Q.◌+◌ a b ≡ Q.◌+◌ a c → b ≡ c
+cancel-add a b c h =
+    sym (remove b) ∙ ap (λ x. Q.◌+◌ x (Q.neg a)) h ∙ remove c
+  where
+    remove : (x : ℚ) → Q.◌+◌ (Q.◌+◌ a x) (Q.neg a) ≡ x
+    remove x = rw (Q.add_comm a x,Q.add_assoc _ _ _,Q.add-neg a) (Q.add-zero _)
+
+pub cancel-mul : (a b c : ℚ) → a ≢ Q.𝟘 → Q.◌*◌ b a ≡ Q.◌*◌ c a → b ≡ c
+cancel-mul a b c nonzero h =
+    sym (remove b) ∙ ap (λ x. Q.◌*◌ x (Q.inv a)) h ∙ remove c
+  where
+    remove : (x : ℚ) → Q.◌*◌ (Q.◌*◌ x a) (Q.inv a) ≡ x
+    remove x = rw (Q.mul_assoc _ _ _,Q.mul-inv a nonzero) (Q.mul-one _)
+
+pub isolate : (n i : ℕ) (a : P.Matrix) (x y : ℕ → ℚ) →
+    Triangle n a → Solves n a x → Solves n a y → i < n →
+    ((j : ℕ) → i < j → j < n → x j ≡ y j) → x i ≡ y i
+unfolding dot
+isolate n i a x y upper sx sy hi known =
+    let both = ap (λ f. f i) (sx ∙ sym sy) in
+    let reduced = strip n omega hi both in
+    let di = inside n a i i hi (omega only hi) in
+    let z : view n a i i ≢ Q.𝟘 = λ e. nz (a i i) (upper i hi).0 (sym di ∙ e) in
+    let left = Q.add-zero (Q.◌*◌ (x i) (view n a i i)) in
+    let right = Q.add-zero (Q.◌*◌ (y i) (view n a i i)) in
+    cancel-mul _ _ _ z (sym left ∙ (rw (lower i x omega,lower i y omega) at reduced) ∙ right)
+  where
+    lower : (k : ℕ) (u : ℕ → ℚ) → k ≤ i → dot (cols k) u (view n a i) ≡ Q.𝟘
+    lower zero u le = refl
+    lower (suc k) u le =
+        let eq = inside n a i k hi (omega only (hi,le))
+                   ∙ ap of_int ((upper i hi).1 k (omega only le)) ∙ Q.of_int-of_nat 0 in
+        rw (eq,Q.mul-zero _,lower k u (omega only le)) (Q.add-zero _)
+
+    strip : (k : ℕ) → k ≤ n → i < k →
+        dot (cols k) x (view n a i) ≡ dot (cols k) y (view n a i) →
+        dot (cols (suc i)) x (view n a i) ≡ dot (cols (suc i)) y (view n a i)
+    strip zero le lt eq = absurd (omega only lt)
+    strip (suc k) le lt eq = elim (ℕ_discrete k i) [
+        yes e ↦ rw e at eq
+      | no ne ↦
+          let gt : i < k = omega only (lt,ne) in
+          let same = known k gt (omega only le) in
+          strip k (omega only le) gt
+             (cancel-add (Q.◌*◌ (y k) (view n a i k)) _ _ (rw same at eq)) ]
+
+pub unique : (n j : ℕ) (a : P.Matrix) (ts : List Job) (x y : ℕ → ℚ) →
+    Finished n j a ts → Solves n a x → Solves n a y →
+    (i : ℕ) → i < n → x i ≡ y i
+unique n j a ts x y finished left right = λ i hi. go n omega i hi omega
+  where
+    go : (k : ℕ) → k ≤ n → (i : ℕ) → i < n → n ≤ k + i → x i ≡ y i
+    go zero bound i hi inside = absurd (omega only (hi,inside))
+    go (suc k) bound i hi inside =
+        isolate n i (advance n j a ts) x y finished.2
+            ((finished.3 x).0 left) ((finished.3 y).0 right) hi
+            (λ r gt hr. go k (omega only bound) r hr (omega only (inside,gt)))
+
+-- The first physical row has wider support than its rival. After the
+-- swap, the second coefficient survives while the third coefficient
+-- and RHS cancel. The zero-factor last row does not get rescaled.
+abbrev pub sample : P.Matrix
+sample i k = Z.of_nat (G.at (cond (eqb i 0) [ 4,2,2,6 ]
+                          (cond (eqb i 1) [ 2,0,1,3 ] [ 0,1,0,3 ])) k)
+
+abbrev pub test-plan : ℕ × G.Vec
+test-plan = G.answer 0 [ 4,3,2 ] [ 15,13,10 ] [ 0,0,0,0,0,0,0,0 ]
+
+abbrev pub choice : Job
+choice = record {
+    p = G.at test-plan.1 0;
+    on = P.active 3 test-plan.1;
+    hit = P.supported 3 test-plan.1;
+    g = λ i. Z.of_nat 2; u = λ i. Z.of_nat 1; v = λ i. Z.of_nat 2;
+  }
+
+pub cancellation-example :
+    let updated = write 3 0 choice sample in
+    let old = G.at [ 4,3,2 ] in let wide = widths 3 0 choice sample old in
+    (test-plan ≡ (3,[ 1,1,1,15,0,0,0,0 ])) × (wide 0 ≡ 3) × (wide 1 ≡ 1) × (wide 2 ≡ 2) ×
+    (updated 1 1 ≡ Z.of_nat 2) × (updated 1 2 ≡ Z.𝟘) × (updated 1 3 ≡ Z.𝟘) ×
+    (updated 2 3 ≡ Z.of_nat 3) × (reword 3 0 choice sample [ 15,13,10 ] 1 0 ≡ 2)
+unfolding Z.computes decide test_bit
+cancellation-example = (refl,refl,refl,refl,refl,refl,refl,refl,refl)
+
+-- Six minus six cannot pass an exclusive six-unit budget.
+pub guard-example : ¬ Check 6 Z.𝟙 (Z.of_nat 2) (Z.of_nat 6) (Z.of_nat 3)
+guard-example h =
+    let banned = ((check _ _ _ _ _).0 h).0.0 in
+    let bound : 6 < 6 = rw (Z.one-mul _,Z.nat_abs-of_nat _) at banned in omega only bound
+
+pub stamp-example :
+    let factors = [ Z.of_nat 2,Z.of_nat 3,Z.of_nat 5 ] in
+    (suffix factors 0 ≡ Z.of_nat 30) × (suffix factors 1 ≡ Z.of_nat 15) ×
+    (load factors 1 (Z.neg (Z.of_nat 5)) ≡ Z.neg (Z.of_nat 75)) ×
+    (load factors 3 (Z.of_nat 7) ≡ Z.of_nat 7)
+unfolding Z.computes
+stamp-example = (refl,refl,refl,refl)

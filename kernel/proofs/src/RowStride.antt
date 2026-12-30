@@ -1,0 +1,682 @@
+-- refactor stores 1024 active columns at most. The new physical stride
+-- includes eight extra binary64 words. Contents outside the logical
+-- rectangle are private to each buffer, including on repeated calls.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.Bool use eqb
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use length, take, drop, get_or, length-drop, length-take_of_le,
+    get_or-drop, get_or-take, ext_get_or
+from std.Bool use Bool, cond, true, false, false≢true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr, ite, if_pos, if_neg
+from std.Path use ap, ap₂, refl, subst, sym, ◌≡◌, ◌∙◌
+
+abbrev pub address : ℕ → ℕ → ℕ → ℕ
+address s i j = i * s + j
+
+-- Division and remainder recover the physical row and column without
+-- consulting the logical width or interpreting a stored scalar.
+pub decode : (s i j : ℕ) → j < s →
+    (address s i j / s ≡ i) × (address s i j % s ≡ j)
+decode s i j h =
+    (N.mul-add-div_right {m = s} omega i j
+       ∙ ap (i +◌) {y = 0} (N.div-eq_of_lt h) ∙ N.add-zero i,
+     N.mul-add-mod_self_right i s j ∙ N.mod-eq_of_lt h)
+
+pub unique : (s i j u v : ℕ) → j < s → v < s →
+    address s i j ≡ address s u v → (i ≡ u) × (j ≡ v)
+unique s i j u v hj hv e =
+    (sym (decode s i j hj).0 ∙ ap (◌/ s) e ∙ (decode s u v hv).0,
+     sym (decode s i j hj).1 ∙ ap (◌% s) e ∙ (decode s u v hv).1)
+
+pub separated : (s w i u : ℕ) → w ≤ s → i < u → i * s + w ≤ u * s
+separated s w i u hw hi =
+    omega only (N.suc-mul i s,N.mul-le-mul_right {m = suc i} {n = u} s omega,hw)
+
+pub inside : (s m w i j : ℕ) → w ≤ s → i < m → j < w → address s i j < m * s
+inside s m w i j hw hi hj = omega only (separated s w i m hw hi,hj)
+
+pub padding : (s w i j u v : ℕ) → w ≤ s → j < w → w ≤ v → v < s →
+    address s i j ≢ address s u v
+padding s w i j u v hw hj hv hs e = omega only ((unique s i j u v omega hs e).1,hj,hv)
+
+abbrev pub shift : ℕ → ℕ → ℕ → ℕ
+shift s t k = address t (k / s) (k % s)
+
+pub projection : (s t i j : ℕ) → j < s → shift s t (address s i j) ≡ address t i j
+projection s t i j h = ap₂ (address t) (decode s i j h).0 (decode s i j h).1
+
+pub round-trip : (s t i j : ℕ) → j < s → j < t →
+    shift t s (shift s t (address s i j)) ≡ address s i j
+round-trip s t i j hs ht = ap (shift t s) (projection s t i j hs) ∙ projection t s i j ht
+
+pub relocated : (m w i j : ℕ) → w ≤ 1024 → i < m → j < w →
+    (address 1024 i j < m * 1024) × (address 1032 i j < m * 1032)
+    × (address 1032 i j ≡ address 1024 i j + 8 * i)
+    × (shift 1032 1024 (shift 1024 1032 (address 1024 i j)) ≡ address 1024 i j)
+relocated m w i j hw hi hj =
+    (inside 1024 m w i j hw hi hj,inside 1032 m w i j omega hi hj,omega,
+     round-trip 1024 1032 i j omega omega)
+
+abbrev pub Flat : Type 0 → Type 0
+Flat A = ℕ → A
+
+abbrev pub Same : {A : Type 0} → ℕ → ℕ → ℕ → ℕ → Flat A → Flat A → Type 0
+Same s t m w a b = (i j : ℕ) → i < m → j < w → a (address s i j) ≡ b (address t i j)
+
+mod _ {A : Type 0} where
+  -- A packed host row can be initialized by any column mapping. This
+  -- includes repeated basis entries and a separate RHS in the last slot.
+  abbrev pub pack : ℕ → (ℕ → ℕ → A) → Flat A
+  pack s src k = src (k / s) (k % s)
+
+  pub original : (s t m w : ℕ) (src : ℕ → ℕ → A) → w ≤ s → w ≤ t →
+      Same s t m w (pack s src) (pack t src)
+  original s t m w src hs ht i j hi hj =
+      ap₂ src (decode s i j omega).0 (decode s i j omega).1
+        ∙ sym (ap₂ src (decode t i j omega).0 (decode t i j omega).1)
+
+  pub rhs : (s t m w : ℕ) (a b : Flat A) →
+      Same s t m w a b → 0 < w → (i : ℕ) → i < m →
+      a (address s i (w - 1)) ≡ b (address t i (w - 1))
+  rhs s t m w a b h pos i hi = h i (w - 1) hi omega
+
+  pub restore : (s t m w n : ℕ) (a b : Flat A) (position : ℕ → ℕ) →
+      Same s t m w a b → ((j : ℕ) → j < n → position j < w) →
+      (i j : ℕ) → i < m → j < n →
+      a (address s i (position j)) ≡ b (address t i (position j))
+  restore s t m w n a b pos h valid i j hi hj = h i (pos j) hi (valid j hj)
+
+  -- Refine.row is a drop of a take. Recover the ordered list itself,
+  -- so a compensated dot product or any read-only fold sees identical
+  -- arguments, even when earlier floating operations left signed zeros.
+  abbrev pub cut : ℕ → ℕ → ℕ → List A → List A
+  cut s i n a = drop (i * s) (take (i * s + n) a)
+
+  abbrev pub view : A → List A → Flat A
+  view d a k = get_or a k d
+
+  pub cut-size : (s i n : ℕ) (a : List A) → i * s + n ≤ length a → length (cut s i n a) ≡ n
+  cut-size s i n a h =
+      length-drop (i * s) (take (i * s + n) a) ∙ ap (◌- i * s) (length-take_of_le _ a h) ∙ omega
+
+  pub cut-cell : (s i n j : ℕ) (d : A) (a : List A) → j < n →
+      get_or (cut s i n a) j d ≡ view d a (address s i j)
+  cut-cell s i n j d a hj =
+      get_or-drop (i * s) (take (i * s + n) a) j d ∙ get_or-take _ a _ d omega
+
+  pub readonly : (s t m w i n : ℕ) (d : A) (a b : List A) →
+      w ≤ s → w ≤ t → m * s ≤ length a → m * t ≤ length b →
+      Same s t m w (view d a) (view d b) → i < m → n ≤ w →
+      cut s i n a ≡ cut t i n b
+  readonly s t m w i n d a b hs ht la lb same hi hn =
+      let x = cut-size s i n a (omega only (separated s w i m hs hi,hn,la)) in
+      let y = cut-size t i n b (omega only (separated t w i m ht hi,hn,lb)) in
+      ext_get_or d _ _ (x ∙ sym y)
+        (λ j hj. cut-cell s i n j d a omega ∙ same i j hi omega ∙ sym (cut-cell t i n j d b omega))
+
+  -- Place an arbitrary write in one live cell. Equality of all live
+  -- reads survives even if the old and new row padding was unrelated.
+  abbrev pub put : Flat A → ℕ → A → Flat A
+  put p k v l = ite (ℕ_discrete k l) v (p l)
+
+  pub write : (s t m w i j : ℕ) (a b : Flat A) (v : A) →
+      w ≤ s → w ≤ t → i < m → j < w → Same s t m w a b →
+      Same s t m w (put a (address s i j) v) (put b (address t i j) v)
+  write s t m w i j a b v hs ht hi hj h u l hu hl =
+      elim (ℕ_discrete (address s i j) (address s u l)) [
+        yes e ↦
+          let p = unique s i j u l omega omega e in
+          if_pos {C = A} (ℕ_discrete _ _) e _ _
+            ∙ sym (if_pos {C = A} (ℕ_discrete _ _) (ap₂ (address t) p.0 p.1) _ _)
+      | no ne ↦
+          if_neg {C = A} (ℕ_discrete _ _) ne _ _ ∙ h u l hu hl
+            ∙ sym (if_neg {C = A} (ℕ_discrete (address t i j) (address t u l))
+                 (λ e. let p = unique t i j u l omega omega e in ne (ap₂ (address s) p.0 p.1)) _ _)
+      ]
+
+-- Arbitrary deterministic consumers of the extracted row are covered.
+-- In particular a compensated residual and an inverse correction can
+-- each supply their own evaluator; neither may inspect inactive words.
+mod _ {A B : Type 0} (initial-score : B) (consume : ℕ → List A → B → B) where
+  abbrev pub score : ℕ → ℕ → List A → ℕ → B
+  score s n a zero = initial-score
+  score s n a (suc i) = consume i (cut s i n a) (score s n a i)
+
+  pub score-eq : (s t m w n r : ℕ) (d : A) (a b : List A) →
+      w ≤ s → w ≤ t → m * s ≤ length a → m * t ≤ length b →
+      Same s t m w (view d a) (view d b) → n ≤ w → r ≤ m →
+      score s n a r ≡ score t n b r
+  score-eq s t m w n zero d a b hs ht la lb h hn hr = refl
+  score-eq s t m w n (suc i) d a b hs ht la lb h hn hr =
+      ap₂ (consume i)
+        (readonly s t m w i n d a b hs ht la lb h omega hn)
+        (score-eq s t m w n i d a b hs ht la lb h hn omega)
+
+-- Same interval contract as Rebuild.Exchanged, with the frame outside
+-- both blocks. An exchange with itself is legal.
+abbrev pub Outside : ℕ → ℕ → ℕ → Type 0
+Outside base w k = (k < base) ⊎ (base + w ≤ k)
+
+pub other-row : (s w i j r : ℕ) → w ≤ s → j < w → i ≢ r →
+    Outside (r * s) w (address s i j)
+other-row s w i j r hs hj ne = elim (dec_lt i r) [
+    yes h ↦ inl (omega only (separated s w i r hs h,hj))
+  | no h ↦ inr (omega only (separated s w r i hs omega))
+  ]
+
+mod _ {A : Type 0} where
+  abbrev pub Exchanged : Flat A → Flat A → ℕ → ℕ → ℕ → Type 0
+  Exchanged a b u v w =
+      ((j : ℕ) → j < w → b (u + j) ≡ a (v + j)) ×
+      ((j : ℕ) → j < w → b (v + j) ≡ a (u + j)) ×
+      ((k : ℕ) → Outside u w k → Outside v w k → b k ≡ a k)
+
+  pub exchange : (s t m w u v : ℕ) (a b a′ b′ : Flat A) →
+      w ≤ s → w ≤ t → u < m → v < m → Same s t m w a b →
+      Exchanged a a′ (u * s) (v * s) w → Exchanged b b′ (u * t) (v * t) w →
+      Same s t m w a′ b′
+  exchange s t m w u v a b a′ b′ hs ht hu hv h x y i j hi hj =
+      elim (ℕ_discrete u i) [
+        yes e ↦ subst (λ r. a′ (address s r j) ≡ b′ (address t r j)) e
+          (x.0 j hj ∙ h v j hv hj ∙ sym (y.0 j hj))
+      | no eu ↦ elim (ℕ_discrete v i) [
+          yes e ↦ subst (λ r. a′ (address s r j) ≡ b′ (address t r j)) e
+            (x.1 j hj ∙ h u j hu hj ∙ sym (y.1 j hj))
+        | no ev ↦
+            x.2 (address s i j) (other-row s w i j u hs hj (λ e. eu (sym e)))
+                (other-row s w i j v hs hj (λ e. ev (sym e)))
+            ∙ h i j hi hj
+            ∙ sym (y.2 (address t i j) (other-row t w i j u ht hj (λ e. eu (sym e)))
+                (other-row t w i j v ht hj (λ e. ev (sym e))))
+        ]
+      ]
+
+  pub same-scales : (m : ℕ) (a b : Flat A) →
+      Same 1 1 m 1 a b → (i : ℕ) → i < m → a i ≡ b i
+  same-scales m a b h i hi =
+      ap a (sym (N.mul-one i) ∙ sym (N.add-zero (i * 1)))
+        ∙ h i 0 hi omega ∙ ap b (N.add-zero (i * 1) ∙ N.mul-one i)
+
+  pub scale-exchange : (m u v : ℕ) (a b a′ b′ : Flat A) →
+      u < m → v < m → ((i : ℕ) → i < m → a i ≡ b i) →
+      Exchanged a a′ u v 1 → Exchanged b b′ u v 1 →
+      (i : ℕ) → i < m → a′ i ≡ b′ i
+  scale-exchange m u v a b a′ b′ hu hv h x y =
+      same-scales m a′ b′ (exchange 1 1 m 1 u v a b a′ b′ omega omega hu hv
+        (λ i j hi hj. h (address 1 i j) omega)
+        (rw (N.mul-one u,N.mul-one v) x)
+        (rw (N.mul-one u,N.mul-one v) y))
+
+  abbrev pub Tableau : ℕ → ℕ → ℕ → Flat A → Flat A → (ℕ → ℕ → A) → Type 0
+  Tableau s m w a b f =
+      ((i j : ℕ) → i < m → j < w → b (address s i j) ≡ f i j) ×
+      ((i j : ℕ) → i < m → w ≤ j → j < s → b (address s i j) ≡ a (address s i j)) ×
+      ((k : ℕ) → m * s ≤ k → b k ≡ a k)
+
+  pub unchanged : (m w i j : ℕ) (a b : Flat A) (f : ℕ → ℕ → A) →
+      Tableau 1032 m w a b f → w ≤ 1024 → i < m → 1024 ≤ j → j < 1032 →
+      b (address 1032 i j) ≡ a (address 1032 i j)
+  unchanged m w i j a b f h hw hi lo hj = h.1 i j hi omega hj
+
+-- Use the same scalar operations on each side. They can be arbitrary
+-- deterministic IEEE operations. Nothing commutes or reassociates them.
+-- In particular, mult is performed before minus; there is no fusion.
+mod _ {A : Type 0} (divide mult minus : A → A → A) (active : A → Bool) where
+  abbrev pub norm : ℕ → Flat A → ℕ → ℕ → ℕ → A
+  norm s a c l j = divide (a (address s l j)) (a (address s l c))
+
+  pub normalize : (s t m w c l j : ℕ) (a b : Flat A) →
+      Same s t m w a b → c < w → l < m → j < w → norm s a c l j ≡ norm t b c l j
+  normalize s t m w c l j a b h hc hl hj =
+      ap₂ divide (h l j hl hj) (h l c hl hc)
+
+  abbrev pub update : A → A → A → Bool → A
+  update x y z selected = cond selected y (cond (active z) (minus x (mult z y)) x)
+
+  abbrev pub cell : ℕ → Flat A → ℕ → ℕ → ℕ → ℕ → A
+  cell s a c l i j =
+      update (a (address s i j)) (norm s a c l j) (a (address s i c)) (eqb i l)
+
+  pub transform : (s t m w c l i j : ℕ) (a b : Flat A) →
+      Same s t m w a b → c < w → l < m → i < m → j < w →
+      cell s a c l i j ≡ cell t b c l i j
+  transform s t m w c l i j a b h hc hl hi hj =
+      λ z. update (h i j hi hj z) (normalize s t m w c l j a b h hc hl hj z)
+          (h i c hi hc z) (eqb i l)
+
+  pub eliminate : (s t m w c l : ℕ) (a b a′ b′ : Flat A) →
+      Same s t m w a b → c < w → l < m →
+      Tableau s m w a a′ (cell s a c l) → Tableau t m w b b′ (cell t b c l) →
+      Same s t m w a′ b′
+  eliminate s t m w c l a b a′ b′ h hc hl x y i j hi hj =
+      x.0 i j hi hj ∙ transform s t m w c l i j a b h hc hl hi hj ∙ sym (y.0 i j hi hj)
+
+  pub pivot : (s t m w c l : ℕ) (a b u v a′ b′ : Flat A) →
+      w ≤ s → w ≤ t → c < m → c < w → l < m → Same s t m w a b →
+      Exchanged a u (c * s) (l * s) w → Exchanged b v (c * t) (l * t) w →
+      Tableau s m w u a′ (cell s u c c) → Tableau t m w v b′ (cell t v c c) →
+      Same s t m w a′ b′
+  pivot s t m w c l a b u v a′ b′ hs ht hc hw hl h x y =
+      eliminate s t m w c c u v a′ b′
+        (exchange s t m w c l a b u v hs ht hc hl h x y) hw hc
+
+-- The initial row-scale fold uses the basis prefix only.
+mod _ {A : Type 0} (start : A) (measure : A → A → A) where
+  abbrev pub scale : ℕ → Flat A → ℕ → ℕ → A
+  scale s a i zero = start
+  scale s a i (suc j) = measure (scale s a i j) (a (address s i j))
+
+  pub scale-eq : (s t m w i n : ℕ) (a b : Flat A) → Same s t m w a b →
+      i < m → n ≤ w → scale s a i n ≡ scale t b i n
+  scale-eq s t m w i zero a b h hi hn = refl
+  scale-eq s t m w i (suc n) a b h hi hn =
+      ap₂ measure (scale-eq s t m w i n a b h hi omega) (h i n hi omega)
+
+abbrev pub Equal : {A : Type 0} → ℕ → Flat A → Flat A → Type 0
+Equal m u v = (i : ℕ) → i < m → u i ≡ v i
+
+abbrev pub Match : {A : Type 0} → ℕ → ℕ → ℕ → ℕ → Flat A → Flat A → Flat A → Flat A → Type 0
+Match s t m w a b x y = Same s t m w a b × Equal m x y
+
+-- The ranking state C may contain the chosen one-based index, pivot and
+-- scale. pick decodes that state, including a subtraction of one. No
+-- tie-breaking or magnitude assumption is needed: the suffix is visited
+-- in the same order with the same operands.
+mod _ {A C : Type 0} (empty : C) (consider : C → ℕ → A → A → C) (pick : C → ℕ)
+    (usable : A → Bool) (divide mult minus : A → A → A) (active : A → Bool) where
+  abbrev pub ranked : ℕ → Flat A → Flat A → ℕ → ℕ → C
+  ranked s a x c zero = empty
+  ranked s a x c (suc n) =
+      let i = c + n in
+      consider (ranked s a x c n) (i + 1) (a (address s i c)) (x i)
+
+  abbrev pub best : ℕ → ℕ → Flat A → Flat A → ℕ → ℕ
+  best s m a x c = pick (ranked s a x c (m - c))
+
+  pub ranked-eq : (s t m w c n : ℕ) (a b x y : Flat A) →
+      Match s t m w a b x y → c < w → c + n ≤ m →
+      ranked s a x c n ≡ ranked t b y c n
+  ranked-eq s t m w c zero a b x y h hc hn = refl
+  ranked-eq s t m w c (suc n) a b x y h hc hn =
+      λ z. consider (ranked-eq s t m w c n a b x y h hc omega z) (c + n + 1)
+         (h.0 (c + n) c omega hc z) (h.1 (c + n) omega z)
+
+  pub select : (s t m w c : ℕ) (a b x y : Flat A) →
+      Match s t m w a b x y → c < m → c < w → best s m a x c ≡ best t m b y c
+  select s t m w c a b x y h hm hw =
+      ap pick (ranked-eq s t m w c (m - c) a b x y h hw omega)
+
+  abbrev pub allowed : ℕ → ℕ → Flat A → Flat A → ℕ → Bool
+  allowed s m a x c = usable (a (address s (best s m a x c) c))
+
+  pub admissible : (s t m w c : ℕ) (a b x y : Flat A) →
+      Match s t m w a b x y → c < m → c < w → best s m a x c < m →
+      allowed s m a x c ≡ allowed t m b y c
+  admissible s t m w c a b x y h hm hw live =
+      ap usable (h.0 _ c live hw
+       ∙ ap (λ l. b (address t l c)) (select s t m w c a b x y h hm hw))
+
+  -- The selected index range comes from best_row. Exchanged and Tableau
+  -- are the two physical frame contracts, not a postulated relation
+  -- between executions with different strides.
+  abbrev pub Next : ℕ → ℕ → ℕ → ℕ → ℕ → Flat A → Flat A → Flat A → Flat A → Type 0
+  Next s m w c l a x a′ x′ =
+      Exchanged x x′ c l 1 × ((u : Flat A) ×
+       Exchanged a u (c * s) (l * s) w ×
+       Tableau s m w u a′ (cell divide mult minus active s u c c))
+
+  abbrev pub Step : ℕ → ℕ → ℕ → ℕ → Flat A → Flat A → Flat A → Flat A → Type 0
+  Step s m w c a x a′ x′ =
+      (best s m a x c < m) × (allowed s m a x c ≡ true) ×
+      Next s m w c (best s m a x c) a x a′ x′
+
+  pub step : (s t m w c : ℕ) (a b x y a′ b′ x′ y′ : Flat A) →
+      w ≤ s → w ≤ t → c < m → c < w → Match s t m w a b x y →
+      Step s m w c a x a′ x′ → Step t m w c b y b′ y′ → Match s t m w a′ b′ x′ y′
+  step s t m w c a b x y a′ b′ x′ y′ hs ht hm hw h u v =
+      let l = best s m a x c in
+      let z = subst (λ i. Next t m w c i b y b′ y′)
+          (sym (select s t m w c a b x y h hm hw)) v.2 in
+      (pivot divide mult minus active s t m w c l a b u.2.1.0 z.1.0 a′ b′
+          hs ht hm hw u.0 h.0 u.2.1.1 z.1.1 u.2.1.2 z.1.2,
+       scale-exchange m c l x y x′ y′ hm u.0 h.1 u.2.0 z.0)
+
+  abbrev pub Progress : ℕ → ℕ → ℕ → ℕ → (ℕ → Flat A) → (ℕ → Flat A) → Type 0
+  Progress s m w n a x =
+      (c : ℕ) → c < n → Step s m w c (a c) (x c) (a (suc c)) (x (suc c))
+
+  pub trace : (s t m w n : ℕ) (a b x y : ℕ → Flat A) →
+      w ≤ s → w ≤ t → m ≤ w → n ≤ m →
+      Match s t m w (a 0) (b 0) (x 0) (y 0) →
+      Progress s m w n a x → Progress t m w n b y →
+      Match s t m w (a n) (b n) (x n) (y n)
+  trace s t m w zero a b x y hs ht hw hn h p q = h
+  trace s t m w (suc n) a b x y hs ht hw hn h p q =
+      step s t m w n (a n) (b n) (x n) (y n) (a (suc n)) (b (suc n)) (x (suc n)) (y (suc n))
+        hs ht omega omega
+        (trace s t m w n a b x y hs ht hw omega h
+          (λ i hi. p i omega) (λ i hi. q i omega))
+        (p n omega) (q n omega)
+
+  abbrev pub Stop : ℕ → ℕ → ℕ → (ℕ → Flat A) → (ℕ → Flat A) → Type 0
+  Stop s m n a x =
+      (n ≡ m) ⊎ ((n < m) × (best s m (a n) (x n) n < m) ×
+                   (allowed s m (a n) (x n) n ≡ false))
+
+  pub stop-bound : (s t m w n k : ℕ) (a b x y : ℕ → Flat A) →
+      w ≤ s → w ≤ t → m ≤ w → k ≤ m →
+      Match s t m w (a 0) (b 0) (x 0) (y 0) →
+      Progress s m w n a x → Progress t m w k b y → Stop s m n a x → k ≤ n
+  stop-bound s t m w n k a b x y hs ht hw hk h p q stop = elim (dec_lt n k) [
+      no ge ↦ omega
+    | yes lt ↦ elim stop [
+        inl done ↦ omega
+      | inr fail ↦
+          let same = trace s t m w n a b x y hs ht hw omega h p (λ i hi. q i omega) in
+          let e = admissible s t m w n (a n) (b n) (x n) (y n) same fail.0 omega fail.1 in
+          absurd (false≢true (sym fail.2 ∙ e ∙ (q n lt).1))
+      ]
+    ]
+
+  -- A failure cannot move to a different column. At termination both
+  -- the whole active tableau (including the RHS) and scales agree.
+  pub rebuild : (s t m w n k : ℕ) (a b x y : ℕ → Flat A) →
+      w ≤ s → w ≤ t → m ≤ w → n ≤ m → k ≤ m →
+      Match s t m w (a 0) (b 0) (x 0) (y 0) →
+      Progress s m w n a x → Progress t m w k b y →
+      Stop s m n a x → Stop t m k b y →
+      (n ≡ k) × Match s t m w (a n) (b k) (x n) (y k)
+  rebuild s t m w n k a b x y hs ht hw hn hk h p q f g =
+      let u = stop-bound s t m w n k a b x y hs ht hw hk h p q f in
+      let v = stop-bound t s m w k n b a y x ht hs hw hn
+         ((λ i j hi hj. sym (h.0 i j hi hj)),λ i hi. sym (h.1 i hi)) q p g in
+      let e : n ≡ k = omega only (u,v) in
+      let same = trace s t m w n a b x y hs ht hw hn h p (λ i hi. q i omega) in
+      (e,subst (λ r. Match s t m w (a n) (b r) (x n) (y r)) e same)
+
+  -- Specialize to the two refactor buffers. Scale initialization and
+  -- every subsequent ranking use only the basis columns.
+  pub factor : (start : A) (measure : A → A → A)
+      (m w n k : ℕ) (a b x y : ℕ → Flat A) →
+      w ≤ 1024 → m < w → n ≤ m → k ≤ m → Same 1024 1032 m w (a 0) (b 0) →
+      ((i : ℕ) → i < m → x 0 i ≡ scale start measure 1024 (a 0) i m) →
+      ((i : ℕ) → i < m → y 0 i ≡ scale start measure 1032 (b 0) i m) →
+      Progress 1024 m w n a x → Progress 1032 m w k b y →
+      Stop 1024 m n a x → Stop 1032 m k b y →
+      (n ≡ k) × Match 1024 1032 m w (a n) (b k) (x n) (y k)
+  factor start measure m w n k a b x y hw hm hn hk h first second =
+      rebuild 1024 1032 m w n k a b x y hw omega omega hn hk
+        (h,λ i hi. first i hi ∙ scale-eq start measure 1024 1032 m w i m (a 0) (b 0)
+           h hi omega ∙ sym (second i hi))
+
+-- Capacity is in bytes, relative to a workspace pointer. A request is
+-- the number of physical rows plus an independent byte count for the
+-- source, vectors, u32 index maps and history. This is not a count of
+-- WebAssembly memory pages or a bound on cumulative allocations.
+abbrev pub Request : Type 0
+Request = ℕ × ℕ
+
+abbrev pub need : ℕ → Request → ℕ
+need s p = p.0 * s * 8 + p.1
+
+abbrev pub block : ℕ → ℕ → ℕ
+block s r = r * s * 8
+
+pub size-ratio : (p : Request) → 128 * need 1032 p ≤ 129 * need 1024 p
+size-ratio p = omega
+
+pub same-rows : (p : Request) (r : ℕ) →
+    need 1024 p ≤ block 1024 r → need 1032 p ≤ block 1032 r
+same-rows p r h = omega
+
+pub same-power : (p : Request) (k : ℕ) →
+    need 1024 p ≤ block 1024 (2 ^ k) → need 1032 p ≤ block 1032 (2 ^ k)
+same-power p k = same-rows p (2 ^ k)
+
+-- Ordinary rebuild: the tableau and a saved basis, then original RHS,
+-- solution, residual and candidate. The candidate reuses the scale area.
+abbrev pub rebuild-words : ℕ → ℕ → ℕ
+rebuild-words s m = 2 * m * s + 4 * m
+
+abbrev pub ordinary : ℕ → Request
+ordinary m = (2 * m,4 * m * 8)
+
+pub rebuild-size : (s m : ℕ) → need s (ordinary m) ≡ rebuild-words s m * 8
+rebuild-size s m = sym (N.add-mul _ _ 8)
+
+pub word-power : (m k : ℕ) →
+    rebuild-words 1024 m ≤ (2 ^ k) * 1024 → rebuild-words 1032 m ≤ (2 ^ k) * 1032
+word-power m k h = omega
+
+pub rebuild-limit : (m : ℕ) → m ≤ 511 →
+    (rebuild-words 1024 m ≤ 1024 * 1024) × (rebuild-words 1032 m ≤ 1024 * 1032)
+rebuild-limit m hm = (omega,omega)
+
+-- The legacy guard counts the uncompressed leading basis plus every
+-- source column, even when compression would make more inputs fit.
+pub eligibility : (m n copies : ℕ) → 0 < m → 2 * m + n + 1 ≤ 1024 → copies ≤ m →
+    (m ≤ 511) × (m < m + n + copies + 1) × (m + n + copies + 1 ≤ 1024)
+    × (need 1024 (ordinary m) ≤ block 1024 1024)
+    × (need 1032 (ordinary m) ≤ block 1032 1024)
+eligibility m n copies pos size dup = (omega,omega,omega,omega,omega)
+
+-- The resident source stays densely packed. The input RHS and three
+-- solution vectors take m words each. Only three matrices use stride s.
+abbrev pub resident-words : ℕ → ℕ → ℕ → ℕ
+resident-words s m w = m * w + m + 3 * (m * s) + 3 * m
+
+abbrev pub index-count : ℕ → ℕ → ℕ → ℕ
+index-count m w limit = m + 2 * w + (limit + 1) * m
+
+abbrev pub resident : ℕ → ℕ → ℕ → Request
+resident m w limit = (3 * m,(m * w + 4 * m) * 8 + index-count m w limit * 4)
+
+pub resident-size : (s m w limit : ℕ) →
+    need s (resident m w limit) ≡ resident-words s m w * 8 + index-count m w limit * 4
+resident-size s m w limit = omega only (N.mul_assoc 3 m s)
+
+pub resident-limit : (m n limit : ℕ) → 0 < m → 0 < n → m ≤ 192 → m + n ≤ 512 → limit ≤ 512 →
+    let w = m + n in
+    (m < w) × (w + 1 ≤ 1024) × (index-count m w limit ≤ 99712)
+    × (need 1024 (resident m w limit) ≤ block 1024 1024)
+    × (need 1032 (resident m w limit) ≤ 5946880)
+    × (need 1032 (resident m w limit) ≤ block 1032 1024)
+resident-limit m n limit hm hn rows cols h =
+    let hist = N.mul-le-mul {n₁ = limit + 1} {n₂ = 513} omega rows in
+    let src = N.mul-le-mul rows cols in
+    (omega,omega,omega,omega,omega,omega)
+
+-- Physical ordering of the two ordinary matrices and the four vectors.
+-- These are offsets in words. Neither matrix can overlap later scratch.
+pub ordinary-layout : (s m w i j v : ℕ) → w ≤ s → i < m → j < w → v < 4 →
+    let u = address s i j in
+    let cells = m * s in
+    (u < cells) × (cells + u < 2 * cells) ×
+    (2 * cells ≤ 2 * cells + v * m + i) ×
+    (2 * cells + v * m + i < rebuild-words s m)
+ordinary-layout s m w i j v hs hi hj hv =
+    let h = inside s m w i j hs hi hj in
+    let bound = separated m m v 4 omega hv in
+    (h,omega,omega,omega (N.mul_assoc 2 m s))
+
+-- Source and fixed RHS precede packed, matrix and inverse. The vectors
+-- follow. A matrix slot may include the augmented RHS at column w.
+pub resident-layout : (s m w i j v : ℕ) → w + 1 ≤ s → i < m → j ≤ w → v < 3 →
+    let source = m * w in
+    let first = source + m in
+    let cells = m * s in
+    let at = first + v * cells + address s i j in
+    let solution = first + 3 * cells in
+    (source + i < first) × (first + v * cells ≤ at) ×
+    (at < first + suc v * cells) × (at < solution)
+    × (solution + v * m + i < resident-words s m w)
+resident-layout s m w i j v hs hi hj hv =
+    let h = inside s m (w + 1) i j hs hi omega in
+    let block-bound = separated (m * s) (m * s) v 3 omega hv in
+    let vector-bound = separated m m v 3 omega hv in
+    (omega,omega,omega (N.suc-mul v (m * s)),omega,omega)
+
+pub history-layout : (s m w limit k i j : ℕ) → k ≤ limit → i < m → j < w →
+    let start = m + 2 * w in
+    let at = start + k * m + i in
+    let base = resident-words s m w * 8 in
+    (i < m) × (m + j < m + w) × (m + w + j < start) × (start ≤ at)
+    × (at < index-count m w limit)
+    × (base ≤ base + at * 4) × (base + at * 4 + 4 ≤ need s (resident m w limit))
+history-layout s m w limit k i j hk hi hj =
+    let h = inside m (limit + 1) m k i omega omega hi in
+    (hi,omega,omega,omega,omega,omega,omega (resident-size s m w limit))
+
+-- Eight rows at the first allocation. Every later step doubles the row
+-- count, up to at most 1024 rows. The 512 MiB saturation guard is inactive.
+abbrev pub cap : ℕ → ℕ → ℕ
+cap s k = block s (8 * (2 ^ k))
+
+pub initial : (cap 1024 0 ≡ 65536) × (cap 1032 0 ≡ 66048)
+initial = (refl,refl)
+
+pub double : (s k : ℕ) → cap s (suc k) ≡ 2 * cap s k
+double s k =
+    let p = N.two-pow-succ k in
+    let e : 8 * (2 ^ suc k) ≡ 2 * (8 * (2 ^ k)) = omega only p in
+    ap (block s) e ∙ ap (◌* 8) (N.mul_assoc 2 (8 * (2 ^ k)) s)
+      ∙ N.mul_assoc 2 (8 * (2 ^ k) * s) 8
+
+pub cap-bound : (u v : ℕ) → v ≤ u → u ≤ 7 →
+    (128 * cap 1032 v ≤ 129 * cap 1024 u)
+    × (cap 1024 u ≤ 8388608) × (cap 1032 v ≤ 8454144)
+    × (cap 1032 v < 536870912) × (cap 1032 v < 9007199254740992)
+cap-bound u v h k =
+    let p = N.pow-le-pow_right {n = 2} omega h in
+    let q = N.pow-le-pow_right {n = 2} omega k in
+    (omega,omega,omega,omega,omega)
+
+-- Bounded presentation of while (capacity < bytes) capacity *= 2.
+-- The coverage theorem proves that seven doublings always suffice for a
+-- legal request, including from an already retained larger allocation.
+abbrev pub grow : ℕ → Request → ℕ → ℕ → ℕ
+grow s p k zero = k
+grow s p k (suc fuel) =
+    ite (dec_lt (cap s k) (need s p)) (grow s p (suc k) fuel) k
+
+pub retained : (s : ℕ) (p : Request) (k fuel : ℕ) → k ≤ grow s p k fuel
+retained s p k zero = omega
+retained s p k (suc fuel) = elim (dec_lt (cap s k) (need s p)) [
+    yes h ↦ rw (if_pos {C = ℕ} (dec_lt (cap s k) (need s p)) h _ _)
+       (omega only (retained s p (suc k) fuel))
+  | no h ↦ rw (if_neg {C = ℕ} (dec_lt (cap s k) (need s p)) h _ _) omega
+  ]
+
+ascend : (s : ℕ) (p : Request) (k goal : ℕ) →
+    k ≤ goal → cap s k < need s p → need s p ≤ cap s goal → suc k ≤ goal
+ascend s p k goal h lt limit = elim (ℕ_discrete k goal) [
+    yes e ↦ omega only (lt,limit,ap (cap s) e)
+  | no ne ↦ omega
+  ]
+
+pub minimal : (s : ℕ) (p : Request) (k fuel goal : ℕ) →
+    k ≤ goal → need s p ≤ cap s goal → grow s p k fuel ≤ goal
+minimal s p k zero goal h limit = h
+minimal s p k (suc fuel) goal h limit = elim (dec_lt (cap s k) (need s p)) [
+    yes lt ↦ rw (if_pos {C = ℕ} (dec_lt (cap s k) (need s p)) lt _ _)
+       (minimal s p (suc k) fuel goal (ascend s p k goal h lt limit) limit)
+  | no ge ↦ rw (if_neg {C = ℕ} (dec_lt (cap s k) (need s p)) ge _ _) h
+  ]
+
+pub covered : (s : ℕ) (p : Request) (k fuel goal : ℕ) →
+    k ≤ goal → goal ≤ k + fuel → need s p ≤ cap s goal → need s p ≤ cap s (grow s p k fuel)
+covered s p k zero goal h avail limit =
+    subst (λ i. need s p ≤ cap s i) (omega only (h,avail)) limit
+covered s p k (suc fuel) goal h avail limit = elim (dec_lt (cap s k) (need s p)) [
+    yes lt ↦ rw (if_pos {C = ℕ} (dec_lt (cap s k) (need s p)) lt _ _)
+       (covered s p (suc k) fuel goal (ascend s p k goal h lt limit) omega limit)
+  | no ge ↦ rw (if_neg {C = ℕ} (dec_lt (cap s k) (need s p)) ge _ _) omega
+  ]
+
+abbrev pub Legal : Request → Type 0
+Legal p = need 1024 p ≤ cap 1024 7
+
+pub resize : (p : Request) (u v : ℕ) → Legal p → v ≤ u → u ≤ 7 →
+    let r = grow 1024 p u 7 in
+    let q = grow 1032 p v 7 in
+    (q ≤ r) × (r ≤ 7) × (need 1024 p ≤ cap 1024 r) × (need 1032 p ≤ cap 1032 q)
+resize p u v h small limit =
+    let r = grow 1024 p u 7 in
+    let old = covered 1024 p u 7 7 limit omega h in
+    let newer = same-rows p (8 * (2 ^ r)) old in
+    (minimal 1032 p v 7 r (omega only (small,retained 1024 p u 7)) newer,
+     minimal 1024 p u 7 7 limit h,old,
+     covered 1032 p v 7 7 omega omega (same-rows p 1024 h))
+
+pub ordinary-legal : (m n : ℕ) → 0 < m → 2 * m + n + 1 ≤ 1024 → Legal (ordinary m)
+ordinary-legal m n hm guard = (eligibility m n 0 hm guard omega).3
+
+pub resident-legal : (m n limit : ℕ) → 0 < m → 0 < n →
+    m ≤ 192 → m + n ≤ 512 → limit ≤ 512 → Legal (resident m (m + n) limit)
+resident-legal m n limit hm hn rows cols h = (resident-limit m n limit hm hn rows cols h).3
+
+-- Histories are newest first. Before the first request the reported peak
+-- is zero. Once allocated, the cache never shrinks. Compare matched
+-- histories, allowing resident and ordinary calls in arbitrary order.
+abbrev pub Admitted : List Request → Type 0
+Admitted [] = zero ≡ zero
+Admitted (p ∷ ps) = Legal p × Admitted ps
+
+abbrev pub exponent : ℕ → List Request → ℕ
+exponent s [] = 0
+exponent s (p ∷ ps) = grow s p (exponent s ps) 7
+
+abbrev pub peak : ℕ → List Request → ℕ
+peak s [] = 0
+peak s (p ∷ ps) = cap s (exponent s (p ∷ ps))
+
+pub history : (ps : List Request) → Admitted ps →
+    (exponent 1032 ps ≤ exponent 1024 ps) × (exponent 1024 ps ≤ 7)
+history [] valid = (omega,omega)
+history (p ∷ ps) valid =
+    let prior = history ps valid.1 in
+    let after = resize p (exponent 1024 ps) (exponent 1032 ps) valid.0 prior.0 prior.1 in
+    (after.0,after.1)
+
+pub enough : (p : Request) (ps : List Request) → Admitted (p ∷ ps) →
+    (need 1024 p ≤ peak 1024 (p ∷ ps)) × (need 1032 p ≤ peak 1032 (p ∷ ps))
+enough p ps valid =
+    let prior = history ps valid.1 in
+    let after = resize p (exponent 1024 ps) (exponent 1032 ps) valid.0 prior.0 prior.1 in
+    (after.2,after.3)
+
+-- Models exact-integer doubling from 65536 and 66048 bytes. The bound
+-- concerns the requested workspace capacity. It does not assume that a
+-- previous JavaScript Math.log2 implementation was correctly rounded,
+-- or that page-rounded heaps, old mappings and runtime overhead obey
+-- the same ratio.
+pub peak-ratio : (ps : List Request) → Admitted ps →
+    (128 * peak 1032 ps ≤ 129 * peak 1024 ps)
+    × (peak 1024 ps ≤ 8388608) × (peak 1032 ps ≤ 8454144)
+    × (peak 1032 ps < 536870912) × (peak 1032 ps < 9007199254740992)
+peak-ratio [] valid = (omega,omega,omega,omega,omega)
+peak-ratio (p ∷ ps) valid =
+    let h = history (p ∷ ps) valid in cap-bound _ _ h.0 h.1
+
+-- At every reached iteration, being under capacity for the request
+-- implies that the next doubling is still below the runtime byte limit.
+pub unclamped : (p : Request) (k : ℕ) → Legal p → k ≤ 7 → cap 1032 k < need 1032 p →
+    (suc k ≤ 7) × (2 * cap 1032 k ≡ cap 1032 (suc k))
+    × (2 * cap 1032 k < 536870912) × (2 * cap 1032 k < 9007199254740992)
+unclamped p k valid h small =
+    let next = ascend 1032 p k 7 h small (same-rows p 1024 valid) in
+    let bound = cap-bound 7 (suc k) next omega in
+    let eq = sym (double 1032 k) in
+    (next,eq,omega only (eq,bound.3),omega only (eq,bound.4))
+
+-- With the unpadded byte thresholds the largest legal ordinary input
+-- would cross 8 MiB. A row-based allocator stays inside the new cap.
+pub boundary :
+    (2 * 511 + 1 + 1 ≡ 1024)
+    × (need 1024 (ordinary 511) ≤ 8388608)
+    × (8388608 < need 1032 (ordinary 511))
+    × (need 1032 (ordinary 511) ≤ 8454144)
+    × (need 1032 (resident 192 512 512) ≡ 5946880)
+boundary = (refl,omega,omega,omega,refl)

@@ -1,0 +1,738 @@
+-- tableau.ts packedHistory. History lists are newest first, as in
+-- ResidentTrial. Offset lists are also newest first. The packed
+-- memory and admit_basis slices put the oldest retained block first.
+use Flow.PhaseSchedule as P
+use Flow.PhaseTwoTrial as T
+use Flow.ResidentTrial as W
+use RosterSpec.Roster as R
+use Flow.QRoundNearest as Q
+use Flow.Projection as F
+use native.Bits as B
+use native.Nat as N
+from Prim.Native.Nat use ℕ, suc, zero, log2, min, ◌+◌, ◌*◌, ◌-◌, ◌^◌, ◌≤◌, ◌<◌
+from native.List use length
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use ℕ_discrete, dec_le
+from std.List use List-discrete, List, [], ◌∷◌, ◌++◌
+from std.Bool use decide, decide_iff, Bool, true, false, cond, not, ◌&&◌, ◌||◌, true≢false, false≢true
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Option use Option, some, none, none-ne-some, some_inj
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, ◌∙◌
+
+-- The input to bucket has already passed the integer and range checks.
+-- -0 and +0 denote the same index, as for JS === and Map keys.
+abbrev pub Indices : ℕ → W.Basis → Type 0
+Indices c b = (i : ℕ) → i < length b → R.at b i < c
+
+abbrev pub sum : W.Basis → ℕ → ℕ
+sum b zero = 0
+sum b (suc i) = sum b i + R.at b i
+
+abbrev pub key : W.Basis → ℕ
+key b = sum b (length b)
+
+pub bound : (c : ℕ) (b : W.Basis) (i : ℕ) → c < 2 ^ 32 →
+    length b ≤ 16384 → Indices c b → i ≤ length b →
+    (sum b i ≤ i * 4294967294) × (sum b i < 2 ^ 46)
+bound c b zero hc size legal le = (omega,omega)
+bound c b (suc i) hc size legal le =
+    let old = (bound c b i hc size legal (omega only le)).0 in
+    let last = legal i le in
+    (omega only (old,last,hc),omega only (old,last,hc,size,le))
+
+-- Binary64 calculations are expressed in units of 2^(-1074). For a
+-- positive integer x insert its highest bit into the implicit leading
+-- position, then prove that this is the actual rounded result.
+pub integer : (x : ℕ) → x < 2 ^ 53 →
+    (Q.wide x 1 < Q.inf) × (Q.value 1 (Q.wide x 1) ≡ F.scaled x)
+integer zero lt = (omega,refl)
+integer (suc n) lt =
+    let x = suc n in let k = log2 x in
+    let leading = B.log2_self-le x omega in
+    let small : k ≤ 52 = elim (dec_le k 52) [
+         yes ok ↦ ok
+       | no large ↦ absurd (omega only (lt,leading,B.two-pow-le-two-pow 53 k (omega only large))) ] in
+    let j = 52 - k in let s = 1022 + k in let m = x * 2 ^ j in
+    let lo = N.mul-le-mul_right (2 ^ j) leading in
+    let hi = N.mul-lt-mul_of_pos_right (B.lt-log2_self x) (B.two-pow-pos j) in
+    let low : 2 ^ k * 2 ^ j ≡ F.base =
+          sym (N.pow-add 2 k j) ∙ ap (2 ^◌) (N.add-sub_of_le small) in
+    let high : 2 ^ suc k * 2 ^ j ≡ F.top =
+          sym (N.pow-add 2 (suc k) j) ∙ ap (2 ^◌) {y = 53} (omega only small) in
+    let right : F.Finite s m =
+          (omega only small,omega only (hi,high),inr (omega only (lo,low))) in
+    let u = s * Q.width + m in let h = Q.unpack s m right in
+    let exact : Q.value 1 u ≡ F.scaled x =
+        ap₂ (λ a b. a * (1 * 2 ^ b)) h.1 h.0 ∙ ap (m *◌) (N.one-mul _) ∙
+        N.mul_assoc x (2 ^ j) (2 ^ s) ∙ ap (x *◌)
+           (sym (N.pow-add 2 j s) ∙ ap (2 ^◌) {y = 1074} (omega only small)) in
+    let at = Q.representable x 1 u omega (omega only h.2) (sym exact) in
+    let eq = Q.unique x 1 (Q.wide x 1) u (Q.complete x 1 omega) at in
+    (rw eq h.2,ap (Q.value 1) eq ∙ exact)
+
+-- Accumulate by correctly rounded addition of the two encoded operands.
+abbrev pub scan : W.Basis → ℕ → ℕ
+scan b zero = 0
+scan b (suc i) = Q.wide
+    (Q.value 1 (scan b i) + Q.value 1 (Q.wide (R.at b i) 1)) (2 ^ 1074)
+
+pub exact : (c : ℕ) (b : W.Basis) (i : ℕ) → c < 2 ^ 32 →
+    length b ≤ 16384 → Indices c b → i ≤ length b →
+    (scan b i < Q.inf) × (Q.value 1 (scan b i) ≡ F.scaled (sum b i))
+exact c b zero hc size legal le = (omega,refl)
+exact c b (suc i) hc size legal le =
+    let prev = exact c b i hc size legal (omega only le) in
+    let x = R.at b i in let y = sum b (suc i) in
+    let input = integer x (omega only (hc,legal i le)) in
+    let done = integer y (omega only (bound c b (suc i) hc size legal le).1) in
+    let total = Q.value 1 (scan b i) + Q.value 1 (Q.wide x 1) in
+    let equal = N.mul-one total ∙ ap₂ ◌+◌ prev.1 input.1 ∙ sym (N.add-mul (sum b i) x (2 ^ 1074)) in
+    let step = Q.reduced total (2 ^ 1074) y 1 omega omega equal in
+    (rw step done.0,ap (Q.value 1) step ∙ done.1)
+
+pub keys : (c : ℕ) (a b : W.Basis) → c < 2 ^ 32 → length a ≤ 16384 → length b ≤ 16384 →
+    Indices c a → Indices c b →
+    (scan a (length a) ≡ scan b (length b)) ↔ (key a ≡ key b)
+keys c a b hc la lb va vb =
+    let x = scan a (length a) in let y = scan b (length b) in
+    let l = exact c a (length a) hc la va omega in
+    let r = exact c b (length b) hc lb vb omega in
+    (λ eq. N.eq_of_mul-eq-mul_right (2 ^ 1074) (B.two-pow-pos 1074) (key a) (key b)
+       (sym l.1 ∙ ap (Q.value 1) eq ∙ r.1),
+     λ eq. Q.unique (key a) 1 x y
+       (Q.representable _ _ _ omega (omega only l.0) (sym l.1))
+       (Q.representable _ _ _ omega (omega only r.0) (ap F.scaled eq ∙ sym r.1)))
+
+-- Offsets are measured in Uint32 cells rather than in blocks. No
+-- unsigned bitwise conversion is applied to the sum used as Map key.
+abbrev pub select : ℕ → W.History → W.History
+select k [] = []
+select k (a ∷ h) = cond (eqb (key a) k) (a ∷ select k h) (select k h)
+
+abbrev pub offsets : ℕ → ℕ → W.History → List ℕ
+offsets m k [] = []
+offsets m k (a ∷ h) = cond (eqb (key a) k)
+     (length h * m ∷ offsets m k h) (offsets m k h)
+
+abbrev pub gather : ℕ → R.Vec → List ℕ → R.Vec
+gather m mem [] = []
+gather m mem (base ∷ ix) = gather m mem ix ++ T.read mem base m
+
+pub copied : (m k : ℕ) (h : W.History) (mem : R.Vec) → W.Ordered m h → W.Packed m h mem →
+    (length (offsets m k h) ≡ length (select k h)) ×
+    (length (select k h) ≤ length h) ×
+    (gather m mem (offsets m k h) ≡ W.blocks (select k h))
+copied m k [] mem order packed = (refl,omega,refl)
+copied m k (a ∷ h) mem order packed =
+    let prev = copied m k h mem order.2 packed.1 in
+    let row = ap (T.read mem (length h * m)) (sym order.0) ∙
+        T.block mem (length h * m) a (subst (R.Match a mem (length h * m)) (sym order.0) packed.0) in
+    elim (ℕ_discrete (key a) k) [
+      yes eq ↦ rw ((eqb-eq-true_iff (key a) k).1 eq)
+        (ap suc prev.0,omega only prev.1,ap₂ ◌++◌ prev.2 row)
+    | no ne ↦ rw ((eqb-eq-false_iff (key a) k).1 ne) (prev.0,omega only prev.1,prev.2) ]
+
+-- Selection preserves every negative comparison. At the candidate's
+-- own key it also reflects freshness: all skipped bases have a different
+-- sum, which itself is a proof that their ordered lists are different.
+abbrev pub Fresh : W.History → W.Basis → Type 0
+Fresh = P.Fresh P.basisEq
+
+pub restrict : (k : ℕ) (h : W.History) (b : W.Basis) → Fresh h b → Fresh (select k h) b
+restrict k [] b fresh = tt
+restrict k (a ∷ h) b fresh =
+    let prev = restrict k h b fresh.1 in
+    elim (ℕ_discrete (key a) k) [
+      yes eq ↦ rw ((eqb-eq-true_iff (key a) k).1 eq) (fresh.0,prev)
+    | no ne ↦ rw ((eqb-eq-false_iff (key a) k).1 ne) prev ]
+
+pub entire : (h : W.History) (b : W.Basis) → Fresh (select (key b) h) b ↔ Fresh h b
+entire [] b = (λ _. tt,λ _. tt)
+entire (a ∷ h) b =
+    let tail = entire h b in
+    let k = key b in
+    (λ hit. elim (ℕ_discrete (key a) k) [
+       yes eq ↦
+         let same = rw ((eqb-eq-true_iff (key a) k).1 eq) at hit in (same.0,tail.0 same.1)
+     | no ne ↦ (λ eq. ne (ap key eq),tail.0 (rw ((eqb-eq-false_iff (key a) k).1 ne) at hit)) ],
+     restrict k (a ∷ h) b)
+
+pub ordered : (m k : ℕ) (h : W.History) → W.Ordered m h → W.Ordered m (select k h)
+ordered m k [] ok = tt
+ordered m k (a ∷ h) ok =
+    let prev = ordered m k h ok.2 in
+    elim (ℕ_discrete (key a) k) [
+      yes eq ↦ rw ((eqb-eq-true_iff (key a) k).1 eq) (ok.0,restrict k h a ok.1,prev)
+    | no ne ↦ rw ((eqb-eq-false_iff (key a) k).1 ne) prev ]
+
+-- Only initialized cells are part of a State. Spare capacity changes
+-- when the array grows, without changing this prefix or any offset.
+pub record State : Type 0 where
+  pub mem : R.Vec
+  pub at : ℕ → List ℕ
+
+abbrev pub limit : ℕ
+limit = 1048576
+
+abbrev pub inc : State → W.Basis → State
+inc s b = record {
+    mem = s.mem ++ b;
+    at = λ k. cond (eqb (key b) k) (length s.mem ∷ s.at k) (s.at k);
+  }
+
+abbrev pub empty : State
+empty = record { mem = []; at = λ k. []; }
+
+abbrev pub begin : W.Basis → State
+begin = inc empty
+
+abbrev pub Bounded : ℕ → W.History → Type 0
+Bounded c [] = Unit
+Bounded c (a ∷ h) = Indices c a × Bounded c h
+
+abbrev pub Ready : ℕ → ℕ → W.History → State → Type 0
+Ready m c h s =
+    (0 < m) × (m ≤ 16384) × (m ≤ c) × (c < 2 ^ 32) × W.Ordered m h × Bounded c h ×
+    (s.mem ≡ W.blocks h) × ((k : ℕ) → s.at k ≡ offsets m k h) × (length s.mem ≤ limit)
+
+pub count : (m c : ℕ) (h : W.History) (s : State) → Ready m c h s →
+    length s.mem ≡ length h * m
+count m c h s ok = ap length ok.6 ∙ W.size m h ok.4
+
+pub append : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis) → Ready m c h s →
+    length b ≡ m → Indices c b → length s.mem + m ≤ limit → Fresh h b →
+    Ready m c (b ∷ h) (inc s b)
+append m c h s b ok len valid room fresh =
+    let pack = ap (◌++ b) ok.6 in
+    let addr = count m c h s ok in
+    let order : W.Ordered m (b ∷ h) = (len,fresh,ok.4) in
+    (ok.0,ok.1,ok.2,ok.3,order,(valid,ok.5),pack,
+     (λ k. rw (addr,ok.7 k) refl),
+     omega only (ap length pack,W.size m (b ∷ h) order,N.suc-mul (length h) m,addr,room))
+
+pub initialized : (b : W.Basis) (c : ℕ) → 0 < length b → length b ≤ 16384 →
+    length b ≤ c → c < 2 ^ 32 → Indices c b → Ready (length b) c [ b ] (begin b)
+initialized b c pos size fit cols legal =
+    append (length b) c [] empty b (pos,size,fit,cols,tt,tt,refl,λ _. refl,omega)
+        refl legal (omega only size) tt
+
+abbrev pub prior : State → W.Basis → List ℕ
+prior s b = s.at (key b)
+
+abbrev pub used : State → W.Basis → ℕ
+used s b = length (prior s b)
+
+abbrev pub buffer : State → W.Basis → R.Vec
+buffer s b = gather (length b) s.mem (prior s b)
+
+pub snapshot : (c : ℕ) (h : W.History) (s : State) (b : W.Basis) →
+    Ready (length b) c h s →
+    let sub = select (key b) h in
+    (used s b ≡ length sub) × (used s b ≤ length h) ×
+    (length (buffer s b) ≡ used s b * length b) ×
+    W.Ordered (length b) sub × W.Packed (length b) sub (buffer s b) ×
+    (buffer s b ≡ W.blocks sub)
+snapshot c h s b ok =
+    let m = length b in let k = key b in let sub = select k h in
+    let whole = (W.prefix m h s.mem ok.4).1 (λ j _. ap (λ v. R.at v j) ok.6) in
+    let copy = copied m k h s.mem ok.4 whole in
+    let ord = ordered m k h ok.4 in
+    let size = ap length (ok.7 k) ∙ copy.0 in
+    let eq = ap (gather m s.mem) (ok.7 k) ∙ copy.2 in
+    (size,omega only (size,copy.1),
+     ap length eq ∙ W.size m sub ord ∙ ap (◌* m) (sym size),
+     ord,(W.prefix m sub (buffer s b) ord).1 (λ j _. ap (λ v. R.at v j) eq),eq)
+
+pub workspace : (c : ℕ) (h : W.History) (s : State) (b : W.Basis) →
+    Ready (length b) c h s → length s.mem + length b ≤ limit →
+    ((used s b * length b + length b) * 4 ≤ 4194304) ×
+    (length (buffer s b) + length b ≤ limit)
+workspace c h s b ok budget =
+    let layout = snapshot c h s b ok in
+    let small = N.mul-le-mul_right (length b) layout.1 in
+    let addr = count (length b) c h s ok in
+    (omega only (small,addr,budget),omega only (small,addr,budget,layout.2))
+
+-- Reuse the exact same/Fresh/Repeated definitions as tableau's
+-- specification via PhaseTwoTrial. used counts just the copied blocks.
+pub lookup : (c : ℕ) (h : W.History) (s : State) (b : W.Basis) →
+    Ready (length b) c h s → T.Fresh (buffer s b) b (used s b) ↔ Fresh h b
+lookup c h s b ok =
+    let layout = snapshot c h s b ok in let mem = buffer s b in
+    let found = W.roster b (select (key b) h) mem layout.3 layout.4 in
+    let as-words = T.freshness mem b (used s b) in
+    (λ f. (entire h b).0 (found.0 (subst (R.Fresh b mem) layout.0 (as-words.0 f))),
+     λ f. as-words.1 (subst (R.Fresh b mem) (sym layout.0) (found.1 ((entire h b).1 f))))
+
+-- Recompute the host's repeated ||= same over all prior blocks,
+-- independently of the code returned by admit_basis.
+abbrev pub seen : R.Vec → W.Basis → ℕ → Bool
+seen mem b zero = false
+seen mem b (suc i) = seen mem b i || T.same mem (i * length b) b (length b)
+
+pub fresh : (mem : R.Vec) (b : W.Basis) (k : ℕ) → seen mem b k ≡ false ↔ T.Fresh mem b k
+fresh mem b zero = (λ _ i hi. absurd (omega only hi),λ _. refl)
+fresh mem b (suc k) =
+    let prev = fresh mem b k in
+    (λ h i hi. elim (ℕ_discrete i k) [
+       yes here ↦ rw here grind
+     | no earlier ↦ prev.0 grind i (omega only (hi,earlier)) ],
+     λ f. grind (prev.1 (λ i hi. f i (omega only hi)),f k omega))
+
+pub repeated : (mem : R.Vec) (b : W.Basis) (k : ℕ) → seen mem b k ≡ true ↔ T.Repeated mem b k
+repeated mem b zero =
+    (λ h. absurd (false≢true h),λ h. absurd (omega only h.1))
+repeated mem b (suc k) =
+    let prev = repeated mem b k in
+    (λ h. if-old (seen mem b k) refl h prev.0,
+     λ hit. elim (ℕ_discrete hit.0 k) [
+       yes here ↦ grind (rw here at hit.2)
+     | no earlier ↦
+         let e = prev.1 (hit.0,omega only (hit.1,earlier),hit.2) in grind ])
+  where
+    if-old : (old : Bool) → seen mem b k ≡ old →
+        seen mem b (suc k) ≡ true → (seen mem b k ≡ true → T.Repeated mem b k) →
+        T.Repeated mem b (suc k)
+    if-old false h ok before = (k,omega,grind)
+    if-old true h ok before =
+       let hit = before h in (hit.0,omega only hit.1,hit.2)
+
+abbrev pub offer : State → W.Basis → Bool
+offer s b = not (seen (buffer s b) b (used s b))
+
+abbrev pub code : State → W.Basis → ℕ
+code s b = cond (seen (buffer s b) b (used s b)) 2 1
+
+pub reflection : (c : ℕ) (h : W.History) (s : State) (b : W.Basis) →
+    Ready (length b) c h s → (offer s b ≡ true) ↔ Fresh h b
+reflection c h s b ok =
+    let pick = lookup c h s b ok in
+    let ordered = fresh (buffer s b) b (used s b) in
+    (λ yes. pick.0 (ordered.0 grind),λ free. grind (ordered.1 (pick.1 free)))
+
+pub prefilter : (c : ℕ) (h : W.History) (s : State) (b : W.Basis) →
+    Ready (length b) c h s →
+    (seen (buffer s b) b (used s b) ≡ seen s.mem b (length h)) ×
+    (offer s b ≡ W.fresh h b)
+prefilter c h s b ok =
+    let whole = (W.prefix (length b) h s.mem ok.4).1 (λ j _. ap (λ v. R.at v j) ok.6) in
+    let full = W.roster b h s.mem ok.4 whole in
+    let flat = T.freshness s.mem b (length h) in
+    let p = reflection c h s b ok in let q = P.fresh_iff P.basisEq h b in
+    let prior = fresh s.mem b (length h) in
+    let to : offer s b ≡ true → seen s.mem b (length h) ≡ false = λ pass.
+        prior.1 (flat.1 (full.1 (p.0 pass))) in
+    let from' : seen s.mem b (length h) ≡ false → offer s b ≡ true = λ pass.
+        p.1 (full.0 (flat.0 (prior.0 pass))) in
+    let yes : offer s b ≡ true → W.fresh h b ≡ true = λ pass. q.1 (p.0 pass) in
+    let no : W.fresh h b ≡ true → offer s b ≡ true = λ pass. p.1 (q.0 pass) in
+    (grind (to,from'),grind (yes,no))
+
+-- The exact exchange side condition of tableau.specs.Legal. This
+-- checks the entering column against the others. It need not assume
+-- every prior basis is a permutation of a particular column set.
+abbrev pub Legal : W.Basis → ℕ → ℕ → ℕ → Type 0
+Legal b leave c count = (i : ℕ) → i < count →
+    (R.at b i < c) × (R.at b i ≡ R.at b leave → i ≡ leave)
+
+abbrev pub inspect : W.Basis → ℕ → ℕ → ℕ → Bool
+inspect b leave c zero = true
+inspect b leave c (suc i) = inspect b leave c i &&
+    (ltb (R.at b i) c && (eqb i leave || not (eqb (R.at b i) (R.at b leave))))
+
+pub inspected : (b : W.Basis) (leave c count : ℕ) →
+    (inspect b leave c count ≡ true) ↔ Legal b leave c count
+inspected b leave c zero = (λ _ i hi. absurd (omega only hi),λ _. refl)
+inspected b leave c (suc k) =
+    let prev = inspected b leave c k in
+    (λ ok i hi. elim (ℕ_discrete i k) [
+        yes here ↦ rw here (grind,λ eq. grind)
+      | no earlier ↦ prev.0 grind i (omega only (hi,earlier)) ],
+     λ good. grind (prev.1 (λ i hi. good i (omega only hi)),(good k omega).0,(good k omega).1))
+
+abbrev pub Admissible : R.Vec → W.Basis → ℕ → ℕ → ℕ → Type 0
+Admissible mem b n leave c =
+    (length b ≤ 16384) × (n ≤ 16384) × (leave < length b) ×
+    (length mem ≡ n * length b) × Legal b leave c (length b)
+
+-- Four guarantees of admit_basis in tableau/src/main.rt.
+abbrev pub Contract : R.Vec → W.Basis → ℕ → ℕ → ℕ → ℕ → Type 0
+Contract mem b n leave c r =
+    (r ≤ 2) × ((0 < r) ↔ Admissible mem b n leave c) ×
+    (r ≡ 1 → T.Fresh mem b n) × (r ≡ 2 → T.Repeated mem b n)
+
+abbrev pub gate : ℕ → ℕ → State → W.Basis → ℕ → Bool
+gate m c s b leave = eqb (length b) m && ltb leave m &&
+    leb (length s.mem + m) limit && leb (used s b) 16384 && inspect b leave c m
+
+pub shape : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis) (leave : ℕ) →
+    Ready m c h s → (gate m c s b leave ≡ true) ↔
+      ((length b ≡ m) × (length s.mem + m ≤ limit) ×
+       Admissible (buffer s b) b (used s b) leave c)
+shape m c h s b leave ok =
+    (λ live. let len : length b ≡ m = grind in
+       let snap = snapshot c h s b (subst (λ n. Ready n c h s) (sym len) ok) in
+       (len,grind,(omega only (len,ok.1),grind,omega only (len,exit live),
+          snap.2,rw len ((inspected b leave c m).0 grind))),
+     λ ready.
+        let len = ready.0 in let legal = ready.2.4 in
+        let pass = (inspected b leave c m).1 (subst (Legal b leave c) len legal) in
+        grind (pass,ready.1,ready.2.1,ready.2.2,len))
+  where
+    exit : gate m c s b leave ≡ true → leave < m
+    exit go = grind
+
+pub kernel : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis) (leave r : ℕ) →
+    Ready m c h s → gate m c s b leave ≡ true →
+    Contract (buffer s b) b (used s b) leave c r → r ≡ code s b
+kernel m c h s b leave r ok gate-ok issued =
+    let pos = issued.1.1 ((shape m c h s b leave ok).0 gate-ok).2 in
+    elim (ℕ_discrete r 1) [
+      yes one ↦ rw ((fresh (buffer s b) b (used s b)).1 (issued.2 one)) one
+    | no more ↦
+        let two : r ≡ 2 = omega only (pos,issued.0,more) in
+        rw ((repeated (buffer s b) b (used s b)).1 (issued.3 two)) two ]
+
+-- Receipt fields are result, the prior blocks and candidate observed
+-- after the call (in that order), and the caller's current candidate.
+-- Read-back and equality are over full vectors, including their length.
+abbrev pub Receipt : Type 0
+Receipt = ℕ × R.Vec × W.Basis × W.Basis
+
+abbrev pub ticket : State → W.Basis → ℕ → Receipt
+ticket s b r = (r,buffer s b,b,b)
+
+abbrev pub echo : State → W.Basis → Receipt → Bool
+echo s b r = eqb r.0 (code s b) &&
+    decide (P.basisEq r.1 (buffer s b)) && decide (P.basisEq r.2 b) && decide (P.basisEq r.3 b)
+
+pub echoed : (s : State) (b : W.Basis) (r : Receipt) →
+    (echo s b r ≡ true) ↔ (r ≡ ticket s b (code s b))
+echoed s b (v,a,y,z) =
+    let x = decide_iff (P.basisEq a (buffer s b)) in
+    let p = decide_iff (P.basisEq y b) in let q = decide_iff (P.basisEq z b) in
+    (λ ok.
+       let v' : v ≡ code s b = grind in
+       let a' = x.0 grind in let y' = p.0 grind in let z' = q.0 grind in
+       rw (v',a',y',z') refl,
+     λ eq.
+       let v' = ap (λ t. t.0) eq in let a' = ap (λ t. t.1) eq in
+       let y' = ap (λ t. t.2) eq in let z' = ap (λ t. t.3) eq in
+       grind (v',x.1 a',p.1 y',q.1 z'))
+
+-- None denotes a blocked strict request, including a missing export,
+-- a trap or a non-integral/malformed argument. It is distinct from
+-- some false, which is a confirmed repeat. No caller-owned row or
+-- shared Wasm view is retained by the immutable history.
+abbrev pub visit : ℕ → ℕ → State → W.Basis → ℕ → Option Receipt → Option Bool
+visit m c s b leave none = none
+visit m c s b leave (some r) =
+    cond (gate m c s b leave && echo s b r) (some (eqb r.0 1)) none
+
+pub decision : (m c : ℕ) (s : State) (b : W.Basis) (leave : ℕ) (raw : Option Receipt) (v : Bool) →
+    (visit m c s b leave raw ≡ some v) ↔
+    ((gate m c s b leave ≡ true) × (raw ≡ some (ticket s b (code s b))) × (v ≡ offer s b))
+decision m c s b leave none v =
+    (λ h. absurd (none-ne-some v h),λ h. absurd (none-ne-some _ h.1))
+decision m c s b leave (some r) v =
+    let pass = gate m c s b leave && echo s b r in
+    let eq : eqb (code s b) 1 ≡ offer s b = grind in
+    (λ yes.
+       let step = paid pass yes in
+       let kept = (echoed s b r).0 (by-echo step.0) in
+       (by-gate step.0,ap some kept,sym step.1 ∙ ap (λ t. eqb t.0 1) kept ∙ eq),
+     λ h.
+       let kept = some_inj.0 h.1 in
+       let ack = (echoed s b r).1 kept in
+       rw (h.0,ack) (ap some (ap (λ t. eqb t.0 1) kept ∙ eq ∙ sym h.2)))
+  where
+    paid : (pass : Bool) → cond pass (some (eqb r.0 1)) none ≡ some v →
+        (pass ≡ true) × (eqb r.0 1 ≡ v)
+    paid false h = absurd (none-ne-some v h)
+    paid true h = (refl,some_inj.0 h)
+    by-echo : gate m c s b leave && echo s b r ≡ true → echo s b r ≡ true
+    by-echo h = grind
+    by-gate : gate m c s b leave && echo s b r ≡ true → gate m c s b leave ≡ true
+    by-gate h = grind
+
+pub blocked : (m c : ℕ) (s : State) (b : W.Basis) (leave : ℕ) (raw : Option Receipt) →
+    (visit m c s b leave raw ≡ none) ↔
+      ((gate m c s b leave ≡ false) ⊎ (raw ≢ some (ticket s b (code s b))))
+blocked m c s b leave raw =
+    (λ h. split (gate m c s b leave) refl h,
+     λ why. inspect-result (visit m c s b leave raw) refl why)
+  where
+    split : (x : Bool) → gate m c s b leave ≡ x → visit m c s b leave raw ≡ none →
+        ((gate m c s b leave ≡ false) ⊎ (raw ≢ some (ticket s b (code s b))))
+    split false eq h = inl eq
+    split true eq h = inr (λ witness. none-ne-some _ (sym h ∙
+        (decision m c s b leave raw (offer s b)).1 (eq,witness,refl)))
+    inspect-result : (x : Option Bool) → visit m c s b leave raw ≡ x →
+        ((gate m c s b leave ≡ false) ⊎ (raw ≢ some (ticket s b (code s b)))) → x ≡ none
+    inspect-result none eq why = refl
+    inspect-result (some v) eq why =
+        let h = (decision m c s b leave raw v).0 eq in
+        elim why [ inl off ↦ absurd (true≢false (sym h.0 ∙ off)) | inr bad ↦ absurd (bad h.1) ]
+
+-- With intact word buffers the four kernel guarantees suffice for
+-- acceptance. Conversely, even an arbitrary reply must reproduce the
+-- result of the full ordered search before it can issue a Boolean.
+pub issued : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis) (leave r : ℕ) →
+    Ready m c h s → gate m c s b leave ≡ true →
+    Contract (buffer s b) b (used s b) leave c r →
+    visit m c s b leave (some (ticket s b r)) ≡ some (W.fresh h b)
+issued m c h s b leave r ok pre cert =
+    let h' = (shape m c h s b leave ok).0 pre in
+    let full = (prefilter c h s b (subst (λ n. Ready n c h s) (sym h'.0) ok)).1 in
+    (decision m c s b leave (some (ticket s b r)) (W.fresh h b)).1
+       (pre,ap (λ v. some (ticket s b v)) (kernel m c h s b leave r ok pre cert),sym full)
+
+abbrev pub commit : State → W.Basis → Option Bool → State
+commit s b none = s
+commit s b (some false) = s
+commit s b (some true) = inc s b
+
+abbrev pub record-if : W.History → W.Basis → Bool → W.History
+record-if h b v = cond v (b ∷ h) h
+
+pub accepted : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis)
+    (leave : ℕ) (raw : Option Receipt) (v : Bool) → Ready m c h s →
+    visit m c s b leave raw ≡ some v →
+    (v ≡ W.fresh h b) × Ready m c (record-if h b v) (commit s b (some v))
+accepted m c h s b leave raw v ok hit =
+    let e = (decision m c s b leave raw v).0 hit in
+    let q = (shape m c h s b leave ok).0 e.0 in
+    let full = (prefilter c h s b (subst (λ n. Ready n c h s) (sym q.0) ok)).1 in
+    (e.2 ∙ full,update v q.0 (λ i hi. (q.2.4 i hi).0) q.1 (e.2 ∙ full))
+  where
+    update : (flag : Bool) → length b ≡ m → Indices c b → length s.mem + m ≤ limit →
+        flag ≡ W.fresh h b → Ready m c (record-if h b flag) (commit s b (some flag))
+    update false len legal room eq = ok
+    update true len legal room eq = append m c h s b ok len legal room
+        ((P.fresh_iff P.basisEq h b).0 (sym eq))
+
+pub unchanged : (m c : ℕ) (s : State) (b : W.Basis) (leave : ℕ) (raw : Option Receipt) →
+    (visit m c s b leave raw ≢ some true) →
+    commit s b (visit m c s b leave raw) ≡ s
+unchanged m c s b leave raw = by-case (visit m c s b leave raw)
+  where
+    by-case : (r : Option Bool) → r ≢ some true → commit s b r ≡ s
+    by-case none h = refl
+    by-case (some false) h = refl
+    by-case (some true) h = absurd (h refl)
+
+pub cycle : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis)
+    (leave used limit : ℕ) (raw : Option Receipt) → Ready m c h s →
+    visit m c s b leave raw ≡ some false →
+    (P.visit P.basisEq h b 2 ≡ 0) × (P.commit_step used limit (W.fresh h b) ≡ used)
+cycle m c h s b leave used limit raw ok hit =
+    let eq = (accepted m c h s b leave raw false ok hit).0 in
+    P.cycle_free P.basisEq h b used limit
+        (λ free. false≢true (eq ∙ (P.fresh_iff P.basisEq h b).1 free))
+
+-- The insertion precedes any later refactor or pivot. Failure of that
+-- later operation cannot make the identical proposal fresh again.
+pub retained : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis)
+    (i j : ℕ) (first second : Option Receipt) → Ready m c h s →
+    visit m c s b i first ≡ some true → visit m c (inc s b) b j second ≢ some true
+retained m c h s b i j first second ok hit again =
+    let stored = (accepted m c h s b i first true ok hit).1 in
+    let yes = (accepted m c (b ∷ h) (inc s b) b j second true stored again).0 in
+    ((P.fresh_iff P.basisEq (b ∷ h) b).0 (sym yes)).0 refl
+
+-- The physical query uses equality of binary64 keys. For every
+-- previously initialized snapshot this selects exactly its recorded
+-- slot, including in the presence of collisions.
+abbrev pub indices : ℕ → W.Basis → W.History → List ℕ
+indices m b [] = []
+indices m b (a ∷ h) =
+    cond (eqb (scan a m) (scan b m)) (length h * m ∷ indices m b h) (indices m b h)
+
+pub addresses : (m c : ℕ) (b : W.Basis) (h : W.History) → c < 2 ^ 32 → m ≤ 16384 →
+    length b ≡ m → Indices c b → W.Ordered m h → Bounded c h →
+    indices m b h ≡ offsets m (key b) h
+addresses m c b [] hc small len legal ord bounded = refl
+addresses m c b (a ∷ h) hc small len legal ord bounded =
+    let ih = addresses m c b h hc small len legal ord.2 bounded.1 in
+    let eq = keys c a b hc (omega only (ord.0,small)) (omega only (len,small)) bounded.0 legal in
+    let left = ap (scan a) ord.0 in let right = ap (scan b) len in
+    let flags : eqb (scan a m) (scan b m) ≡ eqb (key a) (key b) =
+      elim (ℕ_discrete (key a) (key b)) [
+        yes x ↦ (eqb-eq-true_iff _ _).1 (sym left ∙ eq.1 x ∙ right) ∙ sym ((eqb-eq-true_iff _ _).1 x)
+      | no y ↦ (eqb-eq-false_iff _ _).1 (λ x. y (eq.0 (left ∙ x ∙ sym right))) ∙
+               sym ((eqb-eq-false_iff _ _).1 y) ] in
+    rw (flags,ih) refl
+
+pub mapped : (m c : ℕ) (h : W.History) (s : State) (b : W.Basis) →
+    Ready m c h s → length b ≡ m → Indices c b → prior s b ≡ indices m b h
+mapped m c h s b ok len legal =
+    ok.7 (key b) ∙ sym (addresses m c b h ok.3 ok.1 len legal ok.4 ok.5)
+
+-- A sequence may contain several repeats. A strict absence of evidence
+-- aborts it instead of silently skipping an entering column.
+abbrev pub Request : Type 0
+Request = W.Basis × ℕ × Option Receipt
+
+abbrev pub next : State → W.Basis → Bool → State
+next s b v = commit s b (some v)
+
+abbrev pub full : W.History → List Request → List Bool × W.History
+full h [] = ([],h)
+full h (q ∷ qs) =
+    let v = W.fresh h q.0 in let tail = full (record-if h q.0 v) qs in
+    (v ∷ tail.0,tail.1)
+
+abbrev pub Trace : ℕ → ℕ → State → List Request → List Bool → State → Type 0
+Trace m c s [] vs last = (vs ≡ []) × (s ≡ last)
+Trace m c s (q ∷ qs) [] last = ⊥
+Trace m c s (q ∷ qs) (v ∷ vs) last =
+    (visit m c s q.0 q.1 q.2 ≡ some v) × Trace m c (next s q.0 v) qs vs last
+
+pub replay : (m c : ℕ) (h : W.History) (s : State) (qs : List Request)
+    (vs : List Bool) (last : State) → Ready m c h s → Trace m c s qs vs last →
+    (vs ≡ (full h qs).0) × Ready m c (full h qs).1 last
+replay m c h s [] vs last ok log = (log.0,subst (Ready m c h) log.1 ok)
+replay m c h s (q ∷ qs) [] last ok log = absurd log
+replay m c h s (q ∷ qs) (v ∷ vs) last ok log =
+    let hit = accepted m c h s q.0 q.1 q.2 v ok log.0 in
+    let more = replay m c (record-if h q.0 v) (next s q.0 v) qs vs last hit.1 log.1 in
+    let eq = ap (λ t. full (record-if h q.0 t) qs) hit.0 in
+    (ap₂ ◌∷◌ hit.0 (more.0 ∙ ap (λ t. t.0) eq),
+       subst (λ t. Ready m c t last) (ap (λ t. t.1) eq) more.1)
+
+pub history : (m c : ℕ) (initial : W.Basis) (qs : List Request)
+    (vs : List Bool) (last : State) → length initial ≡ m → 0 < m → m ≤ 16384 →
+    m ≤ c → c < 2 ^ 32 → Indices c initial → Trace m c (begin initial) qs vs last →
+    let answer = full [ initial ] qs in
+    (vs ≡ answer.0) × W.Ordered m answer.1 × (last.mem ≡ W.blocks answer.1) ×
+    (length last.mem ≡ length answer.1 * m) ×
+    ((b : W.Basis) → length b ≡ m → Indices c b → prior last b ≡ indices m b answer.1)
+history m c initial qs vs last len pos small fit cols legal trace =
+    let start = initialized initial c (omega only (pos,len)) (omega only (len,small))
+          (omega only (fit,len)) cols legal in
+    let proof = replay m c [ initial ] (begin initial) qs vs last
+          (subst (λ n. Ready n c [ initial ] (begin initial)) len start) trace in
+    let final = (full [ initial ] qs).1 in
+    (proof.0,proof.1.4,proof.1.6,count m c final last proof.1,
+     λ b. mapped m c final last b proof.1)
+
+pub capacity : (m c : ℕ) (s : State) (b : W.Basis) (leave : ℕ) (raw : Option Receipt) →
+    (limit < length s.mem + m) ⊎ (16384 < used s b) ⊎ (length b ≢ m) ⊎ (m ≤ leave) →
+    visit m c s b leave raw ≡ none
+capacity m c s b leave raw bad =
+    (blocked m c s b leave raw).1 (inl (elim bad [
+       inl full ↦ grind
+     | inr rest ↦ elim rest [
+          inl large ↦ grind
+        | inr shape ↦ elim shape [ inl size ↦ grind | inr outside ↦ grind ] ] ]))
+
+pub damage : (m c : ℕ) (s : State) (b : W.Basis) (leave : ℕ) (r : Receipt) →
+    ((r.0 ≢ code s b) ⊎ (r.1 ≢ buffer s b) ⊎ (r.2 ≢ b) ⊎ (r.3 ≢ b)) →
+    visit m c s b leave (some r) ≡ none
+damage m c s b leave r bad =
+    (blocked m c s b leave (some r)).1 (inr λ eq.
+        let same = some_inj.0 eq in
+        elim bad [
+          inl code ↦ code (ap (λ t. t.0) same)
+        | inr rest ↦ elim rest [
+             inl changed ↦ changed (ap (λ t. t.1) same)
+           | inr current ↦ elim current [
+                 inl changed ↦ changed (ap (λ t. t.2) same)
+               | inr changed ↦ changed (ap (λ t. t.3) same) ] ] ])
+
+-- Start [2,1], then an unrelated key, then the permutation [1,2].
+-- The next comparison with [1,2] must read the original offsets 0,4,
+-- including the older collision. A trap, a zero, an unconfirmed repeat,
+-- a changed candidate and a duplicate entering column issue no Boolean.
+abbrev pub mixed : State
+mixed = inc (begin [ 2,1 ]) [ 0,1 ]
+
+abbrev pub permuted : State
+permuted = inc mixed [ 1,2 ]
+
+pub collisions :
+    (key [ 2,1 ] ≡ key [ 1,2 ]) ×
+    (prior mixed [ 1,2 ] ≡ [ 0 ]) ×
+    (visit 2 3 mixed [ 1,2 ] 0 (some (1,[ 2,1 ],[ 1,2 ],[ 1,2 ])) ≡ some true) ×
+    (permuted.mem ≡ [ 2,1,0,1,1,2 ]) ×
+    (prior permuted [ 1,2 ] ≡ [ 4,0 ]) ×
+    (buffer permuted [ 1,2 ] ≡ [ 2,1,1,2 ]) ×
+    (visit 2 3 permuted [ 1,2 ] 1 (some (2,[ 2,1,1,2 ],[ 1,2 ],[ 1,2 ])) ≡ some false) ×
+    (visit 2 3 permuted [ 2,1 ] 0 (some (2,[ 2,1,1,2 ],[ 2,1 ],[ 2,1 ])) ≡ some false)
+unfolding decide List-discrete ℕ_discrete
+collisions = (refl,refl,refl,refl,refl,refl,refl,refl)
+
+pub refusals :
+    (visit 2 3 mixed [ 1,2 ] 0 none ≡ none) ×
+    (visit 2 3 mixed [ 1,2 ] 0 (some (0,[ 2,1 ],[ 1,2 ],[ 1,2 ])) ≡ none) ×
+    (visit 2 3 mixed [ 1,2 ] 0 (some (2,[ 2,1 ],[ 1,2 ],[ 1,2 ])) ≡ none) ×
+    (visit 2 3 mixed [ 1,2 ] 0 (some (1,[ 1,2 ],[ 1,2 ],[ 1,2 ])) ≡ none) ×
+    (visit 2 3 mixed [ 1,2 ] 0 (some (1,[ 2,1 ],[ 2,1 ],[ 1,2 ])) ≡ none) ×
+    (visit 2 3 mixed [ 1,2 ] 0 (some (1,[ 2,1 ],[ 1,2 ],[ 1,0 ])) ≡ none) ×
+    (visit 2 3 mixed [ 1,1 ] 0 (some (1,[],[ 1,1 ],[ 1,1 ])) ≡ none) ×
+    (visit 2 3 mixed [ 1,3 ] 0 (some (1,[],[ 1,3 ],[ 1,3 ])) ≡ none)
+unfolding decide List-discrete ℕ_discrete
+refusals = (refl,refl,refl,refl,refl,refl,refl,refl)
+
+-- Each enumerated slot is aligned, disjoint from earlier slots and
+-- wholly contained in the initialized prefix. No zero padding of a
+-- short subarray is needed to justify the comparison.
+abbrev pub Slices : ℕ → ℕ → List ℕ → Type 0
+Slices m cells [] = Unit
+Slices m cells (i ∷ is) =
+    (i + m ≤ cells) × ((k : ℕ) × (i ≡ k * m)) × Slices m i is
+
+pub enlarge : (m a b : ℕ) (is : List ℕ) → a ≤ b → Slices m a is → Slices m b is
+enlarge m a b [] le ok = tt
+enlarge m a b (i ∷ is) le ok = (omega only (le,ok.0),ok.1,ok.2)
+
+pub slices : (m k : ℕ) (h : W.History) → Slices m (length h * m) (offsets m k h)
+slices m k [] = tt
+slices m k (a ∷ h) =
+    let tail = slices m k h in let count = N.suc-mul (length h) m in
+    elim (ℕ_discrete (key a) k) [
+      yes eq ↦ rw ((eqb-eq-true_iff (key a) k).1 eq)
+          (omega only count,(length h,refl),tail)
+    | no ne ↦ rw ((eqb-eq-false_iff (key a) k).1 ne)
+          (enlarge m (length h * m) (length (a ∷ h) * m) (offsets m k h) (omega only count) tail) ]
+
+pub spans : (m c : ℕ) (s : State) (h : W.History) (b : W.Basis) → Ready m c h s →
+    Slices m (length s.mem) (prior s b)
+spans m c s h b ok = rw (ok.7 (key b),count m c h s ok) (slices m (key b) h)
+
+-- Doubling is only attempted on equality. If the capacity was clipped
+-- to maxCells, the last partially fitting block is never written.
+abbrev pub Allocated : ℕ → ℕ → ℕ → Type 0
+Allocated m cells cap =
+    (m ≤ cells) × (cells ≤ cap) × (cap ≤ limit) × ((cap ≡ limit) ⊎ ((k : ℕ) × (cap ≡ k * m)))
+
+abbrev pub grow : ℕ → ℕ → ℕ
+grow cells cap = cond (eqb cells cap) (min limit (cells * 2)) cap
+
+pub space : (m : ℕ) → m ≤ 16384 → Allocated m m (8 * m)
+space m size = (omega,omega,omega only size,inr (8,refl))
+
+pub room : (m k cap : ℕ) → Allocated m (k * m) cap → k * m + m ≤ limit →
+    Allocated m (k * m + m) (grow (k * m) cap)
+room m k cap ok live =
+    let cells = k * m in
+    elim (ℕ_discrete cells cap) [
+      no spare ↦
+        let fits : cells + m ≤ cap = elim ok.3 [
+          inl full ↦ omega only (full,live)
+        | inr multiple ↦
+            let less : k < multiple.0 = elim (dec_le multiple.0 k) [
+                 yes early ↦ absurd (omega only (multiple.1,N.mul-le-mul_right m early,ok.1,spare))
+               | no later ↦ omega only later ] in
+            omega only (multiple.1,N.suc-mul k m,N.mul-le-mul_right m less) ] in
+        rw ((eqb-eq-false_iff cells cap).1 spare) (omega,fits,ok.2,ok.3)
+    | yes full ↦
+        let grown = min limit (cells * 2) in
+        let room : cells + m ≤ grown = N.le-min live (omega only ok.0) in
+        let layout : (grown ≡ limit) ⊎ ((j : ℕ) × (grown ≡ j * m)) =
+           elim (dec_le limit (cells * 2)) [
+             yes clipped ↦ inl (N.min-eq_left clipped)
+           | no exact ↦ inr (2 * k,N.min-eq_right (omega only exact) ∙
+               N.mul_comm cells 2 ∙ sym (N.mul_assoc 2 k m)) ] in
+        rw ((eqb-eq-true_iff cells cap).1 full)
+            (omega,room,N.min-le_left limit (cells * 2),layout) ]

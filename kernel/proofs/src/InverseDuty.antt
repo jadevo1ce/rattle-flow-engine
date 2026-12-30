@@ -1,0 +1,234 @@
+-- One original, complete signed heat equation. The fixed pin and
+-- all constants outside the selected branch are in the same units.
+-- Variable means a branch, even if several temperatures occur in it.
+use Flow.HeatFeedbackRows as H
+use Flow.ThermalTransfer as T
+use native.Rat as Q
+from Prim.Native.Nat use ℕ
+from native.Decide use ℕ_discrete
+from native.Rat use ℚ, 𝟘, 𝟙, nat, neg, inv, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, computes, sound
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌↔◌, ◌≢◌, ite, if_pos, if_neg
+from std.Option use Option, some, none, some_inj, none-ne-some
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, ◌∙◌
+
+abbrev pub total : List ℚ → ℚ
+total [] = 𝟘
+total (x ∷ xs) = x + total xs
+
+abbrev pub solve : List ℚ → List ℚ → ℚ → ℚ
+solve before after pin = pin - total (before ++ after)
+
+move : (before after : List ℚ) (q : ℚ) →
+    total (before ++ (q ∷ after)) ≡ q + total (before ++ after)
+move [] after q = refl
+move (a ∷ more) after q =
+    let b = total (more ++ after) in
+    ap (a +◌) (move more after q) ∙ sym (Q.add_assoc a q b)
+    ∙ ap (◌+ b) (Q.add_comm a q) ∙ Q.add_assoc q a b
+
+pub inverse : (before after : List ℚ) (pin q : ℚ) →
+    total (before ++ (q ∷ after)) ≡ pin ↔ q ≡ solve before after pin
+inverse before after pin q =
+    let s = total (before ++ after) in
+    let shift = move before after q in
+    let up = Q.add_assoc q s (neg s) ∙ ap (q +◌) (Q.add-neg s) ∙ Q.add-zero q in
+    let down = Q.add_assoc pin (neg s) s ∙ ap (pin +◌) (Q.add_comm (neg s) s ∙ Q.add-neg s)
+        ∙ Q.add-zero pin in
+    ((λ h. sym up ∙ ap (◌- s) (sym shift ∙ h)), λ h. shift ∙ ap (◌+ s) h ∙ down)
+
+-- Neither an inverse of the temperature projection nor uniqueness
+-- of a temperature vector is required. The observation is a view of
+-- an exact solution, never fed back through the heat formula.
+abbrev pub Observed : {X Y : Type 0} → (X → ℚ) → (X → Y) → Y →
+    List ℚ → List ℚ → ℚ → ℚ → Type 0
+Observed {X} f show y before after pin q =
+    (x : X) × (show x ≡ y) × (f x ≡ q) × (total (before ++ (f x ∷ after)) ≡ pin)
+
+pub independent : {X Y Z : Type 0} (f : X → ℚ) (left : X → Y) (right : X → Z) (y : Y) (z : Z)
+    (before after : List ℚ) (pin q r : ℚ) →
+    Observed f left y before after pin q → Observed f right z before after pin r →
+    (q ≡ solve before after pin) × (q ≡ r)
+independent f left right y z before after pin q r a b =
+    let l = sym a.2 ∙ (inverse before after pin (f a.0)).0 a.3 in
+    let m = sym b.2 ∙ (inverse before after pin (f b.0)).0 b.3 in
+    (l,l ∙ sym m)
+
+-- Re-evaluation at the displayed temperature satisfies the same pin
+-- exactly when projection preserves the branch heat. Recovering the
+-- contribution from the original row has no such premise.
+pub projected : {X : Type 0} (f : X → ℚ) (view : X → X) (t : X)
+    (before after : List ℚ) (pin : ℚ) →
+    total (before ++ (f t ∷ after)) ≡ pin →
+    (total (before ++ (f (view t) ∷ after)) ≡ pin) ↔ (f (view t) ≡ f t)
+projected f view t before after pin hit =
+    let old = (inverse before after pin (f t)).0 hit in
+    let now = inverse before after pin (f (view t)) in
+    ((λ ok. now.0 ok ∙ sym old),λ same. now.1 (same ∙ old))
+
+-- Connect the complete full-flow model, allowing arbitrarily many
+-- known branches on both sides of the selected occurrence.
+abbrev pub duty : H.Leg → ℚ
+duty leg = H.full-row leg.inputs leg.capacity leg.exit
+
+combined : (ls : List H.Leg) → H.combined ls ≡ total (map duty ls)
+combined [] = refl
+combined (l ∷ ls) = ap (duty l +◌) (combined ls)
+
+split : (ls rs : List H.Leg) → H.combined (ls ++ rs) ≡ total (map duty ls ++ map duty rs)
+split [] rs = combined rs
+split (l ∷ ls) rs = ap (duty l +◌) (split ls rs)
+
+pub shared : (ls rs : List H.Leg) (leg : H.Leg) (pin : ℚ) →
+    H.Closed (ls ++ (leg ∷ rs)) →
+    H.Shared (ls ++ (leg ∷ rs)) pin ↔ duty leg ≡ pin - H.combined (ls ++ rs)
+shared ls rs leg pin closed =
+    let port = H.shared-port (ls ++ (leg ∷ rs)) closed pin in
+    let eq = inverse (map duty ls) (map duty rs) pin (duty leg) in
+    let pin-eq = ap (pin -◌) (split ls rs) in
+    let all = split ls (leg ∷ rs) in
+    ((λ h. eq.0 (sym all ∙ port.1 h) ∙ sym pin-eq),
+     λ h. port.0 (all ∙ eq.1 (h ∙ pin-eq)))
+
+-- The key identifies the branch in one unchanged plan and equation.
+-- A new pin or changed neighbouring constants require a fresh record.
+abbrev pub Record : Type 0
+Record = ℕ × (m : ℚ) × (𝟘 < m) × ℚ
+
+abbrev pub reuse : Record → ℕ → ℚ → Option ℚ
+reuse r id flow =
+    ite (ℕ_discrete r.0 id) (ite (Q.ℚ_discrete r.1 flow) (some r.3) none) none
+
+pub retained : (r : Record) → reuse r r.0 r.1 ≡ some r.3
+retained r = if_pos (ℕ_discrete r.0 r.0) refl _ _
+    ∙ if_pos (Q.ℚ_discrete r.1 r.1) refl _ _
+
+pub stale : (r : Record) (id : ℕ) (flow : ℚ) →
+    (r.0 ≢ id → reuse r id flow ≡ none) × (r.1 ≢ flow → reuse r id flow ≡ none)
+stale r id flow =
+    ((λ ne. if_neg (ℕ_discrete r.0 id) ne _ _),λ ne.
+      elim (ℕ_discrete r.0 id) [
+        yes key ↦ if_pos (ℕ_discrete r.0 id) key _ _ ∙ if_neg (Q.ℚ_discrete r.1 flow) ne _ _
+      | no other ↦ if_neg (ℕ_discrete r.0 id) other _ _ ])
+
+pub accepted : (r : Record) (id : ℕ) (flow q : ℚ) →
+    reuse r id flow ≡ some q ↔ ((r.0 ≡ id) × (r.1 ≡ flow) × (r.3 ≡ q))
+accepted r id flow q =
+    ((λ hit.
+       let k : r.0 ≡ id = elim (ℕ_discrete r.0 id) [
+            yes h ↦ h | no ne ↦ absurd (none-ne-some _ (sym ((stale r id flow).0 ne) ∙ hit)) ] in
+       let m : r.1 ≡ flow = elim (Q.ℚ_discrete r.1 flow) [
+            yes h ↦ h | no ne ↦ absurd (none-ne-some _ (sym ((stale r id flow).1 ne) ∙ hit)) ] in
+       (k,m,some_inj.0 (sym (retained r) ∙ ap₂ (reuse r) k m ∙ hit))),
+     λ h. sym (ap₂ (reuse r) h.0 h.1) ∙ retained r ∙ ap some h.2)
+
+abbrev pub remember : List ℚ → List ℚ → ℚ → ℕ → (m : ℚ) → 𝟘 < m → Record
+remember before after pin id m positive = (id,m,positive,solve before after pin)
+
+pub replay : (before after : List ℚ) (pin : ℚ) (id : ℕ) (m : ℚ) (positive : 𝟘 < m)
+    (key : ℕ) (flow q : ℚ) →
+    reuse (remember before after pin id m positive) key flow ≡ some q ↔
+    ((id ≡ key) × (m ≡ flow) × (total (before ++ (q ∷ after)) ≡ pin))
+replay before after pin id m positive key flow q =
+    let check = accepted (remember before after pin id m positive) key flow q in
+    let relation = inverse before after pin q in
+    ((λ hit. let h = check.0 hit in (h.0,h.1,relation.1 (sym h.2))),
+     λ h. check.1 (h.0,h.1,sym (relation.0 h.2)))
+
+-- Reusing a duty and scaling the old per-mass coefficient are distinct
+-- operations. Only the latter models a new flow at fixed specific heat
+-- and fixed temperatures. Its equality to the old duty has a zero case.
+abbrev pub scale : Record → ℚ → ℚ
+scale r flow = flow * (r.3 / r.1)
+
+pub restores : (r : Record) → scale r r.1 ≡ r.3
+restores r =
+    Q.mul_comm r.1 (r.3 / r.1) ∙ Q.mul_assoc r.3 (inv r.1) r.1
+    ∙ ap (r.3 *◌) (Q.mul_comm (inv r.1) r.1 ∙ Q.mul-inv_of_pos r.1 r.2)
+    ∙ Q.mul-one r.3
+
+cancel : (a b c : ℚ) → c ≢ 𝟘 → a * c ≡ b * c → a ≡ b
+cancel a b c nz equal =
+    let back = λ (v : ℚ). Q.mul_assoc v c (inv c) ∙ ap (v *◌) (Q.mul-inv c nz) ∙ Q.mul-one v in
+    sym (back a) ∙ ap (◌* inv c) equal ∙ back b
+
+pub scaled : (r : Record) (c inlet outlet flow : ℚ) →
+    r.3 ≡ T.release r.1 c inlet outlet → scale r flow ≡ T.release flow c inlet outlet
+scaled r c inlet outlet flow measured =
+    let heat = T.release 𝟙 c inlet outlet in
+    let nz : r.1 ≢ 𝟘 = λ eq. r.2 (Q.≤_of_≡ _ _ eq) in
+    let same = Q.mul_comm (r.3 / r.1) r.1 ∙ restores r ∙ measured
+        ∙ T.scale-flow r.1 c inlet outlet ∙ Q.mul_comm r.1 heat in
+    ap (flow *◌) (cancel (r.3 / r.1) heat r.1 nz same) ∙ sym (T.scale-flow flow c inlet outlet)
+
+pub changed : (r : Record) (flow : ℚ) → r.1 ≢ flow →
+    (reuse r r.0 flow ≡ none) × ((scale r flow ≡ r.3) ↔ (r.3 ≡ 𝟘))
+changed r flow different =
+    let k = r.3 / r.1 in
+    ((stale r r.0 flow).1 different,
+     ((λ same. elim (Q.ℚ_discrete k 𝟘) [
+        yes zero ↦ sym (restores r) ∙ ap (r.1 *◌) zero ∙ Q.mul-zero r.1
+      | no active ↦ absurd (different (cancel r.1 flow k active (restores r ∙ sym same))) ]),
+      λ zero. ap (λ q. flow * (q / r.1)) zero
+        ∙ ap (flow *◌) (Q.zero-mul (inv r.1)) ∙ Q.mul-zero flow ∙ sym zero))
+
+-- A physical witness. At 1000 g/s, c=1, cooling to 20°C, 84°C
+-- releases 64. Halving the flow yields 32 at fixed temperatures.
+-- Raising the new inlet to 148°C can restore 64, but that is a new solve.
+abbrev pub heat : ℚ → ℚ → ℚ
+heat m t = T.release m 𝟙 t (nat 20)
+
+pub positive : 𝟘 < nat 1000
+unfolding computes
+positive bad = bad
+
+abbrev pub saved : Record
+saved = remember [] (nat 32 ∷ []) (nat 96) 7 (nat 1000) positive
+
+pub flow-example :
+    (saved.3 ≡ heat (nat 1000) (nat 84)) ×
+    (reuse saved 7 (nat 1000) ≡ some (nat 64)) ×
+    (reuse saved 7 (nat 500) ≡ none) ×
+    (reuse saved 8 (nat 1000) ≡ none) ×
+    (heat (nat 500) (nat 84) ≡ nat 32) ×
+    (heat (nat 500) (nat 148) ≡ saved.3)
+unfolding computes
+flow-example =
+    (sound refl,retained saved ∙ ap some (sound refl),
+     (stale saved 7 (nat 500)).1 (λ eq. lower (Q.≤_of_≡ _ _ eq)),
+     (stale saved 8 (nat 1000)).0 (λ eq. absurd (omega only eq)),
+     sound refl,sound refl)
+  where
+    lower : nat 500 < nat 1000
+    lower bad = bad
+
+-- With two unknown branch inlets, the same fixed pin and the same
+-- positive flows allow distinct duties for both branch identities.
+abbrev pub pair : ℚ → ℚ → ℚ
+pair a b = heat (nat 1000) a + heat (nat 1000) b
+
+pub two-unknowns :
+    (pair (nat 84) (nat 52) ≡ nat 96) ×
+    (pair (nat 52) (nat 84) ≡ nat 96) ×
+    (heat (nat 1000) (nat 84) ≡ nat 64) ×
+    (heat (nat 1000) (nat 52) ≡ nat 32) ×
+    (heat (nat 1000) (nat 84) ≢ heat (nat 1000) (nat 52)) ×
+    (¬ ((a b c d : ℚ) → pair a b ≡ nat 96 → pair c d ≡ nat 96 →
+        heat (nat 1000) a ≡ heat (nat 1000) c))
+unfolding computes
+two-unknowns =
+    let ne : heat (nat 1000) (nat 84) ≢ heat (nat 1000) (nat 52) =
+        λ eq. less (Q.≤_of_≡ _ _ eq) in
+    (sound refl,sound refl,sound refl,sound refl,ne,λ unique.
+       ne (unique (nat 84) (nat 52) (nat 52) (nat 84) (sound refl) (sound refl)))
+  where
+    less : heat (nat 1000) (nat 52) < heat (nat 1000) (nat 84)
+    less bad = bad
+
+-- A zero duty keeps its numerical value at any fixed-coefficient
+-- rescaling. A changed mass still invalidates the record itself.
+pub idle : (r : Record) (flow : ℚ) → r.3 ≡ 𝟘 → r.1 ≢ flow →
+    (scale r flow ≡ 𝟘) × (reuse r r.0 flow ≡ none)
+idle r flow zero different =
+    let h = changed r flow different in
+    (h.1.1 zero ∙ zero,h.0)

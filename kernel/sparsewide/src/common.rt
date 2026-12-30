@@ -1,0 +1,414 @@
+// The multiword descent and its Lehmer bound follow limbgcd. All
+// helpers below work on an explicit active prefix, never on a cell tail.
+ghost { from native.List use get_or };
+ghost { from Rattle.sparsewide.specs.Cell use low, power, radix, mag, tag, Valid };
+ghost { from Rattle.sparsewide.specs.Common use common, good, safe };
+
+// One subtraction of a digit product. Biasing by B*(B-1) keeps
+// every intermediate between 0 and B²-1, including the final borrow.
+fn digit(x: u32, y: u32, q: u32, borrow: u32) -> (u32, u32)
+    ensures { x + radix * result.1 ≡ y * q + borrow + result.0 }
+{
+    let p = (y as u64) * (q as u64);
+    let z = (x as u64) + 18446744069414584320 - p - (borrow as u64);
+    ((z % 4294967296) as u32, (4294967295 - z / 4294967296) as u32)
+}
+
+fn trim(a: &[u32], n: usize) -> usize
+    requires { n ≤ length a.now }
+    ensures size { result ≤ n }
+    ensures same { low a.now result ≡ low a.now n }
+    ensures top { 0 < result → 0 < get_or a.now (result - 1) 0 }
+{
+    let mut i = n;
+    while i > 0 {
+        if a[i - 1] != 0 { return i; }
+        i -= 1;
+    }
+    0
+}
+
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { low a.now n < power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ low b.now n ≤ low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+fn block(a: &mut [u32], b: &[u32], m: usize, shift: usize, q: u32) -> u32
+    requires { m + shift ≤ length a.old × m ≤ length b.now }
+    ensures change {
+        low a.old (m + shift) + power (m + shift) * result
+        ≡ low a.new (m + shift) + power shift * q * low b.now m
+    }
+    ensures higher {
+        get_or a.new (m + shift) 0 ≡ get_or a.old (m + shift) 0
+    }
+{
+    let mut i = 0usize;
+    let mut borrow = 0u32;
+    while i < m {
+        let j = i + shift;
+        let (x, carry) = digit(a[j], b[i], q, borrow);
+        a[j] = x;
+        borrow = carry;
+        i += 1;
+    }
+    borrow
+}
+
+fn subtract(a: &mut [u32], n: usize, b: &[u32], m: usize, shift: usize, q: u32)
+    requires size {
+        m + shift ≤ n × n ≤ m + shift + 1 × n ≤ length a.old × m ≤ length b.now
+    }
+    requires fits {
+        power shift * q * low b.now m ≤ low a.old n
+    }
+    ensures change {
+        low a.old n ≡ low a.new n + power shift * q * low b.now m
+    }
+{
+    let end = m + shift;
+    let c = block(a, b, m, shift, q);
+    bounded(a, end);
+    if end < n {
+        a[end] -= c;
+    }
+}
+
+fn estimate(raw: u64, y: u32) -> u32
+    requires { y < raw × raw < radix * (y + 1) }
+    ensures positive { 0 < result }
+    ensures safe { result * (y + 1) ≤ raw }
+{
+    (raw / ((y as u64) + 1)) as u32
+}
+
+// Choose a nonzero lower bound on the quotient. Align the top words
+// directly when x > y. Otherwise shift the product one word less so
+// that x*B / (y+1) is positive and still fits one digit.
+fn amount(a: &[u32], n: usize, b: &[u32], m: usize) -> (usize, u32)
+    requires size { 0 < m × m ≤ n × n ≤ length a.now × m ≤ length b.now }
+    requires top { 0 < get_or a.now (n - 1) 0 × 0 < get_or b.now (m - 1) 0 }
+    requires tie { n ≡ m → low b.now m ≤ low a.now n }
+    ensures align { m + result.0 ≤ n × n ≤ m + result.0 + 1 }
+    ensures positive { 0 < result.1 }
+    ensures fits {
+        power result.0 * result.1 * low b.now m ≤ low a.now n
+    }
+{
+    let x = a[n - 1];
+    let y = b[m - 1];
+    bounded(b, m - 1);
+    if x > y {
+        return (n - m, estimate(x as u64, y));
+    }
+    if n > m {
+        return (n - m - 1, estimate((x as u64) * 4294967296, y));
+    }
+    (0, 1)
+}
+
+fn reduce(a: &mut [u32], n: usize, b: &[u32], m: usize)
+    requires size { 0 < m × m ≤ n × n ≤ length a.old × m ≤ length b.now }
+    requires top { 0 < get_or a.old (n - 1) 0 × 0 < get_or b.now (m - 1) 0 }
+    requires tie { n ≡ m → low b.now m ≤ low a.old n }
+    ensures decrease { low a.new n < low a.old n }
+    ensures same {
+        common (low a.new n) (low b.now m)
+        ≡ common (low a.old n) (low b.now m)
+    }
+{
+    let (shift, q) = amount(a, n, b, m);
+    subtract(a, n, b, m, shift, q);
+}
+
+// A Lehmer batch operates on the top two words of equal-width inputs.
+// U,V are the positive and negative entries of the active row. The
+// uncertainty of the omitted suffix is bounded by the negative entry.
+// Reject a quotient that could turn the exact difference negative.
+fn advance(x: u64, y: u64, u: u32, v: u32, w: u32, z: u32) -> (u64, u32, u32, u32)
+    requires order { 0 < y × y ≤ x × v ≤ x }
+    requires small { u < 2147483648 × v < 2147483648 × w < 2147483648 × z < 2147483648 }
+    ensures size { result.1 < 2147483648 × result.2 < 2147483648 }
+    ensures high { result.2 ≤ result.0 }
+    ensures smaller { result.3 ≢ 0 → result.0 < x }
+    ensures step {
+        result.0 + result.3 * y ≡ x ×
+        result.1 ≡ u + result.3 * w × result.2 ≡ v + result.3 * z
+    }
+{
+    let k = x / y;
+    if k >= 2147483648 { return (x, u, v, 0); }
+    let p = (u as u64) + k * (w as u64);
+    let q = (v as u64) + k * (z as u64);
+    let next = x % y;
+    if p >= 2147483648 || q >= 2147483648 || next < q { return (x, u, v, 0); }
+    (next, p as u32, q as u32, k as u32)
+}
+
+// [u,-v; -w,z] starts at the identity. Adding a positive multiple
+// of the opposite negative row preserves determinant one.
+fn plan(left: u64, right: u64) -> (u32, u32, u32, u32)
+    ensures small { result.0 < 2147483648 × result.1 < 2147483648 × result.2 < 2147483648 × result.3 < 2147483648 }
+    ensures safe { safe left right result.0 result.1 result.2 result.3 }
+{
+    let mut x = left;
+    let mut y = right;
+    let mut u = 1u32;
+    let mut v = 0u32;
+    let mut w = 0u32;
+    let mut z = 1u32;
+    'batch: loop {
+        if x >= y {
+            if y == 0 { return (u, v, w, z); }
+            let (next, p, q, k) = advance(x, y, u, v, w, z);
+            if k == 0 { return (u, v, w, z); }
+            x = next;
+            u = p;
+            v = q;
+        } else {
+            if x == 0 { return (u, v, w, z); }
+            let (next, p, q, k) = advance(y, x, z, w, v, u);
+            if k == 0 { return (u, v, w, z); }
+            y = next;
+            z = p;
+            w = q;
+        }
+    }
+}
+
+// Bias the carry by H=2^31. H*(B-1) cancels the incoming bias
+// and supplies it to the next digit, where B=2^32.
+fn combine(x: u32, y: u32, u: u32, v: u32, carry: u32) -> (u32, u32)
+    requires { u < 2147483648 × v < 2147483648 }
+    ensures {
+        u * x + carry + 9223372034707292160
+          ≡ v * y + result.0 + radix * result.1
+    }
+{
+    let word = (u as u64) * (x as u64) + (carry as u64) + 9223372034707292160
+             - (v as u64) * (y as u64);
+    ((word % 4294967296) as u32, (word / 4294967296) as u32)
+}
+
+fn apply(a: &mut [u32], b: &mut [u32], n: usize, u: u32, v: u32, w: u32, z: u32)
+    requires size { n ≤ length a.old × n ≤ length b.old }
+    requires small { u < 2147483648 × v < 2147483648 × w < 2147483648 × z < 2147483648 }
+    requires good { good (low a.old n) (low b.old n) u v w z }
+    ensures decrease { low a.new n < low a.old n × low b.new n < low b.old n }
+    ensures same {
+        common (low a.new n) (low b.new n)
+        ≡ common (low a.old n) (low b.old n)
+    }
+{
+    bounded(a, n);
+    bounded(b, n);
+    let mut i = 0usize;
+    let mut c = 2147483648u32;
+    let mut d = 2147483648u32;
+    while i < n {
+        let x = a[i];
+        let y = b[i];
+        let (l, nc) = combine(x, y, u, v, c);
+        let (r, nd) = combine(y, x, z, w, d);
+        a[i] = l;
+        b[i] = r;
+        c = nc;
+        d = nd;
+        i += 1;
+    }
+    bounded(a, n);
+    bounded(b, n);
+}
+
+fn leading(a: &[u32], n: usize) -> u64
+    requires { 2 ≤ n × n ≤ length a.now }
+    ensures range {
+        power (n - 2) * result ≤ low a.now n ×
+        low a.now n < power (n - 2) * (result + 1)
+    }
+{
+    bounded(a, n - 2);
+    (a[n - 1] as u64) * 4294967296 + (a[n - 2] as u64)
+}
+
+// If the high windows cannot certify a two-sided batch, retain the
+// single safe subtraction. This includes equal or nearly equal limbs.
+fn pair(a: &mut [u32], b: &mut [u32], n: usize)
+    requires size { 3 ≤ n × n ≤ length a.old × n ≤ length b.old }
+    requires top { 0 < get_or a.old (n - 1) 0 × 0 < get_or b.old (n - 1) 0 }
+    ensures shorter {
+        low a.new n + low b.new n < low a.old n + low b.old n
+    }
+    ensures same {
+        common (low a.new n) (low b.new n)
+        ≡ common (low a.old n) (low b.old n)
+    }
+{
+    let left = leading(a, n);
+    let right = leading(b, n);
+    let (u, v, w, z) = plan(left, right);
+    if v > 0 && w > 0 {
+        apply(a, b, n, u, v, w, z);
+    } else if ge(a, b, n) {
+        reduce(a, n, b, n);
+    } else {
+        reduce(b, n, a, n);
+    }
+}
+
+// Sweep the active prefix from its high end for a one-word divisor.
+// The prefix invariant preserves the common divisors of the original
+// pair, so an exact division ends the search with this one pass.
+fn modulo(a: &[u32], n: usize, y: u64) -> u64
+    requires { n ≤ length a.now × 0 < y × y < radix }
+    ensures { result < y × common result y ≡ common (low a.now n) y }
+{
+    let mut i = n;
+    let mut r = 0u64;
+    while i > 0 {
+        i -= 1;
+        let x = r * 4294967296 + (a[i] as u64);
+        r = x % y;
+    }
+    r
+}
+
+fn copy(x: &[u32], n: usize, out: &mut [u32])
+    requires { n ≤ length x.now × n ≤ length out.old }
+    ensures { low out.new n ≡ low x.now n }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = x[i];
+        i += 1;
+    }
+}
+
+fn finish(out: &mut [u32], n: usize)
+    requires { length out.old ≡ 41 × n ≤ 40 }
+    ensures { Valid out.new × tag out.new ≤ 40 × mag out.new ≡ low out.old n }
+{
+    let k = trim(out, n);
+    out[40] = k as u32;
+}
+
+fn short_gcd(x: u64, y: u64) -> u64
+    ensures { result ≡ common x y }
+{
+    let mut a = x;
+    let mut b = y;
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn half(x: &[u32], n: usize) -> u64
+    requires { 2 ≤ length x.now × n ≤ 2 }
+    ensures { result ≡ low x.now n }
+{
+    if n == 0 { return 0; }
+    if n == 1 { return x[0] as u64; }
+    (x[1] as u64) * 4294967296 + (x[0] as u64)
+}
+
+fn put(g: u64, out: &mut [u32])
+    requires { length out.old ≡ 41 }
+    ensures { Valid out.new × tag out.new ≤ 40 × mag out.new ≡ g }
+{
+    out[0] = (g % 4294967296) as u32;
+    out[1] = (g / 4294967296) as u32;
+    finish(out, 2);
+}
+
+fn single(a: &[u32], n: usize, d: u32, out: &mut [u32])
+    requires { n ≤ length a.now × 0 < d × length out.old ≡ 41 }
+    ensures { Valid out.new × tag out.new ≤ 40 × mag out.new ≡ common (low a.now n) d }
+{
+    if d == 1 { put(1, out); return; }
+    let y = d as u64;
+    let r = modulo(a, n, y);
+    put(short_gcd(y, r), out);
+}
+
+// The measure is the sum of the two active magnitudes. Trimming
+// preserves both values. A batch decreases both and the single shifted
+// subtraction strictly decreases one, including when the result is zero.
+fn iterate(a: &mut [u32], na: usize, b: &mut [u32], nb: usize, out: &mut [u32])
+    requires { length a.old ≡ 40 × length b.old ≡ 40 × na ≤ 40 × nb ≤ 40 × length out.old ≡ 41 }
+    ensures { Valid out.new × tag out.new ≤ 40 × mag out.new ≡ common (low a.old na) (low b.old nb) }
+{
+    let mut n = na;
+    let mut m = nb;
+    'run: loop {
+        n = trim(a, n);
+        m = trim(b, m);
+        if n == 0 {
+            copy(b, m, out);
+            finish(out, m);
+            return;
+        }
+        if m == 0 {
+            copy(a, n, out);
+            finish(out, n);
+            return;
+        }
+        if n <= 2 && m <= 2 {
+            put(short_gcd(half(a, n), half(b, m)), out);
+            return;
+        }
+        if m == 1 { single(a, n, b[0], out); return; }
+        if n == 1 { single(b, m, a[0], out); return; }
+        if n == m && n >= 3 {
+            pair(a, b, n);
+        } else if n > m || (n == m && ge(a, b, n)) {
+            reduce(a, n, b, m);
+        } else {
+            reduce(b, m, a, n);
+        }
+    }
+}
+
+// All signs are discarded at entry. A zero header permits arbitrary
+// data, including old high words. Keep the common short case in registers
+// and allocate the two independent scratch prefixes only for long pairs.
+pub fn gcd(x: &[u32], y: &[u32], out: &mut [u32]) -> bool
+    requires { Valid x.now × Valid y.now × length out.old ≡ 41 }
+    ensures { result ≡ true → Valid out.new × tag out.new ≤ 40 × mag out.new ≡ common (mag x.now) (mag y.now) }
+    ensures done { result ≡ true }
+{
+    let n = (x[40] % 64) as usize;
+    let m = (y[40] % 64) as usize;
+    if n <= 2 && m <= 2 {
+        put(short_gcd(half(x, n), half(y, m)), out);
+        return true;
+    }
+    if m == 1 { single(x, n, y[0], out); return true; }
+    if n == 1 { single(y, m, x[0], out); return true; }
+    let mut a = [0u32; 40];
+    let mut b = [0u32; 40];
+    copy(x, n, &mut a);
+    copy(y, m, &mut b);
+    iterate(&mut a, n, &mut b, m, out);
+    true
+}

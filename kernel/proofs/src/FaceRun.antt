@@ -1,0 +1,780 @@
+-- Decode a completed sparse face run to the same integer row as the
+-- dense, left-to-right reduction. The CSR need only describe a pivot
+-- where the algorithm actually fires. Skipped columns are uncharged.
+use SparseWideSpec.Face as S
+use SparseWideSpec.Primitive as P
+use SparseWideSpec.Mixture as J
+use SparseWideSpec.Forward as A
+use SparseWideSpec.Pair as Y
+use SparseWideSpec.Cell as C
+from SparseWideSpec.Cell use Vec, at, tag
+from SparseWideSpec.Row use slot
+use Flow.SparseReceipt as H
+use Flow.SparseForward as T
+use Flow.SparseWords as W
+use Flow.FaceElimination as E
+use Flow.FaceBasisStep as F
+use Flow.WideFaceReplay as V
+use Flow.RationalGcd as G
+use Flow.LimbGcd as L
+use Flow.MachineInt as M
+use FaceBasisSpec as B
+use native.Int as Z
+use native.Nat as N
+use native.Gcd as NG
+from native.Gcd use gcd
+from RattleIntegers.Integer use pos
+from native.Int use ℤ, 𝟘, 𝟙, nat_abs, of_nat, linear, ◌*◌ as ◌*ᶻ◌,
+    ◌-◌ as ◌-ᶻ◌, ◌/◌ as ◌/ᶻ◌, ◌<◌ as ◌<ᶻ◌
+from Prim.Native.Nat use ℕ, zero, suc, max, ◌∣◌, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.List use length
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr, ite, if_pos, if_neg
+from std.List use [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, ap, ap₂, refl, sym, subst, ◌∙◌
+
+abbrev pub Row : Type 0
+Row = ℕ → ℤ
+abbrev pub row : Vec → Row
+row xs i = W.value (slot xs i)
+abbrev pub Same : ℕ → Row → Row → Type 0
+Same n x y = (k : ℕ) → k < n → x k ≡ y k
+
+pub width : (xs : Vec) (k : ℕ) → A.Words xs → C.Valid (slot xs k) →
+    nat_abs (row xs k) < 2 ^ 1280
+width xs k h valid =
+    W.width (slot xs k) (valid,(L.cut _ 41 (L.cut xs (k * 41) (T.words xs h)).1).0)
+
+pub aggregate : (n : ℕ) (x y : Row) → Same n x y → F.aggregate x n ≡ F.aggregate y n
+aggregate zero x y same = refl
+aggregate (suc k) x y same =
+    ap₂ gcd (aggregate k x y (λ i hi. same i (omega only hi))) (ap nat_abs (same k omega))
+
+pub content : (xs : Vec) (n : ℕ) → P.content xs n ≡ F.aggregate (row xs) n
+content xs zero = refl
+content xs (suc k) = ap₂ gcd (content xs k) (sym (W.magnitude (slot xs k)))
+
+pub divisor : (g : ℕ) → max 1 g ≡ B.divisor g
+divisor zero = refl
+divisor (suc g) = omega only ((V.divisor (suc g)).1 omega)
+
+pub primitive : (xs ys : Vec) (n : ℕ) (r : Row) → P.Primitive xs n ys →
+    Same n (row xs) r → Same n (row ys) (F.normalized r n)
+primitive xs ys n r h eq k hk =
+    let d = max 1 (P.content xs n) in
+    let scaled = ap M.value (h.3 k hk).1 ∙ M.mul (C.value (slot ys k)) (pos d) in
+    let positive : 𝟘 <ᶻ of_nat d = Z.of_nat-<.1 omega in
+    let div = (F.exact (of_nat d) (row ys k) (r k) positive (sym scaled ∙ eq k hk)).1 in
+    let factor = divisor (P.content xs n) ∙ ap B.divisor (content xs n ∙ aggregate n (row xs) r eq) in
+    div ∙ ap (λ q. r k /ᶻ of_nat q) factor
+
+pub normalized : (n : ℕ) (x y : Row) → Same n x (F.normalized y n) → F.aggregate x n ≤ 1
+normalized n x y eq =
+    omega only (aggregate n x (F.normalized y n) eq,V.primitive y n)
+
+pub unchanged : (n : ℕ) (x : Row) → F.aggregate x n ≤ 1 → Same n (F.normalized x n) x
+unchanged n x h k hk =
+    let same : B.divisor (F.aggregate x n) ≡ 1 =
+        omega only (h,divisor (F.aggregate x n)) in
+    sym (Z.mul-one (F.normalized x n k)) ∙
+       ap (λ d. F.normalized x n k *ᶻ of_nat d) (sym same) ∙ sym ((V.normalized x n).1 k hk)
+
+-- Resolve a column within a half-open support interval. This operation
+-- is a mathematical decoder, not a claim about a particular search cost.
+abbrev pub find : Vec → ℕ → ℕ → ℕ → Option ℕ
+find cols start zero k = none
+find cols start (suc i) k =
+    ite (ℕ_discrete (at cols (start + i)) k) (some (start + i)) (find cols start i k)
+
+abbrev pub Hit : Vec → ℕ → ℕ → ℕ → Option ℕ → Type 0
+Hit cols start end k none = (i : ℕ) → start ≤ i → i < end → at cols i ≢ k
+Hit cols start end k (some i) = (start ≤ i) × (i < end) × (at cols i ≡ k)
+
+pub found : (cols : Vec) (start count k : ℕ) →
+    Hit cols start (start + count) k (find cols start count k)
+found cols start zero k = λ i lo hi. absurd (omega only (lo,hi))
+found cols start (suc i) k =
+    let prev = find cols start i k in let a = start + i in
+    let dec = ℕ_discrete (at cols a) k in
+    elim (ℕ_discrete (at cols a) k) [
+       yes same ↦ rw (if_pos dec same (some a) prev) (omega,omega,same)
+     | no ne ↦ rw (if_neg dec ne (some a) prev) (next prev ne (found cols start i k)) ]
+  where
+    next : (o : Option ℕ) → at cols (start + i) ≢ k →
+        Hit cols start (start + i) k o → Hit cols start (start + suc i) k o
+    next (some j) ne h = (h.0,omega only h.1,h.2)
+    next none ne h = λ j lo hi. elim (ℕ_discrete j (start + i)) [
+        yes same ↦ rw same ne
+      | no other ↦ h j lo (omega only (hi,other)) ]
+
+abbrev pub value : Vec → Option ℕ → ℤ
+value basis none = 𝟘
+value basis (some i) = row basis i
+
+abbrev pub pivot : Vec → Vec → ℕ → ℕ → ℕ → Row
+pivot basis cols j start end k = ite (ℕ_discrete k j) (row basis start)
+    (value basis (find cols (suc start) (end - suc start) k))
+
+pub diagonal : (basis cols : Vec) (j start end : ℕ) →
+    pivot basis cols j start end j ≡ row basis start
+diagonal basis cols j start end = if_pos (ℕ_discrete j j) refl _ _
+
+-- At a stored entry the operation is an actual two-term mixture.
+-- At a missing entry the old coordinate is multiplied by u, even
+-- when the coordinate was already free before the pivot.
+pub mixed : (xs basis cols : Vec) (n j start end : ℕ) (u v mid : Vec) →
+    J.Mixed xs basis cols n j start end u v mid → A.Words basis →
+    start < end → (k : ℕ) → k < n → k ≢ j →
+    let p = pivot basis cols j start end k in
+    C.Valid (slot xs k) × (nat_abs p < 2 ^ 1280) ×
+    (row mid k ≡ row xs k *ᶻ W.value u -ᶻ p *ᶻ W.value v)
+mixed xs basis cols n j start end u v mid h b lo k hk ne =
+    let count = end - suc start in
+    let r = find cols (suc start) count k in
+    let eq = if_neg (ℕ_discrete k j) ne (row basis start) (value basis r) in
+    rw eq (go r (found cols (suc start) count k))
+  where
+    go : (o : Option ℕ) → Hit cols (suc start) (suc start + (end - suc start)) k o →
+        let p = value basis o in
+        C.Valid (slot xs k) × (nat_abs p < 2 ^ 1280) ×
+        (row mid k ≡ row xs k *ᶻ W.value u -ᶻ p *ᶻ W.value v)
+    go none absent =
+        let skip = (h.2 k hk ne (λ i a b'. absent i a (omega only (lo,b')))).0 in
+        let prod = W.multiply u (slot xs k) (slot mid k) skip.2 ∙ Z.mul_comm _ _ in
+        (skip.0,omega only (Z.nat_abs-of_nat 0),prod ∙ sym
+          (ap (row xs k *ᶻ W.value u -ᶻ◌) (Z.zero-mul _) ∙
+             ap (λ z. row xs k *ᶻ W.value u Z.+ z) Z.neg-zero ∙ Z.add-zero _))
+    go (some i) yes' =
+        let change = (h.1 i yes'.0 (omega only (lo,yes'.1))).4 in
+        let law = T.difference (slot xs (at cols i)) (slot basis i) u v (slot mid (at cols i)) change ∙
+              ap₂ ◌-ᶻ◌ (Z.mul_comm _ _) (Z.mul_comm _ _) in
+        (rw yes'.2 at change.0,width basis i b change.1,rw yes'.2 at law)
+
+-- Reconstruct the common divisor from both decoded cells. Its sign
+-- is positive, even when the current coefficient is negative.
+abbrev pub head : Vec → Vec → ℕ → ℕ → ℕ → Row → E.Step ℕ
+head basis cols j start end r = V.op j (pivot basis cols j start end) r
+
+pub ratio : (xs basis cols : Vec) (n j start end : ℕ) (u v : Vec) (r : Row) →
+    C.Valid (slot xs j) → Y.Ratio (slot basis start) (slot xs j) u v false →
+    j < n → Same n (row xs) r →
+    let s = head basis cols j start end r in
+    (W.value u ≡ E.scale s) × (W.value v ≡ E.shift s r)
+ratio xs basis cols n j start end u v r valid rr hj same =
+    let pair = T.pair (slot basis start) (slot xs j) u v valid rr in
+    let p = pivot basis cols j start end j in
+    let f = row xs j in
+    let g = ap₂ T.common (sym (diagonal basis cols j start end)) (same j hj) in
+    (pair.3 ∙ ap₂ ◌/ᶻ◌ (sym (diagonal basis cols j start end)) g,
+     pair.4 ∙ ap₂ ◌/ᶻ◌ (same j hj) g)
+
+pub step : (xs basis cols : Vec) (n j start end : ℕ) (ys : Vec) (r : Row) →
+    S.Reduced xs basis cols n j start end ys → A.Words basis →
+    j < n → start < end → Same n (row xs) r →
+    let p = pivot basis cols j start end in let s = V.op j p r in
+    P.ValidRow xs n × P.ValidRow ys n × (r j ≢ 𝟘) × E.Common s r × V.Fits n p 1280 ×
+    ((z : Vec) × A.Words z × P.ValidRow z n × Same n (row z) (E.raw s r)) ×
+    Same n (row ys) (F.normalized (E.raw s r) n)
+step xs basis cols n j start end ys r h words hj lo eq =
+    let p = pivot basis cols j start end in let s = V.op j p r in
+    let g = ratio xs basis cols n j start end h.4 h.5 r h.3 h.7 hj eq in
+    let lead = slot basis start in
+    let seen = diagonal basis cols j start end ∙ W.positive lead h.2 in
+    let nz = (T.edge lead h.1).0 h.7.2 in
+    let pos : 𝟘 <ᶻ p j = omega only (linear,seen,W.magnitude lead,Z.nat_abs-pos nz) in
+    let common = V.common j p r pos in
+    let live : r j ≢ 𝟘 = λ bad. (T.edge (slot xs j) h.3).0 h.7.3 (eq j hj ∙ bad) in
+    let cells : (k : ℕ) → k < n → C.Valid (slot xs k) ×
+                 (nat_abs (p k) < 2 ^ 1280) × (row h.6 k ≡ E.raw s r k) =
+        λ k hk. elim (ℕ_discrete k j) [
+           yes same ↦ rw same (h.3,
+                subst (λ z. nat_abs z < 2 ^ 1280) (sym (diagonal basis cols j start end))
+                    (width basis start words h.1),
+                (W.zero-tag (slot h.6 j) h.12.0.0).0 h.12.0.1 ∙
+                 sym (E.clears s r common) ∙ Z.div-one (E.raw s r j))
+         | no ne ↦ let c = mixed xs basis cols n j start end h.4 h.5 h.6 h.12 words lo k hk ne in
+             (c.0,c.1,c.2 ∙ ap₂ ◌-ᶻ◌ (ap₂ ◌*ᶻ◌ (eq k hk) g.0) (ap (p k *ᶻ◌) g.1)) ] in
+    let raw : Same n (row h.6) (E.raw s r) = λ k hk. (cells k hk).2 in
+    ((λ k hk. (cells k hk).0),h.13.1,live,common,(λ k hk. (cells k hk).1),
+       (h.6,h.10,h.13.0,raw),primitive h.6 ys n (E.raw s r) h.13 raw)
+
+-- Before any hit the row is byte-identical to its input. From the
+-- first hit onward both the original and the current row are valid,
+-- and the current content is 0 or 1. This avoids an extra hypothesis
+-- on the header of any skipped input cell.
+abbrev pub boundary : Vec → ℕ → ℕ
+boundary ends zero = 0
+boundary ends (suc j) = at ends j
+
+abbrev pub Status : Vec → Vec → ℕ → ℕ → ℕ → Type 0
+Status xs ys n work spent =
+    ((ys ≡ xs) × (spent ≡ work)) ⊎
+    ((work < spent) × P.ValidRow xs n × P.ValidRow ys n × (F.aggregate (row ys) n ≤ 1))
+
+pub status : (xs basis ends cols : Vec) (work j : ℕ) (ys : Vec) (end spent : ℕ) →
+    A.Words basis → S.Stages xs basis ends cols work j ys end spent →
+    (end ≡ boundary ends j) × Status xs ys (length ends) work spent
+status xs basis ends cols work zero ys end spent words h =
+    (h.1,inl (h.0,h.2))
+status xs basis ends cols work (suc j) ys end spent words h =
+    let n = length ends in
+    let old = status xs basis ends cols work j h.0 h.1 h.2 words h.5 in
+    let t = h.6 in
+    (t.1,elim t.5 [
+       inl skip ↦ rw (skip.1,skip.2) old.1
+     | inr hit ↦ let d = step h.0 basis cols n j h.1 end ys (row h.0) hit.3
+                              words t.0 hit.0 (λ k hk. refl) in
+         let p = pivot basis cols j h.1 end in
+         let norm = normalized n (row ys) (E.raw (V.op j p (row h.0)) (row h.0)) d.6 in
+         inr (elim old.1 [
+             inl base ↦ (omega only (t.0,base.1,hit.2),rw base.0 at d.0,d.1,norm)
+           | inr live ↦ (omega only (live.0,hit.2),live.1,d.1,norm) ]) ])
+
+pub valid : (xs ys : Vec) (n work spent : ℕ) →
+    Status xs ys n work spent → P.ValidRow xs n → P.ValidRow ys n
+valid xs ys n work spent state h =
+    elim state [ inl same ↦ rw same.0 h | inr fired ↦ fired.2 ]
+
+pub original : (xs basis ends cols : Vec) (work result : ℕ) (ys : Vec) →
+    S.Success xs basis ends cols work result ys →
+    P.ValidRow xs (length ends) × P.ValidRow ys (length ends) ×
+      (F.aggregate (row ys) (length ends) ≤ 1)
+original xs basis ends cols work result ys h =
+    let n = length ends in
+    let old = (status xs basis ends cols work n h.7 (length cols) h.8 h.5 h.12).1 in
+    elim h.13 [
+      inl finish ↦
+        let eq = primitive h.7 ys n (row h.7) finish.1 (λ i hi. refl) in
+        let first : h.7 ≡ xs = elim old [
+            inl idle ↦ idle.0
+          | inr used ↦ absurd (omega only (finish.0,used.0)) ] in
+        (rw first at finish.1.0,finish.1.1,normalized n (row ys) (row h.7) eq)
+    | inr done ↦ elim old [
+         inl idle ↦ absurd (omega only (idle.1,done.0))
+       | inr used ↦ (used.1,rw done.1 used.2,rw done.1 used.3) ] ]
+
+pub narrow : (xs : Vec) (n : ℕ) (r : Row) →
+    A.Words xs → P.ValidRow xs n → Same n (row xs) r → V.Fits n r 1280
+narrow xs n r words valid' eq k hk =
+    subst (λ x. nat_abs x < 2 ^ 1280) (eq k hk) (width xs k words (valid' k hk))
+
+pub room : (xs : Vec) (n : ℕ) (r : Row) →
+    A.Words xs → P.ValidRow xs n → Same n (row xs) r → V.Fits n r 2047
+room xs n r words valid' eq k hk =
+    let small = narrow xs n r words valid' eq k hk in
+    omega only (small,N.pow-le-pow_right {n = 2} omega {i = 1280} {j = 2047} omega)
+
+-- Reconstruct the ordered list of all present pivot rows, retaining
+-- even the rows whose current coefficient vanishes. Only an empty CSR
+-- slice denotes an absent pivot in the original map.
+abbrev pub push : Vec → Vec → ℕ → ℕ → ℕ → V.Pivots → V.Pivots
+push basis cols j start end tail = ite (ℕ_discrete start end)
+    tail ((j,pivot basis cols j start end) ∷ tail)
+
+abbrev pub queue : Vec → Vec → Vec → ℕ → V.Pivots → V.Pivots
+queue basis ends cols zero tail = tail
+queue basis ends cols (suc j) tail =
+    queue basis ends cols j (push basis cols j (boundary ends j) (at ends j) tail)
+
+abbrev pub After : ℕ → Vec → V.Pivots → Row → ℕ → Type 0
+After n xs tail y k = (r : Row) → Same n (row xs) r → V.Original n tail r y k
+
+pub finish : (xs ys : Vec) (n : ℕ) →
+    A.Words xs → P.ValidRow xs n → Same n (F.normalized (row xs) n) (row ys) →
+    After n xs [] (row ys) 0
+finish xs ys n words valid' goal r eq =
+    (room xs n r words valid' eq,refl,λ k hk.
+       let g = aggregate n (row xs) r eq in
+       sym (ap₂ ◌/ᶻ◌ (eq k hk) (ap (λ d. of_nat (B.divisor d)) g)) ∙ goal k hk)
+
+-- Work backwards through the physical writes, while constructing
+-- the forward mathematical execution. The continuation is quantified
+-- over every row agreeing on the live columns. No out-of-range values
+-- and no equality between padding bytes are needed.
+pub advance : (xs basis ends cols : Vec) (j start work : ℕ) (ys : Vec) (end spent : ℕ)
+    (tail : V.Pivots) (y : Row) (k : ℕ) →
+    A.Words basis → A.Words xs → P.ValidRow xs (length ends) →
+    S.Touch xs basis ends cols j start work ys end spent →
+    After (length ends) ys tail y k →
+    (fired : ℕ) × (fired ≤ 1) × (spent ≡ work + fired * length ends) ×
+    After (length ends) xs (push basis cols j start end tail) y (fired + k)
+advance xs basis ends cols j start work ys end spent tail y k b words ok t next =
+    let n = length ends in
+    let p = pivot basis cols j start end in
+    let rest = (j,p) ∷ tail in
+    let test = ℕ_discrete start end in
+    elim t.5 [
+       inl pass ↦
+        let unchanged' : After n xs tail y k = rw pass.1 at next in
+        let idle : After n xs (push basis cols j start end tail) y k =
+            elim (ℕ_discrete start end) [
+              yes empty ↦ rw (if_pos test empty tail rest) unchanged'
+            | no present ↦
+                let zeroed : tag (slot xs j) ≡ 0 =
+                    elim pass.0 [ inl bad ↦ absurd (present bad) | inr eq ↦ eq ] in
+                let was = (W.zero-tag (slot xs j) (ok j t.0)).0 zeroed in
+                rw (if_neg test present tail rest)
+                   (λ r eq. (t.0,inl (sym (eq j t.0) ∙ was,unchanged' r eq))) ] in
+        (0,omega,omega only (pass.2,N.zero-mul n),rw (N.zero-add k) idle)
+     | inr hit ↦
+        let chosen = if_neg test (λ z. omega only (hit.0,z)) tail rest in
+        let go : After n xs rest y (1 + k) = λ r eq.
+            let d = step xs basis cols n j start end ys r hit.3 b t.0 hit.0 eq in
+            let s = V.op j p r in
+            let tight = room xs n r words ok eq in
+            let coeff = V.operands n s r r 𝟙 t.0
+               (omega linear,λ i hi. sym (Z.mul-one _)) d.3 tight d.4 in
+            let out = room d.5.0 n (E.raw s r) d.5.1 d.5.2 d.5.3 in
+            (t.0,inr (d.2,tight j t.0,d.3,coeff,out,
+               (k,omega,next (F.normalized (E.raw s r) n) d.6))) in
+        (1,omega,omega only (hit.2,N.one-mul n),rw chosen go) ]
+
+pub stages : (xs basis ends cols : Vec) (work j : ℕ) (ys : Vec) (end spent : ℕ)
+    (tail : V.Pivots) (y : Row) (k : ℕ) →
+    A.Words basis → P.ValidRow xs (length ends) →
+    S.Stages xs basis ends cols work j ys end spent →
+    After (length ends) ys tail y k →
+    (h : ℕ) × (h ≤ j) × (spent ≡ work + h * length ends) ×
+      After (length ends) xs (queue basis ends cols j tail) y (h + k)
+stages xs basis ends cols work zero ys end spent tail y k b ok t last =
+    (0,omega,omega only (t.2,N.zero-mul (length ends)),rw (N.zero-add k) (rw t.0 at last))
+stages xs basis ends cols work (suc j) ys end spent tail y k b ok t last =
+    let n = length ends in
+    let before = status xs basis ends cols work j t.0 t.1 t.2 b t.5 in
+    let middle = valid xs t.0 n work t.2 before.1 ok in
+    let fired = advance t.0 basis ends cols j t.1 t.2 ys end spent tail y k b t.4 middle t.6 last in
+    let ps = push basis cols j (boundary ends j) (at ends j) tail in
+    let suffix : After n t.0 ps y (fired.0 + k) =
+        subst (λ s. After n t.0 s y (fired.0 + k))
+          (ap₂ (λ a z. push basis cols j a z tail) before.0 t.6.1) fired.3 in
+    let prior = stages xs basis ends cols work j t.0 t.1 t.2 ps y (fired.0 + k) b ok t.5 suffix in
+    (prior.0 + fired.0,omega only (prior.1,fired.1),
+        omega only (prior.2,fired.2,N.add-mul prior.0 fired.0 n),
+        rw (N.add_assoc prior.0 fired.0 k) prior.3)
+
+abbrev pub schedule : Vec → Vec → Vec → V.Pivots
+schedule basis ends cols = queue basis ends cols (length ends) []
+
+pub decoded : (xs basis ends cols : Vec) (work result : ℕ) (ys : Vec) →
+    S.Success xs basis ends cols work result ys →
+    let n = length ends in let ps = schedule basis ends cols in
+    (fired : ℕ) × (fired ≤ n) × (result ≡ work + fired * n + 1) ×
+      (work + fired * n ≤ 5000000) × V.Fits n (row xs) 1280 × V.Fits n (row ys) 1280 ×
+      (F.aggregate (row ys) n ≤ 1) × V.Original n ps (row xs) (row ys) fired
+decoded xs basis ends cols work result ys h =
+    let n = length ends in
+    let ok = original xs basis ends cols work result ys h in
+    let seen = (status xs basis ends cols work n h.7 (length cols) h.8 h.5 h.12).1 in
+    let before = valid xs h.7 n work h.8 seen ok.0 in
+    let goal : Same n (F.normalized (row h.7) n) (row ys) = elim h.13 [
+        inl terminal ↦ λ i hi. sym (primitive h.7 ys n (row h.7) terminal.1 (λ k hk. refl) i hi)
+      | inr done ↦ rw done.1 (unchanged n (row h.7) (rw done.1 at ok.2)) ] in
+    let last = finish h.7 ys n h.10 before goal in
+    let run = stages xs basis ends cols work n h.7 (length cols) h.8 [] (row ys) 0 h.5 ok.0 h.12 last in
+    let start : V.Original n (schedule basis ends cols) (row xs) (row ys) (run.0 + 0) =
+        run.3 (row xs) (λ k hk. refl) in
+    (run.0,run.1,omega only (h.11,run.2),omega only (h.11,h.3,run.2),
+       narrow xs n (row xs) h.4 ok.0 (λ k hk. refl),
+       narrow ys n (row ys) h.6 ok.1 (λ k hk. refl),ok.2,rw (N.add-zero run.0) at start)
+
+-- The host packs only an ordered support closure. Index bounds and
+-- pointwise extension by zeros suffice below. This proof does not need
+-- a permutation of the whole canvas or active = all non-pinned slots.
+abbrev pub Index : Type 0
+Index = ℕ → ℕ
+
+abbrev pub Valid : ℕ → ℕ → Index → Type 0
+Valid m n idx = (i : ℕ) → i < m → idx i < n
+
+abbrev pub Outside : ℕ → Index → ℕ → Type 0
+Outside m idx j = (i : ℕ) → i < m → idx i ≢ j
+
+abbrev pub Embedding : ℕ → ℕ → Index → Row → Row → Type 0
+Embedding m n idx r s =
+    ((i : ℕ) → i < m → s (idx i) ≡ r i) ×
+    ((j : ℕ) → j < n → Outside m idx j → s j ≡ 𝟘)
+
+abbrev pub Lift : ℕ → ℕ → Index → V.Pivots → V.Pivots → Type 0
+Lift m n idx ps [] = ps ≡ []
+Lift m n idx ps (p ∷ rest) =
+    (p.0 < n) × ((Outside m idx p.0 × Lift m n idx ps rest) ⊎
+      ((u : ℕ × Row) × (tail : V.Pivots) × (ps ≡ u ∷ tail) × (u.0 < m) ×
+         (p.0 ≡ idx u.0) × Embedding m n idx u.1 p.1 × Lift m n idx tail rest))
+
+pub locate : (m : ℕ) (idx : Index) (j : ℕ) →
+    Outside m idx j ⊎ ((i : ℕ) × (i < m) × (idx i ≡ j))
+locate zero idx j = inl (λ i hi. absurd (omega only hi))
+locate (suc m) idx j =
+    elim (ℕ_discrete (idx m) j) [
+        yes eq ↦ inr (m,omega,eq)
+      | no ne ↦ elim (locate m idx j) [
+          inr i ↦ inr (i.0,omega only i.1,i.2)
+        | inl none' ↦ inl (λ i hi. elim (ℕ_discrete i m) [
+              yes same ↦ rw same ne
+            | no diff ↦ none' i (omega only (diff,hi)) ]) ] ]
+
+pub extension : (m n : ℕ) (idx : Index) (r s : Row) → Embedding m n idx r s →
+    (j : ℕ) → j < n → (s j ≡ 𝟘) ⊎ ((i : ℕ) × (i < m) × (s j ≡ r i))
+extension m n idx r s h j hj = elim (locate m idx j) [
+    inl out ↦ inl (h.1 j hj out)
+  | inr hit ↦ inr (hit.0,hit.1,ap s (sym hit.2) ∙ h.0 hit.0 hit.1) ]
+
+pub room-lift : (m n : ℕ) (idx : Index) (r s : Row) → Embedding m n idx r s →
+    V.Fits m r 2047 → V.Fits n s 2047
+room-lift m n idx r s h fit j hj = elim (extension m n idx r s h j hj) [
+    inl z ↦ rw z (omega only (Z.nat_abs-of_nat 0))
+  | inr x ↦ rw x.2 (fit x.0 x.1) ]
+
+-- Characterize row content by its common divisors. Positions erased
+-- by packing contribute zeros only, so this also covers the zero row.
+pub greatest : (n : ℕ) (r : Row) (d : ℕ) →
+    ((j : ℕ) → j < n → d ∣ nat_abs (r j)) → d ∣ F.aggregate r n
+greatest zero r d h = N.dvd-zero d
+greatest (suc i) r d h =
+    NG.dvd-gcd d (F.aggregate r i) (nat_abs (r i))
+        (greatest i r d (λ j hj. h j (omega only hj))) (h i omega)
+
+pub invariant : (m n : ℕ) (idx : Index) (r s : Row) →
+    Valid m n idx → Embedding m n idx r s → F.aggregate r m ≡ F.aggregate s n
+invariant m n idx r s within h =
+    N.dvd_antisymm
+      (greatest n s (F.aggregate r m) (λ j hj. elim (extension m n idx r s h j hj) [
+         inl z ↦ rw (z,Z.nat_abs-of_nat 0) (N.dvd-zero _)
+       | inr x ↦ rw x.2 (V.divides r m x.0 x.1) ]))
+      (greatest m r (F.aggregate s n)
+          (λ i hi. rw (h.0 i hi) at (V.divides s n (idx i) (within i hi))))
+
+pub normalize : (m n : ℕ) (idx : Index) (r s : Row) →
+    Valid m n idx → Embedding m n idx r s →
+    Embedding m n idx (F.normalized r m) (F.normalized s n)
+normalize m n idx r s within h =
+    let d = invariant m n idx r s within h in
+    ((λ i hi. ap₂ ◌/ᶻ◌ (h.0 i hi) (sym (ap (λ g. of_nat (B.divisor g)) d))),
+       λ j hj out. ap (◌/ᶻ of_nat (B.divisor (F.aggregate s n))) (h.1 j hj out) ∙ Z.zero-div _)
+
+pub transported : (m n : ℕ) (idx : Index) (r y s z : Row) →
+    Embedding m n idx r s → Embedding m n idx y z → Same m r y → Same n s z
+transported m n idx r y s z first second same j hj = elim (locate m idx j) [
+    inl out ↦ first.1 j hj out ∙ sym (second.1 j hj out)
+  | inr hit ↦ ap s (sym hit.2) ∙ first.0 hit.0 hit.1 ∙ same hit.0 hit.1 ∙
+                sym (second.0 hit.0 hit.1) ∙ ap z hit.2 ]
+
+-- A changed coordinate always uses the same signed scale and shift.
+-- Extend BOTH intermediate products individually before subtraction.
+pub products : (m n : ℕ) (idx : Index) (r s : Row) (x y : ℤ) →
+    Embedding m n idx r s → y ≡ x →
+    Embedding m n idx (λ j. r j *ᶻ x) (λ j. s j *ᶻ y)
+products m n idx r s x y h eq =
+    ((λ i hi. ap₂ ◌*ᶻ◌ (h.0 i hi) eq),
+     λ j hj out. ap (◌*ᶻ y) (h.1 j hj out) ∙ Z.zero-mul _)
+
+pub safe : (m n : ℕ) (idx : Index) (r s : Row) →
+    Embedding m n idx r s → V.Fits m r 16384 → V.Fits n s 16384
+safe m n idx r s h fit j hj = elim (extension m n idx r s h j hj) [
+    inl z ↦ rw z (omega only (Z.nat_abs-of_nat 0))
+  | inr x ↦ rw x.2 (fit x.0 x.1) ]
+
+pub update : (m n : ℕ) (idx : Index) (r s : Row) (i j : ℕ) (p q : Row) →
+    i < m → j ≡ idx i → Embedding m n idx r s → Embedding m n idx p q →
+    let a = V.op i p r in let b = V.op j q s in
+    E.Common a r → V.Products m a r →
+    E.Common b s × V.Products n b s × Embedding m n idx (E.raw a r) (E.raw b s)
+update m n idx r s i j p q hi hj h v common limits =
+    let a = V.op i p r in let b = V.op j q s in
+    let diagonal' = ap q hj ∙ v.0 i hi in
+    let factor = ap s hj ∙ h.0 i hi in
+    let g = ap₂ T.common diagonal' factor in
+    let l = products m n idx r s (E.scale a) (E.scale b) h (ap₂ ◌/ᶻ◌ diagonal' g) in
+    let t = products m n idx p q (E.shift a r) (E.shift b s) v (ap₂ ◌/ᶻ◌ factor g) in
+    let left = safe m n idx (λ k. r k *ᶻ E.scale a) (λ k. s k *ᶻ E.scale b) l
+        (λ k hk. (limits k hk).0) in
+    let right = safe m n idx (λ k. p k *ᶻ E.shift a r) (λ k. q k *ᶻ E.shift b s) t
+        (λ k hk. (limits k hk).1) in
+    (V.common j q s (rw diagonal' common.0),
+      (λ k hk. (left k hk,right k hk)),
+      ((λ k hk. ap₂ ◌-ᶻ◌ (l.0 k hk) (t.0 k hk)),
+       λ k hk out. ap₂ ◌-ᶻ◌ (l.1 k hk out) (t.1 k hk out) ∙ Z.add-neg 𝟘))
+
+-- Lift the actual scan, including skipped pivots outside the active
+-- set. Such pivots require no coefficient or width assumption.
+pub lift : (m n : ℕ) (idx : Index) (ps qs : V.Pivots) (r s y z : Row) (k : ℕ) →
+    Valid m n idx → Lift m n idx ps qs → Embedding m n idx r s → Embedding m n idx y z →
+    V.Original m ps r y k → V.Original n qs s z k
+lift m n idx ps [] r s y z k within h xin xout old =
+    let done : V.Original m [] r y k = rw h at old in
+    (room-lift m n idx r s xin done.0,done.1,
+       transported m n idx (F.normalized r m) y (F.normalized s n) z
+          (normalize m n idx r s within xin) xout done.2)
+lift m n idx ps (p ∷ rest) r s y z k within h xin xout old =
+    (h.0,elim h.1 [
+        inl outside ↦ inl (xin.1 p.0 h.0 outside.0,
+            lift m n idx ps rest r s y z k within outside.1 xin xout old)
+      | inr aligned ↦
+        let u = aligned.0 in let tail = aligned.1 in
+        let scan : V.Original m (u ∷ tail) r y k = rw aligned.2 at old in
+        let eq = ap s aligned.4 ∙ xin.0 u.0 aligned.3 in
+        elim scan.1 [
+           inl skip ↦ inl (eq ∙ skip.0,
+               lift m n idx tail rest r s y z k within aligned.6 xin xout skip.1)
+         | inr hit ↦
+            let a = E.raw (V.op u.0 u.1 r) r in
+            let b = E.raw (V.op p.0 p.1 s) s in
+            let moved = update m n idx r s u.0 p.0 u.1 p.1 aligned.3 aligned.4
+                  xin aligned.5 hit.2 hit.3 in
+            let next = normalize m n idx a b within moved.2 in
+            inr ((λ zeroed. hit.0 (sym eq ∙ zeroed)),rw eq hit.1,moved.0,moved.1,
+                  room-lift m n idx a b moved.2 hit.4,
+                  (hit.5.0,hit.5.1,lift m n idx tail rest (F.normalized a m)
+                       (F.normalized b n) y z hit.5.0 within aligned.6 next xout hit.5.2)) ] ])
+
+-- The number of firings is bounded by the number of possible pivots,
+-- not by the number of distinct nonzero coordinates in the first row.
+pub count : (m : ℕ) (ps : V.Pivots) (r y : Row) (k : ℕ) →
+    V.Original m ps r y k → k ≤ length ps
+count m [] r y k old = omega only old.1
+count m (p ∷ ps) r y k old = elim old.1 [
+    inl skip ↦ omega only (count m ps r y k skip.1)
+  | inr hit ↦ let x = F.normalized (E.raw (V.op p.0 p.1 r) r) m in
+      omega only (hit.5.1,count m ps x y hit.5.0 hit.5.2) ]
+
+-- A packed status includes an offset of one. The code is called with
+-- zero work. Its width is m, but the host must charge the original n.
+abbrev pub steps : ℕ → ℕ → ℕ
+steps m status' = (status' - 1) / m
+
+pub unpack : (m k code : ℕ) → 0 < m → code ≡ 0 + k * m + 1 →
+    (steps m code ≡ k) × ((code - 1) % m ≡ 0) × (code ≡ 1 + k * m)
+unpack m k code positive eq =
+    let delta : code - 1 ≡ k * m = omega only eq in
+    (ap (◌/ m) delta ∙ N.mul-div_cancel k positive,ap (◌% m) delta ∙ N.mul-mod_left k m,omega only eq)
+
+pub billed : (xs basis ends cols : Vec) (code : ℕ) (ys : Vec) →
+    S.Success xs basis ends cols 0 code ys →
+    let m = length ends in let ps = schedule basis ends cols in let k = steps m code in
+    (code ≡ 1 + k * m) × ((code - 1) % m ≡ 0) × (k ≤ length ps) ×
+    (k ≤ m) × (k * m ≤ 5000000) × V.Original m ps (row xs) (row ys) k
+billed xs basis ends cols code ys run =
+    let h = decoded xs basis ends cols 0 code ys run in
+    let m = length ends in
+    let ps = schedule basis ends cols in
+    let e = unpack m h.0 code run.0.0 h.2 in
+    rw e.0 (e.2,e.1,count m ps (row xs) (row ys) h.0 h.7,h.1,omega only h.3,h.7)
+
+-- The old primitive loop may skip a zero entry or stop at content
+-- one. Even evaluating every prefix would respect its GCD allowance.
+abbrev pub Room : Bool → G.Device → ℕ → Row → Type 0
+Room enabled device n r = (i : ℕ) → i < n →
+    (nat_abs (r i) < 2 ^ 16384) ×
+    (G.rationalGcd enabled device (of_nat (F.aggregate r i)) (r i) ≡
+       some (F.aggregate r (suc i)))
+
+abbrev pub Guards : Bool → G.Device → ℕ → V.Pivots → Row → Type 0
+Guards enabled device n [] r = Room enabled device n r
+Guards enabled device n (p ∷ rest) r =
+    let s = V.op p.0 p.1 r in let z = E.raw s r in
+    ((r p.0 ≡ 𝟘) × Guards enabled device n rest r) ⊎
+    ((r p.0 ≢ 𝟘) ×
+     (G.rationalGcd enabled device (p.1 p.0) (r p.0) ≡
+       some (gcd (nat_abs (p.1 p.0)) (nat_abs (r p.0)))) ×
+     E.Common s r × V.Products n s r × Room enabled device n z ×
+     Guards enabled device n rest (F.normalized z n))
+
+pub guards : (enabled : Bool) (device : G.Device) → G.Valid device →
+    (n : ℕ) (ps : V.Pivots) (r y : Row) (k : ℕ) →
+    V.Original n ps r y k → Guards enabled device n ps r
+guards enabled device ok n [] r y k h = V.check-row enabled device ok n r h.0
+guards enabled device ok n (p ∷ rest) r y k h = elim h.1 [
+    inl skip ↦ inl (skip.0,guards enabled device ok n rest r y k skip.1)
+  | inr hit ↦ let z = E.raw (V.op p.0 p.1 r) r in
+      inr (hit.0,V.gcd-room enabled device ok (p.1 p.0) (r p.0) hit.1,hit.2,hit.3,
+        V.check-row enabled device ok n z hit.4,
+        guards enabled device ok n rest (F.normalized z n) y hit.5.0 hit.5.2) ]
+
+pub budget : (before n k : ℕ) →
+    (before + n * k ≤ 5000000) ↔ ((i : ℕ) → i ≤ k → V.Cost before n i ≤ 5000000)
+budget before n k =
+    ((λ cap i hi. omega only (V.cost before n i,N.mul-le-mul_right n hi,
+          N.mul_comm k n,cap)),
+     λ all. omega only (all k omega,V.cost before n k,N.mul_comm k n))
+
+-- A host rejection simply keeps the original counter. Its guards
+-- include a nonzero step count and the physical charge; neither is
+-- implied merely by a nonzero packed status.
+abbrev pub Gate : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Gate before observed n possible m code =
+    let k = steps m code in
+    (observed ≡ before) × (0 < k) × (k ≤ possible) ×
+    ((code - 1) % m ≡ 0) × (before + n * k ≤ 5000000)
+
+pub host : (xs basis ends cols : Vec) (code : ℕ) (ys : Vec)
+    (n before observed : ℕ) (idx : Index) (qs : V.Pivots) (r z : Row) →
+    let m = length ends in let ps = schedule basis ends cols in let k = steps m code in
+    S.Success xs basis ends cols 0 code ys →
+    Valid m n idx → Lift m n idx ps qs →
+    Embedding m n idx (row xs) r → Embedding m n idx (row ys) z →
+    V.Original n qs r z k ×
+    ((enabled : Bool) (device : G.Device) → G.Valid device → Guards enabled device n qs r) ×
+    (before + n * k ≡ V.Cost before n k) ×
+    (Gate before observed n (length ps) m code ↔
+       ((observed ≡ before) × (0 < k) × ((i : ℕ) → i ≤ k → V.Cost before n i ≤ 5000000)))
+host xs basis ends cols code ys n before observed idx qs r z h bounds aligned source out =
+    let m = length ends in let ps = schedule basis ends cols in let k = steps m code in
+    let run = billed xs basis ends cols code ys h in
+    let dense = lift m n idx ps qs (row xs) r (row ys) z k bounds aligned source out run.5 in
+    (dense,(λ enabled device ok. guards enabled device ok n qs r z k dense),
+     omega only (V.cost before n k,N.mul_comm k n),
+     ((λ gate. (gate.0,gate.1,(budget before n k).0 gate.4)),
+       λ gate. (gate.0,gate.1,run.2,run.1,(budget before n k).1 gate.2)))
+
+-- Independent replay may trim intermediate rows at different points.
+-- Whenever it accepts, its firing count and signed output must equal
+-- the Rattle run on the same active restriction, including zero rows.
+pub independent : (xs basis ends cols : Vec) (code : ℕ) (ys : Vec)
+    (w candidate : Row) (a : ℤ) (k before n : ℕ) →
+    let m = length ends in let ps = schedule basis ends cols in
+    S.Success xs basis ends cols 0 code ys →
+    V.Replay m ps false (row xs) w k → V.Match m candidate w a →
+    (steps m code ≡ k) × Same m (row ys) candidate ×
+    (before + n * steps m code ≡ V.Cost before n k)
+independent xs basis ends cols code ys w candidate a k before n h replay check =
+    let m = length ends in let ps = schedule basis ends cols in
+    let run = billed xs basis ends cols code ys h in
+    let initial = (decoded xs basis ends cols 0 code ys h).4 in
+    let old = V.verified m ps (row xs) w candidate a k initial replay check in
+    let same = V.deterministic m ps (row xs) (row ys) candidate (steps m code) k run.5 old in
+    (same.0,same.1,rw same.0 (omega only (V.cost before n k,N.mul_comm k n)))
+
+-- A successful arithmetic run does not certify how the host built
+-- the CSR. These are separate, pointwise input conditions. Missing
+-- entries need only be zero, and no unused byte is constrained.
+abbrev pub Stored : ℕ → Vec → Vec → ℕ → ℕ → ℕ → Row → Type 0
+Stored m basis cols j start end p =
+    (start < end) × (at cols start ≡ j) × (row basis start ≡ p j) ×
+    ((i : ℕ) → start < i → i < end → row basis i ≡ p (at cols i)) ×
+    ((k : ℕ) → k < m → k ≢ j → p k ≢ 𝟘 →
+        (i : ℕ) × (start < i) × (i < end) × (at cols i ≡ k))
+
+pub read-row : (m : ℕ) (basis cols : Vec) (j start end : ℕ) (p : Row) →
+    Stored m basis cols j start end p → Same m (pivot basis cols j start end) p
+read-row m basis cols j start end p h k hk =
+    let a = row basis start in let count = end - suc start in
+    let b = value basis (find cols (suc start) count k) in
+    elim (ℕ_discrete k j) [
+        yes same ↦ if_pos (ℕ_discrete k j) same a b ∙ h.2 ∙ ap p (sym same)
+      | no ne ↦ if_neg (ℕ_discrete k j) ne a b ∙
+            go ne (find cols (suc start) count k) (found cols (suc start) count k) ]
+  where
+    go : k ≢ j → (o : Option ℕ) →
+        Hit cols (suc start) (suc start + (end - suc start)) k o → value basis o ≡ p k
+    go ne (some i) entry = h.3 i entry.0 (omega only (h.0,entry.1)) ∙ ap p entry.2
+    go ne none missing = elim (Z.ℤ_discrete (p k) 𝟘) [
+        yes z ↦ sym z
+      | no nz ↦ let i = h.4 k hk ne nz in
+          absurd (missing i.0 i.1 (omega only (h.0,i.2)) i.3) ]
+
+abbrev pub CSR : Vec → Vec → Vec → ℕ → V.Pivots → V.Pivots → Type 0
+CSR basis ends cols zero tail ps = ps ≡ tail
+CSR basis ends cols (suc j) tail ps =
+    let a = boundary ends j in let b = at ends j in
+    ((a ≡ b) × CSR basis ends cols j tail ps) ⊎
+    ((p : Row) × Stored (length ends) basis cols j a b p ×
+       CSR basis ends cols j ((j,p) ∷ tail) ps)
+
+abbrev pub Paired : ℕ → V.Pivots → V.Pivots → Type 0
+Paired m xs [] = xs ≡ []
+Paired m xs (p ∷ ps) =
+    (ys : V.Pivots) × (r : Row) × (xs ≡ (p.0,r) ∷ ys) ×
+        Same m r p.1 × Paired m ys ps
+
+pub aligned : (basis ends cols : Vec) (j : ℕ) (tail ps us : V.Pivots) →
+    CSR basis ends cols j tail ps → Paired (length ends) us tail →
+    Paired (length ends) (queue basis ends cols j us) ps
+aligned basis ends cols zero tail ps us packed suffix = rw packed suffix
+aligned basis ends cols (suc j) tail ps us packed suffix =
+    let a = boundary ends j in let b = at ends j in
+    let p = pivot basis cols j a b in
+    let compact = push basis cols j a b us in
+    elim packed [
+       inl skip ↦
+           let id : compact ≡ us = if_pos (ℕ_discrete a b) skip.0 _ _ in
+           aligned basis ends cols j tail ps compact skip.1 (rw id suffix)
+     | inr saved ↦
+           let more : a ≢ b = λ eq. omega only (saved.1.0,eq) in
+           let step' : compact ≡ (j,p) ∷ us = if_neg (ℕ_discrete a b) more _ _ in
+           aligned basis ends cols j ((j,saved.0) ∷ tail) ps compact saved.2
+              (us,p,step',read-row (length ends) basis cols j a b saved.0 saved.1,suffix) ]
+
+pub rebase : (m n : ℕ) (idx : Index) (compact ps qs : V.Pivots) →
+    Paired m compact ps → Lift m n idx ps qs →
+    (length compact ≡ length ps) × Lift m n idx compact qs
+rebase m n idx compact ps [] both h =
+    let empty : compact ≡ [] = rw h at both in
+    (rw (h,empty) refl,empty)
+rebase m n idx compact ps (p ∷ rest) both h =
+    elim h.1 [
+      inl skipped ↦
+         let prev = rebase m n idx compact ps rest both skipped.1 in
+         (prev.0,(h.0,inl (skipped.0,prev.1)))
+    | inr saved ↦
+         let pair : Paired m compact (saved.0 ∷ saved.1) = rw saved.2 at both in
+         let later = rebase m n idx pair.0 saved.1 rest pair.4 saved.6 in
+         let embed : Embedding m n idx pair.1 p.1 =
+             ((λ i hi. saved.5.0 i hi ∙ sym (pair.3 i hi)),saved.5.1) in
+         (rw (saved.2,pair.2) (ap suc later.0),
+           (h.0,inr ((saved.0.0,pair.1),pair.0,pair.2,saved.3,saved.4,embed,later.1))) ]
+
+pub mapped : (basis ends cols : Vec) (n : ℕ) (idx : Index) (ps qs : V.Pivots) →
+    let m = length ends in
+    CSR basis ends cols m [] ps → Lift m n idx ps qs →
+    (length (schedule basis ends cols) ≡ length ps) × Lift m n idx (schedule basis ends cols) qs
+mapped basis ends cols n idx ps qs packed h =
+    rebase (length ends) n idx (schedule basis ends cols) ps qs
+        (aligned basis ends cols (length ends) [] ps [] packed refl) h
+
+-- Host reading uses only the prefix selected by the sign/size tag.
+-- Old bytes in an inactive limb are immaterial, even for zero.
+abbrev pub read : Vec → Row
+read xs i = H.read (slot xs i)
+
+pub decoded-row : (m : ℕ) (xs : Vec) → P.ValidRow xs m →
+    ((k : ℕ) → k < m → H.Header (slot xs k)) × Same m (read xs) (row xs)
+decoded-row m xs ok =
+    ((λ k hk. (H.header (slot xs k)).1 (ok k hk)),
+      λ k hk. H.magnitude (slot xs k) (ok k hk))
+
+pub restored : (m n : ℕ) (idx : Index) (xs : Vec) (y : Row) →
+    P.ValidRow xs m → Embedding m n idx (read xs) y → Embedding m n idx (row xs) y
+restored m n idx xs y ok h =
+    ((λ i hi. h.0 i hi ∙ (decoded-row m xs ok).1 i hi),h.1)
+
+-- All byte-level and mathematical premises remain separate. This
+-- permits the active-set proof to supply the embeddings, and also
+-- allows the original host replay to reject a malformed proposal.
+pub published : (xs basis ends cols : Vec) (code : ℕ) (ys : Vec)
+    (n before observed : ℕ) (idx : Index) (ps qs : V.Pivots) (r z : Row) →
+    let m = length ends in let k = steps m code in
+    S.Success xs basis ends cols 0 code ys →
+    CSR basis ends cols m [] ps → Valid m n idx → Lift m n idx ps qs →
+    Embedding m n idx (read xs) r → Embedding m n idx (read ys) z →
+    Gate before observed n (length ps) m code →
+    (code ≡ 1 + k * m) × (0 < k) × (k ≤ length ps) ×
+    (observed ≡ before) × (before + n * k ≤ 5000000) ×
+    (V.Cost before n k ≡ before + n * k) ×
+    ((i : ℕ) → i ≤ k → V.Cost before n i ≤ 5000000) ×
+    V.Original n qs r z k ×
+    ((enabled : Bool) (device : G.Device) → G.Valid device → Guards enabled device n qs r) ×
+    ((other : Row) (h : ℕ) → V.Original n qs r other h →
+       (h ≡ k) × Same n other z × (V.Cost before n h ≡ before + n * k))
+published xs basis ends cols code ys n before observed idx ps qs r z run packed ok aligned' src out gate =
+    let m = length ends in let k = steps m code in
+    let valid' = original xs basis ends cols 0 code ys run in
+    let rel = mapped basis ends cols n idx ps qs packed aligned' in
+    let dense = host xs basis ends cols code ys n before observed idx qs r z run ok rel.1
+          (restored m n idx xs r valid'.0 src) (restored m n idx ys z valid'.1 out) in
+    ((billed xs basis ends cols code ys run).0,gate.1,gate.2,gate.0,gate.4,sym dense.2,
+       (dense.3.0 (rw rel.0 gate)).2,dense.0,dense.1,
+       λ other h ordinary.
+          let equal = V.deterministic n qs r other z h k ordinary dense.0 in
+          (equal.0,equal.1,ap (V.Cost before n) equal.0 ∙ sym dense.2))

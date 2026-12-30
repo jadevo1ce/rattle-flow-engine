@@ -1,0 +1,478 @@
+-- In bagbatch the child's vector is copied directly into the next
+-- reduction. Its bias counts all local tables in its subtree. Counts
+-- are fixed across every label and assignment, even on blocked rows.
+use Flow.BagWide as W
+use Flow.BagReplay as R
+from native.Decide use ℕ_discrete
+use Flow.BagElimination as E
+use Flow.IntegerTree as T
+use Flow.IntegerTreeTables as U
+use Flow.MultiDivision as M
+from Flow.MultiDivision use B, value, space
+from Flow.LimbDigit use same-space, value-append
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, of_nat, linear
+from native.List use length
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, inl, inr, ◌⊎◌
+from std.Option use Option, some, none, some_inj, none-ne-some, some-ne-none
+from std.Path use ◌≡◌, ap, ap₂, refl, sym, subst, ◌∙◌
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (k ∷ ks) = k + total ks
+
+-- The two mismatched shapes are rejected by Valid.
+abbrev pub Valid : W.Columns → List ℕ → List ℕ → E.Bag → T.Labels → Type 0
+Valid m is [] [] x = Unit
+Valid m is [] (g ∷ gs) x = ⊥
+Valid m is (k ∷ ks) [] x = ⊥
+Valid m is (k ∷ ks) (g ∷ gs) x = W.Fits m k is (g.1 x) × Valid m is ks gs x
+
+abbrev pub pack-input : W.Columns → List ℕ → List ℕ → E.Bag → T.Labels → List W.Cost
+pack-input m is [] gs x = []
+pack-input m is (k ∷ ks) [] x = []
+pack-input m is (k ∷ ks) (g ∷ gs) x =
+    W.raw m k is (g.1 x) ∷ pack-input m is ks gs x
+
+abbrev pub accumulate : List W.Cost → W.Cost → W.Cost
+accumulate [] r = r
+accumulate (c ∷ cs) r = accumulate cs (W.plus r c)
+
+mod _ (m : W.Columns) (is ds : List ℕ) (v : ℕ) (gs fs : E.Bag) (x : T.Labels) (counts : List ℕ) where
+  abbrev pub Input : Type 0
+  Input = (a : ℕ) → T.Member a ds →
+      let y = E.write x v a in
+      W.Fits m 1 is (E.eval (E.hit v fs) y) × Valid m is counts (E.hit v gs) y
+
+  abbrev pub score : ℕ → W.Cost
+  score a =
+      let y = E.write x v a in
+      accumulate (pack-input m is counts (E.hit v gs) y)
+        (W.raw m 1 is (E.eval (E.hit v fs) y))
+
+  abbrev pub table : W.Cell
+  table = W.scan ds score none
+
+-- A single field can be merged at any boundary between subtrees.
+bias-sum : (m k l : ℕ) → of_nat (W.bias m (k + l)) ≡
+    of_nat (W.bias m k) Z.+ of_nat (W.bias m l)
+bias-sum m k l = ap of_nat (N.add-mul k l (W.scale m)) ∙ Z.of_nat-add (W.bias m k) (W.bias m l)
+
+join : (m k l : ℕ) (x y : ℤ) → W.Inside m k x → W.Inside m l y →
+    W.Inside m (k + l) (x Z.+ y)
+join m k l x y h p =
+    (omega (linear,bias-sum m k l,h.0,p.0),omega (linear,bias-sum m k l,h.1,p.1))
+
+pub extend : (m : W.Columns) (k l : ℕ) (is : List ℕ) (s t : T.Score) →
+    W.Small m k is s → W.Small m l is t → W.Small m (k + l) is (T.plus s t)
+extend m k l [] s t h p = tt
+extend m k l (i ∷ is) s t h p =
+    (join (m i) k l (s i) (t i) h.0 p.0,extend m k l is s t h.1 p.1)
+
+pub no-cross : (m k l : ℕ) (x y : ℤ) → k + l ≤ 64 → W.Inside m k x → W.Inside m l y →
+    (W.code m (k + l) (x Z.+ y) ≡ W.code m k x + W.code m l y) ×
+    (W.code m k x + W.code m l y < B ^ suc m)
+no-cross m k l x y cap h p =
+    let a = join m k l x y h p in
+    let e : W.code m (k + l) (x Z.+ y) ≡ W.code m k x + W.code m l y =
+        Z.of_nat_inj (omega (linear,W.unbiased m (k + l) _ a,W.unbiased m k x h,
+          W.unbiased m l y p,bias-sum m k l,Z.of_nat-add (W.code m k x) (W.code m l y))) in
+    (e,subst (◌< B ^ suc m) e (W.field-bound m (k + l) _ cap a).1)
+
+field : (w n : ℕ) → n < B ^ w → value (W.digits w n) ≡ n
+field zero n h = omega
+field (suc w) n h =
+    let low = subst (λ a. n < a) (N.pow-suc B w) h in
+    let high = field w (n / B) ((N.div-lt_iff_lt-mul {k = B} omega).1 low) in
+    ap (λ v. n % B + B * v) high ∙ N.add_comm _ _ ∙ N.div-add-mod n B
+
+-- The width of the suffix is shared by both inputs and the output,
+-- regardless of how many local contributions each represents.
+split : (m : W.Columns) (k i : ℕ) (is : List ℕ) (s : T.Score) (base : ℕ) → k ≤ 64 →
+    W.Inside (m i) k (s i) → space (W.pack m k is s) ≡ base →
+    value (W.pack m k (i ∷ is) s) ≡ value (W.pack m k is s) + base * W.code (m i) k (s i)
+split m k i is s base cap h eq =
+    let lo = W.pack m k is s in
+    let c = W.code (m i) k (s i) in
+    value-append lo (W.digits (suc (m i)) c) ∙ ap (value lo +◌)
+      (ap₂ ◌*◌ eq (field (suc (m i)) c (W.field-bound (m i) k (s i) cap h).1))
+
+pub additive : (m : W.Columns) (k l : ℕ) (is : List ℕ) (s t : T.Score) →
+    k + l ≤ 64 → W.Small m k is s → W.Small m l is t →
+    value (W.pack m (k + l) is (T.plus s t)) ≡ value (W.pack m k is s) + value (W.pack m l is t)
+additive m k l [] s t cap h p = refl
+additive m k l (i ∷ is) s t cap h p =
+    let u = T.plus s t in
+    let w = space (W.pack m k is s) in
+    let width = sym (W.length-pack m k is s) in
+    let a = split m k i is s w omega h.0 refl in
+    let b = split m l i is t w omega p.0 (same-space _ _ (W.length-pack m l is t ∙ width)) in
+    let j = join (m i) k l (s i) (t i) h.0 p.0 in
+    let c = (no-cross (m i) k l (s i) (t i) cap h.0 p.0).0 in
+    split m (k + l) i is u w cap j (same-space _ _ (W.length-pack m (k + l) is u ∙ width))
+    ∙ ap₂ ◌+◌ (additive m k l is s t cap h.1 p.1)
+        (ap (w *◌) c ∙ N.mul-add w (W.code (m i) k (s i)) (W.code (m i) l (t i)))
+    ∙ (omega only (a,b))
+
+-- Includes the one-word sentinel reserved for no active objectives.
+pub add : (m : W.Columns) (k l : ℕ) (is : List ℕ) (s t : T.Score) →
+    k + l ≤ 64 → W.Small m k is s → W.Small m l is t →
+    M.sweep M.add-word 0 (W.payload m k is s) (W.payload m l is t) ≡
+       (W.payload m (k + l) is (T.plus s t),0)
+add m k l [] s t cap h p = refl
+add m k l (i ∷ is) s t cap h p =
+    let js = i ∷ is in
+    let width = sym (W.length-pack m (k + l) js (T.plus s t)) in
+    W.sweep _ _ _ (W.valid m k js s omega h) (W.valid m l js t omega p)
+      (W.valid m (k + l) js _ cap (extend m k l js s t h p))
+      (W.length-pack m k js s ∙ width) (W.length-pack m l js t ∙ width)
+      (additive m k l js s t cap h p)
+
+pub indexed-add : (m : W.Columns) (k l : ℕ) (is : List ℕ) (s t : T.Score) (buf : List ℕ) (base : ℕ) →
+    k + l ≤ 64 → W.Small m k is s → W.Small m l is t → W.Slice buf base (W.payload m l is t) →
+    let a = W.payload m k is s in
+    W.pass 0 a buf base (length a) ≡ (W.payload m (k + l) is (T.plus s t),0)
+indexed-add m k l is s t buf base cap h p hit =
+    W.pass-sweep 0 (W.payload m k is s) (W.payload m l is t) buf base
+      (W.payload-length m k is s ∙ sym (W.payload-length m l is t)) hit
+    ∙ add m k l is s t cap h p
+
+pub combine : (m : W.Columns) (k l : ℕ) (is : List ℕ) (s t : Option T.Score) →
+    k + l ≤ 64 → W.Fits m k is s → W.Fits m l is t →
+    W.Fits m (k + l) is (E.combine s t) ×
+    (W.plus (W.raw m k is s) (W.raw m l is t) ≡ W.raw m (k + l) is (E.combine s t))
+combine m k l is none t cap h p = (tt,refl)
+combine m k l is (some s) none cap h p = (tt,refl)
+combine m k l is (some s) (some t) cap h p =
+    (extend m k l is s t h p,ap (λ r. some r.0) (add m k l is s t cap h p))
+
+
+pub sum : (m : W.Columns) (k : ℕ) (is counts : List ℕ) (gs : E.Bag) (x : T.Labels) (c : Option T.Score) →
+    k + total counts ≤ 64 → W.Fits m k is c → Valid m is counts gs x →
+    let n = k + total counts in
+    W.Fits m n is (E.accumulate gs x c) ×
+    (accumulate (pack-input m is counts gs x) (W.raw m k is c) ≡ W.raw m n is (E.accumulate gs x c))
+sum m k is [] [] x c cap h p = rw (N.add-zero k) (h,refl)
+sum m k is [] (g ∷ gs) x c cap h p = absurd p
+sum m k is (l ∷ ls) [] x c cap h p = absurd p
+sum m k is (l ∷ ls) (g ∷ gs) x c cap h p =
+    let t = E.combine c (g.1 x) in
+    let a = combine m k l is c (g.1 x) omega h p.0 in
+    let r = sum m (k + l) is ls gs x t omega a.0 p.1 in
+    let e : (k + l) + total ls ≡ k + total (l ∷ ls) = omega in
+    let b = E.accumulate gs x t in
+    (subst (λ n. W.Fits m n is b) e r.0,
+     ap (accumulate (pack-input m is ls gs x)) a.1 ∙ r.1 ∙ ap (λ n. W.raw m n is b) e)
+
+-- Each candidate starts with a single local row. Every allowed
+-- child row is already in its own accumulated representation.
+mod _ (m : W.Columns) (is ds : List ℕ) (v : ℕ) (gs fs : E.Bag) (x : T.Labels) (counts : List ℕ) where
+  abbrev pub count : ℕ
+  count = 1 + total counts
+
+  pub candidate : count ≤ 64 → Input m is ds v gs fs x counts →
+      (a : ℕ) → T.Member a ds →
+      let y = E.write x v a in
+      let z = E.accumulate (E.hit v gs) y (E.eval (E.hit v fs) y) in
+      W.Fits m count is z × (score m is ds v gs fs x counts a ≡ W.raw m count is z)
+  candidate cap h a u =
+      let y = E.write x v a in
+      sum m 1 is counts (E.hit v gs) y (E.eval (E.hit v fs) y) cap (h a u).0 (h a u).1
+
+  pub receive : count ≤ 64 → Input m is ds v gs fs x counts →
+      let answer = E.best is ds v (E.stack gs fs) x in
+      W.Safe m count is answer × (table m is ds v gs fs x counts ≡ W.wire m count is answer)
+  receive cap h =
+      let f = λ (a : ℕ). let y = E.write x v a in
+            E.accumulate (E.hit v gs) y (E.eval (E.hit v fs) y) in
+      let r = W.scan-law m count is ds f (score m is ds v gs fs x counts) none cap tt (candidate cap h) in
+      let eq = E.receive is ds v gs fs x in
+      (subst (W.Safe m count is) eq r.0,r.1 ∙ ap (W.wire m count is) eq)
+
+
+  pub scored : count ≤ 64 → Input m is ds v gs fs x counts →
+      (a : ℕ) → T.Member a ds → (s : T.Score) → E.cost v (E.stack gs fs) x a ≡ some s →
+      W.Small m count is s × (score m is ds v gs fs x counts a ≡ some (W.payload m count is s))
+  scored cap h a p s e =
+      let y = E.write x v a in
+      let r = candidate cap h a p in
+      let t = E.children (E.hit v gs) (E.hit v fs) y ∙ ap (λ us. E.eval us y) (E.hit-stack v gs fs) ∙ e in
+      (subst (W.Fits m count is) t r.0,r.1 ∙ ap (W.raw m count is) t)
+
+  -- The incumbent is the first operand. Equality leaves it in place.
+  pub compare : count ≤ 64 → Input m is ds v gs fs x counts →
+      (a b : ℕ) (s t : T.Score) → T.Member a ds → T.Member b ds →
+      E.cost v (E.stack gs fs) x a ≡ some s → E.cost v (E.stack gs fs) x b ≡ some t →
+      let f = score m is ds v gs fs x counts in
+      (ys zs : List ℕ) × (f a ≡ some ys) × (f b ≡ some zs) ×
+      ((W.cmp ys zs ≡ 3) ↔ (¬ T.Lex is s t)) ×
+      (T.Lex is s t → W.choose (some (a,ys)) (some (b,zs)) ≡ some (a,ys))
+  compare cap h a b s t p q e d =
+      let left = scored cap h a p s e in
+      let right = scored cap h b q t d in
+      let u = W.update m count is (some (a,s)) (some (b,t)) cap left.0 right.0 in
+      (W.payload m count is s,W.payload m count is t,left.1,right.1,
+       W.compare m count is s t cap left.0 right.0,
+       λ le. u.1 ∙ ap (W.wire m count is) (E.first is (a,s) (b,t) le))
+
+  -- A forbidden child makes the whole candidate forbidden. Eight
+  -- means every label was blocked, including the empty-domain case.
+  pub blocked : count ≤ 64 → Input m is ds v gs fs x counts →
+      ((a : ℕ) → T.Member a ds → a < 8) →
+      (W.mark (table m is ds v gs fs x counts) ≡ 8) ↔
+          ((a : ℕ) → T.Member a ds → E.cost v (E.stack gs fs) x a ≡ none)
+  blocked cap h domain =
+      let f = E.cost v (E.stack gs fs) x in
+      let r = receive cap h in
+      let b = W.sentinel ds (score m is ds v gs fs x counts) domain in
+      let valid = E.optimum is f ds in
+      ((λ e. subst (E.Correct is f ds) (empty _ (sym r.1 ∙ b.0 e)) valid),
+       λ bad. b.1 (r.1 ∙ ap (W.wire m count is) (impossible _ valid bad)))
+    where
+      empty : (p : E.Cell) → W.wire m count is p ≡ none → p ≡ none
+      empty none e = refl
+      empty (some p) e = absurd (some-ne-none _ e)
+
+      impossible : (p : E.Cell) → E.Correct is (E.cost v (E.stack gs fs) x) ds p →
+          ((a : ℕ) → T.Member a ds → E.cost v (E.stack gs fs) x a ≡ none) → p ≡ none
+      impossible none ok bad = refl
+      impossible (some p) ok bad = absurd (some-ne-none _ (sym ok.1 ∙ bad p.0 ok.0))
+
+-- The actual table domain lists labels 0,1,...,width-1. Prove
+-- minimality of the chosen label among all ties by appending one
+-- more permitted label to that enumeration.
+mod _ (is : List ℕ) (f : ℕ → Option T.Score) where
+  abbrev pub First : E.Cell → Type 0
+  First none = Unit
+  First (some p) = (a : ℕ) → a < p.0 → (s : T.Score) → f a ≡ some s → ¬ T.Lex is s p.1
+
+  append : (ds : List ℕ) (b : ℕ) (p : E.Cell) →
+      E.forward is (ds ++ [ b ]) f p ≡ E.merge is (E.forward is ds f p) (E.tag b (f b))
+  append [] b p = refl
+  append (a ∷ ds) b p = append ds b (E.merge is p (E.tag a (f a)))
+
+  advance : (n : ℕ) (p : E.Cell) (c : Option T.Score) →
+      E.Correct is f (U.indices n) p → First p → First (E.merge is p (E.tag n c))
+  advance n none none h r = tt
+  advance n (some p) none h r = r
+  advance n none (some s) h r = λ a lt t e. absurd (none-ne-some _ (sym (h a ((U.index-law n a).1 lt)) ∙ e))
+  advance n (some p) (some s) h r = elim (T.compare is p.1 s) [
+      inl le ↦ subst First (sym (E.first is p (n,s) le)) r
+    | inr gt ↦ subst First (sym (E.better is p (n,s) gt.0))
+        (λ a lt t e le. gt.0 (T.transitive is p.1 t s (h.2 a ((U.index-law n a).1 lt) t e) le)) ]
+
+  pub first : (n : ℕ) → First (E.scan is (U.indices n) f)
+  first zero = tt
+  first (suc n) =
+      let ds = U.indices n in
+      let e = sym (E.folds is (U.indices (suc n)) f none) ∙ append ds n none
+            ∙ ap (λ p. E.merge is p (E.tag n (f n))) (E.folds is ds f none) in
+      subst First (sym e) (advance n (E.scan is ds f) (f n) (E.optimum is f ds) (first n))
+
+
+-- The stored label is needed for traceback. A parent only consumes
+-- the allowed bit and payload. No rebiasing or decoding occurs here.
+abbrev pub erase : W.Cell → W.Cost
+erase none = none
+erase (some p) = some p.1
+
+pub message : (m : W.Columns) (k : ℕ) (is : List ℕ) (p : E.Cell) →
+    W.Safe m k is p → W.Fits m k is (E.price p) × (erase (W.wire m k is p) ≡ W.raw m k is (E.price p))
+message m k is none h = (tt,refl)
+message m k is (some p) h = (h,refl)
+
+pub reduced : (m : W.Columns) (is ds : List ℕ) (v : ℕ) (gs fs : E.Bag) (x : T.Labels) (counts : List ℕ) →
+    1 + total counts ≤ 64 → Input m is ds v gs fs x counts →
+    let k = 1 + total counts in
+    let z = (E.reduced is ds v (E.stack gs fs)).1 x in
+    W.Fits m k is z × (erase (table m is ds v gs fs x counts) ≡ W.raw m k is z)
+reduced m is ds v gs fs x counts cap h =
+    let q = receive m is ds v gs fs x counts cap h in
+    let p = message m (1 + total counts) is (E.best is ds v (E.stack gs fs) x) q.0 in
+    (p.0,ap erase q.1 ∙ p.1)
+
+-- Interpret a successful physical row. The score is minimal, its
+-- label is the first minimizer and all requested fields decode.
+pub winner : (m : W.Columns) (is : List ℕ) (n v : ℕ) (gs fs : E.Bag) (x : T.Labels) (counts : List ℕ) →
+    1 + total counts ≤ 64 → Input m is (U.indices n) v gs fs x counts →
+    (a : ℕ) (ys : List ℕ) → table m is (U.indices n) v gs fs x counts ≡ some (a,ys) →
+    let f = E.cost v (E.stack gs fs) x in
+    let k = 1 + total counts in
+    (s : T.Score) × (E.best is (U.indices n) v (E.stack gs fs) x ≡ some (a,s)) ×
+      (a < n) × E.Correct is f (U.indices n) (some (a,s)) × First is f (some (a,s)) ×
+      W.Small m k is s × ((i : ℕ) → T.Member i is → W.read m k is ys i ≡ s i)
+winner m is n v gs fs x counts cap h a ys e =
+    let k = 1 + total counts in
+    let f = E.cost v (E.stack gs fs) x in
+    let q = receive m is (U.indices n) v gs fs x counts cap h in
+    let w = unwrap (E.scan is (U.indices n) f) (sym q.1 ∙ e) in
+    let safe = subst (W.Safe m k is) w.1 q.0 in
+    let ok = subst (E.Correct is f (U.indices n)) w.1 (E.optimum is f (U.indices n)) in
+    (w.0,w.1,(U.index-law n a).0 ok.0,ok,subst (First is f) w.1 (first is f n),safe,
+      λ i u. ap (λ z. W.read m k is z i) (sym w.2) ∙ W.roundtrip m k is w.0 cap safe i u)
+  where
+    unwrap : (p : E.Cell) → W.wire m (1 + total counts) is p ≡ some (a,ys) →
+        (s : T.Score) × (p ≡ some (a,s)) × (W.payload m (1 + total counts) is s ≡ ys)
+    unwrap none eq = absurd (none-ne-some _ eq)
+    unwrap (some p) eq =
+        let pair = some_inj.0 eq in
+        (p.1,ap (λ i. some (i,p.1)) (ap (λ z. z.0) pair),ap (λ z. z.1) pair)
+
+
+-- Counts follow the same partition and queue order as E.enqueue.
+-- Once a message has been consumed, only its parent's count remains.
+abbrev route : {A : Type 0} → A ⊎ (¬ A) → ℕ → List ℕ × List ℕ → List ℕ × List ℕ
+route (inl h) k p = (k ∷ p.0,p.1)
+route (inr h) k p = (p.0,k ∷ p.1)
+
+abbrev pub partition : ℕ → List ℕ → E.Bag → List ℕ × List ℕ
+partition v [] gs = ([],[])
+partition v (k ∷ ks) [] = ([],[])
+partition v (k ∷ ks) (g ∷ gs) = route (E.contains v g.0) k (partition v ks gs)
+
+pub distribute : (m : W.Columns) (is : List ℕ) (v : ℕ) (ks : List ℕ) (gs : E.Bag) (x : T.Labels) →
+    Valid m is ks gs x → let p = partition v ks gs in
+    (total p.0 + total p.1 ≡ total ks) ×
+    Valid m is p.0 (E.hit v gs) x × Valid m is p.1 (E.keep v gs) x
+distribute m is v [] [] x h = (refl,tt,tt)
+distribute m is v [] (g ∷ gs) x h = absurd h
+distribute m is v (k ∷ ks) [] x h = absurd h
+distribute m is v (k ∷ ks) (g ∷ gs) x h = alloc (E.contains v g.0) (distribute m is v ks gs x h.1)
+  where
+    alloc : (d : T.Member v g.0 ⊎ (¬ T.Member v g.0)) →
+        let q = partition v ks gs in
+        (total q.0 + total q.1 ≡ total ks) × Valid m is q.0 (E.hit v gs) x × Valid m is q.1 (E.keep v gs) x →
+        let p = route d k q in
+        (total p.0 + total p.1 ≡ total (k ∷ ks)) ×
+        Valid m is p.0 (E.take-if d g (E.hit v gs)) x × Valid m is p.1 (E.keep-if d g (E.keep v gs)) x
+    alloc (inl a) b =
+        (omega only b.0,(h.0,b.1),b.2)
+    alloc (inr a) b =
+        (omega only b.0,b.1,(h.0,b.2))
+
+snoc : (m : W.Columns) (is ks : List ℕ) (gs : E.Bag) (x : T.Labels) (l : ℕ) (f : E.Factor) →
+    Valid m is ks gs x → W.Fits m l is (f.1 x) →
+    (total (ks ++ [ l ]) ≡ total ks + l) × Valid m is (ks ++ [ l ]) (gs ++ [ f ]) x
+snoc m is [] [] x l f h p = (omega,(p,tt))
+snoc m is [] (g ∷ gs) x l f h p = absurd h
+snoc m is (k ∷ ks) [] x l f h p = absurd h
+snoc m is (k ∷ ks) (g ∷ gs) x l f h p =
+    let q = snoc m is ks gs x l f h.1 p in (omega only q.0,(h.0,q.1))
+
+-- Keep the domain of the original graph to allow uneliminated
+-- rows to be evaluated after any legal sequence of label writes.
+mod _ (dom : ℕ → List ℕ) where
+  legal : (axes : List ℕ) (x : T.Labels) (v a : ℕ) →
+      T.flatDomain dom axes x → T.Member a (dom v) → T.flatDomain dom axes (E.write x v a)
+  legal [] x v a h p = tt
+  legal (i ∷ axes) x v a h p =
+      (elim (ℕ_discrete i v) [
+          yes e ↦ subst (λ j. T.Member (E.write x v a j) (dom j)) (sym e)
+                     (subst (λ u. T.Member u (dom v)) (sym (E.same-write x v a)) p)
+        | no n ↦ subst (λ u. T.Member u (dom i)) (sym (E.other-write x v a i n)) h.0 ],
+       legal axes x v a h.1 p)
+
+mod _ (m : W.Columns) (is : List ℕ) (dom : ℕ → List ℕ) (axes : List ℕ) where
+  -- Checks only the primary local tables. Every original factor
+  -- must have an owner (including constants assigned to the first bag).
+  abbrev pub Local : List ℕ → E.Bag → Type 0
+  Local [] fs = fs ≡ []
+  Local (v ∷ vs) fs =
+      ((x : T.Labels) → T.flatDomain dom axes x → W.Fits m 1 is (E.eval (E.hit v fs) x)) ×
+      Local vs (E.keep v fs)
+
+  abbrev pub Active : List ℕ → E.Bag → Type 0
+  Active ks gs = (x : T.Labels) → T.flatDomain dom axes x → Valid m is ks gs x
+
+  pub inputs : (v : ℕ) (vs : List ℕ) (fs gs : E.Bag) (ks : List ℕ) →
+      Local (v ∷ vs) fs → Active ks gs → (x : T.Labels) → T.flatDomain dom axes x →
+      Input m is (dom v) v gs fs x (partition v ks gs).0
+  inputs v vs fs gs ks h ok x d a u =
+      let y = E.write x v a in
+      let b = legal dom axes x v a d u in
+      (h.0 y b,(distribute m is v ks gs y (ok y b)).1)
+
+  pub conserve : (vs : List ℕ) (fs gs : E.Bag) (ks : List ℕ) →
+      Local vs fs → Active ks gs → total ks + length vs ≤ 64 →
+      (x : T.Labels) → T.flatDomain dom axes x →
+      (ls : List ℕ) × (rs : E.Bag) × (total ls ≡ total ks + length vs) × Active ls rs ×
+          (E.stack rs [] ≡ R.end-bag is dom vs (E.stack gs fs))
+  conserve [] fs gs ks h ok cap x d =
+      (ks,gs,omega,ok,ap (E.stack gs) (sym h))
+  conserve (v ∷ vs) fs gs ks h ok cap x d =
+      let p = partition v ks gs in
+      let l = 1 + total p.0 in
+      let f = E.reduced is (dom v) v (E.stack gs fs) in
+      let ls = p.1 ++ [ l ] in
+      let rs = E.keep v gs ++ [ f ] in
+      let dist = distribute m is v ks gs x (ok x d) in
+      let bound : l ≤ 64 = omega only (dist.0,cap) in
+      let fresh = λ (y : T.Labels) (e : T.flatDomain dom axes y).
+          let hrow = inputs v vs fs gs ks h ok y e in
+          let t = reduced m is (dom v) v gs fs y p.0 bound hrow in
+          snoc m is p.1 (E.keep v gs) y l f (distribute m is v ks gs y (ok y e)).2 t.0 in
+      let eq : total ls ≡ suc (total ks) = omega only (dist.0,(fresh x d).0) in
+      let q = conserve vs (E.keep v fs) rs ls h.1 (λ y e. (fresh y e).1) (omega only (cap,eq)) x d in
+      (q.0,q.1,omega only (q.2,eq),q.3,q.4 ∙ ap (R.end-bag is dom vs) (E.enqueue is (dom v) v gs fs))
+
+
+-- Root rows are decoded by component and then added as signed
+-- vectors. Scores outside the requested priorities are unobserved.
+abbrev pub Same : List ℕ → Option T.Score → Option T.Score → Type 0
+Same is none none = Unit
+Same is none (some t) = ⊥
+Same is (some s) none = ⊥
+Same is (some s) (some t) = (i : ℕ) → T.Member i is → s i ≡ t i
+
+abbrev pub read : W.Columns → List ℕ → ℕ → W.Cost → Option T.Score
+read m is k none = none
+read m is k (some ys) = some (W.read m k is ys)
+
+abbrev pub recover : W.Columns → List ℕ → List ℕ → List W.Cost → Option T.Score → Option T.Score
+recover m is [] [] c = c
+recover m is [] (r ∷ rs) c = none
+recover m is (k ∷ ks) [] c = none
+recover m is (k ∷ ks) (r ∷ rs) c = recover m is ks rs (E.combine c (read m is k r))
+
+pub decode : (m : W.Columns) (is : List ℕ) (k : ℕ) (c s t : Option T.Score) →
+    k ≤ 64 → W.Fits m k is c → Same is s t →
+    Same is (E.combine s (read m is k (W.raw m k is c))) (E.combine t c)
+decode m is k c none none cap h p = tt
+decode m is k c none (some t) cap h p = absurd p
+decode m is k c (some s) none cap h p = absurd p
+decode m is k none (some s) (some t) cap h p = tt
+decode m is k (some c) (some s) (some t) cap h p =
+    λ i u. ap₂ Z.◌+◌ (p i u) (W.roundtrip m k is c cap h i u)
+
+pub component-sum : (m : W.Columns) (is ks : List ℕ) (gs : E.Bag) (x : T.Labels) (s t : Option T.Score) →
+    total ks ≤ 64 → Valid m is ks gs x → Same is s t →
+    Same is (recover m is ks (pack-input m is ks gs x) s) (E.accumulate gs x t)
+component-sum m is [] [] x s t cap h p = p
+component-sum m is [] (g ∷ gs) x s t cap h p = absurd h
+component-sum m is (k ∷ ks) [] x s t cap h p = absurd h
+component-sum m is (k ∷ ks) (g ∷ gs) x s t cap h p =
+    component-sum m is ks gs x _ _ omega h.1 (decode m is k (g.1 x) s t omega h.0 p)
+
+pub roots : (m : W.Columns) (is ks : List ℕ) (gs : E.Bag) (x : T.Labels) →
+    total ks ≤ 64 → Valid m is ks gs x →
+    Same is (recover m is ks (pack-input m is ks gs x) (some T.nil)) (E.eval (E.stack gs []) x)
+roots m is ks gs x cap h =
+    let z = some T.nil in
+    let r = component-sum m is ks gs x z z cap h (λ i u. refl) in
+    subst (Same is _) (E.children gs [] x) r
+
+-- No bounds on derived tables are assumed. The per-local-table
+-- range check and the global bound on the number of variables suffice.
+pub forest : (m : W.Columns) (is : List ℕ) (dom : ℕ → List ℕ) (vs : List ℕ) (fs : E.Bag) →
+    Local m is dom vs vs fs → length vs ≤ 64 → (x : T.Labels) → T.flatDomain dom vs x →
+    (ks : List ℕ) × (gs : E.Bag) × (total ks ≡ length vs) ×
+      (E.stack gs [] ≡ R.end-bag is dom vs fs) × Valid m is ks gs x ×
+      Same is (recover m is ks (pack-input m is ks gs x) (some T.nil)) (E.eval (R.end-bag is dom vs fs) x)
+forest m is dom vs fs h cap x d =
+    let r = conserve m is dom vs vs fs [] [] h (λ y p. tt) omega x d in
+    let ok = r.3 x d in
+    let p = roots m is r.0 r.1 x (omega only (cap,r.2)) ok in
+    (r.0,r.1,omega only r.2,r.4,ok,subst (Same is _) (ap (λ us. E.eval us x) r.4) p)

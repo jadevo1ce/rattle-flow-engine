@@ -1,0 +1,455 @@
+-- A stage may close the entire current LP only on its original domain.
+-- Distinguish the six observations at the ABI from the actual witness
+-- and its independent replay on the supplied physical rows.
+use DomainPlanSpec as D
+use Flow.Certificates as C
+use Flow.ProbeRetry as V
+use Flow.PhaseSeparation as P
+use Flow.LockedEquations as W
+use Flow.FaceElimination as F
+use Flow.LexStages as L
+use Flow.MixedSearch as M
+use Flow.SkipAux as B
+use Flow.ExactPivotResult as R
+use Flow.Simplex as S
+use Flow.StageDispatch as J
+from Flow.ConvexCertificate use dot
+use reals.Field.CompleteField as K
+use native.Rat as Q
+from native.Rat use computes, ℚ, 𝟘, 𝟙, neg, ℚ_discrete, ◌+◌, ◌≤◌, ◌<◌
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ◌≢◌
+from std.Logic.Dec use and, not as absent
+from std.Option use Option, none, some
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌, true, false, false≢true, decide, decide_iff
+from std.Path use ap, ap₂, sym, subst, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Ids : Type 0
+Ids = List ℕ
+
+abbrev pub Vec : Type 0
+Vec = ℕ → ℚ
+
+abbrev pub Mat : Type 0
+Mat = ℕ → Vec
+
+pub direct : D.close true true true true true false ≡ 1
+direct = refl
+
+pub gates : (e b s i d p : Bool) → D.close e b s i d p ≡ 1 ↔
+    ((e ≡ true) × (b ≡ true) × (s ≡ true) × (i ≡ true) × (d ≡ true) × (p ≡ false))
+gates e b s i d p = grind_qf
+
+-- A trap, a malformed word, or a disagreement does not authorize a skip.
+abbrev pub accepted : ℕ → Option ℕ → Bool
+accepted expected none = false
+accepted expected (some k) = eqb k expected && eqb k 1
+
+pub receipt : (expected : ℕ) (raw : Option ℕ) →
+    accepted expected raw ≡ true ↔ ((expected ≡ 1) × (raw ≡ some 1))
+receipt expected none = grind_qf
+receipt expected (some k) = grind_qf
+
+-- An equation dependency can have either orientation. Recheck every
+-- original column, including slacks, and require a nonzero weighted RHS.
+abbrev pub Dependency : Ids → Ids → Mat → Vec → Vec → Type 0
+Dependency rs js A b u =
+    C.On js (λ j. C.transpose_rows rs A u j ≡ 𝟘) × (C.dot rs u b ≢ 𝟘)
+
+unfoldable pub check-dependency : (rs js : Ids) (A : Mat) (b u : Vec) → Dec (Dependency rs js A b u)
+check-dependency rs js A b u =
+    and (C.check_on js (λ j. C.transpose_rows rs A u j ≡ 𝟘)
+        (λ j. ℚ_discrete (C.transpose_rows rs A u j) 𝟘))
+      (absent (ℚ_discrete (C.dot rs u b) 𝟘))
+
+zero-left : (rs : Ids) (b : Vec) → C.dot rs (λ _. 𝟘) b ≡ 𝟘
+unfolding C.dot
+zero-left [] b = refl
+zero-left (r ∷ rs) b = ap₂ ◌+◌ (Q.zero-mul (b r)) (zero-left rs b) ∙ Q.add-zero _
+
+abbrev reversed : Vec → Vec
+reversed u = F.delta (λ _. 𝟘) u
+
+opposite : (rs : Ids) (u b : Vec) → C.dot rs (reversed u) b + C.dot rs u b ≡ 𝟘
+opposite rs u b =
+    let v = C.dot rs u b in
+    ap (◌+ v) (F.difference rs (λ _. 𝟘) u b ∙ ap (◌+ neg v) (zero-left rs b))
+      ∙ Q.add_assoc _ _ _ ∙ ap (𝟘 +◌) (Q.add_comm _ _ ∙ Q.add-neg v) ∙ Q.add-zero _
+
+columns : (rs js : Ids) (A : Mat) (u : Vec) →
+    C.On js (λ j. C.transpose_rows rs A u j ≡ 𝟘) →
+    C.On js (λ j. C.transpose_rows rs A u j ≤ 𝟘) ×
+    C.On js (λ j. C.transpose_rows rs A (reversed u) j ≤ 𝟘)
+columns rs [] A u h = (tt,tt)
+columns rs (j ∷ js) A u h =
+    let k = columns rs js A u h.1 in
+    let a = C.transpose_rows rs A (reversed u) j in
+    let e = sym (Q.add-zero a) ∙ ap (a +◌) (sym h.0) ∙ opposite rs u (λ i. A i j) in
+    ((Q.≤_of_≡ _ _ h.0,k.0),(Q.≤_of_≡ _ _ e,k.1))
+
+orient : (a b : ℚ) → a + b ≡ 𝟘 → b ≢ 𝟘 → (𝟘 < b) ⊎ (𝟘 < a)
+orient a b cancel nz = elim (Q.≤_dec b 𝟘) [
+    inl hb ↦ inr (λ ha. nz (Q.≤_antisymm _ _ hb
+      (subst (𝟘 ≤◌) (Q.add_comm _ _ ∙ Q.add-zero _)
+        (subst (◌≤ 𝟘 + b) cancel (Q.add_mono a 𝟘 b ha)))))
+  | inr pos ↦ inl pos ]
+
+abbrev pub Separation : Ids → Ids → Mat → Vec → Type 0
+Separation rs js A b = (u : Vec) × V.Refutes rs js A b u
+
+pub dependency : (rs js : Ids) (A : Mat) (b u : Vec) →
+    decide (check-dependency rs js A b u) ≡ true → Separation rs js A b
+dependency rs js A b u ok =
+    let h = (decide_iff (check-dependency rs js A b u)).0 ok in
+    let zeroes = columns rs js A u h.0 in
+    elim (orient (C.dot rs (reversed u) b) (C.dot rs u b) (opposite rs u b) h.1) [
+      inl pos ↦ (u,(zeroes.0,pos))
+    | inr pos ↦ (reversed u,(zeroes.1,pos)) ]
+
+-- Original LP rows may have separate dyadic exponents, locked mixed
+-- coefficients, or a wide source expansion. The integer checker has
+-- to validate all the columns of the very same matrix in each case.
+pub packed : (rs js : Ids) (rows : ℕ → P.Row) (y : P.Vec) →
+    P.separation rs js rows y ≡ true →
+    Separation rs js (λ i. P.entry (rows i)) (λ i. P.rhs (rows i))
+packed = W.replay
+
+-- Equalities use unrestricted multipliers. The two arms represent the
+-- direct Phase I separation and the checked equation-conflict vector.
+abbrev pub Witness : Ids → Ids → Mat → Vec → Vec → Type 0
+Witness rs js A b u =
+    (decide (V.check rs js A b u) ≡ true) ⊎
+    (decide (check-dependency rs js A b u) ≡ true)
+
+pub separate : (rs js : Ids) (A : Mat) (b u : Vec) →
+    Witness rs js A b u → Separation rs js A b
+separate rs js A b u (inl phase) = (u,(decide_iff (V.check rs js A b u)).0 phase)
+separate rs js A b u (inr eq) = dependency rs js A b u eq
+
+pub packed-witness : (rs js : Ids) (rows : ℕ → P.Row) (y : P.Vec) →
+    P.separation rs js rows y ≡ true →
+    (u : Vec) × Witness rs js (λ i. P.entry (rows i)) (λ i. P.rhs (rows i)) u
+packed-witness rs js rows y h =
+    let v = packed rs js rows y h in
+    (v.0,inl ((decide_iff (V.check rs js (λ i. P.entry (rows i)) (λ i. P.rhs (rows i)) v.0)).1 v.1))
+
+abbrev pub SetOf : Type 1
+SetOf = Vec → Type 0
+
+abbrev pub Empty : SetOf → Type 0
+Empty allowed = (x : Vec) → ¬ allowed x
+
+-- A checked positive result for the six facts. A transport fault or
+-- disagreement falls back to the full stage plan, even in exact mode.
+abbrev pub Issued : Bool → Bool → Bool → Bool → Bool → Bool → Option ℕ → Type 0
+Issued e base s i d p raw = accepted (D.close e base s i d p) raw ≡ true
+
+mod _ (e base s i d p : Bool) (raw : Option ℕ) where
+  pub requires : Issued e base s i d p raw →
+      (e ≡ true) × (base ≡ true) × (s ≡ true) × (i ≡ true) ×
+      (d ≡ true) × (p ≡ false)
+  requires h = (gates e base s i d p).0 ((receipt (D.close e base s i d p) raw).0 h).0
+
+  -- The evidence and the base check have to refer to the *same* domain.
+  -- permit can reindex variables and add exact slack columns. Its premise
+  -- cannot in general be proved if the certificate used an optional lock.
+  pub original : (rs js : Ids) (A : Mat) (b : Vec) (allowed : SetOf) →
+      Issued e base s i d p raw →
+      (base ≡ true → (x : Vec) → allowed x → (z : Vec) × V.Domain rs js A b z) →
+      (d ≡ true → (u : Vec) × Witness rs js A b u) → Empty allowed
+  original rs js A b allowed ticket permit check x hx =
+      let h = requires ticket in
+      let z = permit h.1 x hx in
+      let u = check h.4 in
+      let y = separate rs js A b u.0 u.1 in
+      V.contradiction rs js A b y.0 y.1 z.0 z.1
+
+  -- This also excludes arbitrary real coordinates, and therefore any
+  -- further integer choices. Only the checked rows and weights are rational.
+  pub physical {ℓ} : {T : Type ℓ} ⦃field : K.OrderedField T⦄ →
+      (rs js : Ids) (A : Mat) (b : Vec) → Issued e base s i d p raw →
+      (d ≡ true → (u : Vec) × Witness rs js A b u) →
+      (x : ℕ → T) → ((j : ℕ) → S.Present j js → K.𝟘 K.≤ x j) →
+      ((k : ℕ) → S.Present k rs → dot js x (λ j. K.rat (A k j)) ≡ K.rat (b k)) → ⊥
+  physical rs js A b ticket check =
+      let u = check (requires ticket).4 in
+      let y = separate rs js A b u.0 u.1 in
+      W.exclude rs js A b y.0 y.1
+
+  -- Half-space representation without adjoining slacks. Here the
+  -- multipliers must themselves be nonnegative.
+  pub halfspaces : (rs js : Ids) (A : Mat) (b : Vec) → Issued e base s i d p raw →
+      (d ≡ true → (u : Vec) × (decide (C.check_conflict rs js A b u) ≡ true)) →
+      Empty (C.Primal rs js A b)
+  halfspaces rs js A b ticket check =
+      let u = check (requires ticket).4 in
+      C.infeasible rs js A b u.0 ((decide_iff (C.check_conflict rs js A b u.0)).0 u.1)
+
+  pub no-partial : p ≡ true → ¬ Issued e base s i d p raw
+  no-partial has ticket = false≢true (sym (requires ticket).5 ∙ has)
+
+  pub not-base : base ≡ false → ¬ Issued e base s i d p raw
+  not-base locked ticket = false≢true (sym locked ∙ (requires ticket).1)
+
+-- Decode the actual observations from runObjective. Equality of the row
+-- count only rules out appends. Matching the rows and the source locks
+-- themselves remains a separate obligation, expressed by permit above.
+pub record Stage : Type 0 where
+  pub only : Bool
+  pub certify : Bool
+  pub fast : Bool
+  pub audit : Bool
+  pub current : ℕ
+  pub original : ℕ
+  pub candidates : ℕ
+  pub unsupported : Bool
+  pub breakpoint : ℕ
+  pub fairness : ℕ
+  pub infeasible : Bool
+  pub complete : Bool
+  pub equation : Bool
+  pub partial : Bool
+  pub unverified : ℕ
+
+abbrev pub on-base : Stage → Bool
+on-base t = eqb t.current t.original && eqb t.candidates 0
+
+abbrev pub Ready : Stage → Option ℕ → Type 0
+Ready t raw = (t.only ≡ true) ×
+    Issued (t.certify && not t.fast && not t.audit) (on-base t)
+      (not t.unsupported && eqb t.breakpoint 0 && eqb t.fairness 0)
+      t.infeasible (t.complete || t.equation) (t.partial || not (eqb t.unverified 0)) raw
+
+abbrev pub Clean : Stage → Type 0
+Clean t = (t.only ≡ true) × (t.certify ≡ true) × (t.fast ≡ false) × (t.audit ≡ false) ×
+    (t.current ≡ t.original) × (t.candidates ≡ 0) × (t.unsupported ≡ false) ×
+    (t.breakpoint ≡ 0) × (t.fairness ≡ 0) × (t.infeasible ≡ true) ×
+    (t.partial ≡ false) × (t.unverified ≡ 0) × (t.complete || t.equation ≡ true)
+
+pub clean : (t : Stage) (raw : Option ℕ) → Ready t raw → Clean t
+clean t raw h =
+    let k = requires (t.certify && not t.fast && not t.audit) (on-base t)
+          (not t.unsupported && eqb t.breakpoint 0 && eqb t.fairness 0)
+          t.infeasible (t.complete || t.equation) (t.partial || not (eqb t.unverified 0)) raw h.1 in
+    let a : (t.certify ≡ true) × (t.fast ≡ false) × (t.audit ≡ false) = grind_qf only k.0 in
+    let b : (eqb t.current t.original ≡ true) × (eqb t.candidates 0 ≡ true) = grind_qf only k.1 in
+    let s : (t.unsupported ≡ false) × (eqb t.breakpoint 0 ≡ true) × (eqb t.fairness 0 ≡ true) =
+          grind_qf only k.2 in
+    let p : (t.partial ≡ false) × (eqb t.unverified 0 ≡ true) = grind_qf only k.5 in
+    (h.0,a.0,a.1,a.2,(eqb-eq-true_iff _ _).0 b.0,(eqb-eq-true_iff _ _).0 b.1,s.0,
+      (eqb-eq-true_iff _ _).0 s.1,(eqb-eq-true_iff _ _).0 s.2,k.3,p.0,
+      (eqb-eq-true_iff _ _).0 p.1,k.4)
+
+-- Neither Boolean is trusted as the mathematical justification.
+abbrev pub Evidence : Stage → Ids → Ids → Mat → Vec → Type 0
+Evidence t rs js A b =
+    (t.complete ≡ true → (u : Vec) × (decide (V.check rs js A b u) ≡ true)) ×
+    (t.equation ≡ true → (u : Vec) × (decide (check-dependency rs js A b u) ≡ true))
+
+pub from-stage : (t : Stage) (raw : Option ℕ) (rs js : Ids) (A : Mat) (b : Vec) →
+    Ready t raw → Evidence t rs js A b → Separation rs js A b
+from-stage t raw rs js A b ready proof =
+    let h = clean t raw ready in
+    let either : (t.complete ≡ true) ⊎ (t.equation ≡ true) = grind_qf only h.12 in
+    elim either [
+      inl phase ↦ let r = proof.0 phase in separate rs js A b r.0 (inl r.1)
+    | inr eq ↦ let r = proof.1 eq in dependency rs js A b r.0 r.1 ]
+
+abbrev pub Cover : SetOf → Ids → Ids → Mat → Vec → Type 0
+Cover allowed rs js A b =
+    (x : Vec) → allowed x → (z : Vec) × V.Domain rs js A b z
+
+pub empty-base : (t : Stage) (raw : Option ℕ) (rs js : Ids) (A : Mat) (b : Vec)
+    (allowed : SetOf) → Ready t raw → Evidence t rs js A b →
+    (Clean t → Cover allowed rs js A b) → Empty allowed
+empty-base t raw rs js A b allowed ready proof original x hx =
+    let y = from-stage t raw rs js A b ready proof in
+    let z = original (clean t raw ready) x hx in
+    V.contradiction rs js A b y.0 y.1 z.0 z.1
+
+-- Locks are arbitrary predicates. In particular no claim that any lock
+-- was attained is needed for this one-way restriction lemma.
+abbrev pub Keep : Type 1
+Keep = ℕ → Vec → Vec → Type 0
+
+pub locks : (allowed : SetOf) (keep : Keep) (log : List (ℕ × Vec)) →
+    Empty allowed → Empty (L.Locked keep log allowed)
+locks allowed keep [] none-left = none-left
+locks allowed keep (a ∷ log) none-left =
+    locks (λ x. allowed x × keep a.0 a.1 x) keep log (λ x h. none-left x h.0)
+
+-- No subsequent required objective can have a verified successful
+-- prefix, even if an LP supplied a numerical point.
+pub no-prefix : (allowed : SetOf) (cost : ℕ → Vec → ℚ) (keep : Keep)
+    (log : List (ℕ × Vec)) → Empty allowed → L.Verified cost keep log allowed → log ≡ []
+no-prefix allowed cost keep [] empty valid = refl
+no-prefix allowed cost keep (a ∷ log) empty valid = absurd (empty a.1 valid.0.0.0)
+
+-- Apply the branch bounds on sums of recipe activities, not on each
+-- coordinate. The whole path has the same original equalities. Optional
+-- integrality, arbitrary prior locks and any additional restrictions
+-- (including serial pins) only make this set smaller.
+abbrev pub Restricted : {Driver : Type 0} → B.Node → (Driver → Ids) →
+    (Driver → ℕ) → SetOf → Keep → List (ℕ × Vec) → SetOf
+Restricted p recipes counts extra keep log =
+    L.Locked keep log (λ x. B.Path p x × M.Integral recipes x counts × extra x)
+
+pub children : {Driver : Type 0} (t : Stage) (raw : Option ℕ) (p : B.Node)
+    (recipes : Driver → Ids) (counts : Driver → ℕ) (extra : SetOf) (keep : Keep)
+    (log : List (ℕ × Vec)) → Ready t raw →
+    Evidence t (R.columns p.m) (R.columns p.n) p.A p.b →
+    Empty (Restricted p recipes counts extra keep log)
+children t raw p recipes counts extra keep log ready proof =
+    let rs = R.columns p.m in
+    let js = R.columns p.n in
+    let v = from-stage t raw rs js p.A p.b ready proof in
+    locks (λ x. B.Path p x × M.Integral recipes x counts × extra x) keep log
+      (λ x h. V.contradiction rs js p.A p.b v.0 v.1 x h.0.0)
+
+-- Enabled slots retain their order. The main objective is appended even
+-- when the schedule is empty. Also applies to every suffix of that list.
+pub remaining : (allowed : SetOf) (keep : Keep) (log : List (ℕ × Vec))
+    (slots : Ids) (cost : ℕ → Vec → ℚ) (main : Vec → ℚ) →
+    Empty allowed → Empty (L.Optimal (L.scores cost slots ++ [ main ]) (L.Locked keep log allowed))
+remaining allowed keep log slots cost main none-left x h = locks allowed keep log none-left x h.0
+
+pub ordered : (t : Stage) (raw : Option ℕ) (rs js : Ids) (A : Mat) (b : Vec)
+    (allowed : SetOf) (keep : Keep) (log : List (ℕ × Vec)) (mask : ℕ)
+    (cost : ℕ → Vec → ℚ) (main : Vec → ℚ) →
+    Ready t raw → Evidence t rs js A b → (Clean t → Cover allowed rs js A b) →
+    Empty (L.Optimal (L.scores cost (L.schedule mask) ++ [ main ]) (L.Locked keep log allowed))
+ordered t raw rs js A b allowed keep log mask cost main ready proof permit =
+    remaining allowed keep log (L.schedule mask) cost main
+      (empty-base t raw rs js A b allowed ready proof permit)
+
+-- The reference scheduler includes a verification read, the remaining
+-- required slots, the optional serial callback and the unconditional
+-- main solve. Every witness must survive projection to its input state.
+-- This assumption is local to each hook and allows even unsuccessful
+-- stages to leave the state unchanged.
+mod _ {X Y : Type 0} (op : J.Ops X Y) (domain : X → SetOf) (witness : Y → SetOf) where
+  abbrev pub Restricting : Type 0
+  Restricting =
+      ((st : X) (x : Vec) → domain (op.read st).2 x → domain st x) ×
+      ((j : ℕ) (st : X) (x : Vec) → domain (op.required j st).0 x → domain st x) ×
+      ((st : X) (x : Vec) → domain (op.serial st) x → domain st x) ×
+      ((st : X) (x : Vec) → witness (op.main st) x → domain st x)
+
+  pub project : Restricting → (slots : Ids) (st : X) (failed : Bool) (x : Vec) →
+      witness (J.reference slots op st failed).3 x → domain st x
+  project h [] st failed x hw =
+      let t = op.read st in
+      h.0 st x (finish (t.0 && t.1) hw)
+    where
+      finish : (serial : Bool) →
+          witness (op.main (cond serial (op.read (op.serial (op.read st).2)).2 (op.read st).2)) x →
+          domain (op.read st).2 x
+      finish false proof = h.3 (op.read st).2 x proof
+      finish true proof =
+          let u = op.serial (op.read st).2 in
+          h.2 (op.read st).2 x (h.0 u x (h.3 (op.read u).2 x proof))
+  project h (j ∷ slots) st failed x hw =
+      let t = (op.read st).2 in
+      let next = op.required j t in
+      h.0 st x (h.1 j t x (project h slots next.0 (failed || not next.1) x hw))
+
+  -- Compare against actually continuing after a failed required stage.
+  -- Its sticky failure cannot be cleared. A reported valid point at any
+  -- later main call would contradict the same base certificate.
+  pub full-plan : (t : Stage) (raw : Option ℕ) (rs js : Ids) (A : Mat) (b : Vec)
+      (slot : ℕ) (slots : Ids) (st : X) (failed : Bool) →
+      Ready t raw → Evidence t rs js A b → (Clean t → Cover (domain st) rs js A b) →
+      Restricting → (op.required slot (op.read st).2).1 ≡ false →
+      let full = J.reference (slot ∷ slots) op st failed in
+      (full.2 ≡ true) × Empty (witness full.3)
+  full-plan t raw rs js A b slot slots st failed ready proof permit h miss =
+      let next = op.required slot (op.read st).2 in
+      let sticky : failed || not next.1 ≡ true = grind_qf only miss in
+      (flag slots next.0 (failed || not next.1) sticky,
+       λ x hw. empty-base t raw rs js A b (domain st) ready proof permit x
+          (project h (slot ∷ slots) st failed x hw))
+    where
+      flag : (ks : Ids) (z : X) (f : Bool) → f ≡ true → (J.reference ks op z f).2 ≡ true
+      flag [] z f hf = hf
+      flag (k ∷ ks) z f hf =
+          let next = op.required k (op.read z).2 in
+          flag ks next.0 (f || not next.1) (grind_qf only hf)
+
+-- In runPhasePlan the failing answer is returned with failed=true.
+-- A missing or rejected optimized receipt must preserve the ordinary
+-- continuation, including its independent fallback and charging policy.
+abbrev pub branch : {Y : Type 0} → Bool → Stage → Option ℕ → Y →
+    (Unit {0} → Y × Bool) → Y × Bool
+branch passed t raw original next =
+    let expected = D.close (t.certify && not t.fast && not t.audit) (on-base t)
+          (not t.unsupported && eqb t.breakpoint 0 && eqb t.fairness 0)
+          t.infeasible (t.complete || t.equation) (t.partial || not (eqb t.unverified 0)) in
+    cond (not passed && t.only && accepted expected raw) (original,true) (next tt)
+
+pub skip : {Y : Type 0} (t : Stage) (raw : Option ℕ) (proof : Y) (next : Unit {0} → Y × Bool) →
+    Ready t raw → branch false t raw proof next ≡ (proof,true)
+skip t raw proof next h = rw (h.0,h.1) refl
+
+pub unavailable : {Y : Type 0} (passed : Bool) (t : Stage) (proof : Y) (next : Unit {0} → Y × Bool) →
+    branch passed t none proof next ≡ next tt
+unavailable passed t proof next = grind_qf
+
+-- A concrete obstruction to reversing the implication. The base is x=0.
+-- The extra equation x=1 gives the dependency (1,-1) and weighted RHS
+-- -1. Both equations have nonzero coefficients. Only the larger system
+-- is empty; it cannot be a cover of the smaller one.
+abbrev pub ones : Mat
+ones i j = 𝟙
+
+abbrev pub right : Vec
+right i = cond (eqb i 0) 𝟘 𝟙
+
+abbrev pub weights : Vec
+weights i = cond (eqb i 0) 𝟙 (neg 𝟙)
+
+pub negative : decide (check-dependency [ 0, 1 ] [ 0 ] ones right weights) ≡ true
+unfolding computes C.dot
+negative = (decide_iff (check-dependency [ 0, 1 ] [ 0 ] ones right weights)).1
+    ((Q.sound refl,tt),λ e. false≢true (ap Q.is_zero e))
+
+pub locked-only :
+    let base = V.Domain [ 0 ] [ 0 ] ones right in
+    let locked = V.Domain [ 0, 1 ] [ 0 ] ones right in
+    base (λ _. 𝟘) × Empty locked × ¬ Cover base [ 0, 1 ] [ 0 ] ones right
+unfolding C.dot
+locked-only =
+    let h : V.Domain [ 0 ] [ 0 ] ones right (λ _. 𝟘) =
+          ((Q.≤_refl _,tt),(ap (◌+ 𝟘) (Q.zero-mul 𝟙) ∙ Q.add-zero _,tt)) in
+    let y = dependency [ 0, 1 ] [ 0 ] ones right weights negative in
+    let reject = V.contradiction [ 0, 1 ] [ 0 ] ones right y.0 y.1 in
+    (h,reject,λ cover. let z = cover (λ _. 𝟘) h in reject z.0 z.1)
+
+-- A retained partial answer, or a conflicting subset of variables, is
+-- not a proof over the entire row set. Neither may activate this route.
+pub preserve : (t : Stage) (raw : Option ℕ) →
+    ((t.partial ≡ true) ⊎ (t.unverified ≢ 0)) → ¬ Ready t raw
+preserve t raw (inl partial) h = false≢true (sym (clean t raw h).10 ∙ partial)
+preserve t raw (inr incomplete) h = incomplete (clean t raw h).11
+
+pub unpinned : (t : Stage) (raw : Option ℕ) →
+    ((t.current ≢ t.original) ⊎ (t.candidates ≢ 0)) → ¬ Ready t raw
+unpinned t raw (inl face) h = face (clean t raw h).4
+unpinned t raw (inr trial) h = trial (clean t raw h).5
+
+-- The retained answer carries the same proof payload. Comparison with
+-- continuing through the remaining slots concerns feasibility, not
+-- identity of the diagnostics or the number of LP calls.
+pub dispatch : {X Y : Type 0} (op : J.Ops X Y) (domain : X → SetOf) (witness : Y → SetOf)
+    (t : Stage) (raw : Option ℕ) (rs js : Ids) (A : Mat) (b : Vec)
+    (slot : ℕ) (slots : Ids) (st : X) (failed : Bool) →
+    Ready t raw → (proof : Evidence t rs js A b) → (Clean t → Cover (domain st) rs js A b) →
+    Restricting op domain witness → (op.required slot (op.read st).2).1 ≡ false →
+    (next : Unit {0} → Evidence t rs js A b × Bool) →
+    let full = J.reference (slot ∷ slots) op st failed in
+    (branch (op.required slot (op.read st).2).1 t raw proof next ≡ (proof,true)) ×
+    (full.2 ≡ true) × Empty (witness full.3)
+dispatch op domain witness t raw rs js A b slot slots st failed ready proof permit h miss next =
+    let full = full-plan op domain witness t raw rs js A b slot slots st failed ready proof permit h miss in
+    (ap (λ pass. branch pass t raw proof next) miss ∙ skip t raw proof next ready,full.0,full.1)

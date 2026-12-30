@@ -1,0 +1,543 @@
+#![total]
+
+// An action ends when its host callback supplies the next observation.
+// Queue, node and terminal codes are shared with rt/branching.ts.
+const QUEUE: u32 = 0;
+const SOLVE: u32 = 1;
+const BOUND: u32 = 2;
+const SELECT: u32 = 3;
+const CERTIFY: u32 = 4;
+const AUDIT: u32 = 5;
+const COMPARE: u32 = 6;
+const REMEMBER: u32 = 7;
+const COMMIT: u32 = 8;
+const EXCLUDE: u32 = 9;
+const LOWER_FIRST: u32 = 10;
+const UPPER_FIRST: u32 = 11;
+const LOWER_LAST: u32 = 12;
+const UPPER_LAST: u32 = 13;
+const PARTIAL_BEST: u32 = 14;
+const PARTIAL_UNKNOWN: u32 = 15;
+const PARTIAL_ROOT: u32 = 16;
+const UNKNOWN: u32 = 17;
+const FINISH: u32 = 18;
+const UNCERTAIN_ROOT: u32 = 19;
+const CONFLICT: u32 = 20;
+const INVALID: u32 = 21;
+
+pub fn schedule(cutoff: bool, pending: bool, unknown: bool, best: bool,
+                uncertain: bool, partitioned: bool) -> u32
+    ensures decision { result ≡ specs.queue cutoff pending unknown best uncertain partitioned }
+    ensures solve { result ≡ 1 ↔ (cutoff ≡ false × pending ≡ true) }
+    ensures budget { (14 ≤ result × result ≤ 16) ↔ cutoff ≡ true }
+    ensures finished {
+        result ≡ 18 ↔ (cutoff ≡ false × pending ≡ false × unknown ≡ false × best ≡ true)
+    }
+    ensures infeasible {
+        result ≡ 20 ↔ (cutoff ≡ false × pending ≡ false × unknown ≡ false ×
+            best ≡ false × (uncertain ≡ false ⊎ partitioned ≡ true))
+    }
+{
+    if cutoff {
+        if best { return PARTIAL_BEST; }
+        if unknown { return PARTIAL_UNKNOWN; }
+        return PARTIAL_ROOT;
+    }
+    if pending { return SOLVE; }
+    if unknown { return UNKNOWN; }
+    if best { return FINISH; }
+    if uncertain && !partitioned { return UNCERTAIN_ROOT; }
+    CONFLICT
+}
+
+// Unverified node LPs never enter the ranked queue. The caller keeps
+// the first such result until the next queue poll, even on budget cutoff.
+const UNRESOLVED: u32 = 22;
+
+pub fn node_disposition(conflict: bool, incomplete: bool) -> u32
+    ensures discard { result ≡ 0 ↔ conflict ≡ true }
+    ensures hold { result ≡ 1 ↔ (conflict ≡ false × incomplete ≡ true) }
+    ensures keep { result ≡ 2 ↔ (conflict ≡ false × incomplete ≡ false) }
+    ensures code { result ≤ 2 }
+{
+    if conflict { return 0; }
+    if incomplete { return 1; }
+    2
+}
+
+pub fn queue_decision(unresolved: bool, cutoff: bool, pending: bool, unknown: bool,
+                      best: bool, uncertain: bool, partitioned: bool) -> u32
+    ensures decision {
+        result ≡ cond unresolved 22 (specs.queue cutoff pending unknown best uncertain partitioned)
+    }
+    ensures priority { result ≡ 22 ↔ unresolved ≡ true }
+    ensures solve { result ≡ 1 ↔ (unresolved ≡ false × cutoff ≡ false × pending ≡ true) }
+    ensures finished {
+        result ≡ 18 ↔ (unresolved ≡ false × cutoff ≡ false × pending ≡ false ×
+            unknown ≡ false × best ≡ true)
+    }
+{
+    if unresolved { return UNRESOLVED; }
+    schedule(cutoff, pending, unknown, best, uncertain, partitioned)
+}
+
+// Pick the root outlet set (none, selected, all) independently of the
+// replay mode (keep, ordinary, certified). An infeasibility observation
+// alone never authorizes opening every outlet on a fixed-supply graph.
+pub fn root_plan(infeasible: bool, conflict: bool, ordinary: bool,
+                 vents: bool, selected: bool) -> (u32, u32)
+    ensures codes { result.0 ≤ 2 × result.1 ≤ 2 }
+    ensures all {
+        result.0 ≡ 2 ↔ (ordinary ≡ true ×
+            (conflict ≡ true ⊎ (infeasible ≡ true × vents ≡ true)))
+    }
+    ensures single { result.0 ≡ 1 ↔ (result.0 ≢ 2 × selected ≡ true) }
+    ensures replay {
+        result.1 ≡ 1 ↔ (conflict ≡ true ×
+            ((ordinary ≡ true × vents ≡ true) ⊎ (ordinary ≡ false × selected ≡ true)))
+    }
+    ensures certified {
+        result.1 ≡ 2 ↔ (infeasible ≡ true × conflict ≡ false × ordinary ≡ true × vents ≡ true)
+    }
+    ensures nonempty {
+        0 < result.1 → ((result.0 ≡ 1 × selected ≡ true) ⊎ (result.0 ≡ 2 × vents ≡ true))
+    }
+{
+    if conflict {
+        if ordinary { return (2, if vents { 1 } else { 0 }); }
+        if selected { return (1, 1); }
+        return (0, 0);
+    }
+    if infeasible && ordinary && vents { return (2, 2); }
+    if selected { return (1, 0); }
+    (0, 0)
+}
+
+// An inconclusive certified replay leaves the earlier candidate intact.
+pub fn root_resume(certified: bool, verified: bool) -> bool
+    ensures preserve { result ≡ false ↔ (certified ≡ true × verified ≡ false) }
+    ensures adopt { result ≡ true ↔ (certified ≡ false ⊎ verified ≡ true) }
+{
+    !certified || verified
+}
+
+// Keep scales and the certified primal. Delay only the display work of
+// this shared root while an independent integer proposal is considered.
+pub fn root_defer(ordinary: bool, shared: bool, discrete: bool, provider: bool,
+                  certified: bool, primal: bool, clean: bool, retry: bool) -> bool
+    ensures decision {
+        result ≡ specs.deferReport ordinary shared discrete provider certified primal clean retry
+    }
+    ensures authorized {
+        result ≡ true ↔ (ordinary ≡ true × shared ≡ true × discrete ≡ true × provider ≡ true ×
+            certified ≡ true × primal ≡ true × clean ≡ true × retry ≡ false)
+    }
+{
+    ordinary && shared && discrete && provider && certified && primal && clean && !retry
+}
+
+fn root_checks() {
+    assert!(review_root_defer(true, true, true, true, true, true, true, false));
+    assert!(!root_defer(false, true, true, true, true, true, true, false));
+    assert!(!root_defer(true, false, true, true, true, true, true, false));
+    assert!(!root_defer(true, true, false, true, true, true, true, false));
+    assert!(!root_defer(true, true, true, false, true, true, true, false));
+    assert!(!root_defer(true, true, true, true, false, true, true, false));
+    assert!(!root_defer(true, true, true, true, true, false, true, false));
+    assert!(!root_defer(true, true, true, true, true, true, false, false));
+    assert!(!root_defer(true, true, true, true, true, true, true, true));
+    assert!(review_node_disposition(true, true) == 0);
+    assert!(node_disposition(false, true) == 1);
+    assert!(node_disposition(false, false) == 2);
+    assert!(review_queue_decision(true, true, true, true, true, true, true) == UNRESOLVED);
+    assert!(queue_decision(false, true, true, true, true, true, true) == PARTIAL_BEST);
+    let (domain, replay) = review_root_plan(true, false, true, true, false);
+    assert!(domain == 2 && replay == 2);
+    let (fixed, ordinary) = root_plan(true, true, false, true, true);
+    assert!(fixed == 1 && ordinary == 1);
+    let (closed, skip) = root_plan(true, false, false, true, false);
+    assert!(closed == 0 && skip == 0);
+    assert!(!review_root_resume(true, false));
+    assert!(root_resume(true, true));
+    assert!(root_resume(false, false));
+}
+
+pub fn prune_gate(stable: bool, lower: bool) -> u32
+    ensures decision { result ≡ specs.canPrune stable lower }
+    ensures permit { result ≡ 1 ↔ (stable ≡ true × lower ≡ true) }
+    ensures hold { result ≡ 0 ↔ (stable ≡ false ⊎ lower ≡ false) }
+{
+    if stable && lower { return 1; }
+    0
+}
+
+// A per-node action always advances or returns to the queue. Only the
+// comparison of a certified leaf can enter COMMIT. Invalid codes fail closed.
+pub fn advance(action: u32, a: bool, b: bool, c: bool) -> u32
+    ensures decision { result ≡ specs.node action a b c }
+    ensures progress {
+        1 ≤ action → action ≤ 13 → (result ≡ 0 ⊎ (action < result × result ≤ 13))
+    }
+    ensures prune { action ≡ 2 → (result ≡ 0 ↔ (a ≡ true × b ≡ true × c ≡ true)) }
+    ensures verified { result ≡ 6 ↔ (action ≡ 4 × a ≡ true × b ≡ true) }
+    ensures commit { result ≡ 8 ↔ (action ≡ 6 × (a ≡ false ⊎ b ≡ true)) }
+    ensures exclude {
+        result ≡ 9 ↔ ((action ≡ 4 × a ≡ false) ⊎ (action ≡ 5 × a ≡ true))
+    }
+    ensures invalid { result ≡ 21 ↔ (action ≡ 0 ⊎ 13 < action) }
+{
+    if action == SOLVE { return if a { BOUND } else { QUEUE }; }
+    if action == BOUND {
+        // A candidate, a non-expanding domain and a strictly worse bound.
+        return if a && b && c { QUEUE } else { SELECT };
+    }
+    if action == SELECT {
+        if !a { return CERTIFY; }
+        return if b { UPPER_FIRST } else { LOWER_FIRST };
+    }
+    if action == CERTIFY {
+        if !a { return EXCLUDE; }
+        return if b { COMPARE } else { AUDIT };
+    }
+    if action == AUDIT { return if a { EXCLUDE } else { REMEMBER }; }
+    if action == COMPARE { return if !a || b { COMMIT } else { QUEUE }; }
+    if action == LOWER_FIRST { return if a { QUEUE } else { UPPER_LAST }; }
+    if action == UPPER_FIRST { return if a { QUEUE } else { LOWER_LAST }; }
+    if action == REMEMBER || action == COMMIT || action == EXCLUDE
+        || action == LOWER_LAST || action == UPPER_LAST { return QUEUE; }
+    INVALID
+}
+
+// Only a valid child requests a charge. Filling the last slot is legal.
+// A further request returns zero and leaves the caller's counter unchanged.
+pub fn charge(spent: u64, budget: u64) -> u64
+    ensures blocked { result ≡ 0 ↔ budget ≤ spent }
+    ensures cost { spent < budget → result ≡ spent + 1 }
+    ensures fits { result ≤ budget }
+{
+    if spent >= budget { return 0; }
+    spent + 1
+}
+
+// A numerical proposal shares the ordinary spill domain and reserves the
+// root visit. Zero remaining visits is valid, so a disabled trial uses a
+// sentinel that is outside even the largest possible remainder.
+pub fn allowance(budget: u64, numerical: bool, shared: bool) -> u64
+    ensures enabled {
+        result < 18446744073709551615 ↔
+            (0 < budget × numerical ≡ true × shared ≡ true)
+    }
+    ensures reserved { result < 18446744073709551615 → result + 1 ≡ budget }
+{
+    if budget == 0 || !numerical || !shared { return 18446744073709551615; }
+    budget - 1
+}
+
+// 0 falls through to the ordinary queue without consuming its budget.
+// 1 fixes counts for verification. 2 finishes the residual plan. Only 4
+// records a successful publication. 3 carries a pending plan back as-is.
+pub fn publication(phase: u32, present: bool, verified: bool) -> u32
+    ensures verify { result ≡ 1 ↔ (phase ≡ 0 × present ≡ true × verified ≡ true) }
+    ensures finish { result ≡ 2 ↔ (phase ≡ 1 × present ≡ true × verified ≡ true) }
+    ensures pending {
+        result ≡ 3 ↔ (phase ≡ 2 × ((present ≡ false) ⊎ (verified ≡ false)))
+    }
+    ensures accept { result ≡ 4 ↔ (phase ≡ 2 × present ≡ true × verified ≡ true) }
+    ensures code { result ≤ 4 }
+{
+    if phase == 2 { return if present && verified { 4 } else { 3 }; }
+    if !present || !verified { return 0; }
+    if phase == 0 { return 1; }
+    if phase == 1 { return 2; }
+    0
+}
+
+// On an uncertain root, only two adjacent nonnegative cuts cover the
+// integer domain. The old flag survives all later non-root decisions.
+pub fn partition(previous: bool, root: bool, lower: u64, upper: u64) -> bool
+    ensures exact {
+        result ≡ true ↔ ((previous ≡ true) ⊎ (root ≡ true × lower ≡ upper + 1))
+    }
+{
+    previous || (root && lower > 0 && lower - 1 == upper)
+}
+
+fn policy_checks() {
+    assert!(review_charge(0, 0) == 0 && charge(0, 1) == 1);
+    assert!(charge(18446744073709551615, 18446744073709551615) == 0);
+    assert!(review_allowance(1, true, true) == 0);
+    assert!(allowance(1, true, false) == 18446744073709551615);
+    assert!(review_publication(0, true, false) == 0);
+    assert!(publication(0, true, true) == 1);
+    assert!(publication(1, true, false) == 0);
+    assert!(publication(1, true, true) == 2);
+    assert!(publication(2, false, true) == 3);
+    assert!(publication(2, true, true) == 4);
+    assert!(review_partition(false, true, 1, 0));
+    assert!(!partition(false, true, 0, 18446744073709551615));
+}
+
+fn main() {
+    policy_checks();
+    root_checks();
+    candidate_checks();
+    assert!(schedule(false, true, false, false, true, false) == SOLVE);
+    assert!(schedule(true, true, true, true, false, false) == PARTIAL_BEST);
+    assert!(schedule(true, false, true, false, false, false) == PARTIAL_UNKNOWN);
+    assert!(schedule(true, false, false, false, false, false) == PARTIAL_ROOT);
+    assert!(schedule(false, false, true, true, false, false) == UNKNOWN);
+    assert!(schedule(false, false, false, true, true, false) == FINISH);
+    assert!(schedule(false, false, false, false, true, false) == UNCERTAIN_ROOT);
+    assert!(schedule(false, false, false, false, true, true) == CONFLICT);
+    assert!(review_advance(SOLVE, false, false, false) == QUEUE);
+    assert!(review_prune_gate(true, false) == 0);
+    assert!(prune_gate(false, true) == 0);
+    assert!(prune_gate(true, true) == 1);
+    assert!(advance(BOUND, true, false, true) == SELECT);
+    assert!(advance(BOUND, true, true, true) == QUEUE);
+    assert!(advance(SELECT, true, true, false) == UPPER_FIRST);
+    assert!(advance(UPPER_FIRST, true, false, false) == QUEUE);
+    assert!(advance(LOWER_FIRST, false, false, false) == UPPER_LAST);
+    assert!(advance(CERTIFY, false, true, false) == EXCLUDE);
+    assert!(advance(CERTIFY, true, false, false) == AUDIT);
+    assert!(advance(AUDIT, false, false, false) == REMEMBER);
+    assert!(advance(AUDIT, true, false, false) == EXCLUDE);
+    assert!(advance(CERTIFY, true, true, false) == COMPARE);
+    assert!(advance(COMPARE, true, false, false) == QUEUE);
+    assert!(advance(COMPARE, true, true, false) == COMMIT);
+    assert!(advance(CONFLICT, true, true, true) == INVALID);
+}
+
+// Candidate certification has its own action space. Cleanup sends the
+// post-restriction domain directly to verification. Retired phase IDs
+// 7, 9 and 10 remain invalid so older plans cannot be replayed as actions.
+const PROBE: u32 = 0;
+const REOPEN: u32 = 1;
+const RESTRICT: u32 = 2;
+const TRIAL: u32 = 3;
+const SKIP_TRIAL: u32 = 4;
+const TAKE_TRIAL: u32 = 5;
+const CLEANUP: u32 = 6;
+const VERIFY: u32 = 8;
+const RETURN_RESULT: u32 = 11;
+const REJECT: u32 = 12;
+const INVALID_PHASE: u32 = 13;
+
+pub fn candidate_step(phase: u32, conflict: bool, gate: bool, restrict: bool, fast: bool) -> u32
+    ensures decision { result ≡ specs.candidate phase conflict gate restrict fast }
+    ensures progress { result ≢ 13 → phase < result }
+    ensures reopen { result ≡ 1 ↔ (phase ≡ 0 × conflict ≡ true × gate ≡ true) }
+    ensures closure { phase ≡ 3 → (result ≡ 5 ↔ conflict ≡ false) }
+    ensures verify { result ≡ 8 ↔ phase ≡ 6 }
+    ensures final_verdict {
+        phase ≡ 8 → ((result ≡ 12 ↔ conflict ≡ true) × (result ≡ 11 ↔ conflict ≡ false))
+    }
+    ensures retired { (phase ≡ 7 ⊎ phase ≡ 9 ⊎ phase ≡ 10) → result ≡ 13 }
+    ensures live { result ≢ 7 × result ≢ 9 × result ≢ 10 }
+    ensures reject_conflict { result ≡ 11 → phase ≢ 2 → conflict ≡ false }
+{
+    if phase == PROBE || phase == REOPEN {
+        if conflict {
+            if phase == PROBE && gate { return REOPEN; }
+            return REJECT;
+        }
+        if restrict { return RESTRICT; }
+        return if fast { RETURN_RESULT } else { CLEANUP };
+    }
+    if phase == RESTRICT { return if fast { RETURN_RESULT } else { CLEANUP }; }
+    if phase == TRIAL { return if conflict { SKIP_TRIAL } else { TAKE_TRIAL }; }
+    if phase == CLEANUP { return VERIFY; }
+    if phase == VERIFY { return if conflict { REJECT } else { RETURN_RESULT }; }
+    INVALID_PHASE
+}
+
+// Only a full-domain mixed proposal can stand in for the preliminary
+// probe. No restriction can observe its flows. Cleanup and the independent
+// fixed-count verification that follows are still mandatory.
+pub fn reuse_probe(submitted: bool, shared: bool, complete: bool, caps: bool, fast: bool) -> bool
+    ensures decision { result ≡ specs.reuse submitted shared complete caps fast }
+    ensures audit { result ≡ true → specs.candidate 0 false false false fast ≡ 6 }
+    ensures verify { result ≡ true → specs.candidate 6 false false false fast ≡ 8 }
+{
+    submitted && shared && complete && !caps && !fast
+}
+
+
+fn candidate_checks() {
+    assert!(review_reuse_probe(true, true, true, false, false));
+    assert!(!reuse_probe(false, true, true, false, false));
+    assert!(!reuse_probe(true, false, true, false, false));
+    assert!(!reuse_probe(true, true, false, false, false));
+    assert!(!reuse_probe(true, true, true, true, false));
+    assert!(!reuse_probe(true, true, true, false, true));
+    assert!(review_candidate_step(PROBE, true, true, false, false) == REOPEN);
+    assert!(candidate_step(REOPEN, true, true, false, false) == REJECT);
+    assert!(candidate_step(PROBE, false, false, true, true) == RESTRICT);
+    assert!(candidate_step(TRIAL, true, false, false, false) == SKIP_TRIAL);
+    assert!(candidate_step(TRIAL, false, false, false, false) == TAKE_TRIAL);
+    assert!(candidate_step(RESTRICT, false, false, false, true) == RETURN_RESULT);
+    assert!(candidate_step(REOPEN, false, true, false, false) == CLEANUP);
+    assert!(candidate_step(RESTRICT, false, false, false, false) == CLEANUP);
+    assert!(candidate_step(CLEANUP, false, false, false, false) == VERIFY);
+    assert!(candidate_step(CLEANUP, true, true, true, true) == VERIFY);
+    assert!(candidate_step(VERIFY, true, true, false, false) == REJECT);
+    assert!(candidate_step(VERIFY, false, true, false, false) == RETURN_RESULT);
+    assert!(candidate_step(7, false, false, false, false) == INVALID_PHASE);
+    assert!(candidate_step(9, false, false, false, false) == INVALID_PHASE);
+    assert!(candidate_step(10, false, false, false, false) == INVALID_PHASE);
+    assert!(candidate_step(RETURN_RESULT, false, true, false, false) == INVALID_PHASE);
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_advance(action: u32, a: bool, b: bool, c: bool) -> u32
+    ensures decision { result ≡ specs.node action a b c }
+    ensures progress {
+        1 ≤ action → action ≤ 13 → (result ≡ 0 ⊎ (action < result × result ≤ 13))
+    }
+    ensures prune { action ≡ 2 → (result ≡ 0 ↔ (a ≡ true × b ≡ true × c ≡ true)) }
+    ensures verified { result ≡ 6 ↔ (action ≡ 4 × a ≡ true × b ≡ true) }
+    ensures commit { result ≡ 8 ↔ (action ≡ 6 × (a ≡ false ⊎ b ≡ true)) }
+    ensures exclude {
+        result ≡ 9 ↔ ((action ≡ 4 × a ≡ false) ⊎ (action ≡ 5 × a ≡ true))
+    }
+    ensures invalid { result ≡ 21 ↔ (action ≡ 0 ⊎ 13 < action) }
+{
+    advance(action,a,b,c)
+}
+
+pub fn review_charge(spent: u64, budget: u64) -> u64
+    ensures blocked { result ≡ 0 ↔ budget ≤ spent }
+    ensures cost { spent < budget → result ≡ spent + 1 }
+    ensures fits { result ≤ budget }
+{
+    charge(spent,budget)
+}
+
+pub fn review_allowance(budget: u64, numerical: bool, shared: bool) -> u64
+    ensures enabled {
+        result < 18446744073709551615 ↔
+            (0 < budget × numerical ≡ true × shared ≡ true)
+    }
+    ensures reserved { result < 18446744073709551615 → result + 1 ≡ budget }
+{
+    allowance(budget,numerical,shared)
+}
+
+pub fn review_partition(previous: bool, root: bool, lower: u64, upper: u64) -> bool
+    ensures exact {
+        result ≡ true ↔ ((previous ≡ true) ⊎ (root ≡ true × lower ≡ upper + 1))
+    }
+{
+    partition(previous,root,lower,upper)
+}
+
+pub fn review_candidate_step(phase: u32, conflict: bool, gate: bool, restrict: bool, fast: bool) -> u32
+    ensures decision { result ≡ specs.candidate phase conflict gate restrict fast }
+    ensures progress { result ≢ 13 → phase < result }
+    ensures reopen { result ≡ 1 ↔ (phase ≡ 0 × conflict ≡ true × gate ≡ true) }
+    ensures closure { phase ≡ 3 → (result ≡ 5 ↔ conflict ≡ false) }
+    ensures verify { result ≡ 8 ↔ phase ≡ 6 }
+    ensures final_verdict {
+        phase ≡ 8 → ((result ≡ 12 ↔ conflict ≡ true) × (result ≡ 11 ↔ conflict ≡ false))
+    }
+    ensures retired { (phase ≡ 7 ⊎ phase ≡ 9 ⊎ phase ≡ 10) → result ≡ 13 }
+    ensures live { result ≢ 7 × result ≢ 9 × result ≢ 10 }
+    ensures reject_conflict { result ≡ 11 → phase ≢ 2 → conflict ≡ false }
+{
+    candidate_step(phase,conflict,gate,restrict,fast)
+}
+
+pub fn review_publication(phase: u32, present: bool, verified: bool) -> u32
+    ensures verify { result ≡ 1 ↔ (phase ≡ 0 × present ≡ true × verified ≡ true) }
+    ensures finish { result ≡ 2 ↔ (phase ≡ 1 × present ≡ true × verified ≡ true) }
+    ensures pending {
+        result ≡ 3 ↔ (phase ≡ 2 × ((present ≡ false) ⊎ (verified ≡ false)))
+    }
+    ensures accept { result ≡ 4 ↔ (phase ≡ 2 × present ≡ true × verified ≡ true) }
+    ensures code { result ≤ 4 }
+{
+    publication(phase,present,verified)
+}
+
+pub fn review_node_disposition(conflict: bool, incomplete: bool) -> u32
+    ensures discard { result ≡ 0 ↔ conflict ≡ true }
+    ensures hold { result ≡ 1 ↔ (conflict ≡ false × incomplete ≡ true) }
+    ensures keep { result ≡ 2 ↔ (conflict ≡ false × incomplete ≡ false) }
+    ensures code { result ≤ 2 }
+{
+    node_disposition(conflict,incomplete)
+}
+
+pub fn review_queue_decision(unresolved: bool, cutoff: bool, pending: bool, unknown: bool,
+                      best: bool, uncertain: bool, partitioned: bool) -> u32
+    ensures decision {
+        result ≡ cond unresolved 22 (specs.queue cutoff pending unknown best uncertain partitioned)
+    }
+    ensures priority { result ≡ 22 ↔ unresolved ≡ true }
+    ensures solve { result ≡ 1 ↔ (unresolved ≡ false × cutoff ≡ false × pending ≡ true) }
+    ensures finished {
+        result ≡ 18 ↔ (unresolved ≡ false × cutoff ≡ false × pending ≡ false ×
+            unknown ≡ false × best ≡ true)
+    }
+{
+    queue_decision(unresolved,cutoff,pending,unknown,best,uncertain,partitioned)
+}
+
+pub fn review_root_plan(infeasible: bool, conflict: bool, ordinary: bool,
+                 vents: bool, selected: bool) -> (u32, u32)
+    ensures codes { result.0 ≤ 2 × result.1 ≤ 2 }
+    ensures all {
+        result.0 ≡ 2 ↔ (ordinary ≡ true ×
+            (conflict ≡ true ⊎ (infeasible ≡ true × vents ≡ true)))
+    }
+    ensures single { result.0 ≡ 1 ↔ (result.0 ≢ 2 × selected ≡ true) }
+    ensures replay {
+        result.1 ≡ 1 ↔ (conflict ≡ true ×
+            ((ordinary ≡ true × vents ≡ true) ⊎ (ordinary ≡ false × selected ≡ true)))
+    }
+    ensures certified {
+        result.1 ≡ 2 ↔ (infeasible ≡ true × conflict ≡ false × ordinary ≡ true × vents ≡ true)
+    }
+    ensures nonempty {
+        0 < result.1 → ((result.0 ≡ 1 × selected ≡ true) ⊎ (result.0 ≡ 2 × vents ≡ true))
+    }
+{
+    root_plan(infeasible,conflict,ordinary,vents,selected)
+}
+
+pub fn review_root_resume(certified: bool, verified: bool) -> bool
+    ensures preserve { result ≡ false ↔ (certified ≡ true × verified ≡ false) }
+    ensures adopt { result ≡ true ↔ (certified ≡ false ⊎ verified ≡ true) }
+{
+    root_resume(certified,verified)
+}
+
+pub fn review_prune_gate(stable: bool, lower: bool) -> u32
+    ensures decision { result ≡ specs.canPrune stable lower }
+    ensures permit { result ≡ 1 ↔ (stable ≡ true × lower ≡ true) }
+    ensures hold { result ≡ 0 ↔ (stable ≡ false ⊎ lower ≡ false) }
+{
+    prune_gate(stable,lower)
+}
+
+pub fn review_reuse_probe(submitted: bool, shared: bool, complete: bool, caps: bool, fast: bool) -> bool
+    ensures decision { result ≡ specs.reuse submitted shared complete caps fast }
+    ensures audit { result ≡ true → specs.candidate 0 false false false fast ≡ 6 }
+    ensures verify { result ≡ true → specs.candidate 6 false false false fast ≡ 8 }
+{
+    reuse_probe(submitted,shared,complete,caps,fast)
+}
+
+pub fn review_root_defer(ordinary: bool, shared: bool, discrete: bool, provider: bool,
+                  certified: bool, primal: bool, clean: bool, retry: bool) -> bool
+    ensures decision {
+        result ≡ specs.deferReport ordinary shared discrete provider certified primal clean retry
+    }
+    ensures authorized {
+        result ≡ true ↔ (ordinary ≡ true × shared ≡ true × discrete ≡ true × provider ≡ true ×
+            certified ≡ true × primal ≡ true × clean ≡ true × retry ≡ false)
+    }
+{
+    root_defer(ordinary,shared,discrete,provider,certified,primal,clean,retry)
+}

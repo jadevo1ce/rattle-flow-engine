@@ -1,0 +1,253 @@
+#![total]
+
+ghost { from native.List use get_elem? as nth };
+
+// Sparse entries (source, consumer, eligible, credited, blocked). All
+// amounts use one common exact unit. No total has to fit in a machine word.
+pub type Edge = (usize, usize, bool, u64, u64);
+
+pub fn check_edges(es: &[Edge], n: usize, m: usize) -> bool
+    ensures { result ≡ true ↔ specs.classified n m es.now }
+{
+    for &e in es {
+        if e.0 >= n || e.1 >= m { return false; }
+        if !e.2 && e.3 != 0 { return false; }
+        if e.2 && e.4 != 0 { return false; }
+    }
+    true
+}
+
+// A record spends its entire available input. A consumer may also have
+// other unlabelled inputs, so it checks only an upper bound.
+pub fn check_use(es: &[Edge], port: bool, i: usize, limit: u64, exact: bool) -> bool
+    ensures { result ≡ true ↔ specs.fits exact (specs.used port i es.now) limit }
+{
+    let mut left = limit;
+    for &e in es {
+        let key = if port { e.1 } else { e.0 };
+        if key == i {
+            if left < e.3 { return false; }
+            left -= e.3;
+            if left < e.4 { return false; }
+            left -= e.4;
+        }
+    }
+    !exact || left == 0
+}
+
+// Each record's T must be exactly allocated to Z, U or L. Every record
+// in the material pool draws L against the same physical stock.
+pub fn check_sources(rs: &[(u64, u64)], stock: u64, es: &[Edge]) -> bool
+    ensures { result ≡ true ↔ (specs.rows 0 rs.now es.now × specs.held rs.now ≤ stock) }
+{
+    let mut left = stock;
+    let mut i = 0usize;
+    for &r in rs {
+        if r.1 > left || r.1 > r.0 { return false; }
+        if !check_use(es, false, i, r.0 - r.1, true) { return false; }
+        left -= r.1;
+        i += 1;
+    }
+    true
+}
+
+// Each physical input port is shared across all histories, including
+// histories that are blocked from passing their task through this port.
+pub fn check_consumers(cs: &[u64], es: &[Edge]) -> bool
+    ensures { result ≡ true ↔ specs.columns 0 cs.now es.now }
+{
+    let mut i = 0usize;
+    for &c in cs {
+        if !check_use(es, true, i, c, false) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Check the supplied attribution of one pool. The caller supplies eligibility
+// from its structural history and the physical quantities for the same plan.
+pub fn check_pool(rs: &[(u64, u64)], cs: &[u64], stock: u64, es: &[Edge]) -> bool
+    ensures { result ≡ true ↔ specs.pool rs.now cs.now stock es.now }
+    ensures source {
+        result ≡ true → (i t l : ℕ) → nth rs.now i ≡ Some (t, l) →
+        (specs.credit false i es.now + specs.blocked false i es.now + l ≡ t) ×
+        (specs.credit false i es.now ≤ t) × (t ≡ 0 → specs.credit false i es.now ≡ 0)
+    }
+    ensures consumer {
+        result ≡ true → (i c : ℕ) → nth cs.now i ≡ Some c →
+        specs.credit true i es.now + specs.blocked true i es.now ≤ c
+    }
+    ensures totals {
+        result ≡ true →
+        (specs.total_z es.now + specs.total_u es.now + specs.held rs.now ≡ specs.arrival rs.now) ×
+        (specs.total_z es.now + specs.total_u es.now ≤ specs.shares cs.now) ×
+        (specs.arrival rs.now ≤ specs.shares cs.now + stock) ×
+        (specs.arrival rs.now ≡ 0 → specs.total_z es.now ≡ 0)
+    }
+{
+    check_edges(es, rs.len(), cs.len())
+        && check_sources(rs, stock, es)
+        && check_consumers(cs, es)
+}
+
+// Extract a source's Z for scoring, or a port's Z for checking recipe
+// inputs. None denotes a sum outside u64, impossible for a valid row.
+pub fn credited(es: &[Edge], port: bool, i: usize) -> Option<u64>
+    ensures reject { result ≡ None ↔ 18446744073709551616 ≤ specs.credit port i es.now }
+    ensures success {
+        specs.credit port i es.now < 18446744073709551616 → result ≡ Some (specs.credit port i es.now)
+    }
+    ensures exact {
+        (z : ℕ) → result ≡ Some z ↔
+        (z ≡ specs.credit port i es.now × z < 18446744073709551616)
+    }
+{
+    let mut sum = 0u64;
+    for &e in es {
+        let key = if port { e.1 } else { e.0 };
+        if key == i {
+            if e.3 > u64::MAX - sum { return None; }
+            sum += e.3;
+        }
+    }
+    Some(sum)
+}
+
+// All jointly labelled portions of one recipe share x - b. A portion
+// is counted once, even if it uses several participating inputs.
+pub fn check_shares(x: u32, b: u32, ys: &[u32]) -> bool
+    ensures { result ≡ true ↔ b + specs.shares ys.now ≤ x }
+{
+    if b > x { return false; }
+    let mut left = x - b;
+    for &y in ys {
+        if y > left { return false; }
+        left -= y;
+    }
+    true
+}
+
+// One attributed portion. Inputs are (take coefficient, Z) for participating
+// histories. Output rows are (give coefficient, repeated, new arrival).
+// A physical activity with no participating input has no such portion.
+pub fn check_joint(y: u32, ins: &[(u32, u64)], outs: &[(u32, bool, u64)]) -> bool
+    ensures {
+        result ≡ true ↔
+        (0 < length ins.now × specs.inputs y ins.now × specs.outputs y outs.now)
+    }
+{
+    if ins.is_empty() { return false; }
+    for &a in ins {
+        if a.0 == 0 || a.1 != (a.0 as u64) * (y as u64) { return false; }
+    }
+    for &b in outs {
+        let next = if b.1 { 0 } else { (b.0 as u64) * (y as u64) };
+        if b.2 != next { return false; }
+    }
+    true
+}
+
+// Arithmetic of one line of descent. Each step lists (take, give, y,
+// repeated, U, L). Only take * y is charged. New external arrivals are
+// separate lines. Check a claim about the final propagated quantity.
+pub type Step = (u32, u32, u32, bool, u64, u64);
+
+pub fn check_path(source: u64, steps: &[Step], out: u64) -> bool
+    ensures { result ≡ true ↔ specs.path source steps.now out }
+    ensures bounded {
+        result ≡ true →
+        (out ≤ specs.gain steps.now * source) ×
+        (specs.charges steps.now ≤ specs.envelope steps.now * source)
+    }
+    ensures zero {
+        result ≡ true → source ≡ 0 → (out ≡ 0 × specs.charges steps.now ≡ 0)
+    }
+{
+    let mut t = source;
+    for &s in steps {
+        if s.0 == 0 || s.4 > t { return false; }
+        t -= s.4;
+        if s.5 > t { return false; }
+        t -= s.5;
+        if t != (s.0 as u64) * (s.2 as u64) { return false; }
+        t = if s.3 { 0 } else { (s.1 as u64) * (s.2 as u64) };
+    }
+    t == out
+}
+
+fn pool_examples() {
+    let rs = [(6, 2), (4, 1)];
+    let es = [(0, 0, true, 4, 0), (1, 0, false, 0, 3)];
+    assert!(check_pool(&rs, &[7], 3, &es));
+    assert!(!check_pool(&rs, &[6], 3, &es));
+    assert!(!check_pool(&rs, &[7], 2, &es));
+    assert!(!check_pool(&[(6, 2)], &[7], 3, &es));
+    assert!(!check_pool(&rs, &[7], 3, &[(0, 0, false, 4, 0), (1, 0, false, 0, 3)]));
+    assert!(!check_pool(&rs, &[7], 3, &[(0, 0, true, 4, 0), (1, 0, true, 0, 3)]));
+    match credited(&es, true, 0) {
+        Some(v) => assert!(v == 4),
+        None => panic!(),
+    }
+}
+
+fn split_examples() {
+    // Split one arrival across two eligible ports, one blocked port and stock.
+    let es = [(0, 0, true, 4, 0), (0, 2, false, 0, 2), (0, 1, true, 3, 0)];
+    assert!(check_pool(&[(10, 1)], &[4, 5, 2], 1, &es));
+    assert!(!check_pool(&[(11, 1)], &[4, 5, 2], 2, &es));
+    assert!(!check_pool(&[(10, 1)], &[4, 5], 1, &es));
+    match credited(&es, false, 0) {
+        Some(v) => assert!(v == 7),
+        None => panic!(),
+    }
+    let duplicate = [(0, 0, true, 10, 0), (0, 1, true, 10, 0)];
+    assert!(!check_pool(&[(10, 0)], &[10, 10], 0, &duplicate));
+    assert!(!check_pool(&[(0, 0)], &[10, 10], 0, &duplicate));
+    assert!(check_pool(&[(0, 0)], &[10, 10], 0, &[]));
+    assert!(check_pool(&[], &[], 0, &[]));
+}
+
+fn range_examples() {
+    let high = u64::MAX;
+    let es = [(0, 0, true, high, 0), (1, 0, true, 1, 0)];
+    assert!(!check_pool(&[(high, 0), (1, 0)], &[high], 0, &es));
+    assert!(credited(&es, true, 0).is_none());
+    let split = [(0, 0, true, high, 0), (1, 1, true, 1, 0)];
+    assert!(check_pool(&[(high, 0), (1, 0)], &[high, 1], 0, &split));
+    assert!(!check_pool(&[(high, high), (1, 1)], &[], high, &[]));
+    assert!(!check_shares(u32::MAX, 0, &[u32::MAX, 1]));
+    assert!(!check_shares(2, 3, &[]));
+}
+
+fn joint_examples() {
+    assert!(check_shares(10, 3, &[4, 3]));
+    assert!(!check_shares(10, 3, &[4, 4]));
+    assert!(check_joint(4, &[(1, 4), (2, 8)], &[(2, false, 8), (3, true, 0)]));
+    assert!(!check_joint(4, &[(1, 4), (2, 8)], &[(2, false, 16)]));
+    assert!(!check_joint(4, &[(1, 4)], &[(3, true, 12)]));
+    assert!(!check_joint(4, &[], &[(3, false, 12)]));
+    assert!(!check_joint(4, &[(2, 7)], &[(2, false, 8)]));
+    assert!(!check_joint(4, &[(0, 0)], &[(2, false, 8)]));
+    assert!(check_joint(0, &[(2, 0)], &[(2, false, 0)]));
+}
+
+fn path_examples() {
+    let steps = [(1, 2, 4, false, 2, 1), (2, 3, 4, false, 0, 0)];
+    assert!(check_path(7, &steps, 12));
+    assert!(!check_path(7, &steps, 24));
+    assert!(!check_path(0, &steps, 12));
+    assert!(!check_path(0, &[(0, 4, 1, false, 0, 0)], 4));
+    assert!(check_path(4, &[(1, 2, 4, true, 0, 0)], 0));
+    assert!(!check_path(4, &[(1, 2, 4, true, 0, 0)], 8));
+    assert!(check_path(0, &[(1, 2, 0, false, 0, 0)], 0));
+    assert!(!check_path(1, &[(1, 2, 0, false, u64::MAX, 2)], 0));
+    assert!(check_path(7, &[], 7));
+}
+
+fn main() {
+    pool_examples();
+    split_examples();
+    range_examples();
+    joint_examples();
+    path_examples();
+}

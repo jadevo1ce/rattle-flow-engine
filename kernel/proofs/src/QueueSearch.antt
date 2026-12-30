@@ -1,0 +1,496 @@
+-- Search for one lexicographic minimizer. A pending lower bound is
+-- evidence about a region, not a feasible point. The stack top is the
+-- head of the list, i.e. the last pushed entry in the array interface.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length
+from native.Decide use ℕ_discrete
+from native.Bool use leb, ltb, eqb
+from native.Rat use ℚ, 𝟘, 𝟙, ◌≤◌ as ◌≤ᵣ◌, ≤_refl, ≤_trans, ≤_antisymm,
+    ≤_of_≡, ≤_dec, total, ℚ_discrete, computes
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌, ◌↔◌, ite, if_pos, if_neg
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+
+-- No fixed number of goals. The solver compares vectors of the same
+-- length. Defining the shorter proper prefix first also gives a total
+-- order on the list type, including the empty feasibility objective.
+abbrev pub Key : Type 0
+Key = List ℚ
+
+abbrev pub Le : Key → Key → Type 0
+Le [] ys = Unit
+Le (x ∷ xs) [] = ⊥
+Le (x ∷ xs) (y ∷ ys) = (x ≤ᵣ y) × (x ≡ y → Le xs ys)
+
+pub reflexive : (xs : Key) → Le xs xs
+reflexive [] = tt
+reflexive (x ∷ xs) = (≤_refl x, λ _. reflexive xs)
+
+pub transitive : (xs ys zs : Key) → Le xs ys → Le ys zs → Le xs zs
+transitive [] ys zs h k = tt
+transitive (x ∷ xs) [] zs h k = absurd h
+transitive (x ∷ xs) (y ∷ ys) [] h k = absurd k
+transitive (x ∷ xs) (y ∷ ys) (z ∷ zs) h k =
+    (≤_trans _ _ _ h.0 k.0, λ e.
+       let yx = subst (λ w. y ≤ᵣ w) (sym e) k.0 in
+       let xy = ≤_antisymm _ _ h.0 yx in
+       transitive xs ys zs (h.1 xy) (k.1 (sym xy ∙ e)))
+
+pub compare : (xs ys : Key) → Dec (Le xs ys)
+compare [] ys = yes tt
+compare (x ∷ xs) [] = no (λ h. h)
+compare (x ∷ xs) (y ∷ ys) = elim (≤_dec x y) [
+    inr bad ↦ no (λ h. bad h.0)
+  | inl le ↦ elim (ℚ_discrete x y) [
+      no ne ↦ yes (le, λ eq. absurd (ne eq))
+    | yes eq ↦ elim (compare xs ys) [
+        yes rest ↦ yes (le, λ _. rest) | no fail ↦ no (λ h. fail (h.1 eq)) ] ] ]
+
+pub reverse : (xs ys : Key) → ¬ Le xs ys → Le ys xs
+reverse [] ys bad = absurd (bad tt)
+reverse (x ∷ xs) [] bad = tt
+reverse (x ∷ xs) (y ∷ ys) bad =
+    (elim (≤_dec y x) [
+        inl h ↦ h
+      | inr ne ↦ absurd (bad (total y x ne, λ eq. absurd (ne (≤_of_≡ _ _ (sym eq))))) ],
+     λ yx. reverse xs ys (λ le. bad (≤_of_≡ _ _ (sym yx), λ _. le)))
+
+-- The three pop results are (code, new size, new nodes). Empty takes
+-- precedence at the budget boundary. A failed pop spends nothing.
+abbrev pub pop-slot : ℕ → ℕ → ℕ → (ℕ × ℕ × ℕ)
+pop-slot n u limit =
+    cond (eqb n 0) (0, n, u)
+        (cond (leb limit u) (1, n, u) (2, n - 1, suc u))
+
+pub pop-empty : (n u limit : ℕ) → (pop-slot n u limit).0 ≡ 0 ↔ n ≡ 0
+pop-empty n u limit = grind_qf
+
+pub pop-budget : (n u limit : ℕ) →
+    ((pop-slot n u limit).0 ≡ 1) ↔ ((0 < n) × (limit ≤ u))
+pop-budget n u limit = grind_qf
+
+pub pop-visit : (n u limit : ℕ) →
+    ((pop-slot n u limit).0 ≡ 2) ↔ ((0 < n) × (u < limit))
+pop-visit n u limit = grind_qf
+
+pub pop-preserves : (n u limit : ℕ) → (pop-slot n u limit).0 < 2 →
+    ((pop-slot n u limit).1 ≡ n) × ((pop-slot n u limit).2 ≡ u)
+pop-preserves n u limit stop = grind_qf
+
+pub pop-charge : (n u limit : ℕ) → u < limit →
+    ((pop-slot (suc n) u limit).1 ≡ n) × ((pop-slot (suc n) u limit).2 ≡ suc u)
+pop-charge n u limit room = grind_qf
+
+-- child-slots receives the post-pop size and visit count. In particular,
+-- the final paid visit may still create two unvisited children.
+abbrev pub child-slots : ℕ → ℕ → ℕ → Bool → (ℕ × ℕ × ℕ)
+child-slots n u limit right =
+    cond (ltb n u && leb u limit && leb limit 65536)
+      (n + 2, cond right n (suc n), cond right (suc n) n) (0, 0, 0)
+
+pub child-room : (n u limit : ℕ) (right : Bool) →
+    (0 < (child-slots n u limit right).0) ↔ ((n < u) × (u ≤ limit) × (limit ≤ 65536))
+child-room n u limit right = grind_qf
+
+pub addresses : (n u limit : ℕ) (right : Bool) → n < u → u ≤ limit → limit ≤ 65536 →
+    let v = child-slots n u limit right in
+    (v.0 ≡ n + 2) × (v.0 ≤ 65537) × (v.1 ≡ cond right n (suc n)) × (v.2 ≡ cond right (suc n) n)
+addresses n u limit right a b c = grind_qf
+
+abbrev pub right-first : Key → Key → Bool
+right-first x y = ite (compare x y) false true
+
+pub left-order : (x y : Key) → Le x y → right-first x y ≡ false
+left-order x y h = if_pos (compare x y) h false true
+
+pub right-order : (x y : Key) → ¬ Le x y → right-first x y ≡ true
+right-order x y h = if_neg (compare x y) h false true
+
+pub tie-left : (x : Key) → right-first x x ≡ false
+tie-left x = left-order x x (reflexive x)
+
+abbrev pub push : {B : Type 0} → Bool → B → B → List B → List B
+push false l r tail = l ∷ r ∷ tail
+push true l r tail = r ∷ l ∷ tail
+
+pub depth-first : {B : Type 0} (l r : B) (tail : List B) (a b : Key) →
+    ((Le a b → push (right-first a b) l r tail ≡ l ∷ r ∷ tail) ×
+     (¬ Le a b → push (right-first a b) l r tail ≡ r ∷ l ∷ tail))
+depth-first l r tail a b =
+    ((λ h. ap (λ o. push o l r tail) (left-order a b h)),
+     λ h. ap (λ o. push o l r tail) (right-order a b h))
+
+-- A lower certificate is the minimum of all deferred lower vectors.
+-- None means no deferred box, not a low numerical sentinel.
+abbrev pub record-bound : Option Key → Key → Option Key
+record-bound none key = some key
+record-bound (some old) key = ite (compare old key) (some old) (some key)
+
+abbrev pub Protects : Option Key → Key → Type 0
+Protects none key = ⊥
+Protects (some l) key = Le l key
+
+pub record-sound : (p : Option Key) (k v : Key) →
+    Protects p v ⊎ Le k v → Protects (record-bound p k) v
+record-sound none k v claim = ⊎_elim absurd (λ h. h) claim
+record-sound (some l) k v claim = elim (compare l k) [
+    yes h ↦ subst (λ z. Protects z v) (sym (if_pos (compare l k) h (some l) (some k)))
+                 (⊎_elim (λ p. p) (transitive l k v h) claim)
+  | no h ↦ subst (λ z. Protects z v) (sym (if_neg (compare l k) h (some l) (some k)))
+                 (⊎_elim (transitive k l v (reverse l k h)) (λ p. p) claim) ]
+
+-- The physical slot of the top is size-1. The default is irrelevant
+-- for a live address. A push only writes the two newly allocated cells.
+abbrev pub slot : {B : Type 0} → List B → ℕ → B → B
+slot [] i d = d
+slot (x ∷ xs) i d = ite (ℕ_discrete i (length xs)) x (slot xs i d)
+
+pub top : {B : Type 0} (x : B) (xs : List B) (d : B) →
+    slot (x ∷ xs) (length xs) d ≡ x
+top x xs d = if_pos (ℕ_discrete (length xs) (length xs)) refl x (slot xs (length xs) d)
+
+pop-rest : {B : Type 0} (x : B) (xs : List B) (i : ℕ) (d : B) → i < length xs →
+    slot (x ∷ xs) i d ≡ slot xs i d
+pop-rest x xs i d h = if_neg (ℕ_discrete i (length xs)) (λ e. omega) x (slot xs i d)
+
+pub push-layout : {B : Type 0} (l r : B) (tail : List B) (right : Bool) (d : B) →
+    let n = length tail in
+    let after = push right l r tail in
+    (length after ≡ n + 2) × (slot after (cond right n (suc n)) d ≡ l) ×
+    (slot after (cond right (suc n) n) d ≡ r) ×
+    ((i : ℕ) → i < n → slot after i d ≡ slot tail i d)
+push-layout l r tail false d =
+    (omega, top l (r ∷ tail) d, pop-rest l (r ∷ tail) (length tail) d omega ∙ top r tail d,
+     λ i h. pop-rest l (r ∷ tail) i d omega ∙ pop-rest r tail i d h)
+push-layout l r tail true d =
+    (omega, pop-rest r (l ∷ tail) (length tail) d omega ∙ top l tail d, top r (l ∷ tail) d,
+     λ i h. pop-rest r (l ∷ tail) i d omega ∙ pop-rest l tail i d h)
+
+-- The current best can improve several times during one visit, or
+-- stay unchanged. Only a point checked against the original problem
+-- can seed or improve the incumbent.
+mod _ {X : Type 0} (P : X → Type 0) (score : X → Key) where
+  abbrev pub Valid : Option X → Type 0
+  Valid none = Unit
+  Valid (some x) = P x
+
+  abbrev pub Beats : Option X → Key → Type 0
+  Beats none k = ⊥
+  Beats (some x) k = Le (score x) k
+
+  abbrev pub Improves : Option X → Option X → Type 0
+  Improves old new = Valid new × ((v : Key) → Beats old v → Beats new v)
+
+  abbrev pub probe : Option X → X → Option X
+  probe none x = some x
+  probe (some y) x = ite (compare (score y) (score x)) (some y) (some x)
+
+  pub checked-probe : (old : Option X) (x : X) → Valid old → P x → Improves old (probe old x)
+  checked-probe none x valid ok = (ok, λ v. absurd)
+  checked-probe (some y) x valid ok = elim (compare (score y) (score x)) [
+      yes le ↦ subst (Improves (some y))
+          (sym (if_pos (compare (score y) (score x)) le (some y) (some x))) (valid, λ v h. h)
+    | no lt ↦ subst (Improves (some y))
+          (sym (if_neg (compare (score y) (score x)) lt (some y) (some x)))
+          (ok, λ v. transitive _ _ v (reverse _ _ lt)) ]
+
+  pub chain : (a b c : Option X) → Improves a b → Improves b c → Improves a c
+  chain a b c h k = (k.0, λ v p. k.1 v (h.1 v p))
+
+  pub prune : (best : Option X) (l v : Key) → Beats best l → Le l v → Beats best v
+  prune none l v = λ bad. absurd bad
+  prune (some x) l v = transitive (score x) l v
+
+mod _ {B X : Type 0} (P : X → Type 0) (score : X → Key)
+    (inside : B → X → Type 0) (bound : B → Key) where
+  abbrev pub Live : List B → X → Type 0
+  Live [] x = ⊥
+  Live (b ∷ bs) x = inside b x ⊎ Live bs x
+
+  abbrev pub Covered : List B → Option X → Option Key → X → Type 0
+  Covered bs best p x = Beats P score best (score x) ⊎ (Protects p (score x) ⊎ Live bs x)
+
+  abbrev pub Lower : B → Key → Type 0
+  Lower b l = (x : X) → P x → inside b x → Le l (score x)
+
+  -- The four dispositions mirror globalplan. Exclusion includes a
+  -- verified local infeasibility proof. A solved local minimum is also
+  -- a valid prune when the checked incumbent is at least as good.
+  pub data Move (head : B) (tail : List B) (best : Option X) (p : Option Key) :
+      List B → Option Key → Type 0 where
+    exclude : ((x : X) → P x → inside head x → ⊥) → Move head tail best p tail p
+    discard : (l : Key) → Lower head l → Beats P score best l → Move head tail best p tail p
+    fork : (l r : B) → ((x : X) → P x → inside head x → inside l x ⊎ inside r x) →
+        Move head tail best p (push (right-first (bound l) (bound r)) l r tail) p
+    defer : (l : Key) → Lower head l → Move head tail best p tail (record-bound p l)
+
+  -- The parent-to-child obligation is one-way. A contraction performed
+  -- before the split only has to retain feasible points of the old box.
+  pub pushed : (l r : B) (tail : List B) (order : Bool) (x : X) →
+      (inside l x ⊎ inside r x) ⊎ Live tail x → Live (push order l r tail) x
+  pushed l r tail false x =
+      ⊎_elim (⊎_elim inl (λ h. inr (inl h))) (λ h. inr (inr h))
+  pushed l r tail true x =
+      ⊎_elim (⊎_elim (λ h. inr (inl h)) inl) (λ h. inr (inr h))
+
+  mod _ (b : B) (tail : List B) (best : Option X) (p : Option Key) where
+    pub preserve : {next : List B} {q : Option Key} → Move b tail best p next q →
+        (x : X) → P x → Covered (b ∷ tail) best p x → Covered next best q x
+    preserve (exclude empty) x ok = ⊎_elim inl (⊎_elim (λ h. inr (inl h))
+        (⊎_elim (λ h. absurd (empty x ok h)) (λ t. inr (inr t))))
+    preserve (discard l low done) x ok = ⊎_elim inl (⊎_elim (λ h. inr (inl h))
+        (⊎_elim (λ h. inl (prune P score best l (score x) done (low x ok h))) (λ t. inr (inr t))))
+    preserve (fork l r cover) x ok =
+        let put = pushed l r tail (right-first (bound l) (bound r)) x in
+        ⊎_elim inl (⊎_elim (λ h. inr (inl h))
+          (⊎_elim (λ h. inr (inr (put (inl (cover x ok h))))) (λ t. inr (inr (put (inr t))))))
+    preserve (defer l low) x ok =
+        let save = record-sound p l (score x) in
+        ⊎_elim inl (⊎_elim (λ h. inr (inl (save (inl h))))
+          (⊎_elim (λ h. inr (inl (save (inr (low x ok h))))) (λ t. inr (inr t))))
+
+    pub growth : {next : List B} {q : Option Key} → Move b tail best p next q →
+        length next ≤ length tail + 2
+    growth (exclude h) = omega
+    growth (discard k h hd) = omega
+    growth (fork l r h) = omega only (push-layout l r tail (right-first (bound l) (bound r)) b).0
+    growth (defer k h) = omega
+
+  -- A trace may stop after ANY prefix. Each visit consumes one head,
+  -- even if the box is immediately excluded. Probes do not pop boxes.
+  pub data Run (root : B) (limit : ℕ) : ℕ → List B → Option X → Option Key → Type 0 where
+    start : {seed : Option X} → limit ≤ 65536 → Valid P score seed →
+        ((x : X) → P x → inside root x) → Run root limit 0 [ root ] seed none
+    visit : {u : ℕ} {b : B} {tail next : List B} {old best : Option X} {p q : Option Key} →
+        Run root limit u (b ∷ tail) old p → u < limit →
+        Improves P score old best → Move b tail best p next q →
+        Run root limit (suc u) next best q
+
+  mod _ (root : B) (limit : ℕ) where
+    pub invariant : {u : ℕ} {bs : List B} {best : Option X} {p : Option Key} →
+        Run root limit u bs best p →
+        (u ≤ limit) × (limit ≤ 65536) × (length bs ≤ suc u) × Valid P score best ×
+        ((x : X) → P x → Covered bs best p x)
+    invariant (start cap valid cover) = (omega, cap, omega, valid,
+        λ x ok. inr (inr (inl (cover x ok))))
+    invariant (visit {b = b} {tail = tail} {best = best} {p = p} prev room better move) =
+        let ih = invariant prev in
+        let size = growth b tail best p move in
+        (room, ih.1, omega only (size, ih.2), better.0, λ x ok.
+          preserve b tail best p move x ok
+            (⊎_elim (λ h. inl (better.1 (score x) h)) inr (ih.4 x ok)))
+
+    -- The two physical slot writes are always legal after a paid pop,
+    -- including the case u+1 = limit. Older pending siblings survive.
+    pub dispatch : {u : ℕ} {b : B} {tail : List B} {old : Option X} {p : Option Key} →
+        Run root limit u (b ∷ tail) old p → u < limit → (l r : B) →
+        let order = right-first (bound l) (bound r) in
+        let popped = pop-slot (length (b ∷ tail)) u limit in
+        let slots = child-slots popped.1 popped.2 limit order in
+        let next = push order l r tail in
+        (popped.0 ≡ 2) × (popped.1 ≡ length tail) × (popped.2 ≡ suc u) ×
+        (slots.0 ≡ length next) × (slots.0 ≤ 65537) ×
+        (slot next slots.1 b ≡ l) × (slot next slots.2 b ≡ r) ×
+        ((i : ℕ) → i < length tail → slot next i b ≡ slot tail i b)
+    dispatch {u} {b} {tail} run room l r =
+        let order = right-first (bound l) (bound r) in
+        let popped = pop-slot (length (b ∷ tail)) u limit in
+        let next = push order l r tail in
+        let ih = invariant run in
+        let h = pop-charge (length tail) u limit room in
+        let slots = addresses popped.1 popped.2 limit order
+              (omega only (ih.2, h.0, h.1)) (omega only (h.1, room)) ih.1 in
+        let layout = push-layout l r tail order b in
+        let lo = slots.2 ∙ ap (λ n. cond order n (suc n)) h.0 in
+        let hi = slots.3 ∙ ap (λ n. cond order (suc n) n) h.0 in
+        ((pop-visit _ _ _).1 (omega, room), h.0, h.1,
+          omega only (slots.0, h.0, layout.0), slots.1,
+          ap (λ i. slot next i b) lo ∙ layout.1, ap (λ i. slot next i b) hi ∙ layout.2, layout.3)
+
+    pub cutoff : {u : ℕ} {b : B} {tail : List B} {w : Option X} {p : Option Key} →
+        Run root limit u (b ∷ tail) w p →
+        (pop-slot (length (b ∷ tail)) u limit).0 ≡ 1 → u ≡ limit
+    cutoff {u} {b} {tail} run stop =
+        omega only ((invariant run).0, ((pop-budget (length (b ∷ tail)) u limit).0 stop).1)
+
+  -- Evaluate remaining lower bounds from the bottom to the top, as
+  -- in array iteration. This does not charge any additional visits.
+  abbrev pub flush : List B → Option Key → Option Key
+  flush [] p = p
+  flush (b ∷ bs) p = record-bound (flush bs p) (bound b)
+
+  abbrev pub Enclosed : List B → Type 0
+  Enclosed [] = Unit
+  Enclosed (b ∷ bs) = Lower b (bound b) × Enclosed bs
+
+  pub flush-sound : (bs : List B) → Enclosed bs → (p : Option Key) →
+      (x : X) → P x → Protects p (score x) ⊎ Live bs x → Protects (flush bs p) (score x)
+  flush-sound [] lower p x ok = ⊎_elim (λ h. h) absurd
+  flush-sound (b ∷ bs) lower p x ok =
+      let keep = flush-sound bs lower.1 p x ok in
+      let put = record-sound (flush bs p) (bound b) (score x) in
+      ⊎_elim (λ h. put (inl (keep (inl h))))
+         (⊎_elim (λ h. put (inr (lower.0 x ok h))) (λ h. put (inl (keep (inr h)))))
+
+  pub frontier : {root : B} {limit u : ℕ} {bs : List B} {w : Option X} {p : Option Key} →
+      Run root limit u bs w p → Enclosed bs →
+      (x : X) → P x → Beats P score w (score x) ⊎ Protects (flush bs p) (score x)
+  frontier {root} {limit} {bs = bs} {p = p} run lower x ok =
+      ⊎_elim inl (λ h. inr (flush-sound bs lower p x ok h)) ((invariant root limit run).4 x ok)
+
+-- Normal completion of the global box path. Overflow and invalid
+-- requests take separate host exits and confer no optimality claim.
+pub data Report (X : Type 0) : Type 0 where
+  unknown : Option X → Key → Report X
+  optimal : X → Report X
+  infeasible : Report X
+
+abbrev pub code : {X : Type 0} → Report X → ℕ
+code (unknown w l) = 0
+code (optimal x) = 1
+code infeasible = 2
+
+mod _ {X : Type 0} (P : X → Type 0) (score : X → Key) where
+  abbrev pub Claim : Report X → Type 0
+  Claim (unknown w l) =
+      Valid P score w × (¬ Beats P score w l) × ((x : X) → P x → Le l (score x))
+  Claim (optimal w) = P w × ((x : X) → P x → Le (score w) (score x))
+  Claim infeasible = (x : X) → P x → ⊥
+
+  -- Equality can close an unvisited box, even at the node limit.
+  -- This establishes the value of a representative, not uniqueness.
+  abbrev compare-bound : (x : X) (l : Key) → Dec (Le (score x) l) → Report X
+  compare-bound x l (yes _) = optimal x
+  compare-bound x l (no _) = unknown (some x) l
+
+  abbrev pub conclude : Option X → Option Key → Report X
+  conclude none none = infeasible
+  conclude (some x) none = optimal x
+  conclude none (some l) = unknown none l
+  conclude (some x) (some l) = compare-bound x l (compare (score x) l)
+
+  abbrev pub Accounted : Option X → Option Key → Type 0
+  Accounted w p = (x : X) → P x → Beats P score w (score x) ⊎ Protects p (score x)
+
+  final-compare : (w : X) (l : Key) → P w → Accounted (some w) (some l) →
+      (test : Dec (Le (score w) l)) → Claim (compare-bound w l test)
+  final-compare w l valid keep (yes le) =
+      (valid, λ x ok. ⊎_elim (λ h. h) (transitive _ _ _ le) (keep x ok))
+  final-compare w l valid keep (no better) =
+      (valid, better, λ x ok.
+        ⊎_elim (transitive _ _ _ (reverse _ _ better)) (λ h. h) (keep x ok))
+
+  pub sound : (w : Option X) (p : Option Key) → Valid P score w → Accounted w p →
+      Claim (conclude w p)
+  sound none none valid keep = λ x ok. ⊎_elim absurd absurd (keep x ok)
+  sound (some w) none valid keep =
+      (valid, λ x ok. ⊎_elim (λ h. h) absurd (keep x ok))
+  sound none (some l) valid keep =
+      (tt, λ bad. bad, λ x ok. ⊎_elim absurd (λ h. h) (keep x ok))
+  sound (some w) (some l) valid keep = final-compare w l valid keep (compare (score w) l)
+
+  pub cutoff-optimum : (w : X) (l : Key) → Le (score w) l →
+      conclude (some w) (some l) ≡ optimal w
+  cutoff-optimum w l ok = settle (compare (score w) l)
+    where
+      settle : (test : Dec (Le (score w) l)) → compare-bound w l test ≡ optimal w
+      settle (yes _) = refl
+      settle (no bad) = absurd (bad ok)
+
+  pub still-open : (w : X) (l : Key) → ¬ Le (score w) l →
+      conclude (some w) (some l) ≡ unknown (some w) l
+  still-open w l better = settle (compare (score w) l)
+    where
+      settle : (test : Dec (Le (score w) l)) → compare-bound w l test ≡ unknown (some w) l
+      settle (yes h) = absurd (better h)
+      settle (no _) = refl
+
+-- The result proof needs no search-completeness or convergence axiom,
+-- and no premise that the stack is empty or that a solution exists.
+mod _ {B X : Type 0} (P : X → Type 0) (score : X → Key)
+    (inside : B → X → Type 0) (bound : B → Key) where
+  pub certified : {root : B} {limit u : ℕ} {bs : List B} {w : Option X} {p : Option Key} →
+      Run P score inside bound root limit u bs w p →
+      Enclosed P score inside bound bs →
+      Claim P score (conclude P score w (flush P score inside bound bs p))
+  certified {root} {limit} {bs = bs} {w} {p} run lower =
+      sound P score w (flush P score inside bound bs p)
+        (invariant P score inside bound root limit run).3
+        (frontier P score inside bound run lower)
+
+-- At a cutoff after the only paid visit, both children are still live.
+-- In this two-point example no incumbent means unknown, while a verified
+-- tie suffices for optimal. No leaves need be visited in either case.
+mod _ where
+  abbrev all : Bool → Type 0
+  all _ = Unit
+
+  abbrev cost : Bool → Key
+  cost _ = [ 𝟘 ]
+
+  abbrev member : Option Bool → Bool → Type 0
+  member none x = Unit
+  member (some y) x = x ≡ y
+
+  abbrev bound : Option Bool → Key
+  bound _ = [ 𝟘 ]
+
+  cases : (x : Bool) → all x → member none x →
+      member (some false) x ⊎ member (some true) x
+  cases false ok h = inl refl
+  cases true ok h = inr refl
+
+  abbrev stack : List (Option Bool)
+  stack = push (right-first [ 𝟘 ] [ 𝟘 ]) (some false) (some true) []
+
+  pub last-split : (seed : Option Bool) → Valid all cost seed →
+      Run all cost member bound none 1 1 stack seed none
+  last-split seed ok =
+      visit (start omega ok (λ x h. tt)) omega (ok, λ v h. h)
+        (fork (some false) (some true) cases)
+
+  pub one-node :
+      ((pop-slot (length stack) 1 1).0 ≡ 1) ×
+      (conclude all cost none (flush all cost member bound stack none) ≡ unknown none [ 𝟘 ]) ×
+      (conclude all cost (some false) (flush all cost member bound stack none) ≡ optimal false) ×
+      ((pop-slot 0 1 1).0 ≡ 0) ×
+      (conclude all cost (some true) (some [ 𝟘 ]) ≡ optimal true)
+  unfolding computes compare
+  one-node = (refl, refl, refl, refl, refl)
+
+  pub better-pending :
+      conclude all (λ _. [ 𝟘, 𝟙 ]) (some true) (some [ 𝟘, 𝟘 ]) ≡ unknown (some true) [ 𝟘, 𝟘 ]
+  unfolding computes compare
+  better-pending = refl
+
+-- An unfinished region cannot disappear because the node budget is
+-- exhausted. This fact does not require feasibility of that region.
+abbrev pub Present : Option Key → Type 0
+Present none = ⊥
+Present (some k) = Unit
+
+record-present : (p : Option Key) (k : Key) → Present (record-bound p k)
+record-present none k = tt
+record-present (some l) k = elim (compare l k) [
+    yes h ↦ subst Present (sym (if_pos (compare l k) h (some l) (some k))) tt
+  | no h ↦ subst Present (sym (if_neg (compare l k) h (some l) (some k))) tt ]
+
+mod _ {B X : Type 0} (P : X → Type 0) (score : X → Key)
+    (inside : B → X → Type 0) (bound : B → Key) where
+  pub pending-exact : (bs : List B) (p : Option Key) →
+      Present (flush P score inside bound bs p) ↔ ((0 < length bs) ⊎ Present p)
+  pending-exact [] p = (inr, ⊎_elim (λ impossible. absurd omega) (λ h. h))
+  pending-exact (b ∷ bs) p = (λ _. inl omega,
+      λ _. record-present (flush P score inside bound bs p) (bound b))
+
+  pub no-witness : (bs : List B) (p : Option Key) →
+      ((0 < length bs) ⊎ Present p) →
+      code (conclude P score none (flush P score inside bound bs p)) ≡ 0
+  no-witness bs p open-box =
+      keep (flush P score inside bound bs p) ((pending-exact bs p).1 open-box)
+    where
+      keep : (k : Option Key) → Present k → code (conclude P score none k) ≡ 0
+      keep none bad = absurd bad
+      keep (some k) h = refl

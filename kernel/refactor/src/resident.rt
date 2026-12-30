@@ -1,0 +1,191 @@
+use crate::{Scalar, polish, roster, trial};
+
+ghost { from Rattle.refactor.specs.Resident use Completed, Traced, Replayed, Cold, Rejected, Mirror };
+
+ghost { from Rattle.refactor.specs.Pivot use Region };
+
+fn copy_row(table: &[Scalar], matrix: &mut [Scalar], src: usize, dst: usize, count: usize)
+    requires { (src + count ≤ length table.now) × (dst + count ≤ length matrix.old) × (0 < count) }
+    ensures { Region matrix.old matrix.new dst count (λ j. specs.entry table.now (src + j)) }
+{
+    let from = table.split_at(src).1.split_at(count).0;
+    let to = matrix.split_at_mut(dst).1.split_at_mut(count).0;
+    crate::staging::block(from, to);
+}
+
+// Keep a byte-for-byte copy away from the live projection. The second
+// half of every matrix row is unused (m <= 192, stride 1032).
+fn mirror(table: &[Scalar], matrix: &mut [Scalar], solution: &[Scalar], candidate: &mut [Scalar], w: usize)
+    requires {
+        (0 < length solution.now) × (length solution.now ≤ 192) × (0 < w) × (w ≤ 512) ×
+        (length candidate.old ≡ length solution.now) ×
+        (length table.now ≡ length solution.now * 1032) × (length matrix.old ≡ length solution.now * 1032)
+    }
+    ensures { (candidate.new ≡ solution.now) × Mirror table.now matrix.new w (length solution.now) }
+{
+    let m = solution.len();
+    crate::staging::block(solution, candidate);
+    let mut i = 0usize;
+    while i < m {
+        let row = i * 1032;
+        copy_row(table, matrix, row, row + 520, w);
+        i += 1;
+    }
+}
+
+// All writable slices are private scratch. The caller publishes only a
+// nonzero return and otherwise restarts at the original tableau. The first
+// ordered basis and each following one occupy exactly one history block.
+pub fn run_resident(source: &[Scalar], rhs: &[Scalar], basis: &mut [u32],
+                    order: &mut [u32], position: &mut [u32],
+                    table: &mut [Scalar], matrix: &mut [Scalar], inverse: &mut [Scalar],
+                    solution: &mut [Scalar], residual: &mut [Scalar], candidate: &mut [Scalar],
+                    history: &mut [u32], limit: usize) -> u32
+    ensures bound { result ≤ 513 }
+    ensures mirrored {
+        1 < result → (candidate.new ≡ solution.new) ×
+        Mirror table.new matrix.new (length position.new) (length solution.new)
+    }
+    ensures trace {
+        0 < result → Completed source.now rhs.now
+            table.old solution.old basis.old position.old history.old
+            table.new solution.new basis.new position.new history.new limit result
+    }
+    ensures rejected {
+        result ≡ 0 →
+        Cold source.now rhs.now table.old solution.old basis.old position.old history.old
+            order.old matrix.old inverse.old residual.old candidate.old limit →
+        Rejected source.now rhs.now table.old solution.old basis.old position.old history.old limit
+    }
+{
+    let m = rhs.len();
+    let w = position.len();
+    if limit > 512 || m == 0 || m > 192 || w <= m || w > 512 { return 0; }
+    if source.len() != m * w || basis.len() != m || order.len() != w { return 0; }
+    if table.len() != m * 1032 || matrix.len() != m * 1032 || inverse.len() != m * 1032 { return 0; }
+    if solution.len() != m || residual.len() != m || candidate.len() != m { return 0; }
+    if history.len() != (limit + 1) * m { return 0; }
+    // Check the original source once. Arithmetic creates only quiet
+    // NaNs, while a signaling payload at the raw ABI must still go
+    // through the original multiplication on a unit pivot.
+    let quiet = crate::staging::numeric(source, 0, source.len())
+              & crate::staging::numeric(rhs, 0, m);
+    let mut used = 0usize;
+    while used <= limit {
+        if roster::remember(basis, history, used) != 1 { return 0; }
+        let step = trial::trial_next(table, solution, basis, position);
+        if step.0 == u32::MAX { return 0; }
+        if step.0 == 0 {
+            if used > 0 { mirror(table, matrix, solution, candidate, position.len()); }
+            return (used + 1) as u32;
+        }
+        if step.1 == 0 || used == limit || step.1 as usize > basis.len() { return 0; }
+        basis[(step.1 - 1) as usize] = step.0 - 1;
+        if roster::order_basis(basis, order, position) != 1 { return 0; }
+        if polish::polish(source, rhs, order, position, table, matrix, inverse,
+                          solution, residual, candidate, quiet) != 1 { return 0; }
+        used += 1;
+    }
+    0
+}
+
+// Write each chosen exchange directly from the trial, independently
+// of the ordered basis snapshot. Slots below start stay untouched.
+fn walk(source: &[Scalar], rhs: &[Scalar], basis: &mut [u32],
+        order: &mut [u32], position: &mut [u32],
+        table: &mut [Scalar], matrix: &mut [Scalar], inverse: &mut [Scalar],
+        solution: &mut [Scalar], residual: &mut [Scalar], candidate: &mut [Scalar],
+        history: &mut [u32], limit: usize, start: usize, events: &mut [u32], quiet: bool) -> u32
+    requires {
+        (start ≤ limit) × (limit ≤ 512) × (length events.old ≡ limit) ×
+        (0 < length solution.old) × (length solution.old ≤ 192) ×
+        (0 < length position.old) × (length position.old ≤ 512) ×
+        (length candidate.old ≡ length solution.old) ×
+        (length table.old ≡ length solution.old * 1032) × (length matrix.old ≡ length solution.old * 1032)
+    }
+    ensures bound { result ≤ 513 }
+    ensures mirrored {
+        1 < result → (candidate.new ≡ solution.new) ×
+        Mirror table.new matrix.new (length position.new) (length solution.new)
+    }
+    ensures spent { 0 < result → (start < result) × (result ≤ limit + 1) }
+    ensures trace {
+        0 < result → Traced start source.now rhs.now
+            table.old solution.old basis.old position.old history.old events.old
+            table.new solution.new basis.new position.new history.new events.new limit result
+    }
+{
+    // The compact source is fixed for all permutations of this replay.
+    let mut offsets = [0u32; 193];
+    let mut ids = [0u32; 4096];
+    let active = crate::scatter::record(source, rhs.len(), position.len(), &mut offsets, &mut ids);
+    let mut used = 0usize;
+    while start + used <= limit {
+        let current = start + used;
+        if roster::remember(basis, history, current) != 1 { return 0; }
+        let step = trial::trial_next(table, solution, basis, position);
+        if step.0 == u32::MAX { return 0; }
+        if step.0 == 0 {
+            if current > 0 { mirror(table, matrix, solution, candidate, position.len()); }
+            return (current + 1) as u32;
+        }
+        if step.1 == 0 || current == limit || step.1 as usize > basis.len() { return 0; }
+        if step.0 > 512 || step.1 > 192 { return 0; }
+        events[current] = (step.1 - 1) * 512 + (step.0 - 1);
+        basis[(step.1 - 1) as usize] = step.0 - 1;
+        if roster::order_basis(basis, order, position) != 1 { return 0; }
+        if polish::indexed(source, rhs, order, position, table, matrix, inverse,
+                           solution, residual, candidate, quiet, active, &offsets, &ids) != 1 { return 0; }
+        used += 1;
+    }
+    0
+}
+
+// At zero, trace a cold parent. At a positive offset, trust no numerical
+// state from the parent: rebuild the supplied basis before the first trial.
+// All writable buffers are private scratch, discarded on any failure.
+pub fn resume_resident(source: &[Scalar], rhs: &[Scalar], basis: &mut [u32],
+                    order: &mut [u32], position: &mut [u32],
+                    table: &mut [Scalar], matrix: &mut [Scalar], inverse: &mut [Scalar],
+                    solution: &mut [Scalar], residual: &mut [Scalar], candidate: &mut [Scalar],
+                    history: &mut [u32], limit: usize, start: usize, events: &mut [u32]) -> u32
+    ensures bound { result ≤ 513 }
+    ensures mirrored {
+        1 < result → (candidate.new ≡ solution.new) ×
+        Mirror table.new matrix.new (length position.new) (length solution.new)
+    }
+    ensures spent {
+        0 < result → (start < result) × (result ≤ limit + 1) × (limit ≤ 512)
+    }
+    ensures cold {
+        0 < result → start ≡ 0 → Traced 0 source.now rhs.now
+            table.old solution.old basis.old position.old history.old events.old
+            table.new solution.new basis.new position.new history.new events.new limit result
+    }
+    ensures warm {
+        0 < result → 0 < start → (4 ≤ start) × (33 ≤ length rhs.now) ×
+            Replayed start source.now rhs.now basis.old history.old events.old
+              table.new solution.new basis.new position.new history.new events.new limit result
+    }
+{
+    let m = rhs.len();
+    let w = position.len();
+    if start > limit || limit > 512 || events.len() != limit { return 0; }
+    if m == 0 || m > 192 || w <= m || w > 512 { return 0; }
+    if source.len() != m * w || basis.len() != m || order.len() != w { return 0; }
+    if table.len() != m * 1032 || matrix.len() != m * 1032 || inverse.len() != m * 1032 { return 0; }
+    if solution.len() != m || residual.len() != m || candidate.len() != m { return 0; }
+    if history.len() != (limit + 1) * m { return 0; }
+    let quiet = crate::staging::numeric(source, 0, source.len())
+              & crate::staging::numeric(rhs, 0, m);
+    if start == 0 {
+        return walk(source, rhs, basis, order, position, table, matrix, inverse,
+                    solution, residual, candidate, history, limit, 0, events, quiet);
+    }
+    if start < 4 || m < 33 || !quiet { return 0; }
+    if roster::order_basis(basis, order, position) != 1 { return 0; }
+    if polish::polish(source, rhs, order, position, table, matrix, inverse,
+                      solution, residual, candidate, true) != 1 { return 0; }
+    walk(source, rhs, basis, order, position, table, matrix, inverse,
+         solution, residual, candidate, history, limit, start, events, true)
+}

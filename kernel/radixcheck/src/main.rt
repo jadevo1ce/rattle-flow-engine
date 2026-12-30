@@ -1,0 +1,257 @@
+#![total]
+#![targets("x86_64-linux")]
+
+mod price;
+mod review;
+mod witness;
+
+fn valid(xs: &[i32]) -> bool
+    ensures { result ≡ true ↔ specs.Valid xs.now (length xs.now) }
+{
+    let mut i = 0usize;
+    while i < xs.len() {
+        if xs[i] < -8388607 || xs[i] > 8388607 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// A term contributes at most 32 products per diagonal. Before each
+// write at most 193*32-1 earlier products occupy this cell. The bound
+// uses 2^46 for each product, so signed addition is exact even at peak.
+fn add_word(t: &mut [i64], y: &[i32], off: usize, b: usize, j: usize, x: i32)
+    requires space { off + b ≤ length y.now × j + b ≤ length t.old }
+    requires digits { specs.Valid y.now (length y.now) × specs.digit x }
+    requires room { specs.Sized t.old 6175 }
+    ensures { specs.Update t.old t.new y.now off j x b }
+{
+    if x == 0 { return; }
+    let mut k = 0usize;
+    while k < b {
+        let v = y[off+k] as i64 * x as i64;
+        t[j+k] = t[j+k] + v;
+        k += 1;
+    }
+}
+
+fn term(t: &mut [i64], x: &[i32], y: &[i32], a: usize, b: usize, index: usize)
+    requires size { a ≤ 32 × b ≤ 32 × index < 37056 × a + b ≤ length t.old }
+    requires slots { index * a + a ≤ length x.now × index * b + b ≤ length y.now }
+    requires digits { specs.Valid x.now (length x.now) × specs.Valid y.now (length y.now) }
+    requires room { specs.Sized t.old 6144 }
+    ensures { specs.Matches t.new (specs.part x.now y.now a b index (specs.at t.old) a) }
+{
+    let left = index*a;
+    let right = index*b;
+    let mut j = 0usize;
+    while j < a {
+        add_word(t,y,right,b,j,x[left+j]);
+        j += 1;
+    }
+}
+
+// Once a residue is nonzero, higher positions cannot cancel it.
+// Signed division is exact along every accepted path.
+fn zero(t: &[i64], n: usize) -> bool
+    requires size { n ≤ length t.now }
+    requires room { specs.Sized t.now 6176 }
+    ensures { result ≡ true ↔ specs.Balanced (specs.at t.now) n }
+{
+    let mut carry = 0i64;
+    let mut i = 0usize;
+    while i < n {
+        let v = t[i]+carry;
+        if v % 8388608 != 0 { return false; }
+        carry = v / 8388608;
+        i += 1;
+    }
+    carry == 0
+}
+
+fn row(x: &[i32], y: &[i32], a: usize, b: usize, start: usize, count: usize) -> bool
+    requires size { 0 < a × a ≤ 32 × 0 < b × b ≤ 32 × start + count ≤ 37056 × count ≤ 193 }
+    requires slots { (start + count) * a ≤ length x.now × (start + count) * b ≤ length y.now }
+    requires digits { specs.Valid x.now (length x.now) × specs.Valid y.now (length y.now) }
+    ensures { result ≡ true ↔ specs.Balanced (specs.coefficient x.now y.now a b start count) (a + b - 1) }
+{
+    let mut t = [0i64;64];
+    let mut i = 0usize;
+    while i < count {
+        term(&mut t,x,y,a,b,start+i);
+        i += 1;
+    }
+    zero(&t,a+b-1)
+}
+
+// Each row contains signed pairs, including (rhs,-denominator).
+// Repeated cumulative ends denote empty rows. Validate both complete
+// slices, even when a zero left digit will skip its product row.
+pub fn radix_check(ends: &[u32], left: &[i32], right: &[i32], width_a: usize, width_b: usize) -> bool
+    ensures { result ≡ true ↔ specs.Accepted ends.now left.now right.now width_a width_b }
+{
+    if ends.len() == 0 || ends.len() > 192 { return false; }
+    if width_a == 0 || width_a > 32 || width_b == 0 || width_b > 32 { return false; }
+    let terms = ends[ends.len()-1] as usize;
+    if terms > 37056 || terms*width_a != left.len() || terms*width_b != right.len() { return false; }
+    if !valid(left) || !valid(right) { return false; }
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end < start || end > terms || end-start > 193 { return false; }
+        if !row(left,right,width_a,width_b,start,end-start) { return false; }
+        start = end;
+        i += 1;
+    }
+    true
+}
+
+ghost { from RattleIntegers.Integer use floor_div, modulo };
+
+// Complementing the residue of -1-x implements floor division even at
+// i64::MIN. The carry is bounded regardless of the incoming sign.
+fn floor_digit(x: i64) -> (i64, u64)
+    ensures split { result ≡ (floor_div x 8388608, modulo x 8388608) }
+    ensures bound { specs.Bound 2 result.0 }
+{
+    if x < 0 {
+        let y = (-1i64 - x) as u64;
+        return (-1i64 - (y / 8388608) as i64, 8388607 - y % 8388608);
+    }
+    let y = x as u64;
+    ((y / 8388608) as i64, y % 8388608)
+}
+
+fn positive(t: &[i64], n: usize) -> bool
+    requires size { n ≤ length t.now }
+    requires room { specs.Sized t.now 6176 }
+    ensures { result ≡ true ↔ specs.Positive (specs.at t.now) n }
+{
+    let mut carry = 0i64;
+    let mut quiet = true;
+    let mut i = 0usize;
+    while i < n {
+        let (q, r) = floor_digit(t[i] + carry);
+        quiet = quiet && r == 0;
+        carry = q;
+        i += 1;
+    }
+    carry > 0 || (carry == 0 && !quiet)
+}
+
+fn sign_row(x: &[i32], y: &[i32], a: usize, b: usize, start: usize, count: usize) -> bool
+    requires size { 0 < a × a ≤ 32 × 0 < b × b ≤ 32 × start + count ≤ 37056 × count ≤ 193 }
+    requires slots { (start + count) * a ≤ length x.now × (start + count) * b ≤ length y.now }
+    requires digits { specs.Valid x.now (length x.now) × specs.Valid y.now (length y.now) }
+    ensures { result ≡ true ↔ specs.Positive (specs.coefficient x.now y.now a b start count) (a + b - 1) }
+{
+    let mut t = [0i64;64];
+    let mut i = 0usize;
+    while i < count {
+        term(&mut t,x,y,a,b,start+i);
+        i += 1;
+    }
+    positive(&t,a+b-1)
+}
+
+// Validate the entire tape before allowing an early result. A malformed
+// suffix must invalidate even a failure in the very first column.
+fn ranges(ends: &[u32], terms: usize) -> bool
+    requires { terms ≡ specs.start ends.now (length ends.now) }
+    ensures { result ≡ true ↔ specs.Ranges ends.now (length ends.now) }
+{
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end < start || end > terms || end-start > 193 { return false; }
+        start = end;
+        i += 1;
+    }
+    true
+}
+
+// Row zero is the right hand side. The other columns are supplied in
+// certificate order. Empty columns have value zero.
+pub fn radix_separator(ends: &[u32], left: &[i32], right: &[i32],
+                       width_a: usize, width_b: usize) -> u32
+    ensures shape { result ≢ 0 ↔ specs.Separable ends.now left.now right.now width_a width_b }
+    ensures exact { result ≢ 0 → specs.Separated ends.now left.now right.now width_a width_b result }
+{
+    if ends.len() == 0 || ends.len() > 192 { return 0; }
+    if width_a == 0 || width_a > 32 || width_b == 0 || width_b > 32 { return 0; }
+    let terms = ends[ends.len()-1] as usize;
+    if terms > 37056 || terms*width_a != left.len() || terms*width_b != right.len() { return 0; }
+    if !valid(left) || !valid(right) || !ranges(ends, terms) { return 0; }
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        prove! { specs.Interval start end terms };
+        let pos = sign_row(left, right, width_a, width_b, start, end-start);
+        if (i == 0) != pos { return (2 + i) as u32; }
+        start = end;
+        i += 1;
+    }
+    1
+}
+
+fn main() -> u8 {
+    if !review::radix_review(&[1,1,2], &[-4096,1], &[2048,1], 1, 1,
+                             &[0,-1,0, 0,0,0, 1,0,0]) { return 35; }
+    if review::radix_review(&[1], &[1], &[1], 1, 1, &[1,0,1]) { return 36; }
+    if review::radix_review(&[0], &[], &[], 1, 1, &[8388608,-1,0]) { return 37; }
+    if !review::radix_review(&[193], &[8388607;193], &[8388607;193], 1, 1,
+                             &[193,-386,193]) { return 38; }
+    let mut selected = [0u32;5];
+    if witness::review_witness_items(&[3,0,1,2,3],&mut selected) != 2 || selected[1] != 4 { return 31; }
+    if witness::review_witness_step(0,4,1,0,2).1 != 3 { return 32; }
+    if witness::witness_step(0,4,5,0,2).0 != 0 { return 33; }
+    if witness::witness_step(1,1,1,0,1).2 != 2 { return 34; }
+    // Empty RHS fails, whereas an empty ordinary column is acceptable.
+    if radix_separator(&[0], &[], &[], 1, 1) != 2 { return 23; }
+    if radix_separator(&[1,1,2], &[1,-2], &[3,1], 1, 1) != 1 { return 24; }
+    if radix_separator(&[1,2,3], &[1,2,3], &[1,1,1], 1, 1) != 3 { return 25; }
+    // Negative low digits borrow into higher words. A final carry of
+    // zero with a nonzero residue is still strictly positive.
+    if radix_separator(&[1,2], &[-8388607,1,8388607,-1], &[1,1], 2, 1) != 1 { return 26; }
+    if radix_separator(&[1], &[8388607,-1], &[1], 2, 1) != 2 { return 27; }
+    if radix_separator(&[1], &[4096], &[2048], 1, 1) != 1 { return 28; }
+    // An invalid suffix overrides the first sign failure.
+    if radix_separator(&[0,1], &[8388608], &[0], 1, 1) != 0 { return 29; }
+    if radix_separator(&[0,2,1], &[0], &[0], 1, 1) != 0 { return 30; }
+
+
+    if !radix_check(&[0,2,2], &[4096,0,-1,0], &[2048,0,0,1], 2, 2) { return 1; }
+    if radix_check(&[1], &[1], &[0,1], 1, 2) { return 2; }
+    if radix_check(&[1], &[8388608], &[0], 1, 1) { return 3; }
+    if radix_check(&[0,2,1], &[0], &[0], 1, 1) { return 4; }
+    if !radix_check(&[2], &[-8388607,0,8388607,0], &[8388607,8388607], 2, 1) { return 5; }
+    if radix_check(&[1], &[-4096], &[2048], 1, 1) { return 6; }
+    if !radix_check(&[2], &[-4096,1], &[2048,0,0,1], 1, 2) { return 7; }
+    if radix_check(&[1], &[0], &[-8388608], 1, 1) { return 8; }
+    if radix_check(&[1,2], &[1,-1], &[1,1], 1, 1) { return 9; }
+    if !radix_check(&[193], &[0;193], &[1;193], 1, 1) { return 10; }
+    if radix_check(&[194], &[0;194], &[1;194], 1, 1) { return 11; }
+    if radix_check(&[0], &[], &[], 33, 1) { return 12; }
+    let mut dense = [8388607i32;64];
+    let mut i = 32usize;
+    while i < 64 {
+        dense[i] = -8388607;
+        i += 1;
+    }
+    if !radix_check(&[2], &dense, &[8388607;64], 32, 32) { return 13; }
+    dense[63] = -8388606;
+    if radix_check(&[2], &dense, &[8388607;64], 32, 32) { return 14; }
+    let mut out = [99i64;9];
+    if !price::radix_price(&[2,2,3], &[1,2,-1,3,2,0], &[4,1,5,0,0,-4], 2, 2, &mut out) { return 15; }
+    if out[0] != -1 || out[1] != 24 || out[2] != 2 { return 16; }
+    if out[3] != 0 || out[4] != 0 || out[5] != 0 { return 17; }
+    if out[6] != 0 || out[7] != -8 || out[8] != 0 { return 18; }
+    if price::radix_price(&[1], &[1,2], &[4,1], 2, 2, &mut out) { return 19; }
+    let mut single = [0i64;1];
+    if price::radix_price(&[1], &[0], &[-8388608], 1, 1, &mut single) { return 20; }
+    if !price::radix_price(&[1], &[8388607], &[-8388607], 1, 1, &mut single) { return 21; }
+    if single[0] != -70368727400449 { return 22; }
+    0
+}

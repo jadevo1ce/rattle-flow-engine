@@ -1,0 +1,625 @@
+-- The forest verifier builds support from the scaled integer matrix.
+-- In particular, a wide lock need not share the binary64 row's support.
+use Flow.SparsePeel as P
+use Flow.SparseScaling as A
+use Flow.BasisEntries as B
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌≤◌, ◌<◌
+use native.Nat as N
+from native.Decide use dec_lt, ℕ_discrete
+use native.Int as Z
+from native.Int use ℤ, of_nat, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌
+from native.List use length, get_or
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr, ◌↔◌, ite, if_pos, if_neg
+from std.Path use ◌≡◌, ap, ap₂, sym, subst, refl, ◌∙◌
+
+abbrev pub scan : (ℕ → ℤ) → ℕ → ℕ → List ℕ
+scan a s zero = []
+scan a s (suc n) =
+    let rest = scan a (suc s) n in
+    ite (Z.ℤ_discrete (a s) Z.𝟘) rest (s ∷ rest)
+
+abbrev pub sparse : ℕ → (ℕ → ℤ) → List ℕ
+sparse n a = scan a 0 n
+
+abbrev pub Indexed : ℕ → (ℕ → ℤ) → List ℕ → Type 0
+Indexed n a xs = xs ≡ sparse n a
+
+-- One column push during the ascending row loop. scan gives the
+-- equivalent head-first representation consumed by the projection.
+abbrev pub push : ℕ → ℤ → P.Ids → P.Ids
+push i z xs = ite (Z.ℤ_discrete z Z.𝟘) xs (xs ++ [ i ])
+
+through : (i j : ℕ) (z : ℤ) (xs : P.Ids) →
+    push i z (j ∷ xs) ≡ j ∷ push i z xs
+through i j z xs = elim (Z.ℤ_discrete z Z.𝟘) [
+    yes h ↦ if_pos (Z.ℤ_discrete z Z.𝟘) h _ _ ∙ ap (j ∷◌) (sym (if_pos (Z.ℤ_discrete z Z.𝟘) h _ _))
+  | no h ↦ if_neg (Z.ℤ_discrete z Z.𝟘) h _ _ ∙ ap (j ∷◌) (sym (if_neg (Z.ℤ_discrete z Z.𝟘) h _ _)) ]
+
+last : (a : A.Vec) (s n : ℕ) →
+    scan a s (suc n) ≡ push (s + n) (a (s + n)) (scan a s n)
+last a s zero = rw (N.add-zero s) refl
+last a s (suc n) =
+    let q = Z.ℤ_discrete (a s) Z.𝟘 in
+    let i = s + suc n in
+    let go = push i (a i) in
+    let step = last a (suc s) n ∙
+          ap (λ j. push j (a j) (scan a (suc s) n)) {x = suc s + n} {y = i} omega in
+    elim (Z.ℤ_discrete (a s) Z.𝟘) [
+        yes h ↦ if_pos q h _ _ ∙ step ∙ ap go (sym (if_pos q h _ _))
+      | no h ↦ if_neg q h _ _ ∙ ap (s ∷◌) step ∙ sym (through i s (a i) _) ∙
+          ap go (sym (if_neg q h _ _)) ]
+
+pub pushed : (n : ℕ) (a : A.Vec) →
+    sparse (suc n) a ≡ push n (a n) (sparse n a)
+pushed n a = last a 0 n ∙ ap (λ j. push j (a j) (sparse n a)) (N.zero-add n)
+
+pub columns : (n : ℕ) (a : A.Vec) → sparse n a ≡ B.columns n a
+columns zero a = refl
+columns (suc n) a =
+    let js = map (λ (p : A.Cell). p.0) in
+    pushed n a ∙ ap (push n (a n)) (columns n a) ∙
+    elim (Z.ℤ_discrete (a n) Z.𝟘) [
+        yes h ↦ if_pos (Z.ℤ_discrete (a n) Z.𝟘) h _ _ ∙ sym (ap js (B.omitted a n h))
+      | no h ↦ if_neg (Z.ℤ_discrete (a n) Z.𝟘) h _ _ ∙
+          sym (ap js (B.emitted a n h) ∙ map-append (λ (p : A.Cell). p.0) (A.scan n a) [ (n,a n) ]) ]
+
+pub cover : (n : ℕ) (a : A.Vec) (xs : P.Ids) → Indexed n a xs →
+    P.Sorted xs × ((i : ℕ) → P.Has i xs ↔ ((i < n) × (a i ≢ Z.𝟘)))
+cover n a xs idx = rw (idx ∙ columns n a) (B.support n a)
+
+
+-- Model the writes for one fixed column j. The accumulator xs already
+-- contains the indices from rows [0,i). A row with repeated j would not
+-- satisfy the precondition of once.
+abbrev pub gather : ℕ → ℕ → A.Vec → P.Ids → P.Ids → P.Ids
+gather i j v [] xs = xs
+gather i j v (k ∷ ks) xs =
+    gather i j v ks (ite (ℕ_discrete j k) (push i (v k) xs) xs)
+
+missed : (i j : ℕ) (v : A.Vec) (ks xs : P.Ids) →
+    ¬ P.Has j ks → gather i j v ks xs ≡ xs
+missed i j v [] xs miss = refl
+missed i j v (k ∷ ks) xs miss =
+    ap (gather i j v ks) (if_neg (ℕ_discrete j k) (λ eq. miss (inl eq)) _ _) ∙
+    missed i j v ks xs (λ h. miss (inr h))
+
+once : (i j : ℕ) (v : A.Vec) (ks xs : P.Ids) →
+    P.Unique ks → P.Has j ks → gather i j v ks xs ≡ push i (v j) xs
+once i j v [] xs unique h = absurd h
+once i j v (k ∷ ks) xs unique h = elim h [
+    inl eq ↦ ap (gather i j v ks) (if_pos (ℕ_discrete j k) eq _ _) ∙
+        missed i j v ks _ (λ t. unique.0 (subst (λ q. P.Has q ks) eq t)) ∙
+        ap (λ q. push i (v q) xs) (sym eq)
+  | inr t ↦ ap (gather i j v ks)
+        (if_neg (ℕ_discrete j k) (λ eq. unique.0 (subst (λ q. P.Has q ks) eq t)) _ _) ∙
+        once i j v ks xs unique.1 t ]
+
+-- Ordinary and exact-denominator-locked rows share the same packed
+-- integer stream; for an unlocked row the multiplier is 1. Its offset
+-- starts after all preceding coefficients and any emitted RHS entries.
+abbrev pub Row : Type 0
+Row = (P.Ids × A.Vec × ℤ) ⊎ A.Vec
+
+abbrev pub ordinary : P.Ids → List ℤ → ℕ → ℤ → Row
+ordinary js vs base d = inl (js,(λ j. get_or vs (base + P.locate js j) Z.𝟘),d)
+
+abbrev pub targets : ℕ → Row → P.Ids
+targets n (inl p) = p.0
+targets n (inr w) = P.range n
+
+abbrev pub write : Row → A.Vec
+write (inl p) j = p.1 j *ᶻ p.2
+write (inr w) j = w j
+
+abbrev pub scaled : Row → A.Vec
+scaled (inl p) j = ite (P.member j p.0) (write (inl p) j) Z.𝟘
+scaled (inr w) j = w j
+
+pub entry : (js : P.Ids) (vs : List ℤ) (base k : ℕ) (d : ℤ) →
+    P.Sorted js → k < length js →
+    scaled (ordinary js vs base d) (get_or js k 0) ≡ get_or vs (base + k) Z.𝟘 *ᶻ d
+entry js vs base k d sorted lt =
+    if_pos (P.member (get_or js k 0) js) (P.members js k lt) _ _ ∙
+    ap (λ t. get_or vs (base + t) Z.𝟘 *ᶻ d) (P.inverse js k (P.strict js sorted) lt)
+
+pub unlocked : (js : P.Ids) (vs : List ℤ) (base k : ℕ) →
+    P.Sorted js → k < length js →
+    scaled (ordinary js vs base Z.𝟙) (get_or js k 0) ≡ get_or vs (base + k) Z.𝟘
+unlocked js vs base k sorted lt = entry js vs base k Z.𝟙 sorted lt ∙ Z.mul-one _
+
+pub locked : (js : P.Ids) (vs : List ℤ) (base k : ℕ) (d : ℤ) →
+    P.Sorted js → k < length js → d ≢ Z.𝟘 →
+    (scaled (ordinary js vs base d) (get_or js k 0) ≢ Z.𝟘) ↔
+        (get_or vs (base + k) Z.𝟘 ≢ Z.𝟘)
+locked js vs base k d sorted lt nz =
+    let e = entry js vs base k d sorted lt in
+    ((λ live z. live (e ∙ ap (◌*ᶻ d) z ∙ Z.zero-mul d)),
+     λ live z. nz (Z.eq-zero_of_mul-eq-zero live (sym e ∙ z)))
+
+pub row : (n i j : ℕ) (r : Row) (xs : P.Ids) → j < n → P.Sorted (targets n r) →
+    gather i j (write r) (targets n r) xs ≡ push i (scaled r j) xs
+row n i j (inr w) xs lt sorted =
+    once i j w (P.range n) xs (P.unique n) ((P.cover n j).1 lt)
+row n i j (inl p) xs lt sorted = elim (P.member j p.0) [
+    yes h ↦ once i j (write (inl p)) p.0 xs (P.strict p.0 sorted) h ∙
+        ap (λ x. push i x xs) (sym (if_pos (P.member j p.0) h _ _))
+  | no h ↦ missed i j (write (inl p)) p.0 xs h ∙
+        sym (if_pos (Z.ℤ_discrete (scaled (inl p) j) Z.𝟘) (if_neg (P.member j p.0) h _ _) _ _) ]
+
+
+-- build reads the index after the first m rows, including empty rows.
+-- The checked single component uses identity local row and column maps.
+abbrev pub Rows : Type 0
+Rows = ℕ → Row
+
+abbrev pub Ordered : ℕ → ℕ → Rows → Type 0
+Ordered m n rs = (i : ℕ) → i < m → P.Sorted (targets n (rs i))
+
+abbrev pub build : ℕ → ℕ → Rows → ℕ → P.Ids
+build zero n rs j = []
+build (suc m) n rs j =
+    gather m j (write (rs m)) (targets n (rs m)) (build m n rs j)
+
+pub construct : (m n : ℕ) (rs : Rows) → Ordered m n rs →
+    (j : ℕ) → j < n → Indexed m (λ i. scaled (rs i) j) (build m n rs j)
+construct zero n rs sorted j lt = refl
+construct (suc m) n rs sorted j lt =
+    row n m j (rs m) _ lt (sorted m omega) ∙
+    ap (push m (scaled (rs m) j)) (construct m n rs (λ i h. sorted i (omega only h)) j lt)
+      ∙ sym (pushed m (λ i. scaled (rs i) j))
+
+pub coverage : (m n : ℕ) (rs : Rows) → Ordered m n rs → (j : ℕ) → j < n →
+    let xs = build m n rs j in
+    P.Sorted xs × P.Unique xs × (length xs ≤ m) ×
+    ((i : ℕ) → P.Has i xs ↔ ((i < m) × (scaled (rs i) j ≢ Z.𝟘)))
+coverage m n rs ordered j lt =
+    let a = λ (i : ℕ). scaled (rs i) j in
+    let idx = construct m n rs ordered j lt in
+    let p = cover m a _ idx in
+    let eq = ap length (idx ∙ columns m a) ∙ B.count m a in
+    (p.0,P.strict _ p.0,omega only (eq,A.packed-length m a),p.1)
+
+
+-- A zero-initialised row receives at most one event per coordinate.
+-- set writes only nonzero integers. The zero shortcut also agrees with
+-- the old wide-lock loop which explicitly wrote every entry.
+abbrev pub fill : P.Ids → A.Vec → A.Vec
+fill [] v j = Z.𝟘
+fill (k ∷ ks) v j =
+    ite (ℕ_discrete j k)
+        (ite (Z.ℤ_discrete (v k) Z.𝟘) Z.𝟘 (v k))
+        (fill ks v j)
+
+placed : (ks : P.Ids) (v : A.Vec) (j : ℕ) → P.Has j ks → fill ks v j ≡ v j
+placed [] v j h = absurd h
+placed (k ∷ ks) v j h = elim (ℕ_discrete j k) [
+    yes e ↦ if_pos (ℕ_discrete j k) e _ _ ∙
+        (elim (Z.ℤ_discrete (v k) Z.𝟘) [
+            yes z ↦ if_pos (Z.ℤ_discrete (v k) Z.𝟘) z _ _ ∙ sym z
+          | no nz ↦ if_neg (Z.ℤ_discrete (v k) Z.𝟘) nz _ _ ]) ∙ sym (ap v e)
+  | no ne ↦ if_neg (ℕ_discrete j k) ne _ _ ∙
+      placed ks v j (elim h [ inl q ↦ absurd (ne q) | inr t ↦ t ]) ]
+
+blank : (ks : P.Ids) (v : A.Vec) (j : ℕ) → ¬ P.Has j ks → fill ks v j ≡ Z.𝟘
+blank [] v j h = refl
+blank (k ∷ ks) v j h =
+    if_neg (ℕ_discrete j k) (λ e. h (inl e)) _ _ ∙ blank ks v j (λ t. h (inr t))
+
+abbrev pub matrix : ℕ → Rows → A.Mat
+matrix n rs i = fill (targets n (rs i)) (write (rs i))
+
+pub read : (n : ℕ) (r : Row) (j : ℕ) → j < n →
+    fill (targets n r) (write r) j ≡ scaled r j
+read n (inr w) j lt = placed (P.range n) w j ((P.cover n j).1 lt)
+read n (inl p) j lt = elim (P.member j p.0) [
+    yes h ↦ placed p.0 (write (inl p)) j h ∙ sym (if_pos (P.member j p.0) h _ _)
+  | no h ↦ blank p.0 (write (inl p)) j h ∙ sym (if_neg (P.member j p.0) h _ _) ]
+
+-- The exact wide values drive column indexing even at a zero floating
+-- hint. For both other locks support is the forward forest scan; only
+-- its zero test is needed (no injectivity of the floating conversion).
+abbrev pub Source : Type 0
+Source = (A.Vec × List ℤ × ℕ × ℤ) ⊎ A.Vec
+
+abbrev pub decode : ℕ → Source → Row
+decode n (inl p) = ordinary (sparse n p.0) p.1 p.2 p.3
+decode n (inr w) = inr w
+
+pub target : (n : ℕ) (s : Source) →
+    let js = targets n (decode n s) in
+    P.Sorted js × ((j : ℕ) → P.Has j js → j < n)
+target n (inl p) =
+    let h = cover n p.0 (sparse n p.0) refl in
+    (h.0,λ j t. ((h.1 j).0 t).0)
+target n (inr w) = (P.ordered n,λ j. (P.cover n j).0)
+
+abbrev pub decoded : ℕ → (ℕ → Source) → Rows
+decoded n source i = decode n (source i)
+
+pub ordered : (m n : ℕ) (source : ℕ → Source) → Ordered m n (decoded n source)
+ordered m n source i _ = (target n (source i)).0
+
+pub frozen : (m n : ℕ) (source : ℕ → Source) (j : ℕ) → j < n →
+    let rs = decoded n source in
+    Indexed m (λ i. matrix n rs i j) (build m n rs j)
+frozen m n source j lt =
+    let rs = decoded n source in
+    construct m n rs (ordered m n source) j lt ∙
+        ap (sparse m) (std.Path.fun_ext (λ i. sym (read n (rs i) j lt)))
+
+
+-- createPriceMatrix.set compares i*n+j even for a zero event. These
+-- bounds exclude wraparound and give a strict increase across skipped
+-- rows as well as within one row.
+abbrev pub Open : ℕ → ℕ → Type 0
+Open m n = (24 ≤ m) × (m < 192) × (m * (m + n + 1) ≤ 100000)
+
+pub address : (m n i j : ℕ) → Open m n → i < m → j < n →
+    i * n + j < m * n × (m * n ≤ 100000)
+address m n i j ok hi hj =
+    let h = N.mul-le-mul_right n hi in
+    let cap = N.mul-le-mul_left {m = n} {n = m + n + 1} m omega in
+    (omega only (hj,h,N.suc-mul i n),omega only (cap,ok.2))
+
+pub cursor : (n i j u v : ℕ) → j < n → v < n →
+    (i * n + j < u * n + v) ↔ ((i < u) ⊎ ((i ≡ u) × (j < v)))
+cursor n i j u v hj hv =
+    ((λ h. elim (dec_lt i u) [
+        yes lt ↦ inl lt
+      | no ge ↦ elim (ℕ_discrete i u) [
+            yes eq ↦ inr (eq,omega only (h,ap (◌* n) eq))
+          | no ne ↦ let lt : suc u ≤ i = omega only (ge,ne) in
+             absurd (omega only (h,hv,N.mul-le-mul_right n lt,N.suc-mul u n)) ] ]),
+     λ t. elim t [
+        inl lt ↦ omega only (hj,N.mul-le-mul_right n lt,N.suc-mul i n)
+      | inr p ↦ omega only (p.1,ap (◌* n) p.0) ])
+
+-- Reading a projected original column or its transpose amounts to
+-- scattering exactly the same writes into an initially zero vector.
+pub project : (m : ℕ) (a : A.Vec) (ids : P.Ids) → Indexed m a ids →
+    (i : ℕ) → i < m → fill ids a i ≡ a i
+project m a ids idx i hi = elim (P.member i ids) [
+    yes hit ↦ placed ids a i hit
+  | no miss ↦ elim (Z.ℤ_discrete (a i) Z.𝟘) [
+        yes z ↦ blank ids a i miss ∙ sym z
+      | no nz ↦ absurd (miss (((cover m a ids idx).1 i).1 (hi,nz))) ] ]
+
+-- For a connected component rows is range m, and the original
+-- variablePosition map is the identity. e i is -rowExponents[i].
+-- This does not constrain the order of basisRows, or require that a
+-- subsequent attempt use the same basis.
+abbrev pub unit : (ℕ → ℕ) → A.Vec
+unit e i = of_nat (2 ^ e i)
+
+abbrev pub original : ℕ → ℕ → Rows → (ℕ → ℕ) → ℕ → A.Vec
+original m n rs e c i =
+    ite (dec_lt c n) (scaled (rs i) c)
+        (ite (ℕ_discrete c (n + get_or (P.range m) i 0)) (unit e i) Z.𝟘)
+
+abbrev pub scatter : ℕ → ℕ → Rows → (ℕ → ℕ) → ℕ → A.Vec
+scatter m n rs e c =
+    ite (dec_lt c n)
+        (fill (build m n rs c) (λ i. matrix n rs i c))
+        (fill [ c - n ] (unit e))
+
+pub artificial : (m n c : ℕ) → n ≤ c → c < n + m →
+    (c - n < m) × (get_or (P.range m) (c - n) 0 ≡ c - n)
+artificial m n c ge lt = (omega,P.index m (c - n) omega)
+
+pub column : (m n : ℕ) (source : ℕ → Source) (e : ℕ → ℕ) (c : ℕ) →
+    c < n + m → (i : ℕ) → i < m →
+    let rs = decoded n source in scatter m n rs e c i ≡ original m n rs e c i
+column m n source e c valid i hi =
+    let rs = decoded n source in
+    elim (dec_lt c n) [
+        yes lt ↦ ap (λ (f : A.Vec). f i) (if_pos (dec_lt c n) lt _ _) ∙
+            project m (λ k. matrix n rs k c) (build m n rs c) (frozen m n source c lt) i hi ∙
+            read n (rs i) c lt ∙ sym (if_pos (dec_lt c n) lt _ _)
+      | no ge ↦
+        let k = get_or (P.range m) i 0 in
+        let prev = ℕ_discrete c (n + k) in
+        let local = P.index m i hi in
+        ap (λ (f : A.Vec). f i) (if_neg (dec_lt c n) ge _ _) ∙
+          (elim (ℕ_discrete i (c - n)) [
+              yes h ↦ placed [ c - n ] (unit e) i (inl h) ∙ sym (if_pos prev (omega only (local,h,ge)) _ _)
+            | no miss ↦ blank [ c - n ] (unit e) i
+                (λ h. elim h [ inl t ↦ miss t | inr t ↦ absurd t ]) ∙
+                sym (if_neg prev (λ h. omega only (local,h,miss)) _ _) ])
+            ∙ sym (if_neg (dec_lt c n) ge _ _) ]
+
+
+-- The j-th column update writes to distinct addresses (i,j) and
+-- (j,i) in the two fresh matrices, never permuting basis coordinates.
+abbrev pub order : (ℕ → ℕ) → P.Ids → ℕ → ℕ
+order basis basisRows j = basis (get_or basisRows j 0)
+
+abbrev pub Valid : ℕ → ℕ → (ℕ → ℕ) → Type 0
+Valid m n cs = (j : ℕ) → j < m → cs j < n + m
+
+abbrev pub transpose : A.Mat → A.Mat
+transpose a i j = a j i
+
+abbrev pub Same : ℕ → A.Mat → A.Mat → Type 0
+Same m x y = (i j : ℕ) → i < m → j < m → x i j ≡ y i j
+
+pub basis : (m n : ℕ) (s : ℕ → Source) (e b : ℕ → ℕ) (ids : P.Ids) →
+    Valid m n (order b ids) →
+    let cs = order b ids in let rs = decoded n s in
+    let dense = λ (i j : ℕ). original m n rs e (cs j) i in
+    let newB = λ (i j : ℕ). scatter m n rs e (cs j) i in
+    let newT = λ (j i : ℕ). scatter m n rs e (cs j) i in
+    Same m newB dense × Same m newT (transpose dense) ×
+    ((j : ℕ) → j < m → n ≤ cs j →
+        (cs j - n < m) × (get_or (P.range m) (cs j - n) 0 ≡ cs j - n))
+basis m n s e b ids valid =
+    ((λ i j hi hj. column m n s e (order b ids j) (valid j hj) i hi),
+     (λ j i hj hi. column m n s e (order b ids j) (valid j hj) i hi),
+      λ j hj ge. artificial m n (order b ids j) ge (valid j hj))
+
+-- Prefix equality is over the same input vector and order. The
+-- integer solver's RHS, costs, denominator and ledger are unchanged.
+pub dot : (m : ℕ) (x y : A.Mat) (v : A.Vec) → Same m x y →
+    (i k : ℕ) → i < m → k ≤ m → A.dot k (x i) v ≡ A.dot k (y i) v
+dot m x y v h i zero hi le = refl
+dot m x y v h i (suc k) hi le =
+    ap₂ (◌+ᶻ◌) (dot m x y v h i k hi (omega only le)) (ap (◌*ᶻ v k) (h i k hi le))
+
+equations : (m : ℕ) (x y : A.Mat) (rhs v : A.Vec) (d : ℤ) → Same m x y →
+    A.Equations m x rhs v d ↔ A.Equations m y rhs v d
+equations m x y rhs v d same =
+    ((λ h i hi. sym (dot m x y v same i m hi (N.le_refl _)) ∙ h i hi),
+      λ h i hi. dot m x y v same i m hi (N.le_refl _) ∙ h i hi)
+
+pub systems : (m n : ℕ) (s : ℕ → Source) (e b : ℕ → ℕ) (ids : P.Ids)
+    (rhs costs x y : A.Vec) (d q : ℤ) →
+    Valid m n (order b ids) →
+    let cs = order b ids in let rs = decoded n s in
+    let dense = λ (i j : ℕ). original m n rs e (cs j) i in
+    let newB = λ (i j : ℕ). scatter m n rs e (cs j) i in
+    let newT = λ (j i : ℕ). scatter m n rs e (cs j) i in
+    (A.Equations m newB rhs x d ↔ A.Equations m dense rhs x d) ×
+    (A.Equations m newT costs y q ↔ A.Equations m (transpose dense) costs y q)
+systems m n s e b ids rhs costs x y d q h =
+    let t = basis m n s e b ids h in
+    (equations m _ _ rhs x d t.0,equations m _ _ costs y q t.1)
+
+
+-- The exported factory has no assumption that set calls originated
+-- in packedCertificate. Prove a separate invariant for arbitrary
+-- successful input streams. low is last+1, including zero writes.
+abbrev pub Event : Type 0
+Event = ℕ × ℕ × ℤ
+
+abbrev pub Stream : ℕ → ℕ → ℕ → List Event → Type 0
+Stream m n low [] = Unit
+Stream m n low (t ∷ ts) =
+    let addr = t.0 * n + t.1 in
+    (t.0 < m) × (t.1 < n) × (low ≤ addr) × Stream m n (suc addr) ts
+
+abbrev pub View : Type 0
+View = P.Ids × A.Vec
+
+abbrev put : View → ℕ → ℤ → View
+put s i z = (s.0 ++ [ i ],λ k. ite (ℕ_discrete k i) z (s.1 k))
+
+abbrev set : ℕ → Event → View → View
+set j t s = ite (ℕ_discrete j t.1) (ite (Z.ℤ_discrete t.2 Z.𝟘) s (put s t.0 t.2)) s
+
+abbrev pub update : ℕ → List Event → View → View
+update j [] s = s
+update j (t ∷ ts) s = update j ts (set j t s)
+
+abbrev Attached : ℕ → ℕ → ℕ → ℕ → View → Type 0
+Attached m n j low s = P.Sorted s.0 ×
+    ((i : ℕ) → P.Has i s.0 ↔ ((i < m) × (s.1 i ≢ Z.𝟘))) ×
+    ((i : ℕ) → P.Has i s.0 → i * n + j < low)
+
+live : (m n j low : ℕ) (s : View) (i : ℕ) (z : ℤ) →
+    Attached m n j low s → i < m → j < n → low ≤ i * n + j → z ≢ Z.𝟘 →
+    Attached m n j (suc (i * n + j)) (put s i z)
+live m n j low s i z h hi hj le nz =
+    let before = λ (k : ℕ) (hk : P.Has k s.0).
+          (cursor n k j i j hj hj).0 (omega only (h.2 k hk,le)) in
+    let old : (k : ℕ) → P.Has k s.0 → k < i = λ (k : ℕ) (hk : P.Has k s.0). elim (before k hk) [
+          inl t ↦ t | inr p ↦ absurd (omega only p.1) ] in
+    (P.later s.0 i h.0 old,
+     (λ k. let both = P.join k s.0 [ i ] in
+      elim (ℕ_discrete k i) [
+        yes e ↦
+          ((λ _. (omega only (hi,e),λ zero'. nz (sym (if_pos (ℕ_discrete k i) e _ _) ∙ zero'))),
+           λ _. both.1 (inr (inl e)))
+      | no ne ↦
+          let eq : (put s i z).1 k ≡ s.1 k = if_neg (ℕ_discrete k i) ne _ _ in
+          ((λ t. elim (both.0 t) [
+             inl a ↦ let p = (h.1 k).0 a in (p.0,λ b. p.1 (sym eq ∙ b))
+           | inr a ↦ elim a [ inl e ↦ absurd (ne e) | inr bad ↦ absurd bad ] ]),
+           λ t. both.1 (inl ((h.1 k).1 (t.0,λ b. t.1 (eq ∙ b))))) ]),
+     λ k hk. elim ((P.join k s.0 [ i ]).0 hk) [
+         inl a ↦ omega only (h.2 k a,le)
+       | inr a ↦ elim a [ inl e ↦ omega only (ap (◌* n) e) | inr bad ↦ absurd bad ] ])
+
+
+step : (m n j low : ℕ) (s : View) (t : Event) →
+    Attached m n j low s → t.0 < m → t.1 < n → low ≤ t.0 * n + t.1 →
+    Attached m n j (suc (t.0 * n + t.1)) (set j t s)
+step m n j low s t h hi hj le =
+    let keep : Attached m n j (suc (t.0 * n + t.1)) s =
+        (h.0,h.1,λ k a. omega only (h.2 k a,le)) in
+    let f = Attached m n j (suc (t.0 * n + t.1)) in
+    elim (ℕ_discrete j t.1) [
+        no ne ↦ subst f (sym (if_neg (ℕ_discrete j t.1) ne _ _)) keep
+      | yes eq ↦
+        let q = Z.ℤ_discrete t.2 Z.𝟘 in
+        let e : set j t s ≡ ite q s (put s t.0 t.2) = if_pos (ℕ_discrete j t.1) eq _ _ in
+        elim (Z.ℤ_discrete t.2 Z.𝟘) [
+            yes z ↦ subst f (sym (e ∙ if_pos q z _ _)) keep
+          | no nz ↦
+              let a = live m n j low s t.0 t.2 h hi (omega only (hj,eq)) (omega only (le,eq)) nz in
+              let b = ap (λ k. suc (t.0 * n + k)) eq in
+              subst f (sym (e ∙ if_neg q nz _ _))
+                  (subst (λ c. Attached m n j c (put s t.0 t.2)) b a) ] ]
+
+same-ids : (xs ys : P.Ids) → P.Sorted xs → P.Sorted ys →
+    ((i : ℕ) → P.Has i xs ↔ P.Has i ys) → xs ≡ ys
+same-ids [] [] sx sy h = refl
+same-ids [] (y ∷ ys) sx sy h = absurd ((h y).1 (inl refl))
+same-ids (x ∷ xs) [] sx sy h = absurd ((h x).0 (inl refl))
+same-ids (x ∷ xs) (y ∷ ys) sx sy h =
+    let eq : x ≡ y = elim ((h x).0 (inl refl)) [
+        inl e ↦ e
+      | inr a ↦ elim ((h y).1 (inl refl)) [
+            inl e ↦ sym e
+          | inr b ↦ absurd (omega only (sx.0 y b,sy.0 x a)) ] ] in
+    ap₂ (◌∷◌) eq (same-ids xs ys sx.1 sy.1 (λ i.
+      ((λ a. elim ((h i).0 (inr a)) [
+            inl e ↦ absurd (omega only (sx.0 i a,e,eq))
+          | inr b ↦ b ]),
+       λ b. elim ((h i).1 (inr b)) [
+            inl e ↦ absurd (omega only (sy.0 i b,e,eq))
+          | inr a ↦ a ])))
+
+run : (m n j low : ℕ) (ts : List Event) (s : View) →
+    Stream m n low ts → Attached m n j low s →
+    let t = update j ts s in Indexed m t.1 t.0
+run m n j low [] s ok h =
+    let u = cover m s.1 (sparse m s.1) refl in
+    same-ids s.0 (sparse m s.1) h.0 u.0 (λ i.
+        ((λ a. (u.1 i).1 ((h.1 i).0 a)),λ a. (h.1 i).1 ((u.1 i).0 a)))
+run m n j low (t ∷ ts) s ok h =
+    run m n j _ ts (set j t s) ok.3 (step m n j low s t h ok.0 ok.1 ok.2)
+
+pub finish : (m n : ℕ) (ts : List Event) → Open m n → Stream m n 0 ts →
+    (j : ℕ) → j < n →
+    let t = update j ts ([],λ _. Z.𝟘) in
+    Indexed m t.1 t.0 × P.Sorted t.0 ×
+    ((i : ℕ) → P.Has i t.0 ↔ ((i < m) × (t.1 i ≢ Z.𝟘)))
+finish m n ts open' ok j lt =
+    let h = run m n j 0 ts ([],λ _. Z.𝟘) ok
+        (tt,(λ i. ((λ bot. absurd bot),λ a. a.1 refl)),λ i bot. absurd bot) in
+    let u = cover m (update j ts ([],λ _. Z.𝟘)).1 _ h in (h,u.0,u.1)
+
+
+-- Flattening the actual packed rows. Keeping the future tail explicit
+-- makes the induction include transitions through empty rows.
+abbrev emit : ℕ → A.Vec → P.Ids → List Event
+emit i v ks = map (λ j. (i,j,v j)) ks
+
+abbrev pub commands : ℕ → ℕ → Rows → List Event
+commands zero n rs = []
+commands (suc i) n rs =
+    commands i n rs ++ emit i (write (rs i)) (targets n (rs i))
+
+prepend : (m n i low : ℕ) (v : A.Vec) (ks : P.Ids) (tail : List Event) →
+    i < m → P.Sorted ks → ((k : ℕ) → P.Has k ks → k < n) →
+    ((k : ℕ) → P.Has k ks → low ≤ i * n + k) → low ≤ suc i * n →
+    Stream m n (suc i * n) tail →
+    Stream m n low (emit i v ks ++ tail)
+prepend m n i low v [] [] hi s h b le rest = tt
+prepend m n i low v [] (t ∷ ts) hi s h b le rest =
+    (rest.0,rest.1,omega only (le,rest.2),rest.3)
+prepend m n i low v (k ∷ ks) tail hi s h b le rest =
+    let lt = h k (inl refl) in
+    (hi,lt,b k (inl refl),
+     prepend m n i (suc (i * n + k)) v ks tail hi s.1 (λ j p. h j (inr p))
+        (λ j p. omega only (s.0 j p)) (omega only (lt,N.suc-mul i n)) rest)
+
+pub stream : (m n : ℕ) (s : ℕ → Source) →
+    Stream m n 0 (commands m n (decoded n s))
+stream m n s = subst (Stream m n 0) (std.List.append-nil _) (go m [] (N.le_refl _) tt)
+  where
+    go : (i : ℕ) (ts : List Event) → i ≤ m → Stream m n (i * n) ts →
+        Stream m n 0 (commands i n (decoded n s) ++ ts)
+    go zero ts le ok = subst (λ k. Stream m n k ts) (N.zero-mul n) ok
+    go (suc i) ts le ok =
+        let row' = decoded n s i in
+        let tail = emit i (write row') (targets n row') ++ ts in
+        let w = target n (s i) in
+        let reach = prepend m n i (i * n) (write row') (targets n row') ts le w.0 w.1
+             (λ j a. omega) (omega only (N.suc-mul i n)) ok in
+        subst (Stream m n 0) (sym (std.List.append_assoc (commands i n (decoded n s)) (emit i (write row') (targets n row')) ts)) (go i tail (omega only le) reach)
+
+concat-run : (j : ℕ) (us ts : List Event) (s : View) →
+    update j (us ++ ts) s ≡ update j ts (update j us s)
+concat-run j [] ts s = refl
+concat-run j (t ∷ us) ts s = concat-run j us ts (set j t s)
+
+ignored : (i j : ℕ) (v : A.Vec) (ks : P.Ids) (s : View) →
+    ¬ P.Has j ks → update j (emit i v ks) s ≡ s
+ignored i j v [] s h = refl
+ignored i j v (k ∷ ks) s h =
+    ap (update j (emit i v ks)) (if_neg (ℕ_discrete j k) (λ eq. h (inl eq)) _ _) ∙
+    ignored i j v ks s (λ a. h (inr a))
+
+set-row : (i j : ℕ) (v : A.Vec) (ks : P.Ids) (s : View) →
+    P.Unique ks → s.1 i ≡ Z.𝟘 →
+    let next = update j (emit i v ks) s in
+    (next.1 i ≡ fill ks v j) × ((k : ℕ) → k ≢ i → next.1 k ≡ s.1 k)
+set-row i j v [] s u z = (z,λ k ne. refl)
+set-row i j v (k ∷ ks) s u z =
+    let q = ℕ_discrete j k in
+    let event : Event = (i,k,v k) in
+    let nxt = update j (emit i v ks) in
+    elim (ℕ_discrete j k) [
+        no ne ↦
+            let e = ap nxt (if_neg q ne _ s) in
+            let sub = set-row i j v ks s u.1 z in
+            (ap (λ (a : View). a.1 i) e ∙ sub.0 ∙ sym (if_neg q ne _ _),
+             λ l neq. ap (λ (a : View). a.1 l) e ∙ sub.1 l neq)
+      | yes eq ↦
+        let t = Z.ℤ_discrete (v k) Z.𝟘 in
+        let p = ite t s (put s i (v k)) in
+        let h : nxt (set j event s) ≡ p =
+           ap nxt (if_pos q eq p s) ∙
+           ignored i j v ks p (λ a. u.0 (subst (λ y. P.Has y ks) eq a)) in
+        elim (Z.ℤ_discrete (v k) Z.𝟘) [
+            yes hit ↦
+              let e = h ∙ if_pos t hit s _ in
+              (ap (λ (a : View). a.1 i) e ∙ z ∙ sym (if_pos q eq _ _ ∙ if_pos t hit _ _),
+               λ l neq. ap (λ (a : View). a.1 l) e)
+          | no nz ↦
+              let e = h ∙ if_neg t nz s _ in
+              (ap (λ (a : View). a.1 i) e ∙ if_pos (ℕ_discrete i i) refl _ _ ∙
+                    sym (if_pos q eq _ _ ∙ if_neg t nz _ _),
+               λ l neq. ap (λ (a : View). a.1 l) e ∙ if_neg (ℕ_discrete l i) neq _ _) ] ]
+
+
+abbrev pub result : ℕ → ℕ → (ℕ → Source) → ℕ → View
+result m n s j = update j (commands m n (decoded n s)) ([],λ _. Z.𝟘)
+
+pub executed : (m n : ℕ) (s : ℕ → Source) (j : ℕ) →
+    let t = result m n s j in let rs = decoded n s in
+    ((i : ℕ) → i < m → t.1 i ≡ matrix n rs i j) ×
+    ((i : ℕ) → m ≤ i → t.1 i ≡ Z.𝟘)
+executed zero n s j = ((λ i h. absurd (omega only h)),λ i _. refl)
+executed (suc m) n s j =
+    let rs = decoded n s in
+    let row' = rs m in
+    let v = write row' in let ks = targets n row' in
+    let old = executed m n s j in
+    let eq = concat-run j (commands m n rs) (emit m v ks) ([],λ _. Z.𝟘) in
+    let at = λ (i : ℕ). ap (λ (t : View). t.1 i) eq in
+    let hit = set-row m j v ks (result m n s j)
+        (P.strict ks (target n (s m)).0) (old.1 m (N.le_refl _)) in
+    ((λ i lt. at i ∙ elim (ℕ_discrete i m) [
+          yes e ↦ rw e hit.0
+        | no ne ↦ hit.1 i ne ∙ old.0 i (omega only (lt,ne)) ]),
+     λ i ge. at i ∙ hit.1 i (λ e. omega only (e,ge)) ∙ old.1 i (omega only ge))
+
+-- At finish the actual set trace and the support-only implementation
+-- give the very same frozen column, not just the same membership set.
+pub packed : (m n : ℕ) (s : ℕ → Source) → Open m n → (j : ℕ) → j < n →
+    let t = result m n s j in let rs = decoded n s in
+    (t.0 ≡ build m n rs j) × Indexed m t.1 t.0 ×
+    ((i : ℕ) → i < m → t.1 i ≡ scaled (rs i) j)
+packed m n s ok j lt =
+    let r = result m n s j in
+    let rs = decoded n s in
+    let h = finish m n (commands m n rs) ok (stream m n s) j lt in
+    let old = coverage m n rs (ordered m n s) j lt in
+    let eq = λ (i : ℕ) (hi : i < m). (executed m n s j).0 i hi ∙ read n (rs i) j lt in
+    (same-ids r.0 (build m n rs j) h.1 old.0 (λ i.
+      ((λ a. let p = (h.2 i).0 a in
+          (old.3 i).1 (p.0,λ z. p.1 (eq i p.0 ∙ z))),
+       λ a. let p = (old.3 i).0 a in
+          (h.2 i).1 (p.0,λ z. p.1 (sym (eq i p.0) ∙ z)))),h.0,eq)

@@ -1,0 +1,880 @@
+-- CAD interval pruning, including the packed implementation's order of
+-- operations. A successful batch must reproduce the same row codes as
+-- the integer fallback. Only closed rows with code 3 may omit exact signs.
+use Flow.CadBoxPrune as P
+use Flow.CadBox as B
+use Flow.CadObjectiveBounds as O
+use Flow.CadPivot as C
+use Flow.CadSpecialization as S
+use Flow.RootArithmetic as R
+from Flow.GlobalAttainment use Listed
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌^◌ as ◌^ₙ◌, ◌+◌ as ◌+ₙ◌, ◌-◌ as ◌-ₙ◌,
+    ◌<◌ as ◌<ₙ◌, ◌≤◌ as ◌≤ₙ◌
+from native.Decide use dec_le
+use native.Int as Z
+from native.Int use ℤ, linear, of_nat, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌/◌ as ◌/ᶻ◌, ◌%◌ as ◌%ᶻ◌,
+    ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌
+use native.Rat as Q
+from native.Bool use ltb, leb, eqb, eqb-eq-true_iff, ltb-eq-true_iff, ltb-eq-false_iff
+use native.List as L
+from native.List use length, get_or
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use In, rat, 𝟘, ◌*◌, ◌≤◌
+from reals.Field.FieldLaws use ≤_refl, ≤_of_<, rat-mul, mul_comm, rat_mono
+from reals.Field.Size use mul_mono
+from std.Bool use Bool, true, false, cond, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map, append_assoc
+from std.Logic use inl, inr
+from std.Path use ◌≡◌, refl, subst, sym, ap, ap₂, ◌∙◌
+
+-- No normalization of numerator or denominator is required.
+abbrev pub Fraction : Type 0
+Fraction = ℤ × ℕ
+
+abbrev pub Window : Type 0
+Window = Fraction × Fraction
+
+abbrev read : Fraction → ℝ
+read r = rat (Q.fraction r.0 r.1)
+
+abbrev pub Covers : Window → ℝ → Type 0
+Covers w x = (0 <ₙ w.0.1) × (0 <ₙ w.1.1) × In (read w.0) (read w.1) x
+
+abbrev pub enclose : Window → B.Box
+enclose w = P.enclose w.0.0 (of_nat w.0.1) w.1.0 (of_nat w.1.1)
+
+abbrev pub pair : Q.ℚ → Fraction
+pair q = (Q.num q, Q.den q)
+
+pub rational : (q : Q.ℚ) → Covers (pair q,pair q) (rat q)
+rational q = (Q.den-pos q,Q.den-pos q,rw (Q.fraction-num-den q) (≤_refl _,≤_refl _))
+
+pub isolated : (p : R.Poly) (l u : Q.ℚ) (x : ℝ) →
+    R.Selected p l u x → Covers (pair l,pair u) x
+isolated p l u x h = (Q.den-pos l,Q.den-pos u,
+    rw (Q.fraction-num-den l,Q.fraction-num-den u) (≤_of_< _ _ h.0.0,h.0.1))
+
+abbrev den : Fraction → ℤ
+den r = of_nat r.1
+
+clear : (q : Fraction) → 0 <ₙ q.1 → read q * S.embed (den q) ≡ S.embed q.0
+clear q h = sym (rat-mul _ _) ∙ ap rat (Q.fraction-mul_cancel q.0 h)
+
+scale : (q : Fraction) (x y : ℝ) → x ≤ y → x * S.embed (den q) ≤ y * S.embed (den q)
+scale q x y h =
+    let t = S.embed (den q) in
+    let pos : 𝟘 ≤ t = subst (◌≤ t) (ap rat (Q.of_int-of_nat 0))
+        (rat_mono ℝ _ _ (Q.of_int-≤.1 (Z.of_nat_nonneg q.1))) in
+    rw (mul_comm x t,mul_comm y t) (mul_mono t x y pos h)
+
+pub endpoints : (w : Window) (x : ℝ) → Covers w x →
+    (S.embed w.0.0 ≤ x * S.embed (den w.0)) × (x * S.embed (den w.1) ≤ S.embed w.1.0)
+endpoints w x h =
+    (subst (◌≤ x * S.embed (den w.0)) (clear w.0 h.0) (scale w.0 _ _ h.2.0),
+     subst (x * S.embed (den w.1) ≤◌) (clear w.1 h.1) (scale w.1 _ _ h.2.1))
+
+pub rounded : (w : Window) (x : ℝ) → Covers w x →
+    B.Inside (enclose w) (x * S.embed P.unit)
+rounded w x h =
+    let v = endpoints w x h in
+    P.enclosure _ _ _ _ x (Z.of_nat-<.1 h.0) (Z.of_nat-<.1 h.1) v.0 v.1
+
+-- The mathematical substitution is newest first; the assignment
+-- buffer and the axis numbers use search order, oldest first.
+abbrev pub assigned : List Window → B.Boxes
+assigned [] = []
+assigned (w ∷ ws) = assigned ws ++ [ enclose w ]
+
+abbrev pub Tracks : List Window → List ℝ → Type 0
+Tracks [] [] = Unit
+Tracks [] (x ∷ xs) = ⊥
+Tracks (w ∷ ws) [] = ⊥
+Tracks (w ∷ ws) (x ∷ xs) = Covers w x × Tracks ws xs
+
+pub prefix : (ws : List Window) (pre : List ℝ) → Tracks ws pre →
+    P.Fits (assigned ws) (O.rev pre) × (length (assigned ws) ≡ length pre)
+prefix [] [] h = (tt,refl)
+prefix [] (x ∷ xs) h = absurd h
+prefix (w ∷ ws) [] h = absurd h
+prefix (w ∷ ws) (x ∷ xs) h =
+    let prev = prefix ws xs h.1 in
+    let v = endpoints w x h.0 in
+    (P.push (assigned ws) xs _ _ _ _ x prev.0 (Z.of_nat-<.1 h.0.0)
+         (Z.of_nat-<.1 h.0.1) v.0 v.1,
+     L.length-append (assigned ws) [ enclose w ] ∙ (omega only prev.1))
+
+-- cadband takes extrema before multiplying by the signed coefficient.
+-- These laws also cover equal axes: no clamping of mixed-sign squares
+-- is permitted, since the resulting replay decisions must match.
+abbrev four : (ℤ → ℤ → ℤ) → ℤ → ℤ → ℤ → ℤ → ℤ
+four f x y z w = f (f x y) (f z w)
+
+abbrev pub corners : ℤ → ℤ → ℤ → ℤ → ℤ → B.Box
+corners c x y z w =
+    let a = c *ᶻ four Z.min x y z w in
+    let b = c *ᶻ four Z.max x y z w in
+    (Z.min a b,Z.max a b)
+
+abbrev pub product : B.Box → B.Box → ℤ → B.Box
+product a b c =
+    corners c (a.0 *ᶻ b.0) (a.0 *ᶻ b.1) (a.1 *ᶻ b.0) (a.1 *ᶻ b.1)
+
+transport : (c : ℤ) (f g : ℤ → ℤ → ℤ) →
+    ((x y : ℤ) → c *ᶻ f x y ≡ g (c *ᶻ x) (c *ᶻ y)) →
+    (x y z w : ℤ) → c *ᶻ four f x y z w ≡ four g (x *ᶻ c) (y *ᶻ c) (z *ᶻ c) (w *ᶻ c)
+transport c f g h x y z w =
+    h _ _ ∙ ap₂ g (h x y ∙ ap₂ g (Z.mul_comm c x) (Z.mul_comm c y))
+                 (h z w ∙ ap₂ g (Z.mul_comm c z) (Z.mul_comm c w))
+
+increasing : (c x y : ℤ) → Z.𝟘 ≤ᶻ c →
+    (c *ᶻ Z.min x y ≡ Z.min (c *ᶻ x) (c *ᶻ y)) ×
+    (c *ᶻ Z.max x y ≡ Z.max (c *ᶻ x) (c *ᶻ y))
+increasing c x y h = elim (Z.≤-or-< x y) [
+    inl l ↦ (ap (c *ᶻ◌) (Z.min-eq_left l) ∙ sym (Z.min-eq_left (Z.mul-le-mul_left l h)),
+             ap (c *ᶻ◌) (Z.max-eq_right l) ∙ sym (Z.max-eq_right (Z.mul-le-mul_left l h)))
+  | inr g ↦ let l = Z.≤_of_< g in
+      (ap (c *ᶻ◌) (Z.min-eq_right l) ∙ sym (Z.min-eq_right (Z.mul-le-mul_left l h)),
+       ap (c *ᶻ◌) (Z.max-eq_left l) ∙ sym (Z.max-eq_left (Z.mul-le-mul_left l h))) ]
+
+decreasing : (c x y : ℤ) → c ≤ᶻ Z.𝟘 →
+    (c *ᶻ Z.max x y ≡ Z.min (c *ᶻ x) (c *ᶻ y)) ×
+    (c *ᶻ Z.min x y ≡ Z.max (c *ᶻ x) (c *ᶻ y))
+decreasing c x y h =
+    let f = increasing (Z.neg c) x y (omega linear) in
+    (omega (linear,f.1,Z.neg-mul c x,Z.neg-mul c y,Z.neg-mul c (Z.max x y)),
+     omega (linear,f.0,Z.neg-mul c x,Z.neg-mul c y,Z.neg-mul c (Z.min x y)))
+
+pub extremes : (c x y z w : ℤ) → corners c x y z w ≡
+    (four Z.min (x *ᶻ c) (y *ᶻ c) (z *ᶻ c) (w *ᶻ c),
+     four Z.max (x *ᶻ c) (y *ᶻ c) (z *ᶻ c) (w *ᶻ c))
+extremes c x y z w =
+    let a = four Z.min x y z w in
+    let b = four Z.max x y z w in
+    let ab : a ≤ᶻ b = Z.≤_trans (Z.min-≤_left _ _) (Z.≤_trans (Z.min-≤_left x y)
+              (Z.≤_trans (Z.≤-max_left x y) (Z.≤-max_left _ _))) in
+    elim (Z.≤-or-< Z.𝟘 c) [
+      inl h ↦
+        let low = Z.min-eq_left (Z.mul-le-mul_left ab h)
+              ∙ transport c Z.min Z.min (λ u v. (increasing c u v h).0) x y z w in
+        let high = Z.max-eq_right (Z.mul-le-mul_left ab h)
+              ∙ transport c Z.max Z.max (λ u v. (increasing c u v h).1) x y z w in
+        λ i. (low i,high i)
+    | inr lt ↦
+        let h = Z.≤_of_< lt in
+        let sign : Z.𝟘 ≤ᶻ Z.neg c = omega linear in
+        let rev : c *ᶻ b ≤ᶻ c *ᶻ a =
+            omega (linear,Z.mul-le-mul_left ab sign,
+                Z.neg-mul c a,Z.neg-mul c b) in
+        let low = Z.min-eq_right rev
+              ∙ transport c Z.max Z.min (λ u v. (decreasing c u v h).0) x y z w in
+        let high = Z.max-eq_left rev
+              ∙ transport c Z.min Z.max (λ u v. (decreasing c u v h).1) x y z w in
+        λ i. (low i,high i) ]
+
+pub product-law : (a b : B.Box) (c : ℤ) → product a b c ≡ P.four a b c
+product-law a b c =
+    extremes c (a.0 *ᶻ b.0) (a.0 *ᶻ b.1) (a.1 *ᶻ b.0) (a.1 *ᶻ b.1)
+
+pub square : (a : B.Box) (c : ℤ) (x : ℝ) → B.Inside a (x * S.embed P.unit) →
+    B.Inside (product a a c)
+      (S.embed c * (x * x) * (S.embed P.unit * S.embed P.unit))
+square a c x h = subst (λ b. B.Inside b (S.embed c * (x * x) * (S.embed P.unit * S.embed P.unit)))
+    (sym (product-law a a c)) (P.four-corners a a c x x h h)
+
+-- CAD uses slot 0 for the constant 1 and slot i+1 for axis i. The
+-- old suffix of assigned can include stale siblings of arbitrary depth.
+abbrev pub slot : P.Axis → ℕ
+slot P.constant = 0
+slot (P.coordinate i) = suc i
+
+abbrev one : B.Box
+one = (P.unit,P.unit)
+
+abbrev pub choose : ℕ → B.Boxes → B.Boxes → ℕ → B.Box
+choose depth buf boxes zero = one
+choose depth buf boxes (suc i) =
+    cond (ltb i depth) (get_or buf i one) (get_or boxes i one)
+
+indexed : (i : ℕ) (bs : B.Boxes) → get_or bs i one ≡ P.read (P.coordinate i) bs
+indexed i [] = refl
+indexed zero (b ∷ bs) = refl
+indexed (suc i) (b ∷ bs) = indexed i bs
+
+constant : (bs : B.Boxes) → one ≡ P.read P.constant bs
+constant [] = refl
+constant (b ∷ bs) = refl
+
+mod _ (depth : ℕ) (live stale skip boxes : B.Boxes)
+    (active : length live ≡ depth) (indices : length skip ≡ depth) where
+  pub current : (i : P.Axis) →
+      choose depth (live ++ stale) (skip ++ P.scale-boxes boxes) (slot i) ≡
+      P.read i (P.frame live boxes)
+  current P.constant = constant _
+  current (P.coordinate i) = elim (dec_le depth i) [
+      yes h ↦ rw ((ltb-eq-false_iff i depth).1 h)
+        (let bs = P.scale-boxes boxes in
+         L.get_or-append_right skip bs one i (omega only (indices,h))
+           ∙ ap (λ j. get_or bs j one) (ap (i -ₙ◌) (indices ∙ sym active))
+           ∙ sym (L.get_or-append_right live bs one i (omega only (active,h)))
+           ∙ indexed i (P.frame live boxes))
+    | no bad ↦ let h : i <ₙ depth = omega only bad in
+      rw ((ltb-eq-true_iff i depth).1 h)
+        (L.get_or-append live stale one i (omega only (active,h))
+           ∙ sym (L.get_or-append live (P.scale-boxes boxes) one i (omega only (active,h)))
+           ∙ indexed i (P.frame live boxes)) ]
+
+abbrev pub Term : Type 0
+Term = ℤ × ℕ × ℕ
+
+abbrev pub pack : P.Terms → List Term
+pack [] = []
+pack (m ∷ ms) = (m.0,slot m.1,slot m.2) ∷ pack ms
+
+abbrev pub contribution : (ℕ → B.Box) → Term → B.Box
+contribution f t = product (f t.1) (f t.2) t.0
+
+abbrev plus : B.Box → B.Box → B.Box
+plus a b = (a.0 +ᶻ b.0,a.1 +ᶻ b.1)
+
+abbrev nil : B.Box
+nil = (Z.𝟘,Z.𝟘)
+
+abbrev folds : (ℕ → B.Box) → List Term → B.Box → B.Box
+folds f [] acc = acc
+folds f (t ∷ ts) acc = folds f ts (plus acc (contribution f t))
+
+assoc : (a b c : B.Box) → plus (plus a b) c ≡ plus a (plus b c)
+assoc a b c = λ i. (Z.add_assoc a.0 b.0 c.0 i,Z.add_assoc a.1 b.1 c.1 i)
+
+pub accumulate : (f : ℕ → B.Box) (bs : B.Boxes) →
+    ((i : P.Axis) → f (slot i) ≡ P.read i bs) →
+    (p : P.Terms) (acc : B.Box) → folds f (pack p) acc ≡ plus acc (P.band bs p)
+accumulate f bs h [] acc = λ i. (sym (Z.add-zero acc.0) i,sym (Z.add-zero acc.1) i)
+accumulate f bs h (t ∷ ts) acc =
+    let v = product (f (slot t.1)) (f (slot t.2)) t.0 in
+    let k = ap₂ (λ a b. product a b t.0) (h t.1) (h t.2) ∙ product-law _ _ t.0 in
+    accumulate f bs h ts (plus acc v) ∙ assoc acc v (P.band bs ts)
+        ∙ ap (λ b. plus acc (plus b (P.band bs ts))) k
+
+pub row : (f : ℕ → B.Box) (bs : B.Boxes) →
+    ((i : P.Axis) → f (slot i) ≡ P.read i bs) →
+    (p : P.Terms) → folds f (pack p) nil ≡ P.band bs p
+row f bs h p = accumulate f bs h p nil ∙ zero-left (P.band bs p)
+  where
+    zero-left : (b : B.Box) → plus nil b ≡ b
+    zero-left b = λ i. (Z.zero-add b.0 i,Z.zero-add b.1 i)
+
+-- Shift right by 50 with sign extension and keep the low 50 bits.
+-- This is Euclidean division by the radix, including for negative x.
+abbrev pub radix : ℤ
+radix = of_nat 1125899906842624
+
+abbrev pub split : ℤ → B.Box
+split x = (x /ᶻ radix,x %ᶻ radix)
+
+abbrev pub value : B.Box → ℤ
+value t = t.0 *ᶻ radix +ᶻ t.1
+
+pub split-law : (x : ℤ) → value (split x) ≡ x
+split-law x = ap (◌+ᶻ x %ᶻ radix) (Z.mul_comm _ _) ∙ Z.mul-div-add-mod x radix
+
+-- In the compact fast paths a common factor can be dropped from
+-- every endpoint, including the unit slot. The row scales by its square.
+abbrev pub lift : ℤ → B.Box → B.Box
+lift d a = (a.0 *ᶻ d,a.1 *ᶻ d)
+
+pub unscale : (d x : ℤ) → x %ᶻ d ≡ Z.𝟘 →
+    value (Z.𝟘,x /ᶻ d) *ᶻ d ≡ x
+unscale d x h =
+    let q = x /ᶻ d in
+    ap (◌*ᶻ d) (ap (◌+ᶻ q) (Z.zero-mul radix) ∙ Z.zero-add q)
+        ∙ Z.mul_comm q d ∙ sym (Z.add-zero _)
+        ∙ ap (d *ᶻ q +ᶻ◌) (sym h) ∙ Z.mul-div-add-mod x d
+
+triple : (a b c d : ℤ) → a *ᶻ d *ᶻ (b *ᶻ d) *ᶻ c ≡ a *ᶻ b *ᶻ c *ᶻ (d *ᶻ d)
+triple a b c d = simp Z.ring_laws
+
+scaled-four : (d : ℤ) (h : Z.𝟘 ≤ᶻ d) (x y z w : ℤ) →
+    (four Z.min (x *ᶻ d) (y *ᶻ d) (z *ᶻ d) (w *ᶻ d),
+     four Z.max (x *ᶻ d) (y *ᶻ d) (z *ᶻ d) (w *ᶻ d))
+      ≡ lift d (four Z.min x y z w, four Z.max x y z w)
+scaled-four d h x y z w =
+    let l = sym (transport d Z.min Z.min (λ a b. (increasing d a b h).0) x y z w) ∙ Z.mul_comm _ _ in
+    let u = sym (transport d Z.max Z.max (λ a b. (increasing d a b h).1) x y z w) ∙ Z.mul_comm _ _ in
+    λ i. (l i,u i)
+
+pub product-scale : (a b : B.Box) (c d : ℤ) → Z.𝟘 ≤ᶻ d →
+    product (lift d a) (lift d b) c ≡ lift (d *ᶻ d) (product a b c)
+product-scale a b c d h =
+    let x = triple a.0 b.0 c d in let y = triple a.0 b.1 c d in
+    let z = triple a.1 b.0 c d in let w = triple a.1 b.1 c d in
+    product-law (lift d a) (lift d b) c
+      ∙ (λ i. (four Z.min (x i) (y i) (z i) (w i),four Z.max (x i) (y i) (z i) (w i)))
+      ∙ scaled-four _ (Z.mul_nonneg h h)
+          (a.0 *ᶻ b.0 *ᶻ c) (a.0 *ᶻ b.1 *ᶻ c) (a.1 *ᶻ b.0 *ᶻ c) (a.1 *ᶻ b.1 *ᶻ c)
+      ∙ ap (lift (d *ᶻ d)) (sym (product-law a b c))
+
+abbrev pub Same : (ℕ → B.Box) → (ℕ → B.Box) → ℤ → List Term → Type 0
+Same f g d [] = Unit
+Same f g d (t ∷ ts) = (lift d (f t.1) ≡ g t.1) × (lift d (f t.2) ≡ g t.2) × Same f g d ts
+
+pub accumulate-scale : (f g : ℕ → B.Box) (d : ℤ) → Z.𝟘 ≤ᶻ d →
+    (ts : List Term) (acc : B.Box) → Same f g d ts →
+    folds g ts (lift (d *ᶻ d) acc) ≡ lift (d *ᶻ d) (folds f ts acc)
+accumulate-scale f g d h [] acc ok = refl
+accumulate-scale f g d h (t ∷ ts) acc ok =
+    let s = d *ᶻ d in
+    let k = sym (ap₂ (λ a b. product a b t.0) ok.0 ok.1)
+          ∙ product-scale (f t.1) (f t.2) t.0 d h in
+    ap (folds g ts) (ap (plus (lift s acc)) k ∙ distribute s acc (contribution f t))
+      ∙ accumulate-scale f g d h ts (plus acc (contribution f t)) ok.2
+  where
+    distribute : (e : ℤ) (u v : B.Box) → plus (lift e u) (lift e v) ≡ lift e (plus u v)
+    distribute e u v = λ i. (sym (Z.add-mul u.0 v.0 e) i,sym (Z.add-mul u.1 v.1 e) i)
+
+abbrev pub sign : ℤ → ℕ
+sign x = cond (Z.ltb x Z.𝟘) 0 (cond (Z.ltb Z.𝟘 x) 2 1)
+
+pub sign-scale : (x d : ℤ) → Z.𝟘 <ᶻ d → sign (x *ᶻ d) ≡ sign x
+sign-scale x d h = elim (Z.<_trichotomy x Z.𝟘) [
+    inl l ↦ let neg = Z.mul-lt-mul_right l h in
+        rw ((Z.ltb-eq-true_iff x Z.𝟘).1 l,
+            (Z.ltb-eq-true_iff (x *ᶻ d) Z.𝟘).1 (omega (linear,neg,Z.zero-mul d))) refl
+  | inr v ↦ elim v [
+      inl z ↦ ap sign (omega (linear,z,ap (◌*ᶻ d) z,Z.zero-mul d))
+    | inr g ↦ let pos = Z.mul-pos g h in
+        rw ((Z.ltb-eq-false_iff x Z.𝟘).1 (Z.≤_of_< g),
+            (Z.ltb-eq-false_iff (x *ᶻ d) Z.𝟘).1 (Z.≤_of_< pos),
+            (Z.ltb-eq-true_iff Z.𝟘 x).1 g,
+            (Z.ltb-eq-true_iff Z.𝟘 (x *ᶻ d)).1 pos) refl ] ]
+
+abbrev pub signs : B.Box → (ℕ × ℕ)
+signs b = (sign b.0,sign b.1)
+
+pub rescaled : (f g : ℕ → B.Box) (d : ℤ) → Z.𝟘 <ᶻ d →
+    (ts : List Term) → Same f g d ts → signs (folds f ts nil) ≡ signs (folds g ts nil)
+rescaled f g d h ts ok =
+    let a = folds f ts nil in
+    let k = Z.mul-pos h h in
+    let z : lift (d *ᶻ d) nil ≡ nil = λ i. (Z.zero-mul (d *ᶻ d) i,Z.zero-mul (d *ᶻ d) i) in
+    let r = sym (ap (folds g ts) z) ∙ accumulate-scale f g d (Z.≤_of_< h) ts nil ok in
+    sym (ap signs r ∙ (λ i. (sign-scale a.0 _ k i,sign-scale a.1 _ k i)))
+
+-- cadlift encodes closed rows as 0,1,2 and partial rows as 3,4,5.
+-- Its status 0 for malformed endpoint order is unreachable here.
+abbrev pub disjoint : ℕ → ℕ → ℕ → Bool
+disjoint op lo hi =
+    ((eqb op 0 || eqb op 1 || eqb op 3 || eqb op 4) && ltb 1 lo)
+    || ((eqb op 0 || eqb op 2 || eqb op 3 || eqb op 5) && ltb hi 1)
+
+abbrev pub covered : ℕ → ℕ → ℕ → Bool
+covered op lo hi = leb 3 op || (eqb op 0 && eqb lo 1 && eqb hi 1)
+    || (eqb op 1 && leb hi 1) || (eqb op 2 && leb 1 lo)
+
+abbrev pub status : ℕ → ℕ → ℕ → ℕ
+status op lo hi =
+    cond (ltb 5 op || ltb 2 hi || ltb hi lo) 0
+      (cond (disjoint op lo hi) 1 (cond (covered op lo hi) 3 2))
+
+abbrev pub code : C.Relation → Bool → ℕ
+code C.eq true = 0
+code C.le true = 1
+code C.ge true = 2
+code C.eq false = 3
+code C.le false = 4
+code C.ge false = 5
+
+abbrev All : ℤ → ℤ → Type 0
+All a b =
+    (status 0 (sign a) (sign b) ≡ P.status C.eq true (a,b)) ×
+    (status 1 (sign a) (sign b) ≡ P.status C.le true (a,b)) ×
+    (status 2 (sign a) (sign b) ≡ P.status C.ge true (a,b)) ×
+    (status 3 (sign a) (sign b) ≡ P.status C.eq false (a,b)) ×
+    (status 4 (sign a) (sign b) ≡ P.status C.le false (a,b)) ×
+    (status 5 (sign a) (sign b) ≡ P.status C.ge false (a,b))
+
+negative : (x : ℤ) → x <ᶻ Z.𝟘 → sign x ≡ 0
+negative x h = rw ((Z.ltb-eq-true_iff _ _).1 h) refl
+
+positive : (x : ℤ) → Z.𝟘 <ᶻ x → sign x ≡ 2
+positive x h = rw ((Z.ltb-eq-false_iff _ _).1 (Z.≤_of_< h),(Z.ltb-eq-true_iff _ _).1 h) refl
+
+vanish : (x : ℤ) → x ≡ Z.𝟘 → sign x ≡ 1
+vanish x h = rw ((Z.ltb-eq-false_iff x Z.𝟘).1 (omega linear),
+                  (Z.ltb-eq-false_iff Z.𝟘 x).1 (omega linear)) refl
+
+check : (a b : ℤ) → a ≤ᶻ b → All a b
+check a b h = split4 (Z.dec_lt a Z.𝟘) (Z.dec_lt Z.𝟘 a)
+    (Z.dec_lt b Z.𝟘) (Z.dec_lt Z.𝟘 b) refl refl refl refl
+  where
+    split4 : (i : Dec (a <ᶻ Z.𝟘)) (j : Dec (Z.𝟘 <ᶻ a))
+        (k : Dec (b <ᶻ Z.𝟘)) (l : Dec (Z.𝟘 <ᶻ b)) →
+        Z.dec_lt a Z.𝟘 ≡ i → Z.dec_lt Z.𝟘 a ≡ j →
+        Z.dec_lt b Z.𝟘 ≡ k → Z.dec_lt Z.𝟘 b ≡ l → All a b
+    split4 (yes m) (yes n) k l u v s t = absurd (omega linear)
+    split4 i j (yes m) (yes n) u v s t = absurd (omega linear)
+    split4 (yes m) (no n) (yes f) (no g) u v s t =
+        rw (negative a m,negative b f,u,v,s,t) (refl,refl,refl,refl,refl,refl)
+    split4 (yes m) (no n) (no f) (no g) u v s t =
+        rw (negative a m,vanish b (omega linear),u,v,s,t) (refl,refl,refl,refl,refl,refl)
+    split4 (yes m) (no n) (no f) (yes g) u v s t =
+        rw (negative a m,positive b g,u,v,s,t) (refl,refl,refl,refl,refl,refl)
+    split4 (no m) j (yes f) (no g) u v s t = absurd (omega linear)
+    split4 (no m) (no n) (no f) (no g) u v s t =
+        rw (vanish a (omega linear),vanish b (omega linear),u,v,s,t) (refl,refl,refl,refl,refl,refl)
+    split4 (no m) (no n) (no f) (yes g) u v s t =
+        rw (vanish a (omega linear),positive b g,u,v,s,t) (refl,refl,refl,refl,refl,refl)
+    split4 (no m) (yes n) (no f) (no g) u v s t = absurd (omega linear)
+    split4 (no m) (yes n) (no f) (yes g) u v s t =
+        rw (positive a n,positive b g,u,v,s) (refl,refl,refl,refl,refl,refl)
+
+pub classification : (op : C.Relation) (closed : Bool) (b : B.Box) →
+    b.0 ≤ᶻ b.1 → status (code op closed) (sign b.0) (sign b.1) ≡ P.status op closed b
+classification C.eq true b h = (check b.0 b.1 h).0
+classification C.le true b h = (check b.0 b.1 h).1
+classification C.ge true b h = (check b.0 b.1 h).2
+classification C.eq false b h = (check b.0 b.1 h).3
+classification C.le false b h = (check b.0 b.1 h).4
+classification C.ge false b h = (check b.0 b.1 h).5
+
+-- Each range is (start,count) in the concatenated buffer. Sum visits
+-- item start+i with i from 0 to count-1. Empty rows are retained.
+abbrev pub Range : Type 0
+Range = ℕ × ℕ
+
+abbrev pub sum : (ℕ → B.Box) → List Term → ℕ → ℕ → B.Box
+sum f ts s zero = nil
+sum f ts s (suc i) =
+    plus (sum f ts s i) (contribution f (get_or ts (s +ₙ i) (Z.𝟘,0,0)))
+
+snoc : (f : ℕ → B.Box) (ts : List Term) (t : Term) (a : B.Box) →
+    folds f (ts ++ [ t ]) a ≡ plus (folds f ts a) (contribution f t)
+snoc f [] t a = refl
+snoc f (u ∷ us) t a = snoc f us t (plus a (contribution f u))
+
+pub segment : (f : ℕ → B.Box) (ts : List Term) (s n : ℕ) → s +ₙ n ≤ₙ length ts →
+    sum f ts s n ≡ folds f (L.take n (L.drop s ts)) nil
+segment f ts s zero h = refl
+segment f ts s (suc i) h =
+    let start = L.drop s ts in
+    let d : Term = (Z.𝟘,0,0) in
+    let e = L.take-suc start i d (omega only (h,L.length-drop s ts)) in
+    ap₂ plus (segment f ts s i omega)
+      (ap (contribution f) (sym (L.get_or-drop s ts i d)))
+      ∙ sym (snoc f (L.take i start) (get_or start i d) nil)
+      ∙ ap (λ v. folds f v nil) (sym e)
+
+pub range : (f : ℕ → B.Box) (front ts back : List Term) →
+    sum f (front ++ (ts ++ back)) (length front) (length ts) ≡ folds f ts nil
+range f front ts back =
+    segment f (front ++ (ts ++ back)) (length front) (length ts)
+      (omega (L.length-append front (ts ++ back), L.length-append ts back))
+      ∙ ap (λ v. folds f v nil)
+         (ap (L.take (length ts)) (L.drop_left front (ts ++ back)) ∙ L.take_left ts back)
+
+abbrev pub flat : List P.Entry → List Term
+flat [] = []
+flat (r ∷ rs) = pack r.2 ++ flat rs
+
+abbrev pub ranges : ℕ → List P.Entry → List Range
+ranges s [] = []
+ranges s (r ∷ rs) = (s,length (pack r.2)) ∷ ranges (s +ₙ length (pack r.2)) rs
+
+abbrev pub Each : (ℕ → B.Box) → (ℕ → B.Box) → ℤ → List P.Entry → Type 0
+Each f g d [] = Unit
+Each f g d (r ∷ rs) = Same f g d (pack r.2) × Each f g d rs
+
+abbrev pub reference : B.Boxes → List P.Entry → List Range
+reference bs [] = []
+reference bs (r ∷ rs) = signs (P.band bs r.2) ∷ reference bs rs
+
+abbrev pub read-row : (ℕ → B.Box) → List Term → List Range → ℕ → Range
+read-row f ts rs i =
+    let r = get_or rs i (0,0) in signs (sum f ts r.0 r.1)
+
+mod _ (f g : ℕ → B.Box) (d : ℤ) (pos : Z.𝟘 <ᶻ d) (bs : B.Boxes)
+    (slots : (i : P.Axis) → g (slot i) ≡ P.read i bs) where
+  pub layout : (rs : List P.Entry) → Each f g d rs → (front : List Term) (i : ℕ) →
+      i <ₙ length rs → read-row f (front ++ flat rs) (ranges (length front) rs) i ≡
+          get_or (reference bs rs) i (0,0)
+  layout [] ok front i lt = absurd omega
+  layout (r ∷ rs) ok front zero lt =
+      ap signs (range f front (pack r.2) (flat rs))
+        ∙ rescaled f g d pos (pack r.2) ok.0 ∙ ap signs (row g bs slots r.2)
+  layout (r ∷ rs) ok front (suc i) lt =
+      let e = sym (append_assoc front (pack r.2) (flat rs)) in
+      let j = sym (L.length-append front (pack r.2)) in
+      ap₂ (λ ts s. read-row f ts (ranges s rs) i) e j
+        ∙ layout rs ok.1 (front ++ pack r.2) i omega
+
+-- The actual output is written in place. All live slots are
+-- overwritten even if the old destination contains unrelated signs.
+abbrev pub write : (ℕ → B.Box) → List Term → List Range → List Range → ℕ → List Range
+write f ts rs out zero = out
+write f ts rs out (suc i) = L.set (write f ts rs out i) i (read-row f ts rs i)
+
+written : (f : ℕ → B.Box) (ts : List Term) (rs out : List Range) (n : ℕ) → n ≤ₙ length out →
+    (length (write f ts rs out n) ≡ length out) ×
+    ((i : ℕ) → i <ₙ n → get_or (write f ts rs out n) i (0,0) ≡ read-row f ts rs i)
+written f ts rs out zero h = (refl,λ i lt. absurd (omega only lt))
+written f ts rs out (suc n) h =
+    let prev = written f ts rs out n omega in
+    let buf = write f ts rs out n in
+    let item = read-row f ts rs n in
+    let same = L.get_or-set_same buf n item (0,0) (omega only (h,prev.0)) in
+    (L.length-set buf n item ∙ prev.0, λ i lt. elim (dec_le n i) [
+      yes e ↦ subst (λ j. get_or (L.set buf n item) j (0,0) ≡ read-row f ts rs j)
+          (omega only (lt,e)) same
+    | no e ↦ L.get_or-set-ne buf n i item (0,0) (λ t. omega only (e,t)) ∙ prev.1 i (omega only e) ])
+
+size : (bs : B.Boxes) (rs : List P.Entry) → length (reference bs rs) ≡ length rs
+size bs [] = refl
+size bs (r ∷ rs) = ap suc (size bs rs)
+
+abbrev pub output : (ℕ → B.Box) → List P.Entry → List Range → List Range
+output f rs out = write f (flat rs) (ranges 0 rs) out (length rs)
+
+pub packed : (f g : ℕ → B.Box) (d : ℤ) → Z.𝟘 <ᶻ d → (bs : B.Boxes) →
+    ((i : P.Axis) → g (slot i) ≡ P.read i bs) → (rs : List P.Entry) → Each f g d rs →
+    (out : List Range) → length out ≡ length rs → output f rs out ≡ reference bs rs
+packed f g d pos bs slots rs ok out len =
+    let w = written f (flat rs) (ranges 0 rs) out (length rs) omega in
+    L.ext_get_or (0,0) (output f rs out) (reference bs rs) (w.0 ∙ len ∙ sym (size bs rs))
+      λ i h. let lt : i <ₙ length rs = omega only (h,w.0,len) in
+        w.1 i lt ∙ layout f g d pos bs slots rs ok [] i lt
+
+ordered : (bs : B.Boxes) (p : P.Terms) → (P.band bs p).0 ≤ᶻ (P.band bs p).1
+ordered bs [] = Z.≤_refl _
+ordered bs (t ∷ ts) =
+    let a = P.read t.1 bs in let b = P.read t.2 bs in
+    let u = product a b t.0 in
+    let h : u.0 ≤ᶻ u.1 = Z.≤_trans (Z.min-≤_left _ _) (Z.≤-max_left _ _) in
+    Z.add-le-add (subst (λ q. q.0 ≤ᶻ q.1) (product-law a b t.0) h) (ordered bs ts)
+
+-- cadlift takes the minimum from left to right over parallel arrays.
+abbrev pub combine : ℕ → ℕ → ℕ
+combine a b = cond (ltb b a) b a
+
+abbrev pub scan : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+scan ops lows highs zero = 3
+scan ops lows highs (suc i) =
+    combine (scan ops lows highs i)
+      (status (get_or ops i 0) (get_or lows i 0) (get_or highs i 0))
+
+abbrev pub bands : List ℕ → List ℕ → List ℕ → ℕ
+bands ops lows highs =
+    cond (eqb (length ops) (length lows) && eqb (length ops) (length highs))
+        (scan ops lows highs (length ops)) 0
+
+combine-min : (x y : ℕ) → combine x y ≡ min x y
+combine-min x y = grind_qf
+
+head : (op l u : ℕ) (ops lows highs : List ℕ) (n : ℕ) →
+    scan (op ∷ ops) (l ∷ lows) (u ∷ highs) (suc n) ≡
+    min (status op l u) (scan ops lows highs n)
+head op l u ops lows highs zero = combine-min 3 (status op l u) ∙ omega
+head op l u ops lows highs (suc n) =
+    let a = scan (op ∷ ops) (l ∷ lows) (u ∷ highs) (suc n) in
+    let b = status (get_or ops n 0) (get_or lows n 0) (get_or highs n 0) in
+    combine-min a b ∙ ap (λ v. min v b) (head op l u ops lows highs n)
+      ∙ (omega (combine-min (scan ops lows highs n) b))
+
+abbrev pub ops : List P.Entry → List ℕ
+ops rs = map (λ r. code r.0 r.1) rs
+
+abbrev pub lows : List Range → List ℕ
+lows xs = map (λ x. x.0) xs
+
+abbrev pub highs : List Range → List ℕ
+highs xs = map (λ x. x.1) xs
+
+lengths : (bs : B.Boxes) (rs : List P.Entry) →
+    (length (ops rs) ≡ length (lows (reference bs rs))) ×
+    (length (ops rs) ≡ length (highs (reference bs rs)))
+lengths bs [] = (refl,refl)
+lengths bs (r ∷ rs) = (ap suc (lengths bs rs).0,ap suc (lengths bs rs).1)
+
+pub scan-law : (bs : B.Boxes) (rs : List P.Entry) →
+    scan (ops rs) (lows (reference bs rs)) (highs (reference bs rs)) (length (ops rs))
+    ≡ P.classify bs rs
+scan-law bs [] = refl
+scan-law bs (r ∷ rs) =
+    let b = P.band bs r.2 in
+    head (code r.0 r.1) (sign b.0) (sign b.1) (ops rs)
+      (lows (reference bs rs)) (highs (reference bs rs)) (length (ops rs))
+      ∙ ap₂ min (classification r.0 r.1 b (ordered bs r.2)) (scan-law bs rs)
+
+pub batch : (bs : B.Boxes) (rs : List P.Entry) →
+    bands (ops rs) (lows (reference bs rs)) (highs (reference bs rs)) ≡ P.classify bs rs
+batch bs rs =
+    let n = lengths bs rs in
+    rw ((eqb-eq-true_iff _ _).1 n.0,(eqb-eq-true_iff _ _).1 n.1) (scan-law bs rs)
+
+-- The slot buffer is in search order. Only the entries actually used
+-- by a row have to be current. A completely initialized table suffices.
+abbrev pub Buffer : Type 0
+Buffer = List (B.Box × B.Box)
+
+abbrev pub fetch : Buffer → ℕ → B.Box
+fetch vs i =
+    let v = get_or vs i (nil,nil) in (value v.0,value v.1)
+
+abbrev pub table : ℕ → (ℤ → B.Box) → (ℕ → B.Box) → Buffer
+table zero encode g = []
+table (suc n) encode g = (encode (g 0).0,encode (g 0).1) ∷ table n encode (λ i. g (suc i))
+
+fetch-law : (n : ℕ) (encode : ℤ → B.Box) (g : ℕ → B.Box) (i : ℕ) → i <ₙ n →
+    fetch (table n encode g) i ≡ (value (encode (g i).0),value (encode (g i).1))
+fetch-law zero encode g i lt = absurd omega
+fetch-law (suc n) encode g zero lt = refl
+fetch-law (suc n) encode g (suc i) lt = fetch-law n encode (λ j. g (suc j)) i omega
+
+abbrev pub Valid : ℕ → List P.Entry → Type 0
+Valid n [] = Unit
+Valid n (r ∷ rs) = P.Closed r.2 n × Valid n rs
+
+abbrev pub Slots : ℕ → (ℕ → B.Box) → (ℕ → B.Box) → ℤ → Type 0
+Slots n f g d = (i : ℕ) → i ≤ₙ n → lift d (f i) ≡ g i
+
+pub normal : (n : ℕ) (g : ℕ → B.Box) → Slots n (fetch (table (suc n) split g)) g Z.𝟙
+normal n g i h =
+    let e = fetch-law (suc n) split g i omega in
+    ap (lift Z.𝟙) e ∙ finish (g i)
+  where
+    finish : (b : B.Box) → lift Z.𝟙 (value (split b.0),value (split b.1)) ≡ b
+    finish b = λ j. ((Z.mul-one _ ∙ split-law b.0) j,(Z.mul-one _ ∙ split-law b.1) j)
+
+abbrev pub small : ℤ → ℤ → B.Box
+small d x = (Z.𝟘,x /ᶻ d)
+
+abbrev pub Multiple : ℤ → B.Box → Type 0
+Multiple d b = (b.0 %ᶻ d ≡ Z.𝟘) × (b.1 %ᶻ d ≡ Z.𝟘)
+
+pub integer : (d : ℤ) (n : ℕ) (g : ℕ → B.Box) → ((i : ℕ) → i ≤ₙ n → Multiple d (g i)) →
+    Slots n (fetch (table (suc n) (small d) g)) g d
+integer d n g all i h =
+    let e = fetch-law (suc n) (small d) g i omega in
+    let k = all i h in
+    ap (lift d) e ∙ (λ j. (unscale d (g i).0 k.0 j,unscale d (g i).1 k.1 j))
+
+within : (i : P.Axis) (n : ℕ) → P.Fixed i n → slot i ≤ₙ n
+within P.constant n h = omega
+within (P.coordinate i) n h = h
+
+mod _ (n : ℕ) (f g : ℕ → B.Box) (d : ℤ) (fit : Slots n f g d) where
+  same : (p : P.Terms) → P.Closed p n → Same f g d (pack p)
+  same [] h = tt
+  same (t ∷ ts) h = (fit _ (within t.1 n h.0),fit _ (within t.2 n h.1),same ts h.2)
+
+  pub each : (rs : List P.Entry) → Valid n rs → Each f g d rs
+  each [] h = tt
+  each (r ∷ rs) h = (same r.2 h.0,each rs h.1)
+
+abbrev pub result : Buffer → List P.Entry → List Range → ℕ
+result vs rs out =
+    let v = output (fetch vs) rs out in
+    bands (ops rs) (lows v) (highs v)
+
+-- No assumptions about the skipped boxes or the old suffix. In
+-- particular they need not agree with this branch's active prefix.
+abbrev pub source : List Window → B.Boxes → B.Boxes → B.Boxes → ℕ → B.Box
+source ws stale skip bs =
+    choose (length (assigned ws)) (assigned ws ++ stale) (skip ++ P.scale-boxes bs)
+
+mod _ (ws : List Window) (stale skip bs : B.Boxes) (pre : List ℝ)
+    (trace : Tracks ws pre) (indices : length skip ≡ length pre)
+    (rs : List P.Entry) (out : List Range) (len : length out ≡ length rs) where
+  mod _ (vs : Buffer) (d : ℤ) (pos : Z.𝟘 <ᶻ d)
+      (ok : Each (fetch vs) (source ws stale skip bs) d rs) where
+    pub backtrack : output (fetch vs) rs out ≡ reference (P.frame (assigned ws) bs) rs
+    backtrack =
+        let n = length (assigned ws) in
+        let pick = current n (assigned ws) stale skip bs refl (indices ∙ sym (prefix ws pre trace).1) in
+        packed (fetch vs) (source ws stale skip bs) d pos (P.frame (assigned ws) bs)
+            pick rs ok out len
+
+    pub equivalent : result vs rs out ≡ P.classify (P.frame (assigned ws) bs) rs
+    equivalent =
+        ap (λ sig. bands (ops rs) (lows sig) (highs sig)) backtrack
+          ∙ batch (P.frame (assigned ws) bs) rs
+
+    pub prune : (constraints : C.Rows) →
+        ((r : P.Entry) → Listed rs r → Listed constraints (r.0,P.compile (P.width pre bs) r.2)) →
+        result vs rs out ≡ 1 → ¬ B.Solution bs constraints pre
+    prune constraints rows bad =
+        P.batch-prune (assigned ws) bs constraints pre rs (prefix ws pre trace).0 rows
+            (sym equivalent ∙ bad)
+
+    pub accept-closed : (xs : List ℝ) (p : P.Terms) (op : C.Relation) → P.Within bs xs →
+        Listed rs (op,true,p) → result vs rs out ≡ 3 →
+        C.holds op (S.value (P.compile (P.width pre bs) p) (O.rev xs ++ pre))
+    accept-closed xs p op h i good =
+        P.batch-closed (assigned ws) bs pre xs rs p op (prefix ws pre trace).0 h i
+            (sym equivalent ∙ good)
+
+  -- With a fully initialized two-word table, there is no premise about
+  -- the values stored. Valid indices are enough to obtain equivalence.
+  pub full : Valid (P.width pre bs) rs →
+      let n = P.width pre bs in
+      let vs = table (suc n) split (source ws stale skip bs) in
+      result vs rs out ≡ P.classify (P.frame (assigned ws) bs) rs
+  full h =
+      let n = P.width pre bs in
+      let g = source ws stale skip bs in
+      let vs = table (suc n) split g in
+      equivalent vs Z.𝟙 (omega linear) (each n (fetch vs) g Z.𝟙 (normal n g) rs h)
+
+-- The JS valid() guard uses the half-open signed interval [-2^113,2^113).
+-- Both stores then fit BigInt64Array without wrapping.
+abbrev pub Limit : ℤ
+Limit = of_nat 10384593717069655257060992658440192
+
+abbrev pub I64 : ℤ → Type 0
+I64 z = (Z.neg (of_nat 9223372036854775808) ≤ᶻ z) × (z <ᶻ of_nat 9223372036854775808)
+
+pub fits : (x : ℤ) → Z.neg Limit ≤ᶻ x → x <ᶻ Limit →
+    I64 (split x).0 × I64 (split x).1 × I64 (small P.unit x).1 × I64 (small (of_nat (2 ^ₙ 70)) x).1
+fits x lo hi =
+    let mx = of_nat 9223372036854775808 in
+    let a = (Z.≤-div_iff_mul-≤ {a = x} {b = radix} {c = Z.neg mx} (omega linear)).1
+              (omega linear) in
+    let b = (Z.div-<_iff_<-mul {a = x} {b = radix} {c = mx} (omega linear)).1
+              (omega linear) in
+    let u = Z.mod_nonneg x {b = radix} (λ h. omega linear) in
+    let v = Z.mod-lt-abs x {b = radix} (λ h. omega linear) in
+    let c = (Z.≤-div_iff_mul-≤ {a = x} {b = P.unit} {c = Z.neg mx} (omega linear)).1
+              (omega linear) in
+    let d = (Z.div-<_iff_<-mul {a = x} {b = P.unit} {c = mx} (omega linear)).1
+              (omega linear) in
+    let s = of_nat (2 ^ₙ 70) in
+    let e = (Z.≤-div_iff_mul-≤ {a = x} {b = s} {c = Z.neg mx} (omega linear)).1
+              (omega linear) in
+    let f = (Z.div-<_iff_<-mul {a = x} {b = s} {c = mx} (omega linear)).1
+              (omega linear) in
+    ((a,b),((omega linear),(omega linear)),(c,d),(e,f))
+
+-- The all-integer path cancels 2^80, the dyadic path 2^70 and
+-- the full path only 1. A batch never mixes different slot scales.
+pub data Mode : Type 0 where
+  direct : Mode
+  dyadic : Mode
+  integral : Mode
+
+abbrev pub scale-mode : Mode → ℤ
+scale-mode direct = Z.𝟙
+scale-mode dyadic = of_nat (2 ^ₙ 70)
+scale-mode integral = P.unit
+
+pub mode-positive : (compact : Mode) → Z.𝟘 <ᶻ scale-mode compact
+mode-positive direct = omega linear
+mode-positive dyadic = omega linear
+mode-positive integral = omega linear
+
+abbrev compact-slot : ℤ → Buffer → (ℕ → B.Box) → ℕ → Type 0
+compact-slot d vs g i =
+    (get_or vs i (nil,nil) ≡ (small d (g i).0,small d (g i).1)) × Multiple d (g i)
+
+-- Only the indices used by some term are required to be stored,
+-- allowing inactive entries to retain arbitrary contents.
+abbrev pub Stored : Mode → Buffer → (ℕ → B.Box) → ℕ → Type 0
+Stored integral vs g i = compact-slot P.unit vs g i
+Stored dyadic vs g i = compact-slot (scale-mode dyadic) vs g i
+Stored direct vs g i = get_or vs i (nil,nil) ≡ (split (g i).0,split (g i).1)
+
+reconstruct : (d : ℤ) (vs : Buffer) (g : ℕ → B.Box) (i : ℕ) →
+    compact-slot d vs g i → lift d (fetch vs i) ≡ g i
+reconstruct d vs g i h =
+    ap (λ b. lift d (value b.0,value b.1)) h.0
+      ∙ (λ j. (unscale d (g i).0 h.1.0 j,unscale d (g i).1 h.1.1 j))
+
+slot-law : (compact : Mode) (vs : Buffer) (g : ℕ → B.Box) (i : ℕ) →
+    Stored compact vs g i → lift (scale-mode compact) (fetch vs i) ≡ g i
+slot-law integral vs g i h = reconstruct P.unit vs g i h
+slot-law dyadic vs g i h = reconstruct (scale-mode dyadic) vs g i h
+slot-law direct vs g i h =
+    ap (λ b. lift Z.𝟙 (value b.0,value b.1)) h
+      ∙ (λ j. ((Z.mul-one _ ∙ split-law (g i).0) j,(Z.mul-one _ ∙ split-law (g i).1) j))
+
+abbrev pub Active : Mode → Buffer → (ℕ → B.Box) → List Term → Type 0
+Active compact vs g ts = (t : Term) → Listed ts t →
+    Stored compact vs g t.1 × Stored compact vs g t.2
+
+front : (ts us : List Term) (t : Term) → Listed ts t → Listed (ts ++ us) t
+front [] us t h = absurd h
+front (x ∷ ts) us t (inl e) = inl e
+front (x ∷ ts) us t (inr h) = inr (front ts us t h)
+
+back : (ts us : List Term) (t : Term) → Listed us t → Listed (ts ++ us) t
+back [] us t h = h
+back (x ∷ ts) us t h = inr (back ts us t h)
+
+mod _ (compact : Mode) (vs : Buffer) (g : ℕ → B.Box) where
+  used : (ts : List Term) → Active compact vs g ts → Same (fetch vs) g (scale-mode compact) ts
+  used [] h = tt
+  used (t ∷ ts) h =
+      let p = h t (inl refl) in
+      (slot-law compact vs g t.1 p.0,slot-law compact vs g t.2 p.1,
+       used ts (λ u i. h u (inr i)))
+
+  pub sparse : (rs : List P.Entry) → Active compact vs g (flat rs) →
+      Each (fetch vs) g (scale-mode compact) rs
+  sparse [] h = tt
+  sparse (r ∷ rs) h =
+      (used (pack r.2) (λ t i. h t (front (pack r.2) (flat rs) t i)),
+       sparse rs (λ t i. h t (back (pack r.2) (flat rs) t i)))
+
+-- allowsPrefix rechecks individual rows when the aggregate is 1 or
+-- 2. Code 1 can reject even an open row; code 3 for an open row grants
+-- no permission to assume that row holds.
+abbrev pub single : P.Entry → Range → ℕ
+single r v = status (code r.0 r.1) v.0 v.1
+
+abbrev pub At : List P.Entry → ℕ → P.Entry → Type 0
+At [] i r = ⊥
+At (p ∷ ps) zero r = r ≡ p
+At (p ∷ ps) (suc i) r = At ps i r
+
+reference-row : (bs : B.Boxes) (rs : List P.Entry) (i : ℕ) (r : P.Entry) → At rs i r →
+    single r (get_or (reference bs rs) i (0,0)) ≡ P.action bs r
+reference-row bs [] i r h = absurd h
+reference-row bs (p ∷ ps) zero r h =
+    subst (λ u. single u (signs (P.band bs p.2)) ≡ P.action bs u) (sym h)
+      (classification p.0 p.1 (P.band bs p.2) (ordered bs p.2))
+reference-row bs (p ∷ ps) (suc i) r h = reference-row bs ps i r h
+
+mod _ (ws : List Window) (stale skip bs : B.Boxes) (pre : List ℝ)
+    (trace : Tracks ws pre) (indices : length skip ≡ length pre)
+    (rs : List P.Entry) (out : List Range) (len : length out ≡ length rs)
+    (compact : Mode) (vs : Buffer)
+    (used-slots : Active compact vs (source ws stale skip bs) (flat rs)) where
+  pub sparse-batch : result vs rs out ≡ P.classify (P.frame (assigned ws) bs) rs
+  sparse-batch =
+      equivalent ws stale skip bs pre trace indices rs out len vs (scale-mode compact)
+        (mode-positive compact) (sparse compact vs (source ws stale skip bs) rs used-slots)
+
+  pub single-law : (r : P.Entry) (i : ℕ) → At rs i r →
+      single r (get_or (output (fetch vs) rs out) i (0,0)) ≡
+        P.action (P.frame (assigned ws) bs) r
+  single-law r i at =
+      let e = backtrack ws stale skip bs pre trace indices rs out len vs (scale-mode compact)
+          (mode-positive compact) (sparse compact vs (source ws stale skip bs) rs used-slots) in
+      ap (λ v. single r (get_or v i (0,0))) e
+         ∙ reference-row (P.frame (assigned ws) bs) rs i r at
+
+  pub verdict : (r : P.Entry) (i : ℕ) → At rs i r → (xs : List ℝ) → P.Within bs xs →
+      P.Verdict r.1 (single r (get_or (output (fetch vs) rs out) i (0,0)))
+        (C.holds r.0 (S.value (P.compile (P.width pre bs) r.2) (O.rev xs ++ pre)))
+  verdict r i at xs inside =
+      subst (λ n. P.Verdict r.1 n
+        (C.holds r.0 (S.value (P.compile (P.width pre bs) r.2) (O.rev xs ++ pre))))
+        (sym (single-law r i at))
+        (P.prefix-verdict (assigned ws) bs pre xs r.2 r.0 r.1 (prefix ws pre trace).0 inside)
+
+  pub single-prune : (r : P.Entry) (i : ℕ) → At rs i r → (constraints : C.Rows) →
+      Listed constraints (r.0,P.compile (P.width pre bs) r.2) →
+      single r (get_or (output (fetch vs) rs out) i (0,0)) ≡ 1 →
+      ¬ B.Solution bs constraints pre
+  single-prune r i at constraints listed bad =
+      P.prune (assigned ws) bs constraints pre r.2 r.0 r.1 (prefix ws pre trace).0 listed
+        (sym (single-law r i at) ∙ bad)

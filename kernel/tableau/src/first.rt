@@ -1,0 +1,196 @@
+use crate::{Scalar, run_distinct};
+use core::slot::{Slot, copy_from, with_slots};
+use std::num::MaybeNan;
+
+ghost { from Rattle.core.specs.Unsafe.Slot use filled };
+
+fn is_finite(x: Scalar) -> bool
+    ensures { result ≡ specs.finite x }
+{
+    x.abs() < MaybeNan::new(f64::INFINITY)
+}
+
+fn all_finite(values: &[Scalar]) -> bool
+    ensures { result ≡ true ↔ specs.Finite values.now (length values.now) }
+{
+    let mut i = 0usize;
+    while i < values.len() {
+        if !is_finite(values[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn snapshot(basis: &[u32], before: &mut [u32])
+    requires { (0 < length basis.now) × (length before.old ≡ length basis.now) }
+    ensures { before.new ≡ basis.now }
+{
+    with_slots(before, |slots: &mut [Slot<u32>]|
+        requires { (0 < length basis.now) × (length slots.old ≡ length basis.now) }
+        ensures { slots.new ≡ filled basis.now }
+    { copy_from(slots, basis) });
+}
+
+// Two independent searches on one staged tableau. Each call begins with
+// zero history slots in use and gets the full original comparison credit.
+// A coarse ray still goes through fine pricing. The return value records
+// the coarse status; both bases and the table are disposable on zero.
+pub fn run_phase_one(table: &mut [Scalar], basis: &mut [u32], cost: &[Scalar],
+                     history: &mut [u32], before: &mut [u32],
+                     budget: usize, noise: Scalar, credit: usize) -> u32
+    ensures status { result ≤ 2 }
+    ensures trace {
+        0 < result → specs.Crossover table.old basis.old history.old cost.now noise
+            table.new basis.new history.new before.new result budget credit
+    }
+    ensures fallback {
+        result ≡ 0 → specs.FirstReady table.old basis.old history.old cost.now before.old budget noise →
+          specs.RetryOne table.old basis.old history.old cost.now noise budget credit
+    }
+{
+    let rows = basis.len();
+    let end = cost.len();
+    if rows == 0 || rows > end || end >= 16384 || budget > 16384 { return 0; }
+    if table.len() != rows * (end + 1) || history.len() != budget * rows || before.len() != rows {
+        return 0;
+    }
+    if !is_finite(noise) || !all_finite(cost) || !all_finite(table) { return 0; }
+    let coarse = run_distinct(table, basis, cost, history, end, budget, true, false, noise, credit);
+    if coarse == 0 { return 0; }
+    if !all_finite(table) { return 0; }
+    snapshot(basis, before);
+    let fine = run_distinct(table, basis, cost, history, end, budget, true, true, noise, credit);
+    if fine != 1 { return 0; }
+    if !all_finite(table) { return 0; }
+    coarse
+}
+
+fn legal_ids(basis: &[u32], columns: usize) -> bool
+    ensures { result ≡ true ↔ specs.Ids basis.now columns (length basis.now) }
+{
+    let mut i = 0usize;
+    while i < basis.len() {
+        if (basis[i] as usize) >= columns { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn hint_domain(rhs: &[Scalar], basis: &[u32], columns: usize) -> bool
+    ensures { (result ≡ true) ↔ specs.HintDomain rhs.now basis.now columns }
+{
+    let m = basis.len();
+    if m == 0 || m > columns || columns >= 16384 || rhs.len() != m { return false; }
+    if m * (columns + 1) > 1048576 { return false; }
+    all_finite(rhs) && legal_ids(basis, columns)
+}
+
+fn can_prepare(rhs: &[Scalar], basis: &[u32], first: usize) -> bool
+    requires { length rhs.now ≡ length basis.now }
+    ensures { result ≡ specs.mayPrepare rhs.now basis.now first (length basis.now) }
+{
+    let mut ready = true;
+    let mut i = 0usize;
+    while i < basis.len() {
+        let x = rhs[i];
+        let id = basis[i] as usize;
+        ready = ready & !((x < -1e-6) | ((id >= first) & (x > 1e-6)));
+        i += 1;
+    }
+    ready
+}
+
+// 1 schedules preparation, 2 inspection, 3 inspection with a price
+// proposal, 4 inspection with an oversized price request. No code is a
+// feasibility verdict. Only the source LP can validate a proposal.
+pub fn phase_hint(rhs: &[Scalar], basis: &[u32], columns: u32, requested: bool) -> u32
+    ensures domain { (0 < result) ↔ specs.HintDomain rhs.now basis.now columns }
+    ensures exact { 0 < result → result ≡ specs.hintCode rhs.now basis.now columns requested }
+{
+    let cols = columns as usize;
+    if !hint_domain(rhs, basis, cols) { return 0; }
+    let m = basis.len();
+    if can_prepare(rhs, basis, cols - m) { return 1; }
+    if !requested { return 2; }
+    if m > 192 { 4 } else { 3 }
+}
+
+// Replay as a disjunction of reasons to inspect. This pass does not
+// call the planner or its row predicate.
+fn needs_inspection(rhs: &[Scalar], basis: &[u32], first: usize) -> bool
+    requires { length rhs.now ≡ length basis.now }
+    ensures { result ≡ not (specs.mayPrepare rhs.now basis.now first (length basis.now)) }
+{
+    let mut inspect = false;
+    let limit: Scalar = 1e-6;
+    let mut i = 0usize;
+    while i < basis.len() {
+        let artificial = !((basis[i] as usize) < first);
+        let x = rhs[i];
+        inspect = inspect | (artificial & (limit < x)) | (x < -1e-6);
+        i += 1;
+    }
+    inspect
+}
+
+pub fn review_hint(rhs: &[Scalar], basis: &[u32], columns: u32, requested: bool, code: u32) -> bool
+    ensures {
+        (result ≡ true) ↔ (specs.HintDomain rhs.now basis.now columns ×
+            (code ≡ specs.hintCode rhs.now basis.now columns requested))
+    }
+{
+    let cols = columns as usize;
+    if !hint_domain(rhs, basis, cols) { return false; }
+    let m = basis.len();
+    let inspect = needs_inspection(rhs, basis, cols - m);
+    if code == 1 { return !inspect; }
+    if !inspect { return false; }
+    if code == 2 { return !requested; }
+    requested & (((m <= 192) & (code == 3)) | ((m > 192) & (code == 4)))
+}
+
+fn accumulate(sum: Scalar, id: usize, first: usize, term: Scalar) -> Scalar
+    ensures { result ≡ specs.accumulate sum id first term }
+{
+    if id < first { sum } else { sum + term }
+}
+
+fn artificial(table: &[Scalar], basis: &[u32], width: usize, j: usize) -> Scalar
+    requires { (length basis.now ≤ 192) × (length basis.now < width) × (width ≤ 16384) }
+    requires { (length table.now ≡ length basis.now * width) × (j < length basis.now) }
+    ensures { result ≡ specs.artificial table.now basis.now width j (length basis.now) }
+{
+    let first = width - 1 - basis.len();
+    let mut sum: Scalar = 0.0;
+    let mut i = 0usize;
+    while i < basis.len() {
+        let base = crate::offset(i, width, basis.len());
+        sum = accumulate(sum, basis[i] as usize, first, table[base + first + j]);
+        i += 1;
+    }
+    sum
+}
+
+// This is only a candidate for the exact check against the original LP.
+// On refusal the caller discards the entire output, including any prefix.
+pub fn phase_prices(table: &[Scalar], basis: &[u32], prices: &mut [Scalar]) -> bool
+    ensures ready { result ≡ true ↔ specs.Priceable table.now basis.now (length prices.old) }
+    ensures exact {
+        result ≡ true → specs.Offered table.now basis.now prices.new
+            (length table.now / length basis.now) (length basis.now)
+    }
+{
+    let m = basis.len();
+    if m == 0 || m > 192 || prices.len() != m || table.len() > 1048576 { return false; }
+    let width = table.len() / m;
+    if width <= m || width > 16384 || m * width != table.len() { return false; }
+    if !legal_ids(basis, width - 1) { return false; }
+    let mut j = 0usize;
+    while j < m {
+        let sum = artificial(table, basis, width, j);
+        if !is_finite(sum) { return false; }
+        prices[j] = sum;
+        j += 1;
+    }
+    true
+}

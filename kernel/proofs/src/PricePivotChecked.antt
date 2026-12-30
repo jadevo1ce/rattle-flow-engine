@@ -1,0 +1,901 @@
+-- Signed prices use little-endian 32-bit words and a final sign.
+-- The represented integer is low - sign * 2^(32*w). A negative sign
+-- with a zero low part is invalid, even when its magnitude would be
+-- exactly a power of the radix.
+use PricePivotSpec as G
+use Flow.PricePivotValue as V
+use Flow.ChainPivotValue as C
+use Flow.FanPivotValue as D
+use Flow.FreePairValue as F
+use Flow.ChainPivotRun as U
+use Flow.FanPivotRun as Y
+use Flow.ExactPivotResult as R
+use Flow.Simplex as S
+use Flow.WidePivotResult as W
+use native.Int as Z
+from native.Int use ℤ, 𝟘, of_nat, nat_abs, linear, ring_laws, ◌+◌ as ◌+ᶻ◌, ◌-◌ as ◌-ᶻ◌,
+    ◌*◌ as ◌*ᶻ◌
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, max, log2, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bits use lt-log2_self, log2_self-le, two-pow-pos
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Decide use ℕ_discrete, dec_lt
+from native.List use length, get_or, get_or-set_same, get_or-set-ne,
+    length-append, get_or-append, get_or-append_right, take, take-length, take-suc
+from std.List use append_assoc, List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, cond, false≢true
+from std.Logic use inl, inr, ◌≢◌, ◌↔◌, ite, if_pos, if_neg
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, ◌∙◌, fun_ext
+
+abbrev pub signed : ℕ → ℕ → ℕ → ℤ
+signed u p s = of_nat u -ᶻ of_nat (p * s)
+
+abbrev pub read : G.Vec → ℕ → W.Vec
+read a w j = signed (G.value a w j) (G.power w) (G.sign a w j)
+
+abbrev pub Normal : G.Vec → ℕ → ℕ → Type 0
+Normal a w i =
+    ((j : ℕ) → j < w → G.at a (G.start w i + j) < G.radix) ×
+    (G.sign a w i ≤ 1) × (G.sign a w i ≡ 1 → 0 < G.value a w i)
+
+abbrev pub Packet : ℕ → ℕ → G.Vec → W.Vec → Type 0
+Packet n w a c = (length a ≡ n * (w + 1)) ×
+    ((i : ℕ) → i < n → Normal a w i) × ((i : ℕ) → i < n → read a w i ≡ c i)
+
+pub value : (n w : ℕ) (a : G.Vec) (c : W.Vec) → Packet n w a c →
+    (j : ℕ) → j < n → read a w j ≡ c j
+value n w a c packet = packet.2
+
+pub power : (w : ℕ) → G.power w ≡ 2 ^ (32 * w)
+power zero = refl
+power (suc w) = rw (power w,N.mul-suc 32 w,N.pow-add 2 (32 * w) 32) refl
+
+pub positive : (w : ℕ) → 0 < G.power w
+positive zero = omega
+positive (suc w) = omega only (positive w)
+
+pub below : (a : G.Vec) (p w : ℕ) →
+    ((j : ℕ) → j < w → G.at a (p + j) < G.radix) → G.low a p w < G.power w
+below a p zero h = omega
+below a p (suc w) h =
+    let less = below a p w (λ j hj. h j (omega hj)) in
+    let digit = G.at a (p + w) in
+    omega only (less,N.mul-le-mul_left (G.power w) (h w omega),N.mul-suc (G.power w) digit)
+
+pub limited : (a : G.Vec) (w i : ℕ) → Normal a w i → nat_abs (read a w i) < G.power w
+limited a w i h =
+    let low = below a (G.start w i) w h.0 in
+    elim (ℕ_discrete (G.sign a w i) 1) [
+       yes e ↦ rw (e,N.mul-one (G.power w)) (omega only (linear,low,h.2 e))
+     | no ne ↦ let z : G.sign a w i ≡ 0 = omega only (h.1,ne) in
+        rw (z,N.mul-zero (G.power w)) (omega only (linear,low)) ]
+
+pub signed-effect : (u s v t d e x p f : ℕ) →
+    x + p * (s * d + t * e) ≡ u * d + v * e + p * f →
+    signed x p f ≡ signed u p s *ᶻ of_nat d +ᶻ signed v p t *ᶻ of_nat e
+signed-effect u s v t d e x p f h =
+    let k : signed u p s *ᶻ of_nat d +ᶻ signed v p t *ᶻ of_nat e ≡
+        of_nat (u * d + v * e) -ᶻ of_nat (p * (s * d + t * e)) =
+          rw (Z.of_nat-add (u * d) (v * e),Z.of_nat-mul u d,Z.of_nat-mul v e,
+              Z.of_nat-mul p (s * d + t * e),Z.of_nat-add (s * d) (t * e),
+              Z.of_nat-mul s d,Z.of_nat-mul t e,Z.of_nat-mul p s,Z.of_nat-mul p t)
+             (simp ring_laws) in
+    rw k (omega only (linear,h))
+
+-- The machine sweep updates the destination in place. At each word
+-- the old low prefix is intact. Its OR accumulator is a witness that
+-- a sign of one cannot produce the excluded negative endpoint.
+abbrev Sweep : G.Stage → ℕ → ℕ → Type 0
+Sweep p dst w =
+    ((j : ℕ) → j < w → G.at p.0 (dst + j) < G.radix) ×
+    (p.2 ≡ true → 0 < G.low p.0 dst w)
+
+pub swept : (a : G.Vec) (src dst : ℕ) (t : G.Op) (w : ℕ) →
+    dst + w ≤ length a → Sweep (G.sweep a src dst t w) dst w
+swept a src dst t zero ok = ((λ j hj. absurd (omega hj)),λ bad. absurd (false≢true bad))
+swept a src dst t (suc k) ok =
+    let p = G.sweep a src dst t k in
+    let h = swept a src dst t k (omega ok) in
+    let z = G.digit (G.at p.0 (src + k)) (G.at p.0 (dst + k)) t.2 t.3 p.1 in
+    let d = z % G.radix in
+    let bound : dst + k < length p.0 = omega only (G.size a src dst t k,ok) in
+    ((λ j hj. elim (ℕ_discrete j k) [
+         yes e ↦ rw (e,get_or-set_same p.0 (dst + k) d 0 bound) (N.mod-lt z omega)
+       | no ne ↦ rw (get_or-set-ne p.0 (dst + k) (dst + j) d 0 (omega ne))
+                      (h.0 j (omega (ne,hj))) ]),
+     λ hit. rw (G.write p.0 dst k d bound)
+       (elim (dec_lt 0 d) [
+          yes gt ↦ omega only (N.mul-pos (positive k) gt)
+        | no le ↦ let old : p.2 ≡ true = grind_qf only (hit,le) in omega only (h.1 old) ]))
+
+pub normal : (a : G.Vec) (n w : ℕ) (t : G.Op) → length a ≡ n * (w + 1) →
+    G.Ready a n w t → Normal (G.step a w t) w t.1
+normal a n w t len ok =
+    let src = G.start w t.0 in let dst = G.start w t.1 in
+    let p = G.pass a w t in let hi = G.top a w t in let s = hi - p.1 in
+    let size : dst + w < length a =
+         omega only (len,ok.0.1,N.mul-le-mul_right (w + 1) ok.0.1) in
+    let h = swept a src dst t w (omega size) in
+    let wrote = get_or-set_same p.0 (dst + w) s 0 (omega only (size,G.size a src dst t w)) in
+    ((λ j hj. rw (get_or-set-ne p.0 (dst + w) (dst + j) s 0 (omega hj)) (h.0 j hj)),
+     omega only (wrote,ok.2),
+     λ neg. rw (G.before p.0 dst w s w omega) (h.1 (ok.3 (omega only (wrote,neg)))))
+
+pub other : (a : G.Vec) (w : ℕ) (t : G.Op) (i : ℕ) → i ≢ t.1 →
+    Normal a w i → Normal (G.step a w t) w i
+other a w t i d h =
+    ((λ j hj. rw (G.other-word a w t i j d (omega hj)) (h.0 j hj)),
+     rw (G.other-word a w t i w d omega) h.1,
+     λ neg. rw (G.other-low a w t i w d omega)
+       (h.2 (sym (G.other-word a w t i w d omega) ∙ neg)))
+
+pub effect : (a out : G.Vec) (w : ℕ) (t : G.Op) → G.Effect a out w t →
+    read out w ≡ V.apply t (read a w)
+effect a out w t e = fun_ext λ j.
+    let left = read a w t.0 *ᶻ of_nat t.2 +ᶻ read a w t.1 *ᶻ of_nat t.3 in
+    elim (ℕ_discrete j t.1) [
+       yes eq ↦ rw (if_pos (ℕ_discrete j t.1) eq left (read a w j),eq)
+           (signed-effect (G.value a w t.0) (G.sign a w t.0) (G.value a w t.1)
+                (G.sign a w t.1) t.2 t.3 _ _ _ e.0)
+     | no ne ↦ rw (if_neg (ℕ_discrete j t.1) ne left (read a w j),(e.1 j ne).0,(e.1 j ne).1) refl ]
+
+pub advance : (n w : ℕ) (a : G.Vec) (c : W.Vec) (t : G.Op) →
+    Packet n w a c → G.Ready a n w t → G.Effect a (G.step a w t) w t →
+    Packet n w (G.step a w t) (V.apply t c)
+advance n w a c t h ok e =
+    (G.same-length a w t ∙ h.0,
+     (λ i hi. elim (ℕ_discrete i t.1) [
+        yes d ↦ rw d (normal a n w t h.0 ok)
+      | no ne ↦ other a w t i ne (h.1 i hi) ]),
+     λ i hi. ap (λ f. f i) (effect _ _ _ _ e) ∙
+          ap₂ (λ x y. ite (ℕ_discrete i t.1) x y)
+             (ap₂ ◌+ᶻ◌ (ap (◌*ᶻ of_nat t.2) (h.2 t.0 ok.0.0))
+                       (ap (◌*ᶻ of_nat t.3) (h.2 t.1 ok.0.1))) (h.2 i hi))
+
+pub prefix : (n w : ℕ) (ops : List G.Op) (a : G.Vec) (c : W.Vec) (k : ℕ) →
+    Packet n w a c → k ≤ length ops → G.Safe a n w ops k → G.Replay a w ops k →
+    Packet n w (G.run a w ops k) (V.run (take k ops) c)
+prefix n w ops a c zero p le safe replay = p
+prefix n w ops a c (suc i) p le safe replay =
+    let h = prefix n w ops a c i p (omega le) safe.0 replay.0 in
+    rw (take-suc ops i (0,0,0,0) le,V.append (take i ops) [ G.cmd ops i ] c)
+       (advance n w _ _ _ h safe.1 replay.1)
+
+-- Exactly the three postconditions of price_pivot. The cost array may
+-- contain arbitrary partial writes on failure. No recovery consults it.
+abbrev pub Run : ℕ → ℕ → List G.Op → G.Vec → G.Vec → Bool → Type 0
+Run n w ops a out ok =
+    (ok ≡ true → G.Replay a w ops (length ops)) ×
+    (ok ≡ true → G.shape n w ops a) ×
+    (ok ≡ true → (out ≡ G.run a w ops (length ops)) × G.Safe a n w ops (length ops))
+
+pub exact : (n w : ℕ) (ops : List G.Op) (a out : G.Vec) (ok : Bool) (c : W.Vec) →
+    Packet n w a c → Run n w ops a out ok → ok ≡ true →
+    Packet n w out (V.run ops c)
+exact n w ops a out ok c p r hit =
+    let h = prefix n w ops a c (length ops) p omega (r.2 hit).1 (r.0 hit) in
+    rw (sym (r.2 hit).0,take-length ops) at h
+
+-- The host compares the complete signed value of each slot: not a
+-- residue, hash, or low word. It also rejects any noncanonical sign.
+abbrev pub unpack : G.Vec → ℕ → W.Vec
+unpack a w i =
+    let x = of_nat (G.value a w i) in
+    cond (eqb (G.sign a w i) 1) (x -ᶻ of_nat (2 ^ (32 * w))) x
+
+pub unpacked : (a : G.Vec) (w i : ℕ) → Normal a w i → unpack a w i ≡ read a w i
+unpacked a w i h = elim (ℕ_discrete (G.sign a w i) 1) [
+    yes e ↦ rw ((eqb-eq-true_iff _ _).1 e,e,N.mul-one (G.power w),power w) refl
+  | no ne ↦ let z : G.sign a w i ≡ 0 = omega only (h.1,ne) in
+        rw ((eqb-eq-false_iff _ _).1 ne,z,N.mul-zero (G.power w)) (omega only linear) ]
+
+abbrev pub Accepted : ℕ → ℕ → G.Vec → W.Vec → Type 0
+Accepted n w out ps = (length out ≡ n * (w + 1)) ×
+    ((i : ℕ) → i < n → Normal out w i × (unpack out w i ≡ ps i))
+
+pub accepted : (n w : ℕ) (out : G.Vec) (ps : W.Vec) →
+    Packet n w out ps ↔ Accepted n w out ps
+accepted n w out ps =
+    ((λ h. (h.0,λ i lt. (h.1 i lt,unpacked out w i (h.1 i lt) ∙ h.2 i lt))),
+     λ h. (h.0,(λ i lt. (h.1 i lt).0),
+        λ i lt. sym (unpacked out w i (h.1 i lt).0) ∙ (h.1 i lt).1))
+
+pub verified : (n w : ℕ) (out : G.Vec) (ps : W.Vec) → Accepted n w out ps →
+    (j : ℕ) → j < n → read out w j ≡ ps j
+verified n w out ps h = ((accepted n w out ps).1 h).2
+
+pub receipt : (n w : ℕ) (ops : List G.Op) (a out : G.Vec) (ok : Bool) (c : W.Vec) →
+    Packet n w a c → Run n w ops a out ok → ok ≡ true →
+    Accepted n w out (V.run ops c)
+receipt n w ops a out ok c p h hit = (accepted _ _ _ _).0 (exact n w ops a out ok c p h hit)
+
+pub data Response (n w : ℕ) (ps : W.Vec) : Type 0 where
+  retry : Response n w ps
+  accept : (out : G.Vec) → Accepted n w out ps → Response n w ps
+
+abbrev pub dispatch : (n w : ℕ) (ps : W.Vec) → Response n w ps → W.Vec
+dispatch n w ps retry = ps
+dispatch n w ps (accept out h) = unpack out w
+
+pub independent : (n w : ℕ) (ps : W.Vec) (r : Response n w ps) →
+    (i : ℕ) → i < n → dispatch n w ps r i ≡ ps i
+independent n w ps retry i lt = refl
+independent n w ps (accept out h) i lt = (h.1 i lt).1
+
+pub fallback : (n w : ℕ) (ops : List G.Op) (c : W.Vec) →
+    dispatch n w (V.run ops c) retry ≡ V.run ops c
+fallback n w ops c = refl
+
+abbrev pub bytes : ℕ → ℕ → ℕ → ℕ
+bytes n w k = 24 * k + 4 * (n * (w + 1))
+
+pub layout : (n w k : ℕ) → n ≤ 32 → w ≤ 256 → k ≤ 512 →
+    (bytes n w k ≤ 45184) ×
+    ((i : ℕ) → i < k → (24 * i + 8 ≡ 8 * (3 * i + 1)) ×
+     (24 * i + 16 ≡ 8 * (3 * i + 2)) × (24 * i + 16 + 8 ≤ 24 * k)) ×
+    ((j : ℕ) → j < n →
+      (24 * k + 4 * (G.start w j + w) + 4 ≤ bytes n w k) ×
+      ((r : ℕ) → r < w → G.start w j + r < G.start w j + w))
+layout n w k hn hw hk =
+    let le : w + 1 ≤ 257 = omega hw in
+    (omega only (hk,N.mul-le-mul hn le),(λ i hi. (omega,omega,omega hi)),
+      λ j hj. (omega only (N.mul-le-mul_right (w + 1) hj,N.suc-mul j (w + 1)),
+        λ r lt. omega lt))
+
+-- Grouping mirrors the host: one group per contraction. Every untouched
+-- target in a group reads the *previous* vector, so paying for the
+-- maximum growth once suffices, including in a fan of 31 peers.
+abbrev pub Tape : Type 0
+Tape = List G.Op
+abbrev pub Groups : Type 0
+Groups = List Tape
+
+abbrev pub Fresh : ℕ → Tape → Type 0
+Fresh j [] = Unit
+Fresh j (t ∷ ts) = (t.0 ≢ j) × (t.1 ≢ j) × Fresh j ts
+
+abbrev pub Batch : ℕ → Tape → Type 0
+Batch n [] = Unit
+Batch n (t ∷ ts) = G.legal n t × Fresh t.1 ts × Batch n ts
+
+abbrev pub Schedule : ℕ → Groups → Type 0
+Schedule n [] = Unit
+Schedule n (ts ∷ rest) = Batch n ts × (length ts ≤ n) × Schedule n rest
+
+abbrev pub flatten : Groups → Tape
+flatten [] = []
+flatten (ts ∷ rest) = ts ++ flatten rest
+
+abbrev pub growth : Tape → ℕ
+growth [] = 0
+growth (t ∷ ts) = max (t.2 + t.3 - 1) (growth ts)
+
+abbrev pub extras : Groups → ℕ
+extras [] = 0
+extras (ts ∷ rest) = suc (log2 (growth ts)) + extras rest
+
+abbrev pub peak : W.Vec → ℕ → ℕ
+peak c zero = 0
+peak c (suc i) = max (nat_abs (c i)) (peak c i)
+
+abbrev pub bits : ℕ → W.Vec → Groups → ℕ
+bits n c gs = suc (log2 (peak c n)) + extras gs
+
+abbrev pub words : ℕ → W.Vec → Groups → ℕ
+words n c gs = (bits n c gs + 31) / 32
+
+abbrev pub Bound : ℕ → W.Vec → ℕ → Type 0
+Bound n c u = (i : ℕ) → i < n → nat_abs (c i) < 2 ^ u
+
+abbrev pub Space : ℕ → W.Vec → ℕ → Tape → Type 0
+Space n c u [] = Bound n c u
+Space n c u (t ∷ ts) = Bound n c u × Space n (V.apply t c) u ts
+
+pub top : (c : W.Vec) (n i : ℕ) → i < n → nat_abs (c i) ≤ peak c n
+top c zero i h = absurd (omega h)
+top c (suc n) i h = elim (ℕ_discrete i n) [
+       yes e ↦ rw e omega
+     | no ne ↦ omega only (top c n i (omega (h,ne))) ]
+
+pub log-bound : (x k : ℕ) → 0 < k → x < 2 ^ k → suc (log2 x) ≤ k
+log-bound zero k pos cap = omega only pos
+log-bound (suc x) k pos cap = elim (dec_lt (log2 (suc x)) k) [
+      yes lt ↦ lt
+    | no ge ↦ let le : k ≤ log2 (suc x) = omega only ge in
+        let lo = N.le_trans (N.pow-le-pow_right {n = 2} omega le)
+                            (log2_self-le (suc x) omega) in
+        absurd (omega only (lo,cap)) ]
+
+pub growth-limit : (n : ℕ) (ts : Tape) → Batch n ts → growth ts < 2 ^ 64
+growth-limit n [] h = omega
+growth-limit n (t ∷ ts) h =
+    omega only (h.0.2,h.0.3,growth-limit n ts h.2)
+
+pub total-limit : (n : ℕ) (gs : Groups) → Schedule n gs →
+    (extras gs ≤ 64 * length gs) × (length (flatten gs) ≤ n * length gs)
+total-limit n [] h = (omega,omega)
+total-limit n (ts ∷ gs) h =
+    let ih = total-limit n gs h.2 in
+    (omega only (ih.0,N.mul-suc 64 (length gs),log-bound _ 64 omega (growth-limit _ _ h.0)),
+     omega only (ih.1,length-append ts (flatten gs),h.1,N.mul-suc n (length gs)))
+
+pub capacity : (n : ℕ) (c : W.Vec) (gs : Groups) →
+    n ≤ 32 → peak c n < 2 ^ 4096 → length gs ≤ 16 → Schedule n gs →
+    (length (flatten gs) ≤ 512) × (0 < words n c gs) × (words n c gs ≤ 160) ×
+    (bits n c gs ≤ 32 * words n c gs) × (32 * words n c gs ≤ 5120)
+capacity n c gs hn hc len h =
+    let a = total-limit n gs h in let u = bits n c gs in
+    let bits0 = log-bound _ 4096 omega hc in
+    let round = N.div-add-mod (u + 31) 32 in
+    let upper : u ≤ 5120 = omega only (bits0,len,a.0) in
+    let ceil : u ≤ 32 * words n c gs =
+          omega only (round,N.mod-lt (u + 31) {m = 32} omega) in
+    (omega only (a.1,N.mul-le-mul hn len),omega only ceil,
+        omega only (upper,round),ceil,omega only (upper,round))
+
+pub merge-bound : (x y : ℤ) (l k u g : ℕ) →
+    nat_abs x < 2 ^ u → nat_abs y < 2 ^ u → l + k ≤ 2 ^ g →
+    nat_abs (x *ᶻ of_nat l +ᶻ y *ᶻ of_nat k) < 2 ^ (u + g)
+merge-bound x y l k u g hx hy scale =
+    let p = max (nat_abs x) (nat_abs y) in
+    let pm : p < 2 ^ u = omega only (hx,hy) in
+    let out : p * (l + k) < 2 ^ (u + g) =
+        rw (N.pow-add 2 u g) (N.lt_of_le_of_lt (N.mul-le-mul_left p scale)
+            (N.mul-lt-mul_of_pos_right pm (two-pow-pos g))) in
+    let x0 = Z.nat_abs-mul x (of_nat l) ∙ ap (nat_abs x *◌) (Z.nat_abs-of_nat l) in
+    let y0 = Z.nat_abs-mul y (of_nat k) ∙ ap (nat_abs y *◌) (Z.nat_abs-of_nat k) in
+    let upper = Z.nat_abs-add-le (x *ᶻ of_nat l) (y *ᶻ of_nat k) in
+    omega only (upper,x0,y0,out,N.mul-add p l k,
+      N.mul-le-mul_right l (N.le-max_left (nat_abs x) (nat_abs y)),
+      N.mul-le-mul_right k (N.le-max_right (nat_abs x) (nat_abs y)))
+
+abbrev Inputs : Tape → W.Vec → ℕ → Type 0
+Inputs [] c u = Unit
+Inputs (t ∷ ts) c u =
+    (nat_abs (c t.0) < 2 ^ u) × (nat_abs (c t.1) < 2 ^ u) × Inputs ts c u
+
+inputs : (n : ℕ) (ts : Tape) (c : W.Vec) (u : ℕ) →
+    Batch n ts → Bound n c u → Inputs ts c u
+inputs n [] c u h fits = tt
+inputs n (t ∷ ts) c u h fits =
+    (fits t.0 h.0.0,fits t.1 h.0.1,inputs n ts c u h.2 fits)
+
+retained : (t : G.Op) (ts : Tape) (c : W.Vec) (u : ℕ) →
+    Fresh t.1 ts → Inputs ts c u → Inputs ts (V.apply t c) u
+retained t [] c u fresh h = tt
+retained t (p ∷ ps) c u fresh h =
+    (rw (V.miss t c p.0 fresh.0) h.0,rw (V.miss t c p.1 fresh.1) h.1,
+       retained t ps c u fresh.2 h.2)
+
+within : (n : ℕ) (c : W.Vec) (u upper : ℕ) →
+    Bound n c u → u ≤ upper → Bound n c upper
+within n c u upper h le i hi =
+    N.lt_of_lt_of_le (h i hi) (N.pow-le-pow_right {n = 2} omega le)
+
+room : (n : ℕ) (ts : Tape) (c : W.Vec) (u g : ℕ) →
+    Batch n ts → growth ts < 2 ^ g → Inputs ts c u → Bound n c (u + g) →
+    Space n c (u + g) ts
+room n [] c u g plan cap h strong = strong
+room n (t ∷ ts) c u g plan cap h strong =
+    (strong,room n ts (V.apply t c) u g plan.2 (omega only cap)
+         (retained t ts c u plan.1 h.2) (λ j hj. elim (ℕ_discrete j t.1) [
+             yes e ↦ rw (e,V.hit t c)
+                 (merge-bound _ _ t.2 t.3 u g h.0 h.1 (omega only cap))
+           | no ne ↦ rw (V.miss t c j ne) (strong j hj) ]))
+
+pub batch : (n : ℕ) (ts : Tape) (c : W.Vec) (u : ℕ) →
+    Batch n ts → Bound n c u → Space n c (u + suc (log2 (growth ts))) ts
+batch n ts c u h fits = room n ts c u _ h (lt-log2_self (growth ts)) (inputs n ts c u h fits)
+    (within n c u _ fits omega)
+
+final : (n : ℕ) (ts : Tape) (c : W.Vec) (u : ℕ) →
+    Space n c u ts → Bound n (V.run ts c) u
+final n [] c u h = h
+final n (t ∷ ts) c u h = final n ts (V.apply t c) u h.1
+
+join : (n : ℕ) (ts rest : Tape) (c : W.Vec) (u v : ℕ) →
+    Space n c u ts → u ≤ v → Space n (V.run ts c) v rest → Space n c v (ts ++ rest)
+join n [] rest c u v h le r = r
+join n (t ∷ ts) rest c u v h le r =
+    (within n c u v h.0 le,join n ts rest (V.apply t c) u v h.1 le r)
+
+pub space : (n : ℕ) (gs : Groups) (c : W.Vec) (u v : ℕ) →
+    Schedule n gs → Bound n c u → u + extras gs ≤ v → Space n c v (flatten gs)
+space n [] c u v plan fits le = within n c u v fits (omega le)
+space n (ts ∷ rest) c u v plan fits le =
+    let u' = u + suc (log2 (growth ts)) in
+    let h = batch n ts c u plan.0 fits in
+    join n ts (flatten rest) c u' v h (omega only le)
+       (space n rest (V.run ts c) u' v plan.2 (final n ts c u' h) (omega only le))
+
+pub width : (n : ℕ) (c : W.Vec) (gs : Groups) →
+    Schedule n gs → Space n c (32 * words n c gs) (flatten gs)
+width n c gs h =
+    let u = bits n c gs in
+    let le : u ≤ 32 * words n c gs =
+        omega only (N.div-add-mod (u + 31) 32,N.mod-lt (u + 31) {m = 32} omega) in
+    space n gs c (suc (log2 (peak c n))) _ h
+       (λ i lt. N.lt_of_le_of_lt (top c n i lt) (lt-log2_self (peak c n))) le
+
+pub limits : (n : ℕ) (c : W.Vec) (gs : Groups) →
+    n ≤ 32 → peak c n < 2 ^ 4096 → length gs ≤ 16 → Schedule n gs →
+    Space n c 5120 (flatten gs) × Space n c 8192 (flatten gs)
+limits n c gs hn hc len h =
+    let cap = capacity n c gs hn hc len h in
+    let fit : Bound n c (suc (log2 (peak c n))) =
+        λ i lt. N.lt_of_le_of_lt (top c n i lt) (lt-log2_self (peak c n)) in
+    (space n gs c _ _ h fit (omega only (cap.3,cap.4)),
+     space n gs c _ _ h fit (omega only (cap.3,cap.4)))
+
+pub at-step : (n : ℕ) (c : W.Vec) (ts : Tape) (u : ℕ) →
+    Space n c u ts → (k : ℕ) → k ≤ length ts → Bound n (V.run (take k ts) c) u
+at-step n c [] u h zero le = h
+at-step n c [] u h (suc k) le = absurd (omega le)
+at-step n c (t ∷ ts) u h zero le = h.0
+at-step n c (t ∷ ts) u h (suc k) le = at-step n (V.apply t c) ts u h.1 k (omega le)
+
+-- A group ends in the source clear. Derive independence within each
+-- group from the two algorithms' actual instruction lists. An earlier
+-- destination is allowed to become the source of a later group.
+abbrev pub Small : Tape → Type 0
+Small [] = Unit
+Small (t ∷ ts) = (t.2 < 2 ^ 63) × (t.3 < 2 ^ 63) × Small ts
+
+split : (xs ys : Tape) → Small (xs ++ ys) → Small xs × Small ys
+split [] ys h = (tt,h)
+split (x ∷ xs) ys h = let s = split xs ys h.2 in ((h.0,h.1,s.0),s.1)
+
+snoc : (xs : Tape) (t : G.Op) (n : ℕ) → Small xs → G.legal n t → Small (xs ++ [ t ])
+snoc [] t n h le = (le.2,le.3,tt)
+snoc (x ∷ xs) t n h le = (h.0,h.1,snoc xs t n h.2 le)
+
+pub small : (a : G.Vec) (n w : ℕ) (ts : Tape) (k : ℕ) →
+    k ≤ length ts → G.Safe a n w ts k → Small (take k ts)
+small a n w ts zero le h = tt
+small a n w ts (suc i) le h = rw (take-suc ts i (0,0,0,0) le)
+    (snoc (take i ts) (G.cmd ts i) n (small a n w ts i (omega le) h.0) h.1.0)
+
+pub factors : (n w : ℕ) (ts : Tape) (a out : G.Vec) (ok : Bool) →
+    Run n w ts a out ok → ok ≡ true → Small ts
+factors n w ts a out ok r hit = rw (take-length ts) at (small a n w ts _ omega (r.2 hit).1)
+
+clear : (n i : ℕ) → i < n → G.legal n (V.clear i)
+clear n i h = (h,h,omega,omega,(λ _. (refl,refl)),λ ne. absurd (ne refl))
+
+abbrev pub chains : List C.Step → Groups
+chains [] = []
+chains (e ∷ es) = V.chain-step e ∷ chains es
+
+pub chain-ops : (es : List C.Step) →
+    (flatten (chains es) ≡ V.chain es) × (length (chains es) ≡ length es)
+chain-ops [] = (refl,refl)
+chain-ops (e ∷ es) =
+    let h = chain-ops es in (ap (V.chain-step e ++◌) h.0,ap suc h.1)
+
+abbrev Axes : ℕ → List ℕ → Type 0
+Axes n js = (j : ℕ) → S.Present j js → j < n
+
+axes : (n x : ℕ) (js : List ℕ) → Axes n js → Axes n (F.omit x js)
+axes n x js h j p = h j ((F.kept x j js).0 p).0
+
+pub chain : (n : ℕ) (rs js : List ℕ) (M : W.Mat) (b : W.Vec) (es : List C.Step) →
+    Axes n js → U.Trace rs js M b es → Small (V.chain es) → Schedule n (chains es)
+chain n rs js M b [] cols h fits = tt
+chain n rs js M b (e ∷ es) cols h fits =
+    let u = h.0 in let x = cols e.1 u.1 in let y = cols e.2 u.2 in
+    let t : G.Op = (e.1,e.2,nat_abs e.3,nat_abs e.4) in
+    let valid : G.legal n t = (x,y,fits.0,fits.1,(λ eq. absurd (u.3 eq)),
+                        λ _. (omega only (linear,u.6.0),omega only (linear,u.6.1))) in
+    ((valid,(u.3,u.3,tt),(clear n e.1 x,tt,tt)),omega only (h.1,y),
+      chain n (F.omit e.0 rs) (F.omit e.1 js) (C.matrix e M) b es
+          (axes n e.1 js cols) h.2 fits.2.2)
+
+abbrev pub fans : List ℕ → W.Mat → List D.Step → Groups
+fans js M [] = []
+fans js M (e ∷ es) =
+    V.fan-step js M e ∷ fans (F.omit e.1 js) (D.matrix e M) es
+
+pub fan-ops : (js : List ℕ) (M : W.Mat) (es : List D.Step) →
+    (flatten (fans js M es) ≡ V.fan js M es) × (length (fans js M es) ≡ length es)
+fan-ops js M [] = (refl,refl)
+fan-ops js M (e ∷ es) =
+    let h = fan-ops (F.omit e.1 js) (D.matrix e M) es in
+    (ap (V.fan-step js M e ++◌) h.0,ap suc h.1)
+
+pub scatter : (n x : ℕ) (weights : W.Vec) (js : List ℕ) (tail : Tape) →
+    x < n → U.Ordered js → Axes n js → ((i : ℕ) → S.Present i js → i ≢ x) →
+    ((i : ℕ) → S.Present i js → Fresh i tail) → Batch n tail →
+    Small (V.scatter x weights js) →
+    Batch n (V.scatter x weights js ++ tail) × (length (V.scatter x weights js) ≤ length js)
+scatter n x weights [] tail hx ord cols ex fresh h fits = (h,omega)
+scatter n x weights (j ∷ js) tail hx ord cols ex fresh h fits =
+    let s = V.scatter x weights js in let a = weights j in
+    let next = V.send x j a in let t : G.Op = (x,j,nat_abs a,1) in
+    let both = split s next fits in
+    let setup : Batch n (next ++ tail) × ((k : ℕ) → S.Present k js → Fresh k (next ++ tail))
+                   × (length next ≤ 1) =
+        elim (Z.ℤ_discrete a 𝟘) [
+          yes z ↦ rw (if_pos {C = Tape} (Z.ℤ_discrete a 𝟘) z [] [ t ])
+                     (h,(λ k p. fresh k (inr p)),omega)
+        | no ne ↦
+          let present : S.Present j (j ∷ js) = inl refl in
+          let different : x ≢ j = λ e. ex j present (sym e) in
+          let len = if_neg {C = Tape} (Z.ℤ_discrete a 𝟘) ne [] [ t ] in
+          let u = rw len at both.1 in
+          let law : G.legal n t =
+             (hx,cols j present,u.0,u.1,(λ e. absurd (different e)),
+                λ _. (omega only (linear,ne),omega)) in
+          rw len ((law,fresh j present,h),
+               (λ k p. ((λ e. ex k (inr p) (sym e)),omega only (ord.0 k p),fresh k (inr p))),omega) ] in
+    let lower = scatter n x weights js (next ++ tail) hx ord.1
+         (λ k p. cols k (inr p)) (λ k p. ex k (inr p)) setup.1 setup.0 both.0 in
+    (rw (append_assoc s next tail) lower.0,omega only (lower.1,setup.2,length-append s next))
+
+pub fan : (n : ℕ) (rs js : List ℕ) (M : W.Mat) (b : W.Vec) (es : List D.Step) →
+    U.Ordered js → length js ≤ n → Axes n js → Y.Trace rs js M b es →
+    Small (V.fan js M es) → Schedule n (fans js M es)
+fan n rs js M b [] dj len cols h fits = tt
+fan n rs js M b (e ∷ es) dj len cols h fits =
+    let x = e.1 in let ks = F.omit x js in let next = D.matrix e M in
+    let hx = cols x h.0.1 in let d = U.order x js dj in let axs = axes n x js cols in
+    let bound = U.shorter x js dj h.0.1 in
+    let both = split (V.fan-step js M e) (V.fan ks next es) fits in
+    let tail = [ V.clear x ] in let ws = D.weight e M in
+    let ex : (j : ℕ) → S.Present j ks → j ≢ x = λ j p. ((F.kept x j js).0 p).1 in
+    let row = scatter n x ws ks tail hx d axs ex
+        (λ j p. ((λ u. ex j p (sym u)),(λ u. ex j p (sym u)),tt))
+        (clear n x hx,tt,tt) (split (V.scatter x ws ks) tail both.0).0 in
+    (row.0,omega only (row.1,length-append (V.scatter x ws ks) tail,bound,len),
+      fan n (F.omit e.0 rs) ks next b es d (omega only (bound,len)) axs h.1 both.1)
+
+pub chain-limit : (m n : ℕ) (M : W.Mat) (b : W.Vec) (es : List C.Step) (c : W.Vec) →
+    U.Trace (R.columns m) (R.columns n) M b es → Small (V.chain es) →
+    n ≤ 32 → peak c n < 2 ^ 4096 → length es ≤ 16 →
+    Space n c 5120 (V.chain es) × Space n c 8192 (V.chain es)
+chain-limit m n M b es c h fits hn hc len =
+    let s = chain n (R.columns m) (R.columns n) M b es (λ j. (F.range n j).0) h fits in
+    let e = chain-ops es in
+    rw e.0 at (limits n c (chains es) hn hc (omega only (e.1,len)) s)
+
+pub fan-limit : (m n : ℕ) (M : W.Mat) (b : W.Vec) (es : List D.Step) (c : W.Vec) →
+    Y.Trace (R.columns m) (R.columns n) M b es → Small (V.fan (R.columns n) M es) →
+    n ≤ 32 → peak c n < 2 ^ 4096 → length es ≤ 16 →
+    Space n c 5120 (V.fan (R.columns n) M es) × Space n c 8192 (V.fan (R.columns n) M es)
+fan-limit m n M b es c h fits hn hc len =
+    let js = R.columns n in
+    let s = fan n (R.columns m) js M b es (U.columns n)
+               (omega only (U.count n)) (λ j. (F.range n j).0) h fits in
+    let e = fan-ops js M es in
+    rw e.0 at (limits n c (fans js M es) hn hc (omega only (e.1,len)) s)
+
+-- Explicit little-endian encoder. The omitted high words of a short
+-- magnitude encode as zeroes. Its sign word occupies index w.
+abbrev pub raw : ℤ → ℕ → ℕ
+raw x w = cond (Z.ltb x 𝟘) (G.power w - nat_abs x) (nat_abs x)
+
+abbrev pub sign : ℤ → ℕ
+sign x = cond (Z.ltb x 𝟘) 1 0
+
+abbrev pub limb : ℕ → ℕ → ℕ
+limb x j = x / G.power j % G.radix
+
+abbrev pub slot : ℤ → ℕ → ℕ → ℕ
+slot x w j = cond (eqb j w) (sign x) (limb (raw x w) j)
+
+abbrev write : (ℕ → ℕ) → ℕ → G.Vec
+write f zero = []
+write f (suc k) = write f k ++ [ f k ]
+
+abbrev pub pack : ℕ → ℕ → W.Vec → G.Vec
+pack n w c = write (λ r. slot (c (r / (w + 1))) w (r % (w + 1))) (n * (w + 1))
+
+size : (f : ℕ → ℕ) (k : ℕ) → length (write f k) ≡ k
+size f zero = refl
+size f (suc i) = omega only (size f i,length-append (write f i) [ f i ])
+
+stored : (f : ℕ → ℕ) (k i : ℕ) → i < k → G.at (write f k) i ≡ f i
+stored f zero i lt = absurd (omega lt)
+stored f (suc k) i lt =
+    let len = size f k in
+    elim (ℕ_discrete i k) [
+       no d ↦ get_or-append (write f k) [ f k ] 0 i (omega only (d,lt,len)) ∙
+          stored f k i (omega only (lt,d))
+     | yes eq ↦ let pos : i - length (write f k) ≡ 0 = omega only (eq,len) in
+          get_or-append_right (write f k) [ f k ] 0 i (omega only (eq,len)) ∙
+          ap (λ r. get_or [ f k ] r 0) pos ∙ ap f (sym eq) ]
+
+pub location : (n w : ℕ) (c : W.Vec) (i j : ℕ) → i < n → j ≤ w →
+    G.at (pack n w c) (G.start w i + j) ≡ slot (c i) w j
+location n w c i j hi hj =
+    let stride = w + 1 in
+    let bound : i * stride + j < n * stride =
+        omega only (N.mul-le-mul_right stride hi,N.suc-mul i stride,hj) in
+    let col : (i * stride + j) / stride ≡ i =
+        rw (N.mul-add-div_right {m = stride} omega i j,N.div-eq_of_lt {n = j} {m = stride} (omega hj)) omega in
+    let pos : (i * stride + j) % stride ≡ j =
+        rw (N.add_comm (i * stride) j,N.add-mul-mod_self_right j i stride)
+            (N.mod-eq_of_lt (omega hj)) in
+    let f = λ (r : ℕ). slot (c (r / stride)) w (r % stride) in
+    stored f _ _ bound ∙ ap₂ (λ p q. slot (c p) w q) col pos
+
+pub peel : (a : G.Vec) (p w x : ℕ) →
+    ((j : ℕ) → j < w → G.at a (p + j) ≡ limb x j) →
+    G.low a p w + G.power w * (x / G.power w) ≡ x
+peel a p zero x h = omega only (N.div-one x)
+peel a p (suc k) x h =
+    let r = G.power k in let z = x / r in
+    let prev = peel a p k x (λ j lt. h j (omega lt)) in
+    let eq = ap (λ d. r * d) (N.div-add-mod z G.radix) in
+    rw (h k omega,sym (N.div-div-eq-div-mul x r G.radix))
+        (omega only (prev,eq,N.mul-add r (G.radix * (z / G.radix)) (z % G.radix),
+            N.mul_assoc r G.radix (z / G.radix)))
+
+pub raw-law : (x : ℤ) (w : ℕ) → nat_abs x < G.power w →
+    (sign x ≤ 1) × (sign x ≡ 1 → 0 < raw x w) × (raw x w < G.power w) ×
+    (signed (raw x w) (G.power w) (sign x) ≡ x)
+raw-law x w h = elim (Z.≤-or-< 𝟘 x) [
+   inl ge ↦ rw ((Z.ltb-eq-false_iff _ _).1 ge)
+       (omega,(λ bad. absurd (omega bad)),h,omega only (linear,ge))
+ | inr lt ↦ rw ((Z.ltb-eq-true_iff _ _).1 lt)
+       (omega,(λ _. omega only h),omega only (linear,h,lt),omega only (linear,h,lt)) ]
+
+pub encoded : (n w : ℕ) (c : W.Vec) → Bound n c (32 * w) → Packet n w (pack n w c) c
+encoded n w c fit = (size _ _,(λ i hi. (entry i hi).0),λ i hi. (entry i hi).1)
+  where
+    entry : (i : ℕ) → i < n → Normal (pack n w c) w i × (read (pack n w c) w i ≡ c i)
+    entry i hi =
+        let q = raw (c i) w in let a = pack n w c in
+        let d : (j : ℕ) → j < w → G.at a (G.start w i + j) ≡ limb q j =
+             λ j hj. location n w c i j hi (omega hj) ∙
+                    (rw ((eqb-eq-false_iff j w).1 (omega hj)) refl) in
+        let bit : G.sign a w i ≡ sign (c i) = location n w c i w hi omega ∙
+             (rw ((eqb-eq-true_iff w w).1 refl) refl) in
+        let law = raw-law (c i) w (rw (power w) (fit i hi)) in
+        let low : G.value a w i ≡ q = omega only
+            (peel a (G.start w i) w q d,ap (G.power w *◌) (N.div-eq_of_lt law.2),N.mul-zero (G.power w)) in
+        (((λ j hj. rw (d j hj) (N.mod-lt _ omega)),rw bit law.0,
+              λ neg. rw low (law.1 (sym bit ∙ neg))),rw (low,bit) law.3)
+
+-- Conversely an exact answer strictly inside the word range forces
+-- every carry guard in the mathematical specification. The bound is
+-- strict on the negative side, precisely because a zero low part with
+-- sign one is not a valid price.
+pub carry : (p x c h : ℕ) → x < p → nat_abs (of_nat (x + p * c) -ᶻ of_nat (p * h)) < p →
+    (c ≤ h) × (h ≤ c + 1) × (h ≢ c → 0 < x)
+carry p x c h small fit =
+    let a : c ≤ h = elim (dec_lt h c) [
+        yes lt ↦ absurd (omega only (linear,fit,N.mul-le-mul_left p lt,N.mul-suc p h))
+      | no ge ↦ omega ge ] in
+    let b : h ≤ c + 1 = elim (dec_lt (suc c) h) [
+        yes lt ↦ absurd (omega only (linear,fit,small,N.mul-le-mul_left p lt,
+                        N.mul-suc p c,N.mul-suc p (suc c)))
+      | no ge ↦ omega ge ] in
+    (a,b,λ ne. let k : h ≡ suc c = omega only (a,b,ne) in
+      omega only (linear,fit,ap (p *◌) k,N.mul-suc p c))
+
+pub hit : (a : G.Vec) (src dst : ℕ) (t : G.Op) (k : ℕ) →
+    dst + k ≤ length a → let p = G.sweep a src dst t k in
+    0 < G.low p.0 dst k → p.2 ≡ true
+hit a src dst t zero le gt = absurd (omega gt)
+hit a src dst t (suc k) le gt =
+    let p = G.sweep a src dst t k in
+    let d = G.digit (G.at p.0 (src + k)) (G.at p.0 (dst + k)) t.2 t.3 p.1 % G.radix in
+    let bound : dst + k < length p.0 = omega only (G.size a src dst t k,le) in
+    elim (dec_lt 0 d) [
+       yes pos ↦ grind_qf only pos
+     | no nonpos ↦ let z : d ≡ 0 = omega nonpos in
+         let prev : 0 < G.low p.0 dst k =
+           omega only (gt,G.write p.0 dst k d bound,ap (G.power k *◌) z,N.mul-zero (G.power k)) in
+         rw (hit a src dst t k (omega le) prev) refl ]
+
+pub ready : (n w : ℕ) (a : G.Vec) (c : W.Vec) (t : G.Op) →
+    Packet n w a c → G.legal n t → nat_abs (V.apply t c t.1) < 2 ^ (32 * w) →
+    G.Ready a n w t
+ready n w a c t p legal fits =
+    let src = G.start w t.0 in let dst = G.start w t.1 in
+    let bound : dst + w ≤ length a =
+        omega only (p.0,legal.1,N.mul-le-mul_right (w + 1) legal.1) in
+    let pass = G.pass a w t in let x = G.low pass.0 dst w in
+    let y = x + G.power w * pass.1 in
+    let low = below _ _ _ (swept a src dst t w bound).0 in
+    let sum = G.low-carry a src dst t w (omega only bound) (G.separate t.0 t.1 w) in
+    let eq : V.apply t c t.1 ≡ signed y (G.power w) (G.top a w t) =
+      V.hit t c ∙ ap₂ ◌+ᶻ◌
+        (ap (◌*ᶻ of_nat t.2) (sym (p.2 t.0 legal.0)))
+        (ap (◌*ᶻ of_nat t.3) (sym (p.2 t.1 legal.1))) ∙
+      sym (signed-effect _ _ _ _ _ _ _ _ _ (omega only sum)) in
+    let fit : nat_abs (signed y (G.power w) (G.top a w t)) < G.power w =
+       rw (eq,sym (power w)) at fits in
+    let h = carry (G.power w) x pass.1 (G.top a w t) low fit in
+    (legal,h.0,h.1,λ ne. hit a src dst t w bound (h.2 ne))
+
+abbrev pub Legal : ℕ → Tape → Type 0
+Legal n [] = Unit
+Legal n (t ∷ ts) = G.legal n t × Legal n ts
+
+legal-add : (n : ℕ) (ts ops : Tape) → Batch n ts → Legal n ops → Legal n (ts ++ ops)
+legal-add n [] ops h r = r
+legal-add n (t ∷ ts) ops h r = (h.0,legal-add n ts ops h.2 r)
+
+pub legal : (n : ℕ) (gs : Groups) → Schedule n gs → Legal n (flatten gs)
+legal n [] h = tt
+legal n (ts ∷ gs) h = legal-add n ts _ h.0 (legal n gs h.2)
+
+pub command : (n : ℕ) (ts : Tape) (i : ℕ) → Legal n ts → i < length ts → G.legal n (G.cmd ts i)
+command n [] i h lt = absurd (omega only lt)
+command n (t ∷ ts) zero h lt = h.0
+command n (t ∷ ts) (suc i) h lt = command n ts i h.1 (omega only lt)
+
+pub safe : (n w : ℕ) (a : G.Vec) (c : W.Vec) (ts : Tape) →
+    Packet n w a c → Legal n ts → Space n c (32 * w) ts →
+    (k : ℕ) → k ≤ length ts → G.Safe a n w ts k
+safe n w a c ts p law h zero le = refl
+safe n w a c ts p law h (suc k) le =
+    let prev = safe n w a c ts p law h k (omega le) in
+    let u = prefix n w ts a c k p (omega le) prev (G.replay a n w ts k p.0 prev).1 in
+    let t = G.cmd ts k in let valid = command n ts k law le in
+    let g = at-step n c ts (32 * w) h (suc k) le t.1 valid.1 in
+    let f = rw (take-suc ts k (0,0,0,0) le,V.append (take k ts) [ t ] c) at g in
+    (prev,ready n w _ _ t u valid f)
+
+-- Machine limits of each multiply-accumulate, even if both source
+-- words, both factors and the incoming carry take their largest values.
+pub mac : (x y l k c : ℕ) →
+    x < G.radix → y < G.radix → l < 2 ^ 63 → k < 2 ^ 63 → c < 2 ^ 64 →
+    let z = G.digit x y l k c in
+      (z < 2 ^ 96) × (z / G.radix < 2 ^ 64) × (z % G.radix < 2 ^ 32) ×
+      (G.radix * (z / G.radix) + z % G.radix ≡ z)
+mac x y l k c hx hy hl hk hc =
+    let u = N.mul-le-mul {n₁ = x} {m₁ = l} {n₂ = 4294967295} {m₂ = 9223372036854775807}
+                (omega hx) (omega hl) in
+    let v = N.mul-le-mul {n₁ = y} {m₁ = k} {n₂ = 4294967295} {m₂ = 9223372036854775807}
+                (omega hy) (omega hk) in
+    let z = G.digit x y l k c in
+    let bound : z < 2 ^ 96 = omega only (u,v,hc) in
+    (bound,omega only (bound,N.mul-div-le z G.radix),N.mod-lt z omega,N.div-add-mod z G.radix)
+
+pub quick : (x y l k c : ℕ) →
+    x < G.radix → y < G.radix → l < 2 ^ 31 → k < 2 ^ 31 → c < G.radix →
+    G.digit x y l k c < 2 ^ 64
+quick x y l k c hx hy hl hk hc =
+    let u = N.mul-le-mul {n₁ = x} {m₁ = l} {n₂ = 4294967295} {m₂ = 2147483647}
+                (omega hx) (omega hl) in
+    let v = N.mul-le-mul {n₁ = y} {m₁ = k} {n₂ = 4294967295} {m₂ = 2147483647}
+                (omega hy) (omega hk) in
+    omega only (u,v,hc)
+
+pub carry-limit : (a : G.Vec) (n w : ℕ) (c : W.Vec) (t : G.Op) →
+    Packet n w a c → G.legal n t → (j : ℕ) → j ≤ w →
+    (G.sweep a (G.start w t.0) (G.start w t.1) t j).1 < 2 ^ 64
+carry-limit a n w c t h law zero le = omega
+carry-limit a n w c t h law (suc j) le =
+    let src = G.start w t.0 in let dst = G.start w t.1 in
+    let p = G.sweep a src dst t j in
+    let sep = G.separate t.0 t.1 w in
+    let x = G.untouched a src dst t j (src + j) (omega only (sep,le)) in
+    let y = G.untouched a src dst t j (dst + j) (inr omega) in
+    rw (x,y) (mac _ _ t.2 t.3 p.1 ((h.1 t.0 law.0).0 j le)
+       ((h.1 t.1 law.1).0 j le) law.2 law.3 (carry-limit a n w c t h law j (omega le))).1
+
+some : (a : G.Vec) (p w : ℕ) → 0 < G.low a p w → G.any a p w ≡ true
+some a p zero h = absurd (omega h)
+some a p (suc k) h =
+    let d = G.at a (p + k) in
+    elim (dec_lt 0 d) [
+       yes gt ↦ grind_qf only gt
+     | no le ↦ let z : d ≡ 0 = omega only le in
+         let prev : 0 < G.low a p k =
+           omega only (h,ap (G.power k *◌) z,N.mul-zero (G.power k)) in
+         rw (some a p k prev) refl ]
+
+pub valid : (n w : ℕ) (a : G.Vec) (c : W.Vec) → Packet n w a c →
+    (k : ℕ) → k ≤ n → G.Valid a w k
+valid n w a c h zero le = refl
+valid n w a c h (suc i) le =
+    let p = h.1 i le in
+    (valid n w a c h i (omega le),p.1,λ neg. some a (G.start w i) w (p.2 neg))
+
+pub initial : (n : ℕ) (c : W.Vec) (gs : Groups) → Schedule n gs →
+    let w = words n c gs in Packet n w (pack n w c) c
+initial n c gs sched =
+    encoded n _ c (at-step n c (flatten gs) _ (width n c gs sched) zero omega)
+
+abbrev pub Prepared : ℕ → W.Vec → Groups → Type 0
+Prepared n c gs =
+    let w = words n c gs in let ts = flatten gs in let a = pack n w c in
+    (w ≤ 160) × G.shape n w ts a × G.Safe a n w ts (length ts) ×
+    G.Replay a w ts (length ts) × Accepted n w (G.run a w ts (length ts)) (V.run ts c)
+
+pub prepared : (n : ℕ) (c : W.Vec) (gs : Groups) →
+    0 < n → n ≤ 32 → peak c n < 2 ^ 4096 → length gs ≤ 16 → Schedule n gs →
+    Prepared n c gs
+prepared n c gs pos cap small len sched =
+    let w = words n c gs in let ts = flatten gs in let a = pack n w c in
+    let p = initial n c gs sched in
+    let room = capacity n c gs cap small len sched in
+    let s = safe n w a c ts p (legal n gs sched) (width n c gs sched) (length ts) omega in
+    let h = (G.replay a n w ts (length ts) p.0 s).1 in
+    let out = rw (take-length ts) at (prefix n w ts a c (length ts) p omega s h) in
+    (room.2,(pos,cap,room.1,omega only room.2,room.0,p.0,valid n w a c p n omega),s,h,
+        (accepted _ _ _ _).0 out)
+
+pub scheduled : (n : ℕ) (c : W.Vec) (gs : Groups) (out : G.Vec) (ok : Bool) →
+    Schedule n gs → let w = words n c gs in
+    Run n w (flatten gs) (pack n w c) out ok → ok ≡ true →
+    Accepted n w out (V.run (flatten gs) c)
+scheduled n c gs out ok sched r success =
+    receipt n _ _ _ out ok c (initial n c gs sched) r success
+
+-- The host updates its per-step growth estimate by max(weight) in
+-- a fan and by l+k-1 for a chain. Zero weights and clears cost no
+-- additional precision within the step.
+abbrev pub fan-growth : List ℕ → W.Vec → ℕ
+fan-growth [] weights = 0
+fan-growth (j ∷ js) weights = max (nat_abs (weights j)) (fan-growth js weights)
+
+growth-append : (ts us : Tape) → growth (ts ++ us) ≡ max (growth ts) (growth us)
+growth-append [] us = omega
+growth-append (t ∷ ts) us = omega only (growth-append ts us)
+
+pub scatter-growth : (x : ℕ) (weights : W.Vec) (js : List ℕ) →
+    growth (V.scatter x weights js) ≡ fan-growth js weights
+scatter-growth x weights [] = refl
+scatter-growth x weights (j ∷ js) =
+    let u = weights j in
+    let t : G.Op = (x,j,nat_abs u,1) in
+    let eq : growth (V.send x j u) ≡ nat_abs u = elim (Z.ℤ_discrete u 𝟘) [
+       yes z ↦ rw (if_pos {C = Tape} (Z.ℤ_discrete u 𝟘) z [] [ t ],z) (omega only linear)
+     | no nz ↦ rw (if_neg {C = Tape} (Z.ℤ_discrete u 𝟘) nz [] [ t ]) omega ] in
+    rw (growth-append (V.scatter x weights js) (V.send x j u),
+        scatter-growth x weights js,eq) omega
+
+pub fan-width : (js : List ℕ) (M : W.Mat) (e : D.Step) →
+    growth (V.fan-step js M e) ≡ fan-growth (F.omit e.1 js) (D.weight e M)
+fan-width js M e =
+    let rest = F.omit e.1 js in let w = D.weight e M in
+    rw (growth-append (V.scatter e.1 w rest) [ V.clear e.1 ],scatter-growth e.1 w rest) omega
+
+pub chain-width : (e : C.Step) →
+    growth (V.chain-step e) ≡ nat_abs e.3 + nat_abs e.4 - 1
+chain-width e = omega
+
+pub chain-ready : (m n : ℕ) (M : W.Mat) (b : W.Vec) (es : List C.Step) (c : W.Vec) →
+    U.Trace (R.columns m) (R.columns n) M b es → Small (V.chain es) →
+    0 < n → n ≤ 32 → peak c n < 2 ^ 4096 → length es ≤ 16 → Prepared n c (chains es)
+chain-ready m n M b es c h fits pos hn hc len =
+    prepared n c (chains es) pos hn hc (omega only (len,(chain-ops es).1))
+       (chain n (R.columns m) (R.columns n) M b es (λ j. (F.range n j).0) h fits)
+
+pub fan-ready : (m n : ℕ) (M : W.Mat) (b : W.Vec) (es : List D.Step) (c : W.Vec) →
+    Y.Trace (R.columns m) (R.columns n) M b es → Small (V.fan (R.columns n) M es) →
+    0 < n → n ≤ 32 → peak c n < 2 ^ 4096 → length es ≤ 16 → Prepared n c (fans (R.columns n) M es)
+fan-ready m n M b es c h fits pos hn hc len =
+    let js = R.columns n in
+    prepared n c (fans js M es) pos hn hc (omega only (len,(fan-ops js M es).1))
+       (fan n (R.columns m) js M b es (U.columns n) (omega only (U.count n))
+              (λ j. (F.range n j).0) h fits)
+
+-- Rattle smoke case: (-2,4,1) becomes (0,2,-1). The next proposal
+-- computes -2^32, precisely the forbidden endpoint in one word.
+abbrev sample : G.Vec
+sample = [ 4294967294,1,4,0,1,0 ]
+
+abbrev demo : Tape
+demo = [ (0,1,3,2),(0,2,1,1),(0,0,0,0) ]
+
+pub smoke :
+    (G.run sample 1 demo 3 ≡ [ 0,0,2,0,4294967295,1 ]) ×
+    (read sample 1 0 ≡ Z.neg (of_nat 2)) ×
+    (read (G.run sample 1 demo 3) 1 2 ≡ Z.neg (of_nat 1))
+unfolding Z.computes
+smoke = (refl,refl,refl)
+
+pub negative-endpoint : G.Ready (G.run sample 1 demo 3) 3 1 (2,1,4294967298,1) → ⊥
+negative-endpoint h = false≢true (h.3 (omega))
+
+pub wide :
+    let cost = λ (_ : ℕ). Z.neg (of_nat (2 ^ 127 + 1)) in
+    (pack 1 4 cost ≡ [ 4294967295,4294967295,4294967295,2147483647,1 ]) ×
+    (read (pack 1 4 cost) 4 0 ≡ cost 0)
+unfolding Z.computes
+wide = (refl,refl)

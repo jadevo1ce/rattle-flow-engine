@@ -1,0 +1,1106 @@
+#![total]
+ghost { from RattleIntegers.Integer use ◌/ℤ◌, ◌%ℤ◌ };
+
+// The radix-2 restoring loop follows kernel/widediv. Every valid input
+// produces both outputs, including a nonzero remainder.
+fn update(x: u32, y: u32, c: u64, trial: bool) -> (u32, u64)
+    requires { c ≤ 2 }
+    ensures bound { result.1 ≤ 2 }
+    ensures sub { trial ≡ true → 2 * x + c + 4294967295 ≡ y + result.0 + specs.radix * result.1 }
+    ensures add { trial ≡ false → x + c + y ≡ result.0 + specs.radix * result.1 }
+{
+    let v = if trial { 2 * (x as u64) + c + 4294967295 - (y as u64) }
+            else { (x as u64) + c + (y as u64) };
+    ((v % 4294967296) as u32, v / 4294967296)
+}
+
+// Trial uses a carry biased by one. Adding B-1 at each word subtracts
+// the divisor with an implicit leading B^m, where m is the word count.
+fn pass(xs: &mut [u32], ds: &[u32], init: u64, trial: bool) -> u64
+    requires { length xs.old ≡ length ds.now × init ≤ 2 }
+    ensures bound { result ≤ 2 }
+    ensures sized { specs.value xs.new < specs.power (length ds.now) × specs.value ds.now < specs.power (length ds.now) }
+    ensures sub {
+        trial ≡ true → 2 * specs.value xs.old + init + specs.power (length ds.now)
+        ≡ 1 + specs.value ds.now + specs.value xs.new + specs.power (length ds.now) * result
+    }
+    ensures add {
+        trial ≡ false → specs.value xs.old + init + specs.value ds.now
+        ≡ specs.value xs.new + specs.power (length ds.now) * result
+    }
+{
+    let mut c = init;
+    let mut i = 0usize;
+    while i < ds.len() {
+        let (x, next) = update(xs[i], ds[i], c, trial);
+        xs[i] = x;
+        c = next;
+        i += 1;
+    }
+    c
+}
+
+fn step(rem: &mut [u32], ds: &[u32], bit: u8) -> u8
+    requires { length rem.old ≡ length ds.now × specs.value rem.old < specs.value ds.now × bit ≤ 1 }
+    ensures reduced { specs.value rem.new < specs.value ds.now }
+    ensures digit { result ≤ 1 }
+    ensures identity { 2 * specs.value rem.old + bit ≡ specs.value ds.now * result + specs.value rem.new }
+{
+    if pass(rem, ds, (bit as u64) + 1, true) == 0 {
+        pass(rem, ds, 0, false);
+        return 0;
+    }
+    1
+}
+
+// One subtraction of a digit product. Biasing by B*(B-1) keeps
+// every intermediate between 0 and B²-1, including the final borrow.
+fn digit(x: u32, y: u32, q: u32, borrow: u32) -> (u32, u32)
+    ensures { x + specs.radix * result.1 ≡ y * q + borrow + result.0 }
+{
+    let p = (y as u64) * (q as u64);
+    let z = (x as u64) + 18446744069414584320 - p - (borrow as u64);
+    ((z % 4294967296) as u32, (4294967295 - z / 4294967296) as u32)
+}
+
+// Proof-only bound on a prefix of u32 digits.
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { specs.low a.now n < specs.power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ specs.low b.now n ≤ specs.low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+// Append one base-2^32 digit and return the extra high word.
+fn push(rem: &mut [u32], word: u32) -> u32
+    ensures { specs.joined result rem.new ≡ specs.radix * specs.value rem.old + word }
+{
+    let mut c = word;
+    let mut i = 0usize;
+    while i < rem.len() {
+        let prev = rem[i];
+        rem[i] = c;
+        c = prev;
+        i += 1;
+    }
+    c
+}
+
+fn sub_mul(rem: &mut [u32], ds: &[u32], q: u32) -> u32
+    requires { length rem.old ≡ length ds.now }
+    ensures { specs.joined result rem.old ≡ specs.value rem.new + q * specs.value ds.now }
+{
+    let mut c = 0u32;
+    let mut i = 0usize;
+    while i < ds.len() {
+        let (word, borrow) = digit(rem[i], ds[i], q, c);
+        rem[i] = word;
+        c = borrow;
+        i += 1;
+    }
+    c
+}
+
+// Taking the top divisor digit plus one gives a safe underestimate.
+// If it vanishes the caller has already established room for one copy.
+fn guess(rem: &[u32], ds: &[u32], c: u32) -> u32
+    requires shape { length rem.now ≡ length ds.now × 0 < length ds.now }
+    requires range {
+        specs.value ds.now ≤ specs.joined c rem.now ×
+        specs.joined c rem.now < specs.radix * specs.value ds.now
+    }
+    ensures positive { 0 < result }
+    ensures safe { result * specs.value ds.now ≤ specs.joined c rem.now }
+{
+    let i = ds.len() - 1;
+    let x = rem[i];
+    let y = ds[i];
+    if i > 0 && y < 65536 && c < 65536 {
+        let j = i - 1;
+        let a = rem[j];
+        let d = ds[j];
+        bounded(ds, j);
+        let num = (c as u64) * 281474976710656 + (x as u64) * 65536 + (a as u64) / 65536;
+        let den = (y as u64) * 65536 + (d as u64) / 65536 + 1;
+        let z = num / den;
+        prove! { z * specs.value ds.now ≤ specs.joined c rem.now };
+        if z == 0 { return 1; }
+        return z as u32;
+    }
+    bounded(ds, i);
+    let raw = (c as u64) * 4294967296 + (x as u64);
+    let k = raw / ((y as u64) + 1);
+    prove! { k * specs.value ds.now ≤ specs.joined c rem.now };
+    if k == 0 { return 1; }
+    k as u32
+}
+
+fn subtract(rem: &mut [u32], ds: &[u32], c: u32, q: u32) -> u32
+    requires shape { length rem.old ≡ length ds.now }
+    requires fits { q * specs.value ds.now ≤ specs.joined c rem.old }
+    ensures { specs.joined c rem.old ≡ specs.joined result rem.new + q * specs.value ds.now }
+{
+    let borrow = sub_mul(rem, ds, q);
+    bounded(rem, rem.len());
+    c - borrow
+}
+
+fn single(xs: &[u32]) -> u32
+    requires { length xs.now ≡ 1 }
+    ensures { result ≡ specs.value xs.now }
+{
+    xs[0]
+}
+
+fn set_single(xs: &mut [u32], x: u32)
+    requires { length xs.old ≡ 1 }
+    ensures { specs.value xs.new ≡ x }
+{
+    xs[0] = x;
+}
+
+// Form B*r + word, then remove safe multiples. The extra high digit
+// holds the carry until the stored remainder is below the divisor.
+fn word_step(rem: &mut [u32], ds: &[u32], word: u32) -> u32
+    requires shape { length rem.old ≡ length ds.now × 0 < length ds.now }
+    requires reduced { specs.value rem.old < specs.value ds.now }
+    ensures reduced { specs.value rem.new < specs.value ds.now }
+    ensures identity {
+        specs.radix * specs.value rem.old + word ≡ specs.value ds.now * result + specs.value rem.new
+    }
+{
+    // For one-word divisors the entire trial dividend fits u64, so
+    // no quotient estimate or repeated subtraction is necessary.
+    if ds.len() == 1 {
+        let d = single(ds) as u64;
+        let current = (single(rem) as u64) * 4294967296 + (word as u64);
+        set_single(rem, (current % d) as u32);
+        return (current / d) as u32;
+    }
+    bounded(ds, ds.len());
+    let mut high = push(rem, word);
+    let mut q = 0u32;
+    while high > 0 || ge(rem, ds, ds.len()) {
+        let k = guess(rem, ds, high);
+        high = subtract(rem, ds, high, k);
+        q += k;
+    }
+    q
+}
+
+// Validate and accumulate 32 consecutive big-endian bits.
+fn read_word(words: &[u8], start: usize) -> (bool, u32)
+    requires { start + 32 ≤ length words.now × specs.valid words.now start }
+    ensures iff { result.0 ≡ true ↔ specs.valid words.now (start + 32) }
+    ensures value {
+        result.0 ≡ true → specs.bits words.now (start + 32) ≡ specs.bits words.now start * specs.radix + result.1
+    }
+{
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < 32 {
+        let bit = words[start + i];
+        if bit > 1 { return (false, 0); }
+        acc = 2 * acc + (bit as u64);
+        i += 1;
+    }
+    (true, acc as u32)
+}
+
+fn split(v: u64, place: u64) -> (u8, u64)
+    requires { v < 2 * place }
+    ensures bits { result.0 ≤ 1 × result.1 < place }
+    ensures eq { v ≡ result.0 * place + result.1 }
+{
+    if v >= place { (1, v - place) } else { (0, v) }
+}
+
+fn write_word(out: &mut [u8], start: usize, q: u32)
+    requires { start + 32 ≤ length out.old × specs.valid out.old start }
+    ensures digits { specs.valid out.new (start + 32) }
+    ensures value { specs.bits out.new (start + 32) ≡ specs.bits out.old start * specs.radix + q }
+{
+    let mut v = q as u64;
+    let mut place = 4294967296u64;
+    let mut i = 0usize;
+    while i < 32 {
+        place /= 2;
+        let (bit, next) = split(v, place);
+        out[start + i] = bit;
+        v = next;
+        i += 1;
+    }
+}
+
+// Sweep all complete base-B digits. finish handles at most 31 trailing
+// bits with the original one-bit pass, preserving the existing seed ABI.
+fn bulk(words: &[u8], quotient: &mut [u8], ds: &[u32], rem: &mut [u32]) -> (bool, usize)
+    requires { length words.now ≡ length quotient.old × length rem.old ≡ length ds.now × specs.value rem.old < specs.value ds.now }
+    ensures bad { result.0 ≡ false → ¬ specs.valid words.now (length words.now) }
+    ensures read { result.0 ≡ true → specs.valid words.now result.1 }
+    ensures written { result.0 ≡ true → specs.valid quotient.new result.1 }
+    ensures count { result.0 ≡ true → result.1 ≤ length words.now }
+    ensures tail { result.0 ≡ true → length words.now - result.1 < 32 }
+    ensures reduced { result.0 ≡ true → specs.value rem.new < specs.value ds.now }
+    ensures identity {
+        result.0 ≡ true → specs.value rem.old * specs.two result.1 + specs.bits words.now result.1
+          ≡ specs.value ds.now * specs.bits quotient.new result.1 + specs.value rem.new
+    }
+{
+    let mut i = 0usize;
+    while words.len() - i >= 32 {
+        let (ok, word) = read_word(words, i);
+        if !ok { return (false, 0); }
+        let q = word_step(rem, ds, word);
+        write_word(quotient, i, q);
+        i += 32;
+    }
+    (true, i)
+}
+
+// The leading word is nonzero iff no shorter slice has the same magnitude.
+fn full(xs: &[u32]) -> bool
+    requires { 0 < length xs.now }
+    ensures { result ≡ true ↔ specs.power (length xs.now - 1) ≤ specs.value xs.now }
+{
+    let i = xs.len() - 1;
+    bounded(xs, i);
+    xs[i] != 0
+}
+
+// The upper m-1 words of the dividend seed the initial remainder. They
+// cannot produce quotient bits before the lower bits are consumed. Both
+// the word budget and this strict bound are checked at the ABI boundary.
+fn unsigned(words: &[u8], quotient: &mut [u8], ds: &[u32], rem: &mut [u32]) -> bool
+    ensures iff { result ≡ true ↔ specs.seeded words.now quotient.old ds.now rem.old }
+    ensures remainder { result ≡ true → specs.value rem.new ≡ specs.extend rem.old words.now % specs.value ds.now }
+    ensures reduced { result ≡ true → specs.value rem.new < specs.value ds.now }
+    ensures value { result ≡ true → specs.binary quotient.new ≡ specs.extend rem.old words.now / specs.value ds.now }
+    ensures digits { result ≡ true → specs.valid quotient.new (length quotient.new) }
+{
+    if words.len() == 0 || words.len() > 16384 || quotient.len() != words.len() {
+        return false;
+    }
+    if ds.len() == 0 || ds.len() > 512 || rem.len() != ds.len() {
+        return false;
+    }
+    if 32 * (ds.len() - 1) + words.len() > 16384 || !full(ds) || full(rem) {
+        return false;
+    }
+    finish(words, quotient, ds, rem)
+}
+
+fn finish(words: &[u8], quotient: &mut [u8], ds: &[u32], rem: &mut [u32]) -> bool
+    requires { length words.now ≡ length quotient.old × length rem.old ≡ length ds.now × specs.value rem.old < specs.value ds.now }
+    ensures iff { result ≡ true ↔ specs.valid words.now (length words.now) }
+    ensures remainder { result ≡ true → specs.value rem.new ≡ specs.extend rem.old words.now % specs.value ds.now }
+    ensures reduced { result ≡ true → specs.value rem.new < specs.value ds.now }
+    ensures value { result ≡ true → specs.binary quotient.new ≡ specs.extend rem.old words.now / specs.value ds.now }
+    ensures digits { result ≡ true → specs.valid quotient.new (length quotient.new) }
+{
+    let (ok, mut i) = bulk(words, quotient, ds, rem);
+    if !ok { return false; }
+    while i < words.len() {
+        let bit = words[i];
+        if bit > 1 { return false; }
+        quotient[i] = step(rem, ds, bit);
+        i += 1;
+    }
+    true
+}
+
+// The seed stores high bits of |n|, and words stores the remaining bits,
+// most significant first. The seed and |d| are little-endian u32 limbs.
+// On success the sign flags apply to the output magnitudes. In particular,
+// a negative dividend gives a nonpositive remainder, even for d < 0.
+pub fn div_rem(words: &[u8], quotient: &mut [u8], ds: &[u32], rem: &mut [u32],
+               nneg: bool, dneg: bool) -> (bool, bool, bool)
+    ensures iff { result.0 ≡ true ↔ specs.seeded words.now quotient.old ds.now rem.old }
+    ensures signs { result.1 ≡ specs.opposite nneg dneg × result.2 ≡ nneg }
+    ensures digits { result.0 ≡ true → specs.valid quotient.new (length quotient.new) }
+    ensures reduced { result.0 ≡ true → specs.value rem.new < specs.value ds.now }
+    ensures quotient_value {
+        result.0 ≡ true → specs.signed result.1 (specs.binary quotient.new)
+        ≡ specs.signed nneg (specs.extend rem.old words.now) /ℤ specs.signed dneg (specs.value ds.now)
+    }
+    ensures remainder_value {
+        result.0 ≡ true → specs.signed result.2 (specs.value rem.new)
+        ≡ specs.signed nneg (specs.extend rem.old words.now) %ℤ specs.signed dneg (specs.value ds.now)
+    }
+{
+    let ok = unsigned(words, quotient, ds, rem);
+    (ok, nneg != dneg, nneg)
+}
+
+// Read a missing high limb as zero, including a short dividend.
+fn padded(words: &[u32], i: usize) -> u32
+    ensures { result ≡ specs.at words.now i }
+{
+    if i >= words.len() { return 0; }
+    words[i]
+}
+
+// The leading m-1 dividend limbs cannot produce a quotient digit. Copy
+// them once and explicitly clear the final remainder word.
+fn seed(words: &[u32], offset: usize, rem: &mut [u32])
+    requires {
+        (offset ≤ length words.now) × (length words.now ≤ 4096)
+        × (0 < length rem.old) × (length rem.old ≤ 4096)
+        × (length words.now < offset + length rem.old)
+    }
+    ensures reduced { specs.value rem.new < specs.power (length rem.old - 1) }
+    ensures identity {
+        specs.value words.now ≡ specs.low words.now offset + specs.power offset * specs.value rem.new
+    }
+{
+    let mut i = 0usize;
+    while i < rem.len() - 1 {
+        rem[i] = padded(words, offset + i);
+        i += 1;
+    }
+    bounded(rem, i);
+    rem[i] = 0;
+}
+
+fn zero_tail(q: &mut [u32], start: usize)
+    requires { start ≤ length q.old }
+    ensures clear { specs.value q.new ≡ specs.low q.new start }
+    ensures prefix { specs.value q.new ≡ specs.low q.old start }
+{
+    let mut i = start;
+    while i < q.len() {
+        q[i] = 0;
+        i += 1;
+    }
+}
+
+fn sweep(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32], count: usize)
+    requires shape {
+        (length words.now ≡ length quotient.old) × (count ≤ length words.now)
+        × (length ds.now ≡ length rem.old) × (0 < length ds.now)
+    }
+    requires start {
+        (specs.value rem.old < specs.value ds.now)
+        × specs.sweep words.now quotient.old ds.now rem.old count
+    }
+    ensures reduced { specs.value rem.new < specs.value ds.now }
+    ensures identity {
+        specs.value words.now ≡ specs.value ds.now * specs.value quotient.new + specs.value rem.new
+    }
+{
+    let mut i = count;
+    while i > 0 {
+        i -= 1;
+        let q = word_step(rem, ds, words[i]);
+        quotient[i] = q;
+    }
+}
+
+pub fn full_div(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32]) -> bool
+    ensures iff { result ≡ true ↔ specs.full_packed words.now quotient.old ds.now rem.old }
+    ensures remainder { result ≡ true → specs.value rem.new ≡ specs.value words.now % specs.value ds.now }
+    ensures reduced { result ≡ true → specs.value rem.new < specs.value ds.now }
+    ensures value { result ≡ true → specs.value quotient.new ≡ specs.value words.now / specs.value ds.now }
+{
+    if words.len() == 0 || words.len() > 4096 || quotient.len() != words.len() { return false; }
+    if ds.len() == 0 || ds.len() > 4096 || rem.len() != ds.len() || !full(ds) { return false; }
+    let count = if words.len() < ds.len() { 0 } else { words.len() - (ds.len() - 1) };
+    seed(words, count, rem);
+    zero_tail(quotient, count);
+    sweep(words, quotient, ds, rem, count);
+    true
+}
+
+fn unsigned_limbs(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32]) -> bool
+    ensures iff { result ≡ true ↔ specs.packed words.now quotient.old ds.now rem.old }
+    ensures remainder { result ≡ true → specs.value rem.new ≡ specs.value words.now % specs.value ds.now }
+    ensures reduced { result ≡ true → specs.value rem.new < specs.value ds.now }
+    ensures value { result ≡ true → specs.value quotient.new ≡ specs.value words.now / specs.value ds.now }
+{
+    if words.len() > 512 || ds.len() > 512 { return false; }
+    full_div(words, quotient, ds, rem)
+}
+
+// The entire little-endian ABI, including scratch initialization and both
+// result signs. Keep div_rem above available to callers of the bit ABI.
+pub fn div_limbs(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+                 nneg: bool, dneg: bool) -> (bool, bool, bool)
+    ensures iff { result.0 ≡ true ↔ specs.packed words.now quotient.old ds.now rem.old }
+    ensures signs { result.1 ≡ specs.opposite nneg dneg × result.2 ≡ nneg }
+    ensures reduced { result.0 ≡ true → specs.value rem.new < specs.value ds.now }
+    ensures quotient_value {
+        result.0 ≡ true → specs.signed result.1 (specs.value quotient.new)
+        ≡ specs.signed nneg (specs.value words.now) /ℤ specs.signed dneg (specs.value ds.now)
+    }
+    ensures remainder_value {
+        result.0 ≡ true → specs.signed result.2 (specs.value rem.new)
+        ≡ specs.signed nneg (specs.value words.now) %ℤ specs.signed dneg (specs.value ds.now)
+    }
+{
+    let ok = unsigned_limbs(words, quotient, ds, rem);
+    (ok, nneg != dneg, nneg)
+}
+
+// Inspect limbs at or above start. Full-word zeros beyond the
+// first two are common, including those written by unsigned_limbs.
+fn cut_high(xs: &[u32], start: usize) -> bool
+    requires { start ≤ 2 }
+    ensures clear { result ≡ true → specs.value xs.now ≡ specs.low xs.now start }
+    ensures present { result ≡ false → specs.power start ≤ specs.value xs.now }
+{
+    let mut i = start;
+    while i < xs.len() {
+        if xs[i] != 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The two low quotient words suffice only after checking the high tail.
+fn cut_ratio(q: &[u32], r: &[u32]) -> (u64, u64)
+    ensures { result ≡ specs.encodeCut (specs.value q.now) (specs.value r.now) }
+{
+    if !cut_high(q, 2) { return (0, 0); }
+    let lo = padded(q, 0);
+    let hi = padded(q, 1);
+    let k = (hi as u64) * 4294967296 + (lo as u64);
+    if k > 9007199254740991 { return (0, 0); }
+    if cut_high(r, 0) { return (k, 1); }
+    (2 * k + 1, 2)
+}
+
+// Only used to split an integer domain. The ratio is never a driver
+// total or an objective. Keep both limb arrays for independent replay.
+pub fn drive_cut(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32]) -> (u64, u64)
+    ensures cut {
+        specs.Cut words.now quotient.old ds.now rem.old quotient.new rem.new result.0 result.1
+    }
+{
+    if !unsigned_limbs(words, quotient, ds, rem) { return (0, 0); }
+    cut_ratio(quotient, rem)
+}
+
+// One canonical divisor and one shared remainder buffer for fixed-width
+// slots. A false return invalidates the entire batch, even any earlier rows.
+fn batch_shape(words: &[u32], quotient: &[u32], ds: &[u32], rem: &[u32], width: usize) -> bool
+    ensures iff { result ≡ true ↔ specs.BatchShape words.now quotient.now ds.now rem.now width }
+{
+    if width == 0 || width > 512 || words.len() > 262144 || quotient.len() != words.len() { return false; }
+    if ds.len() == 0 || ds.len() > 512 || rem.len() != ds.len() || !full(ds) { return false; }
+    let rows = words.len() / width;
+    words.len() % width == 0 && rows > 0 && rows <= 8192
+}
+
+// The low-word inverse is only a predictor. Four refinements starting
+// from the odd digit suffice, since the square of an odd number is 1
+// modulo 8 and each step doubles the number of matching bits.
+fn refine(d: u32, x: u32) -> u32 {
+    let p = ((d as u64) * (x as u64)) % 4294967296;
+    let u = (4294967298 - p) % 4294967296;
+    ((u * (x as u64)) % 4294967296) as u32
+}
+
+fn hint(ds: &[u32]) -> (u32, u32)
+    ensures { result.0 < 32 }
+{
+    if ds.len() < 2 || ds[0] == 0 { return (0, 0); }
+    let mut d = ds[0];
+    let mut s = 0u32;
+    while s < 31 && d % 2 == 0 {
+        d /= 2;
+        s += 1;
+    }
+    // An even denominator draws the shifted-in bits from the next limb.
+    d = ((((ds[1] as u64) * 4294967296 + (ds[0] as u64)) >> s) % 4294967296) as u32;
+    let a = refine(d, d);
+    let b = refine(d, a);
+    let c = refine(d, b);
+    (s, refine(d, c))
+}
+
+fn predict(x: u32, y: u32, a: u32, b: u32, s: u32, inv: u32) -> u32
+    requires { s < 32 }
+{
+    let borrow = if x < a { 1u64 } else { 0u64 };
+    let lo = ((x as u64) + 4294967296 - (a as u64)) % 4294967296;
+    let hi = ((y as u64) + 4294967296 - (b as u64) - borrow) % 4294967296;
+    let win = (hi * 4294967296 + lo) >> s;
+    (((win % 4294967296) * (inv as u64)) % 4294967296) as u32
+}
+
+// Emit the next low word of carry + q*ds, shifting down in place.
+fn next_product(rem: &mut [u32], ds: &[u32], q: u32) -> u32
+    requires { length rem.old ≡ length ds.now × 0 < length ds.now }
+    ensures { result + specs.radix * specs.value rem.new ≡ specs.value rem.old + q * specs.value ds.now }
+{
+    let init = (rem[0] as u64) + (ds[0] as u64) * (q as u64);
+    let out = (init % 4294967296) as u32;
+    let mut carry = init / 4294967296;
+    let mut i = 1usize;
+    while i < ds.len() {
+        let z = carry + (rem[i] as u64) + (ds[i] as u64) * (q as u64);
+        rem[i - 1] = (z % 4294967296) as u32;
+        carry = z / 4294967296;
+        i += 1;
+    }
+    rem[i - 1] = carry as u32;
+    out
+}
+
+fn high_match(words: &[u32], offset: usize, rem: &[u32]) -> bool
+    requires { offset + length rem.now ≡ length words.now + 1 }
+    ensures { result ≡ true → specs.value words.now ≡ specs.low words.now offset + specs.power offset * specs.value rem.now }
+{
+    let mut i = 0usize;
+    while i < rem.len() {
+        if padded(words, offset + i) != rem[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// For each low quotient prefix Q of length i, keep D*Q equal to the
+// first i input words plus radix^i times the pending product carry.
+// A mismatch here or in the high tail restarts the ordinary division.
+fn try_exact(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+             s: u32, inv: u32) -> bool
+    requires { specs.packed words.now quotient.old ds.now rem.old × s < 32 }
+    ensures { result ≡ true → specs.value words.now ≡ specs.value ds.now * specs.value quotient.new }
+{
+    if inv == 0 || ds.len() < 2 || words.len() < ds.len() { return false; }
+    let count = words.len() - ds.len() + 1;
+    zero_tail(rem, 0);
+    let mut i = 0usize;
+    while i < count {
+        let x = words[i];
+        let q = predict(x, words[i + 1], rem[0], rem[1], s, inv);
+        if next_product(rem, ds, q) != x { return false; }
+        quotient[i] = q;
+        i += 1;
+    }
+    zero_tail(quotient, i);
+    high_match(words, i, rem)
+}
+
+fn raw_exact(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+             s: u32, inv: u32) -> bool
+    requires shape { specs.packed words.now quotient.old ds.now rem.old }
+    requires shift { s < 32 }
+    ensures exact { result ≡ true ↔ specs.value words.now % specs.value ds.now ≡ 0 }
+    ensures current { result ≡ true → specs.value quotient.new ≡ specs.value words.now / specs.value ds.now }
+{
+    if try_exact(words, quotient, ds, rem, s, inv) { return true; }
+    if !unsigned_limbs(words, quotient, ds, rem) { return false; }
+    cut_high(rem, 0)
+}
+
+// A common count of zero low words can be removed before trying
+// the low-word quotient predictor. Never inspect more than the
+// requested prefix, even for a zero dividend.
+fn low_zeros(xs: &[u32], count: usize) -> usize
+    requires { count ≤ length xs.now }
+    ensures { (result ≤ count) × (specs.low xs.now result ≡ 0) }
+{
+    let mut i = 0usize;
+    while i < count {
+        if xs[i] != 0 { return i; }
+        i += 1;
+    }
+    i
+}
+
+// Remove a common power of the radix. A short quotient occupies
+// the low words of the original slot and its high words are zero.
+fn short_exact(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+               skip: usize, s: u32, inv: u32) -> bool
+    requires shape { specs.packed words.now quotient.old ds.now rem.old }
+    requires shift { s < 32 }
+    requires zeros { specs.low ds.now skip ≡ 0 }
+    ensures { result ≡ true → specs.value words.now ≡ specs.value ds.now * specs.value quotient.new }
+{
+    if skip >= words.len() || skip >= ds.len() { return false; }
+    if low_zeros(words, skip) != skip { return false; }
+    let top = &ds[skip..];
+    if !full(top) { return false; }
+    let n = words.len() - skip;
+    let src = &words[skip..];
+    let dst = &mut quotient[..n];
+    if !raw_exact(src, dst, top, &mut rem[skip..], s, inv) { return false; }
+    zero_tail(quotient, n);
+    true
+}
+
+fn exact_row(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+             s: u32, inv: u32, skip: usize) -> bool
+    requires shape { specs.packed words.now quotient.old ds.now rem.old }
+    requires shift { s < 32 }
+    requires zeros { specs.low ds.now skip ≡ 0 }
+    ensures exact { result ≡ true ↔ specs.value words.now % specs.value ds.now ≡ 0 }
+    ensures current { result ≡ true → specs.value quotient.new ≡ specs.value words.now / specs.value ds.now }
+{
+    if skip == 0 { return raw_exact(words, quotient, ds, rem, s, inv); }
+    if short_exact(words, quotient, ds, rem, skip, s, inv) { return true; }
+    raw_exact(words, quotient, ds, rem, 0, 0)
+}
+
+fn batch_one(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+             width: usize, i: usize, s: u32, inv: u32, skip: usize) -> bool
+    requires shift { s < 32 }
+    requires zeros { specs.low ds.now skip ≡ 0 }
+    requires shape { specs.BatchShape words.now quotient.old ds.now rem.old width }
+    requires slot { i < length words.now / width }
+    ensures exact { result ≡ true ↔ specs.block words.now width i % specs.value ds.now ≡ 0 }
+    ensures current { result ≡ true → specs.block quotient.new width i ≡ specs.block words.now width i / specs.value ds.now }
+    ensures before { (j : ℕ) → j < i → specs.block quotient.new width j ≡ specs.block quotient.old width j }
+{
+    let lo = i * width;
+    let hi = lo + width;
+    let src = &words[lo..hi];
+    let dst = &mut quotient[lo..hi];
+    exact_row(src, dst, ds, rem, s, inv, skip)
+}
+
+pub fn batch_exact(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+                   width: usize) -> bool
+    ensures batch { specs.Batch words.now quotient.old ds.now rem.old width result quotient.new }
+    ensures cleared { result ≡ true → specs.value rem.new ≡ 0 }
+{
+    if !batch_shape(words, quotient, ds, rem, width) { return false; }
+    let rows = words.len() / width;
+    let skip = low_zeros(ds, ds.len());
+    let (s, inv) = hint(&ds[skip..]);
+    let mut i = 0usize;
+    while i < rows {
+        if !batch_one(words, quotient, ds, rem, width, i, s, inv, skip) { return false; }
+        i += 1;
+    }
+    // Keep the same final zero remainder as scalar division.
+    zero_tail(rem, 0);
+    true
+}
+
+// Compare d and 2*r + bonus by streaming the words of
+// 2*r + bonus + B^i - 1 - d. The carry at the end includes the
+// extra high bit of 2*r even for a full 512-word remainder.
+fn above_half(rem: &[u32], ds: &[u32], bonus: u64) -> bool
+    requires { length rem.now ≡ length ds.now × bonus ≤ 1 }
+    ensures { result ≡ true ↔ specs.value ds.now < 2 * specs.value rem.now + bonus }
+{
+    let mut carry = bonus;
+    let mut i = 0usize;
+    while i < rem.len() {
+        carry = update(rem[i], ds[i], carry, true).1;
+        i += 1;
+    }
+    carry != 0
+}
+
+// Return an adjustment to the truncated magnitude. A negative tie
+// already rounds upward; a nonnegative tie needs the extra unit.
+fn round_code(rem: &[u32], ds: &[u32], negative: bool, mode: u32) -> u32
+    requires { length rem.now ≡ length ds.now × mode ≤ 2 }
+    ensures {
+        ((result ≡ 1) ⊎ (result ≡ 2))
+        × ((result ≡ 2) ↔ specs.Raise negative mode (specs.value rem.now) (specs.value ds.now))
+    }
+{
+    if mode == 2 {
+        let bonus = if negative { 0u64 } else { 1u64 };
+        if above_half(rem, ds, bonus) { return 2; }
+        return 1;
+    }
+    // Only floor of a negative value or ceil of a positive value
+    // can increase the magnitude when the remainder is nonzero.
+    if negative == (mode == 0) && !cut_high(rem, 0) { return 2; }
+    1
+}
+
+// 0 rejects the request. 1 keeps |q| and 2 chooses |q|+1. Both
+// successful codes leave the original unsigned quotient and residue.
+pub fn round_ratio(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+                   negative: bool, mode: u32) -> u32
+    ensures { specs.Round words.now quotient.old ds.now rem.old negative mode quotient.new rem.new result }
+{
+    if mode > 2 { return 0; }
+    if !unsigned_limbs(words, quotient, ds, rem) { return 0; }
+    round_code(rem, ds, negative, mode)
+}
+
+// The next carry drops a limb. Only the currently active prefix can
+// affect any later input comparison in this slot.
+fn low_product(ds: &[u32], rem: &mut [u32], h: usize, q: u32) -> u32
+    requires { 0 < h × h ≤ length ds.now × length rem.old ≡ length ds.now }
+    ensures {
+        result + specs.radix * specs.low rem.new h
+          ≡ specs.low rem.old h + q * specs.low ds.now h
+    }
+{
+    let top = &ds[..h];
+    let head = &mut rem[..h];
+    next_product(head, top, q)
+}
+
+// Each proposal covers every word of the shortened input. The last
+// digit checks carry only, as the quotient has one fewer word.
+fn low_row(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+           s: u32, inv: u32) -> bool
+    requires {
+        2 ≤ length words.now × length words.now ≤ 512
+          × length words.now ≡ length quotient.old × 2 ≤ length ds.now
+          × length rem.old ≡ length ds.now × s < 32
+    }
+    ensures match_low {
+        result ≡ true → specs.Congruent (specs.value ds.now) (specs.value quotient.new)
+            (specs.value words.now) (length words.now + 1)
+    }
+    ensures small { result ≡ true → specs.value quotient.new < specs.power (length words.now - 1) }
+{
+    zero_tail(rem, 0);
+    let mut j = 0usize;
+    while j < words.len() - 1 {
+        let x = words[j];
+        let q = predict(x, words[j + 1], rem[0], rem[1], s, inv);
+        let width = words.len() - j;
+        let h = if ds.len() < width { ds.len() } else { width };
+        if low_product(ds, rem, h, q) != x { return false; }
+        quotient[j] = q;
+        j += 1;
+    }
+    if rem[0] != words[j] { return false; }
+    bounded(quotient, j);
+    quotient[j] = 0;
+    true
+}
+
+fn low_slot(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+            width: usize, i: usize, s: u32, inv: u32) -> bool
+    requires shape { specs.BatchShape words.now quotient.old ds.now rem.old width }
+    requires slot { i < length words.now / width }
+    requires extra { 2 ≤ width × 2 ≤ length ds.now × s < 32 }
+    ensures current {
+        result ≡ true →
+          specs.Congruent (specs.value ds.now) (specs.block quotient.new width i)
+              (specs.block words.now width i) (width + 1)
+          × (specs.block quotient.new width i < specs.power (width - 1))
+    }
+    ensures before { (j : ℕ) → j < i → specs.block quotient.new width j ≡ specs.block quotient.old width j }
+{
+    let lo = i * width;
+    let hi = lo + width;
+    let src = &words[lo..hi];
+    let dst = &mut quotient[lo..hi];
+    low_row(src, dst, ds, rem, s, inv)
+}
+
+// Corresponds to the ungrouped Bareiss columns only. No property of
+// the unseen high limbs, including exact divisibility, is inferred.
+pub fn batch_low(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+                 width: usize) -> bool
+    ensures shape {
+        result ≡ true → specs.BatchShape words.now quotient.old ds.now rem.old width
+          × 2 ≤ width × 2 ≤ length ds.now × 0 < specs.low ds.now 1
+    }
+    ensures proposed {
+        result ≡ true → specs.LowProposed words.now ds.now quotient.new width (length words.now / width)
+    }
+{
+    if !batch_shape(words, quotient, ds, rem, width) { return false; }
+    if width < 2 || ds.len() < 2 || ds[0] == 0 { return false; }
+    let (s, inv) = hint(ds);
+    let rows = words.len() / width;
+    let mut i = 0usize;
+    while i < rows {
+        if !low_slot(words, quotient, ds, rem, width, i, s, inv) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Each divisor occupies the dividend's full slot. Only high zero padding
+// is dropped here; exact_row can separately remove a low radix factor.
+fn scale_top(ds: &[u32]) -> usize
+    ensures size { result ≤ length ds.now }
+    ensures low { specs.low ds.now result ≡ specs.value ds.now }
+    ensures head { 0 < result → specs.power (result - 1) ≤ specs.value ds.now }
+{
+    let mut i = ds.len();
+    while i > 0 {
+        if ds[i - 1] != 0 { return i; }
+        i -= 1;
+    }
+    i
+}
+
+// Unit divisors dominate sparse equation rows, including all zero terms.
+fn scale_copy(words: &[u32], quotient: &mut [u32])
+    requires { length quotient.old ≡ length words.now }
+    ensures { specs.value quotient.new ≡ specs.value words.now }
+{
+    let mut i = 0usize;
+    while i < words.len() {
+        quotient[i] = words[i];
+        i += 1;
+    }
+}
+
+fn scale_div(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32]) -> bool
+    requires {
+        0 < length words.now × length words.now ≤ 128 × length quotient.old ≡ length words.now
+        × length ds.now ≡ length words.now × length rem.old ≡ length words.now
+    }
+    ensures exact { result ≡ true ↔ ((0 < specs.value ds.now) × (specs.value words.now % specs.value ds.now ≡ 0)) }
+    ensures current { result ≡ true → specs.value quotient.new ≡ specs.value words.now / specs.value ds.now }
+{
+    let n = scale_top(ds);
+    if n == 0 { return false; }
+    let top = &ds[..n];
+    prove! { specs.value top.now ≡ specs.value ds.now };
+    if n == 1 && single(top) == 1 {
+        scale_copy(words, quotient);
+        return true;
+    }
+    let skip = low_zeros(top, n);
+    let (s, inv) = hint(&top[skip..]);
+    exact_row(words, quotient, top, &mut rem[..n], s, inv, skip)
+}
+
+fn scale_one(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32],
+             width: usize, i: usize) -> bool
+    requires shape { specs.FactorShape words.now quotient.old ds.now rem.old }
+    requires size { width ≡ length words.now }
+    requires slot { i < length ds.now / width }
+    ensures exact {
+        result ≡ true ↔ ((0 < specs.block ds.now width i) × (specs.value words.now % specs.block ds.now width i ≡ 0))
+    }
+    ensures current { result ≡ true → specs.block quotient.new width i ≡ specs.value words.now / specs.block ds.now width i }
+    ensures before { (j : ℕ) → j < i → specs.block quotient.new width j ≡ specs.block quotient.old width j }
+{
+    let lo = i * width;
+    let hi = lo + width;
+    let src = &ds[lo..hi];
+    let dst = &mut quotient[lo..hi];
+    scale_div(words, dst, src, rem)
+}
+
+fn scale_shape(words: &[u32], quotient: &[u32], ds: &[u32], rem: &[u32]) -> bool
+    ensures { result ≡ true ↔ specs.FactorShape words.now quotient.now ds.now rem.now }
+{
+    let width = words.len();
+    if width == 0 || width > 128 || quotient.len() != ds.len() || rem.len() != width { return false; }
+    let rows = ds.len() / width;
+    ds.len() % width == 0 && rows > 0 && rows <= 513 && !cut_high(words, 0)
+}
+
+// Divide one positive common denominator by every positive row divisor.
+// A rejected batch may leave partial quotients and scratch behind.
+pub fn scale_factors(words: &[u32], quotient: &mut [u32], ds: &[u32], rem: &mut [u32]) -> bool
+    ensures { specs.Factors words.now quotient.old ds.now rem.old result quotient.new }
+{
+    if !scale_shape(words, quotient, ds, rem) { return false; }
+    let width = words.len();
+    let rows = ds.len() / width;
+    let mut i = 0usize;
+    while i < rows {
+        if !scale_one(words, quotient, ds, rem, width, i) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn scale_smoke() {
+    let mut factors = [8u32, 9, 10, 11];
+    let mut scratch = [3u32, 4];
+    assert!(scale_factors(&[6, 0], &mut factors, &[2, 0, 3, 0], &mut scratch));
+    assert!(factors[0] == 3 && factors[1] == 0 && factors[2] == 2 && factors[3] == 0);
+    assert!(!scale_factors(&[6, 0], &mut factors, &[2, 0, 4, 0], &mut scratch));
+    assert!(!scale_factors(&[6, 0], &mut factors, &[2, 0, 0, 0], &mut scratch));
+    assert!(!scale_factors(&[0, 0], &mut factors, &[2, 0, 3, 0], &mut scratch));
+
+}
+
+fn main() {
+    assert!(remainder_class(&[0,1], &[4294967295,0], 1) == 2);
+    assert!(review_remainder(&[0,1], &[0,0], 0) == 1);
+    scale_smoke();
+    let mut quotients = [1u32, 2, 3, 4, 5, 6];
+    let mut residue = [9u32];
+    assert!(batch_exact(&[6, 0, 0, 0, 0, 3], &mut quotients, &[3], &mut residue, 2));
+    assert!(quotients[0] == 2 && quotients[1] == 0 && quotients[2] == 0 && quotients[3] == 0);
+    assert!(quotients[4] == 0 && quotients[5] == 1);
+    assert!(!batch_exact(&[6, 0, 0, 0, 1, 3], &mut quotients, &[3], &mut residue, 2));
+    assert!(!batch_exact(&[6, 0, 0, 0, 0, 3], &mut quotients, &[3], &mut residue, 4));
+    assert!(!batch_exact(&[6, 0, 0, 0, 0, 3], &mut quotients, &[3], &mut residue, 0));
+
+    // A proper fractional total, a leading-zero dividend and a
+    // quotient above the safe-integer limit, with full outputs.
+    let mut pair = [0u32, 0];
+    let mut tail = [9u32];
+    let (a, b) = drive_cut(&[7, 0], &mut pair, &[3], &mut tail);
+    assert!(a == 5 && b == 2 && pair[0] == 2 && pair[1] == 0 && tail[0] == 1);
+    let (a2, b2) = drive_cut(&[6, 0], &mut pair, &[3], &mut tail);
+    assert!(a2 == 2 && b2 == 1 && pair[0] == 2 && tail[0] == 0);
+    let (top, half) = drive_cut(&[4294967295, 4194303], &mut pair, &[2], &mut tail);
+    assert!(top == 18014398509481983 && half == 2 && tail[0] == 1);
+    let (over, bad) = drive_cut(&[0, 2097152], &mut pair, &[1], &mut tail);
+    assert!(over == 0 && bad == 0 && pair[0] == 0 && pair[1] == 2097152 && tail[0] == 0);
+    let mut high = [0u32, 0, 0];
+    let (over64, bad64) = drive_cut(&[1, 0, 1], &mut high, &[1], &mut tail);
+    assert!(over64 == 0 && bad64 == 0 && high[2] == 1);
+    let mut single = [1u32];
+    let (z, one) = drive_cut(&[0], &mut single, &[1], &mut tail);
+    assert!(z == 0 && one == 1 && single[0] == 0 && tail[0] == 0);
+    let (none, invalid) = drive_cut(&[3], &mut single, &[0], &mut tail);
+    assert!(none == 0 && invalid == 0);
+
+    let mut quotient = [9u32, 9];
+    let mut rem = [9u32, 9];
+    let (valid, negq, negr) = div_limbs(&[3, 2], &mut quotient, &[1, 1], &mut rem, true, false);
+    assert!(valid && negq && negr && quotient[0] == 2 && quotient[1] == 0);
+    assert!(rem[0] == 1 && rem[1] == 0);
+    assert!(!div_limbs(&[1, 0], &mut quotient, &[1, 0], &mut rem, false, true).0);
+    let mut short = [9u32];
+    assert!(div_limbs(&[8], &mut short, &[0, 1], &mut rem, false, true).0);
+    assert!(short[0] == 0 && rem[0] == 8 && rem[1] == 0);
+    let mut carry = [1u32];
+    let large = word_step(&mut carry, &[3], 4294967295);
+    assert!(large == 2863311530 && carry[0] == 1);
+    let mut multi = [4294967295u32, 0];
+    let full_word = word_step(&mut multi, &[0, 1], 1);
+    assert!(full_word == 4294967295 && multi[0] == 1 && multi[1] == 0);
+    let mut q = [0u8, 0, 0, 0];
+    let mut r = [0u32];
+    let (ok, qneg, rneg) = div_rem(&[1, 1, 1, 0], &mut q, &[3], &mut r, true, false);
+    assert!(ok && qneg && rneg);
+    assert!(q[0] == 0 && q[1] == 1 && q[2] == 0 && q[3] == 0 && r[0] == 2);
+    r[0] = 0;
+    let (ok2, qneg2, rneg2) = div_rem(&[1, 1, 1, 1], &mut q, &[3], &mut r, true, true);
+    assert!(ok2 && !qneg2 && rneg2 && q[3] == 1 && r[0] == 0);
+    assert!(!div_rem(&[1, 1, 1, 2], &mut q, &[3], &mut r, false, false).0);
+    assert!(!div_rem(&[1, 1, 1, 0], &mut q, &[0], &mut r, false, false).0);
+
+    let mut rounded = [3u32];
+    let mut residue2 = [9u32];
+    assert!(round_ratio(&[5], &mut rounded, &[2], &mut residue2, false, 2) == 2);
+    assert!(rounded[0] == 2 && residue2[0] == 1);
+    assert!(round_ratio(&[5], &mut rounded, &[2], &mut residue2, true, 2) == 1);
+    assert!(round_ratio(&[5], &mut rounded, &[2], &mut residue2, true, 0) == 2);
+    assert!(round_ratio(&[5], &mut rounded, &[2], &mut residue2, false, 1) == 2);
+    assert!(round_ratio(&[5], &mut rounded, &[2], &mut residue2, false, 3) == 0);
+    assert!(round_ratio(&[4294967294], &mut rounded, &[4294967295], &mut residue2, true, 2) == 2);
+    let mut twice = [9u32, 9];
+    assert!(round_ratio(&[2147483648], &mut rounded, &[0, 1], &mut twice, true, 2) == 1);
+    assert!(round_ratio(&[2147483648], &mut rounded, &[0, 1], &mut twice, false, 2) == 2);
+    assert!(round_ratio(&[2147483649], &mut rounded, &[0, 1], &mut twice, true, 2) == 2);
+    assert!(round_ratio(&[0], &mut rounded, &[0, 1], &mut twice, true, 0) == 1);
+    assert!(round_ratio(&[1], &mut rounded, &[1, 0], &mut twice, true, 0) == 0);
+    let mut qs_low = [9u32; 4];
+    let mut rs_low = [1u32; 2];
+    assert!(!batch_low(&[6, 2, 0, 0], &mut qs_low, &[3, 1], &mut rs_low, 1));
+    let mut inc = [4294967295u32,0];
+    assert!(confirm_round(&mut inc,&[1],&[2],false,2,2));
+    assert!(inc[0] == 0 && inc[1] == 1);
+    assert!(!confirm_round(&mut inc,&[1],&[2],true,2,2));
+}
+
+// Materialise the rounding decision independently of the division
+// buffers. Reject an overflowing adjustment rather than wrapping it.
+fn increment(q: &mut [u32]) -> u64
+    ensures carry { result ≤ 1 }
+    ensures exact {
+        specs.value q.new + specs.power (length q.old) * result ≡ specs.value q.old + 1
+    }
+{
+    let mut carry = 1u64;
+    let mut i = 0usize;
+    while i < q.len() {
+        let z = (q[i] as u64) + carry;
+        q[i] = (z % 4294967296) as u32;
+        carry = z / 4294967296;
+        i += 1;
+    }
+    carry
+}
+
+pub fn confirm_round(q: &mut [u32], rem: &[u32], ds: &[u32], negative: bool, mode: u32, code: u32) -> bool
+    ensures complete {
+        mode ≤ 2 → length rem.now ≡ length ds.now →
+        ((code ≡ 1) ⊎ (code ≡ 2)) →
+        ((code ≡ 2) ↔ specs.Raise negative mode (specs.value rem.now) (specs.value ds.now)) →
+        specs.value q.old + 1 < specs.power (length q.old) → result ≡ true
+    }
+    ensures result_value {
+        result ≡ true → (mode ≤ 2 × ((code ≡ 1) ⊎ (code ≡ 2))
+            × ((code ≡ 2) ↔ specs.Raise negative mode (specs.value rem.now) (specs.value ds.now))
+            × (specs.value q.new + 1 ≡ specs.value q.old + code))
+    }
+{
+    if mode > 2 || ds.len() != rem.len() { return false; }
+    if round_code(rem,ds,negative,mode) != code { return false; }
+    if code == 1 { return true; }
+    increment(q) == 0
+}
+
+// The largest differing word determines the unsigned comparison. A
+// later nonmatching word overrides all lower words, even after padding.
+fn remainder_scan(ds: &[u32], rs: &[u32]) -> (bool, bool)
+    requires { length ds.now ≡ length rs.now }
+    ensures smaller { result.0 ≡ true ↔ specs.value rs.now < specs.value ds.now }
+    ensures nonzero { result.1 ≡ true ↔ 0 < specs.value rs.now }
+{
+    let mut smaller = false;
+    let mut nonzero = false;
+    let mut i = 0usize;
+    while i < ds.len() {
+        let d = ds[i];
+        let r = rs[i];
+        bounded(ds, i);
+        bounded(rs, i);
+        smaller = (r < d) | ((r == d) & smaller);
+        nonzero = nonzero | (r != 0);
+        i += 1;
+    }
+    (smaller, nonzero)
+}
+
+// 0 rejects the receipt, 1 establishes an exact division, 2 establishes
+// a nonzero reduced remainder. Mode 1 requires a witness of inexactness.
+pub fn remainder_class(ds: &[u32], rs: &[u32], mode: u32) -> u32
+    ensures { result ≡ specs.remainderCode ds.now rs.now mode }
+{
+    if ds.len() == 0 || ds.len() > 4096 || ds.len() != rs.len() || mode > 1 { return 0; }
+    let (smaller, nonzero) = remainder_scan(ds, rs);
+    if !smaller { return 0; }
+    if nonzero { return 2; }
+    if mode == 1 { return 0; }
+    1
+}
+
+// Re-read the original magnitudes in a separate instance. Compare from
+// the high end, then test the entire remainder for a nonzero word.
+pub fn review_remainder(ds: &[u32], rs: &[u32], mode: u32) -> u32
+    ensures { result ≡ specs.remainderCode ds.now rs.now mode }
+{
+    if mode > 1 || rs.len() != ds.len() || rs.len() > 4096 || rs.len() == 0 { return 0; }
+    if ge(rs, ds, rs.len()) { return 0; }
+    if cut_high(rs, 0) {
+        if mode == 0 { return 1; }
+        return 0;
+    }
+    2
+}

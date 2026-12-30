@@ -1,0 +1,208 @@
+-- A second interpretation of a withdrawal packet. The producer computes
+-- cap orders. The reviewer subtracts the right hand side from two terms
+-- and retains the exact sign of the full base-2^32 difference.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌%◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_right, div-add-mod, mod-lt, mul-pos
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, false, true, not, ◌||◌, ◌&&◌
+from std.List use []
+from std.Path use ap, refl, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌
+from Rattle.loadplan.specs use Matrix, word, scan_delta, compare, order, empty_domain,
+    admissible, review_withdrawal, coordinate, review_coordinates
+use Rattle.loadplan.crate.proofs.Withdrawal as W
+
+abbrev radix : ℕ
+radix = 4294967296
+
+abbrev power : ℕ → ℕ
+power zero = 1
+power (suc i) = power i * radix
+
+positive : (i : ℕ) → 0 < power i
+positive zero = omega
+positive (suc i) = mul-pos (positive i) omega
+
+abbrev pub value : Matrix → ℕ → ℕ → ℕ
+value rows k zero = 0
+value rows k (suc i) = value rows k i + power i * word (get_or rows i []) k
+
+abbrev pub Valid : Matrix → ℕ → Type 0
+Valid rows n = (i k : ℕ) → i < n → word (get_or rows i []) k < radix
+
+abbrev History : Matrix → ℕ → ℕ → ℕ → ℕ → Type 0
+History rows a b c i =
+    let p = scan_delta rows a b c i in
+    (r : ℕ) × (r < power i)
+    × (value rows a i + value rows b i + power i ≡ value rows c i + r + power i * p.0)
+    × ((p.1 ≡ false) ↔ (r ≡ 0))
+
+nonzero : (k x y : ℕ) (flag : Bool) → 0 < k → ((flag ≡ false) ↔ (x ≡ 0)) →
+    ((flag || not (eqb y 0)) ≡ false) ↔ (x + k * y ≡ 0)
+nonzero k x y flag pos prior =
+    ((λ clear.
+        let off : flag ≡ false = grind in
+        let low : y ≡ 0 = grind in
+        rw (low,prior.0 off) omega),
+     (λ empty.
+        let low : y ≡ 0 = omega only (empty,mul-le-mul_right y pos) in
+        let off = prior.1 (omega only empty) in
+        rw (off,low) refl))
+
+history : (rows : Matrix) (a b c i : ℕ) → Valid rows i → History rows a b c i
+history rows a b c zero valid = (0,omega,omega,(λ _. refl,λ _. refl))
+history rows a b c (suc i) valid =
+    let old = history rows a b c i (λ j k lt. valid j k omega) in
+    let k = power i in
+    let p = scan_delta rows a b c i in
+    let row = get_or rows i [] in
+    let x = word row a in let y = word row b in let z = word row c in
+    let d = x + y + p.0 + 4294967295 - z in
+    let pos : 0 < radix = omega in
+    let step : radix * (d / radix) + d % radix + z ≡ x + y + p.0 + 4294967295 =
+        omega only (div-add-mod d radix, valid i c omega) in
+    (old.0 + k * (d % radix),
+     omega only (old.1, mul-le-mul_right k (mod-lt d pos)),
+     omega only (old.2, ap (λ j. k * j) step),
+     nonzero k old.0 (d % radix) p.1 (positive i) old.3)
+
+abbrev pub read : Matrix → ℕ → ℕ
+read rows k = value rows k (length rows)
+
+pub decoded : (rows : Matrix) (a b c : ℕ) → Valid rows (length rows) →
+    compare rows a b c ≡ order 1 (read rows a + read rows b) (read rows c)
+decoded rows a b c valid =
+    let i = length rows in
+    let k = power i in
+    let p = scan_delta rows a b c i in
+    let h = history rows a b c i valid in
+    let cases : p.0 ≡ 0 ⊎ (p.0 ≡ 1 ⊎ 2 ≤ p.0) = omega in
+    elim cases [
+      inl low ↦ grind only (low,h.1,rw low at h.2)
+    | inr more ↦ elim more [
+        inl mid ↦ grind only (mid,rw mid at h.2,h.3.0,h.3.1)
+      | inr high ↦ grind only (high,h.2,mul-le-mul_right k high,positive i)
+      ]
+    ]
+
+zero-slot : (rows : Matrix) (i : ℕ) → value rows 17 i ≡ 0
+zero-slot rows zero = refl
+zero-slot rows (suc i) = omega only (zero-slot rows i)
+
+cmp : (rows : Matrix) (a c : ℕ) → Valid rows (length rows) →
+    compare rows a 17 c ≡ order 1 (read rows a) (read rows c)
+cmp rows a c valid = rw (decoded rows a 17 c valid,zero-slot rows (length rows)) grind
+
+sign : (rows : Matrix) (a : ℕ) → Valid rows (length rows) →
+    compare rows a 17 17 ≡ order 1 (read rows a) 0
+sign rows a valid = rw (cmp rows a 17 valid,zero-slot rows (length rows)) refl
+
+-- The input validity premise here only bounds the individual u32 limbs.
+-- The endpoint and amounts can be adversarial, including an invented
+-- empty-domain receipt or a feasible but worse allocation.
+pub excluded : (rows : Matrix) (f : ℕ) → Valid rows (length rows) →
+    review_withdrawal rows f 1 ≡ 1 → W.Impossible (read rows 2) (read rows 3) (read rows 4) f
+excluded rows f ok hit =
+    let denied : empty_domain rows f ≡ true = grind only hit in
+    let facts = rw (decoded rows 3 4 2 ok,cmp rows 2 3 ok,cmp rows 2 4 ok) at denied in
+    grind only facts
+
+pub empty : (rows : Matrix) (f z u v : ℕ) → Valid rows (length rows) →
+    review_withdrawal rows f 1 ≡ 1 → 0 < z →
+    W.Fits (read rows 2 * z) (read rows 3 * z) (read rows 4 * z) f u v → 0 < 0
+empty rows f z u v ok hit pos = W.empty _ _ _ _ z u v pos (excluded rows f ok hit)
+
+abbrev pub Witness : Matrix → ℕ → ℕ → Type 0
+Witness rows f code =
+    let a = read rows 0 in let b = read rows 1 in let q = read rows 2 in
+    let l = read rows 3 in let h = read rows 4 in
+    let x = read rows 5 in let y = read rows 6 in
+    (x ≡ W.first q l h code) × (y ≡ q - x) × W.Certificate a b q l h f code
+
+pub accepted : (rows : Matrix) (f code : ℕ) → Valid rows (length rows) →
+    2 ≤ code → code ≤ 5 → review_withdrawal rows f code ≡ code → Witness rows f code
+accepted rows f code ok lower upper hit =
+    let edge : admissible rows f code ≡ true = grind only (hit,lower,upper) in
+    let sum : compare rows 5 6 2 ≡ 1 = grind only (hit,lower,upper) in
+    let q = read rows 2 in let l = read rows 3 in let h = read rows 4 in
+    let x = read rows 5 in let y = read rows 6 in
+    let total : x + y ≡ q = grind only (sum,decoded rows 5 6 2 ok) in
+    let fits = rw (cmp rows 5 3 ok,cmp rows 6 4 ok,sign rows 5 ok,sign rows 6 ok,cmp rows 0 1 ok) at edge in
+    let first : x ≡ W.first q l h code = grind only (lower,upper,total,fits) in
+    let rest : y ≡ q - x = omega only total in
+    let valid : W.Fits q l h f x y = (total,grind only fits,grind only fits,
+        λ fixed. grind only (fits,fixed),λ fixed. grind only (fits,fixed),λ fixed. grind only (fits,fixed)) in
+    (first,rest,inr (lower,upper,
+      rw (← first,← rest) valid,
+      λ free cheap. rw (← first,← rest) (grind only (free,cheap,fits)),
+      λ free cheap. rw (← first,← rest) (grind only (free,cheap,fits))))
+
+-- Compare the actual staged amounts to every rational competitor with
+-- positive denominator z, even when the primary return code was altered.
+pub optimal : (rows : Matrix) (f code z u v : ℕ) → Valid rows (length rows) →
+    f ≤ 3 → 2 ≤ code → code ≤ 5 → review_withdrawal rows f code ≡ code → 0 < z →
+    W.Fits (read rows 2 * z) (read rows 3 * z) (read rows 4 * z) f u v →
+    read rows 1 * u + read rows 0 * v ≤ (read rows 1 * read rows 5 + read rows 0 * read rows 6) * z
+optimal rows f code z u v ok bits lower upper hit pos other =
+    let witness = accepted rows f code ok lower upper hit in
+    let bound = W.optimal _ _ _ _ _ _ _ z u v pos bits witness.2 other in
+    rw (witness.1,witness.0) bound.1
+
+abbrev pub Coordinate : Matrix → ℕ → Bool → Type 0
+Coordinate rows k fixed =
+    (0 < read rows (k + 1)) × (read rows k ≤ read rows (k + 2))
+    × (read rows (k + 3) ≡ read rows (k + 4)) × (read rows (k + 5) ≤ read rows (k + 6))
+    × (fixed ≡ true → read rows (k + 5) ≡ read rows (k + 6))
+
+checked-axis : (rows : Matrix) (k : ℕ) (fixed : Bool) → Valid rows (length rows) →
+    coordinate rows k fixed ≡ true → Coordinate rows k fixed
+checked-axis rows k fixed ok hit =
+    let facts = rw (sign rows (k + 1) ok,cmp rows k (k + 2) ok,
+      cmp rows (k + 3) (k + 4) ok,cmp rows (k + 5) (k + 6) ok) at hit in
+    (grind only facts,grind only facts,grind only facts,grind only facts,λ req. grind only (facts,req))
+
+pub physical : (rows : Matrix) (f : ℕ) → Valid rows (length rows) →
+    review_coordinates rows f ≡ true →
+    Coordinate rows 0 (eqb f 1 || eqb f 3) × Coordinate rows 7 (eqb f 2 || eqb f 3)
+    × (read rows 14 + read rows 15 ≡ read rows 16)
+physical rows f ok hit =
+    (checked-axis rows 0 _ ok (grind only hit),checked-axis rows 7 _ ok (grind only hit),
+      grind only (hit,decoded rows 14 15 16 ok))
+
+-- Link the two packets via the exact multiplication receipts. The input
+-- here does not assert that the coordinates, duty or optimizer are valid.
+-- In particular the physical coefficients A,B,Q may use different units
+-- from the endpoint intensities after inventory denominators are cleared.
+abbrev pub Products : Matrix → Matrix → ℕ → ℕ → ℕ → Type 0
+Products e p A B Q =
+    let x = read p 0 in let d = read p 1 in let y = read p 7 in let t = read p 8 in
+    (read p 3 ≡ x * read e 0) × (read p 4 ≡ read e 5 * d)
+    × (read p 10 ≡ y * read e 1) × (read p 11 ≡ read e 6 * t)
+    × (read p 14 ≡ A * x * t) × (read p 15 ≡ B * y * d) × (read p 16 ≡ Q * d * t)
+
+-- The two returned fractions x/d and y/t satisfy the original heat
+-- equation A*(x/d)+B*(y/t)=Q. Their sum dominates the throughput of any
+-- feasible competitor (u/(a*z), v/(b*z)), clearing positive denominators.
+pub issued : (e p : Matrix) (f code A B Q : ℕ) →
+    Valid e (length e) → Valid p (length p) → Products e p A B Q →
+    f ≤ 3 → 2 ≤ code → code ≤ 5 → review_withdrawal e f code ≡ code →
+    review_coordinates p f ≡ true →
+    let a = read e 0 in let b = read e 1 in
+    let x = read p 0 in let d = read p 1 in let y = read p 7 in let t = read p 8 in
+    (0 < a) × (0 < b) × (0 < d) × (0 < t)
+    × (A * x * t + B * y * d ≡ Q * d * t)
+    × ((z u v : ℕ) → 0 < z → W.Fits (read e 2 * z) (read e 3 * z) (read e 4 * z) f u v →
+        (b * u + a * v) * d * t ≤ (x * t + y * d) * a * b * z)
+issued e p f code A B Q ok valid receipts bits lo hi hit pass =
+    let a = read e 0 in let b = read e 1 in
+    let x = read p 0 in let d = read p 1 in let y = read p 7 in let t = read p 8 in
+    let checked = physical p f valid pass in
+    let left : x * a ≡ read e 5 * d = rw (receipts.0,receipts.1) at checked.0.2 in
+    let right : y * b ≡ read e 6 * t = rw (receipts.2,receipts.3) at checked.1.2 in
+    (grind only (hit,lo,sign e 0 ok),grind only (hit,lo,sign e 1 ok),checked.0.0,checked.1.0,
+     rw (receipts.4,receipts.5,receipts.6) at checked.2,
+     λ z u v pos other.
+        let bound = optimal e f code z u v ok bits lo hi hit pos other in
+        omega only (mul-le-mul_right (d * t) bound,ap (λ n. n * b * t * z) left,
+            ap (λ n. n * a * d * z) right))

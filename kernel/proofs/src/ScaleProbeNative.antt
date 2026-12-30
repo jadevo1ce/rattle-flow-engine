@@ -1,0 +1,560 @@
+-- The wide route uses the same bounded GCD and signed exclusion as
+-- the small-word solver. Its numeric results come only from independently
+-- checked arithmetic. This file relates dispatch and transport to those
+-- contracts, without assuming a wall-clock budget or an integer optimum.
+use ScalePlanSpec as P
+use ScalePlanSpec.Wide as W
+use Flow.ScalePlanReceipt as R
+use Flow.ScaledBareiss as B
+use Flow.ScalingExclusion as E
+use Flow.SparseScaling as A
+use Flow.StepGapChecked as X
+use native.Int as Z
+use native.Nat as N
+from native.Gcd use gcd, dvd-gcd
+from native.List use get_or, length
+from native.Bool use eqb, ltb, ltb-eq-true_iff, leb-eq-true_iff, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-false_iff
+from native.Decide use dec_lt, ℕ_discrete
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌∣◌
+from native.Int use ℤ, 𝟘, nat_abs
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr, if_pos, if_neg
+from std.Bool use false≢true, and-eq-true_iff, true, cond
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ap₂, subst, ◌≡◌, ◌∙◌
+from std.List use List, [], ◌∷◌, ◌++◌
+
+-- One word encodes zero. Above the supported packet the length alone
+-- is saturated at 513. No low-word projection determines eligibility.
+abbrev pub Words : ℕ → ℕ → Type 0
+Words x w = (0 < w) × (w ≤ 513) × (w < 513 → x < 2 ^ (32 * w))
+    × (1 < w → 2 ^ (32 * (w - 1)) ≤ x)
+
+pub fits : (x w k : ℕ) → Words x w → 0 < k → k < 513 →
+    ((w ≤ k) ↔ (x < 2 ^ (32 * k)))
+fits x w k size pos room =
+    ((λ le. N.lt_of_lt_of_le (size.2 (omega only (room,le)))
+             (N.pow-le-pow_right omega (omega only le))),
+     λ inside. elim (dec_lt k w) [
+       yes too ↦
+         let prior : 2 ^ (32 * k) ≤ 2 ^ (32 * (w - 1)) =
+             N.pow-le-pow_right omega (omega only too) in
+         absurd (omega only (prior,inside,size.3 (omega only (pos,too))))
+     | no ok ↦ omega only ok ])
+
+abbrev pub join : ℕ → ℕ → ℕ
+join lo hi = lo + hi * W.B
+
+abbrev pub decode : W.Parts → ℕ
+decode p = join (p.0 + p.1 * W.L) (p.2 + p.3 * W.L)
+
+-- Recombining the producer's four ABI words gives the true quotient,
+-- including carries across the 64-bit and the 128-bit boundaries.
+pub split : (x y : ℕ) → decode (W.split x y) ≡ join x y / W.D
+split x y = omega only (N.div-add-mod x W.D,N.div-add-mod y W.D,
+    N.div-add-mod (x / W.D) W.L,N.div-add-mod (y / W.D) W.L,N.mod-lt x (positive))
+  where
+    positive : 0 < W.D
+    positive = omega
+
+abbrev pub signed : ℕ → ℕ → ℕ → ℕ → ℕ
+signed x y neg w = cond (ltb 8 w) 0 (R.magnitude (join x y) neg / W.D)
+
+pub bound : (x y neg w : ℕ) → decode (W.bound x y neg w) ≡ signed x y neg w
+bound x y neg w =
+    elim (dec_lt 8 w) [
+      yes large ↦ grind_qf only large
+    | no inside ↦
+       rw ((ltb-eq-false_iff _ _).1 (omega only inside))
+        (elim (ℕ_discrete neg 0) [
+           yes pos ↦ rw pos (split x y)
+         | no negated ↦ rw ((eqb-eq-false_iff _ _).1 negated)
+           (elim (ℕ_discrete x 0) [
+             yes carry ↦ rw carry
+                (elim (ℕ_discrete y 0) [
+                  yes zeroed ↦ rw zeroed refl
+                | no high ↦ rw ((eqb-eq-false_iff _ _).1 high)
+                   (split (W.B - 1) (y - 1) ∙ ap (◌/ W.D) (omega only high)) ])
+           | no low ↦ rw ((eqb-eq-false_iff _ _).1 low)
+               (split (x - 1) y ∙ ap (◌/ W.D) (omega only low)) ]) ]) ]
+
+-- Independently, the review reconstitutes q * 2^63 by splitting the
+-- *claimed* low word at bit 65. It need not perform a second division
+-- of the original dividend.
+abbrev upper : ℕ → ℕ → ℕ
+upper a b = b * W.D + a / W.T
+
+abbrev lower : ℕ → ℕ
+lower a = (a % W.T) * W.D
+
+abbrev target : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+target x y neg w =
+    let special : ℕ × ℕ = cond (eqb x 0) (cond (eqb y 0) (0,0) (y - 1,W.B - W.D)) (y,x - W.D) in
+    let regular : ℕ × ℕ = (y,x - x % W.D) in
+    let t = cond (eqb neg 0) regular (cond (eqb (x % W.D) 0) special regular) in
+    cond (ltb 8 w) (0,0) t
+
+cutoff : (x y neg w : ℕ) → x < W.B →
+    let t = target x y neg w in (t.1 < W.B) × (join t.1 t.0 ≡ signed x y neg w * W.D)
+cutoff x y neg w low =
+    let pos : 0 < W.D = omega in
+    let eq = N.div-add-mod x W.D in
+    let small = N.mod-lt x pos in
+    (grind_qf only low,grind_qf only (eq,small))
+
+pub reviewed : (x y neg w a b : ℕ) → x < W.B → y < W.B → a < W.B →
+    (W.matches x y neg w a b ↔ (join a b ≡ signed x y neg w))
+reviewed x y neg w a b low high word =
+    let t = target x y neg w in
+    let checks = cutoff x y neg w low in
+    let pos : 0 < W.T = omega in
+    let small : lower a < W.B = omega only (N.mod-lt a pos) in
+    let joined : join (lower a) (upper a b) ≡ join a b * W.D = omega only (N.div-add-mod a W.T) in
+    let size : signed x y neg w < W.B * W.T = grind_qf only (low,high) in
+    (λ accept.
+       let correct : join (lower a) (upper a b) ≡ join t.1 t.0 = ap₂ join accept.2 accept.1 in
+       omega only (correct,checks.1,joined),
+     λ same.
+       let correct : join (lower a) (upper a b) ≡ join t.1 t.0 = omega only (joined,checks.1,same) in
+       let hi : upper a b ≡ t.0 = omega only (correct,small,checks.0) in
+       let lo : lower a ≡ t.1 = omega only (correct,hi) in
+       (omega only (same,size),hi,lo))
+
+pub agreed : (x y neg w a b : ℕ) → x < W.B → y < W.B → a < W.B →
+    (W.matches x y neg w a b ↔ (join a b ≡ decode (W.bound x y neg w)))
+agreed x y neg w a b low high word =
+    rw (bound x y neg w) (reviewed x y neg w a b low high word)
+
+pub gate : (a b c d : ℕ) → a < W.B → c < W.B →
+    ((W.gate 0 a b c d ≡ 1) ↔ ((join a b ≡ 1) × (join a b ≤ join c d)))
+    × ((W.gate 0 a b c d ≡ 2) ↔ ((join a b ≢ 1) × (join a b ≤ join c d)))
+    × ((W.gate 1 a b c d ≡ 3) ↔ (join a b ≤ join c d))
+gate a b c d l r =
+    ((λ ok. (grind_qf only ok,grind_qf only (l,r,ok)),
+      λ hit. grind_qf only (hit.0,hit.1,l,r)),
+     (λ ok. ((λ e. absurd (grind_qf only (l,e,ok))),grind_qf only (l,r,ok)),
+      λ hit. grind_qf only (hit.0,hit.1,l,r)),
+     (λ ok. grind_qf only (l,r,ok),λ hit. grind_qf only (hit,l,r)))
+
+magnitude : (v : ℤ) → R.magnitude (nat_abs v) (R.flag v) ≡ E.level v
+magnitude v =
+    elim (Z.dec_lt v 𝟘) [
+      yes neg ↦ rw ((Z.ltb-eq-true_iff v 𝟘).1 neg,if_pos (Z.dec_lt v 𝟘) neg _ _) refl
+    | no pos ↦ rw ((Z.ltb-eq-false_iff v 𝟘).1 (Z.≤_of_not-< pos),if_neg (Z.dec_lt v 𝟘) pos _ _) refl ]
+
+-- An over-wide pivot cannot create a nonzero threshold, including one
+-- whose low 256 bits alone would have passed the signed staging test.
+pub threshold : (v : ℤ) (x y w a b : ℕ) → Words (nat_abs v) w →
+    (nat_abs v < E.cap → join x y ≡ nat_abs v) → x < W.B → y < W.B → a < W.B →
+    W.matches x y (R.flag v) w a b → 0 < join a b →
+    (nat_abs v < E.cap) × (join a b ≡ E.threshold v)
+threshold v x y w a b size encoding low high word ok pos =
+    let got = (reviewed x y (R.flag v) w a b low high word).0 ok in
+    let inside : w ≤ 8 = grind_qf only (got,pos) in
+    let small : nat_abs v < E.cap = (fits (nat_abs v) w 8 size omega omega).0 inside in
+    (small,got ∙ rw ((ltb-eq-false_iff 8 w).1 inside,encoding small,magnitude v) refl)
+
+pub quotient : (r t q : ℕ) → ((r ≡ 1) × (q ≡ t)) ⊎ (q ≡ t / r) → q ≡ t / r
+quotient r t q action =
+    elim action [
+      inl direct ↦ rw (direct.0,direct.1) (sym (N.div-one t))
+    | inr divided ↦ divided ]
+
+-- Early row termination and early column success are independent.
+-- Only a checked column hit excludes the signed path. Nothing here
+-- excludes a solution of the original unscaled system.
+pub exclude : (n : ℕ) (m : E.Mat) (i j t : ℕ) → 3 < n →
+    i < n → j < n → 0 < nat_abs (m i j) → nat_abs (m i j) < E.cap →
+    let p = E.cursor (E.row-stop m i j) n in
+    E.R 32 m i j p ≤ E.threshold (m i j) →
+    E.cursor (E.col-stop m i j p) n ≡ suc t →
+    0 < E.without (λ k. m k j) i t →
+    (a b c d : ℕ) → a < W.B → c < W.B →
+    join a b ≡ E.C 32 m i j (suc t) → join c d ≡ E.threshold (m i j) / E.R 32 m i j p →
+    W.gate 1 a b c d ≡ 3 → (rhs : E.Vec) → E.Route n m rhs → ⊥
+exclude n m i j t size hi hj pos small passed end live a b c d l r column divided hit =
+    let p = E.cursor (E.row-stop m i j) n in
+    let stop = E.col-stop m i j p in
+    let accepted = (gate a b c d l r).2.0 hit in
+    let reached : stop (E.cursor stop n) ≡ true = rw end
+       ((and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 live,
+           (leb-eq-true_iff _ _).1 (rw (← column,← divided) accepted))) in
+    let found : E.still-wide n m i j ≡ true =
+       (and-eq-true_iff _ _).1
+         ((and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 hi,(ltb-eq-true_iff _ _).1 hj),
+          (and-eq-true_iff _ _).1
+           ((and-eq-true_iff _ _).1 ((ltb-eq-true_iff _ _).1 pos,(ltb-eq-true_iff _ _).1 small),
+            (and-eq-true_iff _ _).1 ((leb-eq-true_iff _ _).1 passed,reached))) in
+    E.no-route n 32 m size (E.reason n m i j found)
+
+-- Interning gives distinct identifiers to distinct magnitudes. Only
+-- these three laws are needed, so there is no dependence on a hash.
+pub record Tokens (key : ℕ → ℕ) : Type 0 where
+    pub empty : key 0 ≡ 0
+    pub single : key 1 ≡ 1
+    pub injective : (x y : ℕ) → key x ≡ key y → x ≡ y
+
+equal : (key : ℕ → ℕ) → Tokens key → (x y : ℕ) → eqb (key x) (key y) ≡ eqb x y
+equal key keys x y = elim (ℕ_discrete x y) [
+      yes same ↦ (eqb-eq-true_iff _ _).1 (ap key same) ∙ sym ((eqb-eq-true_iff _ _).1 same)
+    | no ne ↦ (eqb-eq-false_iff _ _).1 (λ e. ne (keys.injective x y e))
+        ∙ sym ((eqb-eq-false_iff _ _).1 ne) ]
+
+pub intern : (key : ℕ → ℕ) → Tokens key → (mode a b w : ℕ) →
+    W.pair mode (key a) (key b) w ≡ W.pair mode a b w
+intern key keys mode a b w =
+    let zero-test = λ (x : ℕ). ap (eqb (key x)) (sym keys.empty) ∙ equal key keys x 0 in
+    let unit-test = λ (x : ℕ). ap (eqb (key x)) (sym keys.single) ∙ equal key keys x 1 in
+    rw (W.pair,zero-test b,zero-test a,unit-test a,unit-test b,equal key keys a b) refl
+
+-- The 32-step instruction retains the last nonzero remainder. It is
+-- not the 4096-read common divisor, even on a valid exhausted prefix.
+prefix : (k a b : ℕ) → E.euclid k a b ≡ P.prefix k a b
+prefix zero a zero = sym (P.base a 0)
+prefix zero a (suc b) = rw (P.base a (suc b),(eqb-eq-false_iff (suc b) 0).1 (λ e. omega)) refl
+prefix (suc k) a zero = sym (P.more (suc k) a 0 omega)
+prefix (suc k) a (suc b) =
+    let sub : suc k - 1 ≡ k = omega in
+    rw (P.more (suc k) a (suc b) omega,sub,(eqb-eq-false_iff (suc b) 0).1 (λ e. omega))
+       (prefix k (suc b) (a % suc b))
+
+unit-left : (b : ℕ) → E.euclid 32 1 b ≡ 1
+unit-left b = prefix 32 1 b ∙ P.at_one 32 b omega
+
+unit-right : (a : ℕ) → E.euclid 32 a 1 ≡ 1
+unit-right a = rw (N.mod-eq-zero_of_dvd 1 (N.one-dvd a)) refl
+
+pub witness : (a b w : ℕ) → 0 < a → Words b w →
+    ((W.pair 1 a b w ≡ 1) → E.update 32 a b ≡ a)
+    × ((W.pair 1 a b w ≡ 3) → E.update 32 a b ≡ 1)
+    × ((W.pair 1 a b w ≡ 5) → E.update 32 a b ≡ E.euclid 32 a b)
+    × ((W.pair 1 a b w ≡ 1) ⊎ (W.pair 1 a b w ≡ 3) ⊎ (W.pair 1 a b w ≡ 5))
+witness a b w pos size =
+    let ok = fits b w 8 size omega omega in
+    let same : b < E.cap → E.update 32 a b ≡ E.euclid 32 a b =
+        λ lt. if_pos (dec_lt b E.cap) lt _ _ in
+    ((λ skip. elim (dec_lt b E.cap) [
+       no large ↦ if_neg (dec_lt b E.cap) large _ _
+     | yes small ↦
+        let reason : (b ≡ 0) ⊎ (a ≡ b) = grind_qf only (skip,ok.1 small) in
+        same small ∙ elim reason [
+            inl zeroed ↦ rw zeroed refl
+          | inr repeated ↦ rw repeated (E.equal-input 32 b) ] ]),
+     (λ stop.
+       let reason : (a ≡ 1) ⊎ (b ≡ 1) = grind_qf only stop in
+       same (ok.0 (grind_qf only stop)) ∙ elim reason [
+           inl left ↦ rw left (unit-left b)
+         | inr right ↦ rw right (unit-right a) ]),
+     (λ step. same (ok.0 (grind_qf only step))),
+     grind_qf only pos)
+
+-- A hit anywhere in the staged magnitudes fixes the answer to one.
+-- This preflight must precede expensive or unavailable GCD requests.
+abbrev pub Hit : List ℕ → ℕ → Type 0
+Hit ids n = (i : ℕ) × (i < n) × (get_or ids i 0 ≡ 1)
+
+pub tally : (ids : List ℕ) (n : ℕ) →
+    W.tally ids n ≡ cond (W.seen ids n) 1 0
+tally ids zero = rw (W.nothing ids,W.unseen ids) refl
+tally ids (suc n) =
+    let idx : suc n ≡ n + 1 = omega in
+    rw (idx,W.counting ids n,W.seeing ids n,tally ids n) grind_qf
+
+pub scanned : (ids : List ℕ) (n : ℕ) → (W.seen ids n ≡ true) ↔ Hit ids n
+scanned ids zero = rw (W.unseen ids)
+    ((λ e. absurd (false≢true e)),λ z. absurd (omega only z.1))
+scanned ids (suc n) =
+    let idx : suc n ≡ n + 1 = omega in
+    let step = ap (W.seen ids) idx ∙ W.seeing ids n in
+    let prev = scanned ids n in
+    ((λ hit. elim (ℕ_discrete (get_or ids n 0) 1) [
+      yes now ↦ (n,omega,now)
+    | no other ↦
+       let before = prev.0 (grind_qf only (step,hit,other)) in
+       (before.0,omega only before.1,before.2) ]),
+     λ hit. elim (dec_lt hit.0 n) [
+       yes prior ↦ grind_qf only (step,prev.1 (hit.0,prior,hit.2))
+     | no at-end ↦
+        let last : hit.0 ≡ n = omega only (hit.1,at-end) in
+        let now = rw last at hit.2 in
+        grind_qf only (step,now) ])
+
+pub forced : (ids : List ℕ) (n s : ℕ) (v : A.Vec) →
+    ((i : ℕ) → i < length ids → get_or ids i 0 ≡ 1 →
+      (s ≡ 1) ⊎ ((j : ℕ) × (j < n) × (nat_abs (v j) ≡ 1))) →
+    W.seen ids (length ids) ≡ true → A.content 4096 n s v ≡ 1
+forced ids n s v decode hit =
+    let found = (scanned ids _).0 hit in
+    elim (decode found.0 found.1 found.2) [
+      inl seed ↦ N.eq-one_of_dvd-one (subst (A.content 4096 n s v ∣◌) seed (A.divisor 4096 n s v).0)
+    | inr item ↦ B.forced 4096 n s v item.0 item.1 item.2 ]
+
+-- Normalize an ordered exhaustion to the unit. This constructor is
+-- unreachable on a broken/missing receipt, which uses status zero.
+abbrev default-one : Option ℕ → ℕ
+default-one none = 1
+default-one (some g) = g
+
+-- The first comparison with the divisor matters. The three-read
+-- base case covers every shortcut of SparseScaling.merge, even if the
+-- original operands were in increasing order.
+affordable : (k a b : ℕ) →
+    A.merge (suc (suc (suc k))) (suc a) b ≡
+       default-one (X.euclid (suc (suc (suc k))) (suc a) b)
+affordable k a zero = A.skip-zero (suc (suc (suc k))) (suc a)
+affordable zero a (suc b) =
+    let r = suc a % suc b in
+    rw (A.shortcut 0 a (suc b))
+       (elim (ℕ_discrete r 0) [
+          yes stop ↦ rw stop refl
+        | no next ↦
+           let first : r ≡ suc (r - 1) = omega only next in
+           let s = suc b % suc (r - 1) in
+           rw first (elim (ℕ_discrete s 0) [
+              yes stop ↦ rw stop refl
+            | no next ↦ let last : s ≡ suc (s - 1) = omega only next in rw last refl ]) ])
+affordable (suc k) a (suc b) =
+    A.shortcut (suc k) a (suc b) ∙ sym (A.shortcut k b (suc a % suc b)) ∙
+      affordable k b (suc a % suc b)
+
+pub ordered : (a b : ℕ) → 0 < a →
+    A.merge 4096 a b ≡ default-one (X.euclid 4096 a b)
+ordered zero b pos = absurd omega
+ordered (suc a) b pos = affordable 4093 a b
+
+pub work : (a b : ℕ) →
+    (W.pair 0 a b 0 ≡ 1 → A.merge 4096 a b ≡ a)
+    × (W.pair 0 a b 0 ≡ 2 → A.merge 4096 a b ≡ b)
+    × (W.pair 0 a b 0 ≡ 3 → A.merge 4096 a b ≡ 1)
+    × (W.pair 0 a b 0 ≡ 4 → A.merge 4096 a b ≡ default-one (X.euclid 4096 a b))
+    × ((W.pair 0 a b 0 ≡ 1) ⊎ (W.pair 0 a b 0 ≡ 2)
+       ⊎ (W.pair 0 a b 0 ≡ 3) ⊎ (W.pair 0 a b 0 ≡ 4))
+work a b =
+   ((λ keep.
+      let cases : (b ≡ 0) ⊎ (a ≡ b) = grind_qf only keep in
+      elim cases [
+        inl zeroed ↦ rw zeroed (A.skip-zero 4096 a)
+      | inr same ↦ rw (← same) (repeat a) ]),
+    (λ take. let z : a ≡ 0 = grind_qf only take in rw z refl),
+    (λ unit.
+      let cases : (a ≡ 1) ⊎ (b ≡ 1) = grind_qf only unit in
+      let d = A.factors 4096 a b in
+      N.eq-one_of_dvd-one (elim cases [
+        inl left ↦ subst (A.merge 4096 a b ∣◌) left d.0
+      | inr right ↦ subst (A.merge 4096 a b ∣◌) right d.1 ])),
+    (λ step. ordered a b (grind_qf only step)),grind_qf)
+  where
+    repeat : (d : ℕ) → A.merge 4096 d d ≡ d
+    repeat zero = refl
+    repeat (suc d) = if_pos (ℕ_discrete (suc d % suc d) 0) (N.mod_self (suc d)) _ _
+
+-- A status word is the presence tag of the already audited ordered
+-- result. No result may be fabricated when a receipt is missing.
+pub resolved : (key : ℕ → ℕ) → Tokens key →
+    ((s w : ℕ) → W.resolved 0 s w ≡ 0) × (W.resolved 1 0 0 ≡ 1)
+    × ((x : ℕ) → 0 < x →
+       ((W.resolved 2 (key x) 0 ≡ 1) ↔ (x ≡ 1))
+       × ((W.resolved 2 (key x) 0 ≡ 2) ↔ (1 < x)))
+resolved key keys =
+    ((λ s w. refl),refl,λ x pos.
+      let zero-test = ap (eqb (key x)) (sym keys.empty) ∙ equal key keys x 0 in
+      let unit-test = ap (eqb (key x)) (sym keys.single) ∙ equal key keys x 1 in
+      rw (W.resolved,zero-test,unit-test)
+        ((λ e. grind_qf only e,λ e. grind_qf only e),
+         (λ e. grind_qf only e,λ e. grind_qf only e)))
+
+-- Only the terminal magnitude is subject to the product capacity.
+-- A larger temporary common divisor may still shrink on a later cell.
+pub closed : (key : ℕ → ℕ) → Tokens key → (x w : ℕ) → Words x w →
+    ((W.resolved 3 (key x) w ≡ 0) ↔ (2 ^ 8128 ≤ x))
+    × ((W.resolved 3 (key x) w ≡ 1) ↔ (x ≤ 1))
+    × ((W.resolved 3 (key x) w ≡ 2) ↔ ((1 < x) × (x < 2 ^ 8128)))
+closed key keys x w valid =
+    let inside = fits x w 254 valid omega omega in
+    let small : key x ≤ 1 ↔ x ≤ 1 =
+      ((λ kt.
+          let which : (key x ≡ 0) ⊎ (key x ≡ 1) = omega only kt in
+          elim which [
+             inl a ↦ omega only (keys.injective x 0 (a ∙ sym keys.empty))
+           | inr b ↦ omega only (keys.injective x 1 (b ∙ sym keys.single)) ]),
+       λ xt.
+          let which : (x ≡ 0) ⊎ (x ≡ 1) = omega only xt in
+          elim which [
+             inl a ↦ omega only (ap key a,keys.empty)
+           | inr b ↦ omega only (ap key b,keys.single) ]) in
+    ((λ stop. elim (dec_lt x (2 ^ 8128)) [
+       yes lt ↦ absurd (grind_qf only (stop,inside.1 lt))
+     | no ge ↦ omega only ge ],
+      λ ge. let large : w ≤ 254 → ⊥ = λ h. omega only (ge,inside.0 h) in
+            grind_qf only large),
+     (λ unit. small.0 (grind_qf only unit),
+      λ one. grind_qf only (inside.1 (omega only one),small.1 one)),
+     (λ other.
+       let ne : x ≤ 1 → ⊥ = λ bad. grind_qf only (other,small.1 bad) in
+       (omega only ne,inside.0 (grind_qf only other)),
+      λ good.
+       let ne : key x ≤ 1 → ⊥ = λ bad. omega only (small.0 bad,good.0) in
+       grind_qf only (ne,inside.1 good.1)))
+
+-- Executed records exactly one successful command, including a
+-- checked exhaustion. A missing callback has no constructor.
+abbrev pub Executed : ℕ → ℕ → ℕ → ℕ → Type 0
+Executed op a b d =
+   ((op ≡ 1) × (d ≡ a)) ⊎ ((op ≡ 2) × (d ≡ b)) ⊎ ((op ≡ 3) × (d ≡ 1)) ⊎
+      ((op ≡ 4) × (d ≡ default-one (X.euclid 4096 a b)))
+
+pub step : (key : ℕ → ℕ) → Tokens key → (a b d : ℕ) →
+    Executed (W.pair 0 (key a) (key b) 0) a b d ↔ (d ≡ A.merge 4096 a b)
+step key keys a b d =
+    let cases = work a b in
+    rw (intern key keys 0 a b 0)
+      ((λ e. elim e [
+         inl keep ↦ keep.1 ∙ sym (cases.0 keep.0)
+       | inr rest ↦ elim rest [
+           inl take ↦ take.1 ∙ sym (cases.1 take.0)
+         | inr rest ↦ elim rest [
+             inl unit ↦ unit.1 ∙ sym (cases.2 unit.0)
+           | inr checked ↦ checked.1 ∙ sym (cases.3 checked.0) ] ] ]),
+       λ out. elim cases.4 [
+         inl keep ↦ inl (keep,out ∙ cases.0 keep)
+       | inr rest ↦ elim rest [
+           inl take ↦ inr (inl (take,out ∙ cases.1 take))
+         | inr rest ↦ elim rest [
+             inl unit ↦ inr (inr (inl (unit,out ∙ cases.2 unit)))
+           | inr checked ↦ inr (inr (inr (checked,out ∙ cases.3 checked))) ] ] ])
+
+pub data Fold (key : ℕ → ℕ) (seed : ℕ) (v : A.Vec) : ℕ → ℕ → Type 0 where
+    start : Fold key seed v 0 seed
+    next : {i g d : ℕ} → Fold key seed v i g →
+        Executed (W.pair 0 (key g) (key (nat_abs (v i))) 0) g (nat_abs (v i)) d →
+        Fold key seed v (suc i) d
+    done : {i : ℕ} → Fold key seed v i 1 → Fold key seed v (suc i) 1
+
+pub accumulated : {key : ℕ → ℕ} {seed : ℕ} {v : A.Vec} {i d : ℕ} →
+    Tokens key → Fold key seed v i d → d ≡ A.content 4096 i seed v
+accumulated keys start = refl
+accumulated {key} {v = v} keys (next {i} {g} {d} prior did) =
+    (step key keys g (nat_abs (v i)) d).0 did ∙ ap (λ z. A.merge 4096 z (nat_abs (v i))) (accumulated keys prior)
+accumulated {v = v} keys (done {i} prior) =
+    let one = N.eq-one_of_dvd-one (A.factors 4096 1 (nat_abs (v i))).0 in
+    sym one ∙ ap (λ g. A.merge 4096 g (nat_abs (v i))) (accumulated keys prior)
+
+-- Products are a trace of the issued cursor instructions. Code 4
+-- initializes from the first factor. Codes 5 and 6 avoid multiplying
+-- by an implicit or an explicit unit. Every other multiplication is
+-- an independently checked word relation, in the original order.
+abbrev item : ℕ → ℕ → ℕ → ℕ
+item op p x = cond (eqb op 4) x (p * x)
+
+abbrev finish : ℕ → ℕ → ℕ → ℕ
+finish op p h = cond (eqb op 5) h (cond (eqb op 6) p (p * h))
+
+pub data Products (n h t : ℕ) : ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0 where
+    take : {i w op p x f y : ℕ} {xs : List ℕ} →
+        Words p w → W.product n i w t ≡ op → (op ≡ 1) ⊎ (op ≡ 4) →
+        Products n h t (suc i) (item op p x) xs f y → Products n h t i p (x ∷ xs) f y
+    seal : {i w op p u : ℕ} →
+        Words p w → W.product n i w t ≡ op → (op ≡ 2) ⊎ (op ≡ 5) ⊎ (op ≡ 6) →
+        Words (finish op p h) u → W.product n (suc i) u t ≡ 3 →
+        Products n h t i p [] p (finish op p h)
+
+pub capacity : (n i w p t : ℕ) → Words p w → i ≤ n + 1 → n ≤ 384 → 0 < t →
+    ((W.product n i w t ≡ 0) ↔ (2 ^ 8128 ≤ p))
+capacity n i w p t width position size rhs =
+    let inside = fits p w 254 width omega omega in
+    ((λ reject.
+       let big : w ≤ 254 → ⊥ = λ le. grind_qf only (position,size,rhs,reject,le) in
+       elim (dec_lt p (2 ^ 8128)) [
+        yes lt ↦ absurd (big (inside.1 lt))
+      | no ge ↦ omega only ge ]),
+     λ large. let big : w ≤ 254 → ⊥ = λ le. omega only (large,inside.0 le) in grind_qf only big)
+
+pub product : {n h t i p f y : ℕ} {xs : List ℕ} →
+    (i ≡ 0 → p ≡ 1) → (t ≡ 1 → h ≡ 1) → Products n h t i p xs f y →
+    (f ≡ B.run p xs) × (y ≡ f * h) × (y < 2 ^ 8128) × B.peak p (xs ++ (h ∷ []))
+product {n} {h} {t} {i} {p} {f} {y} initial rhs
+    (take {w = w} {op = op} {x = x} {xs = xs} size issued path rest) =
+    let valid : w ≤ 254 = grind_qf only (path,issued) in
+    let bound = (fits p w 254 size omega omega).0 valid in
+    let exact : item op p x ≡ p * x =
+        elim path [
+          inl use-it ↦ rw use-it refl
+        | inr first ↦ rw (first,initial (grind_qf only (first,issued))) (sym (N.one-mul x)) ] in
+    let prior = product (λ bad. absurd (omega only bad)) rhs rest in
+    (prior.0 ∙ ap (λ s. B.run s xs) exact,prior.1,prior.2,(bound,rw (← exact) prior.3))
+product {n} {h} {t} {i} {p} initial rhs (seal {w = w} {op = op} {u = u} size issued path final seen) =
+    let valid : w ≤ 254 = grind_qf only (path,issued) in
+    let bound = (fits p w 254 size omega omega).0 valid in
+    let full = (fits (finish op p h) u 254 final omega omega).0 (grind_qf only seen) in
+    let exact : finish op p h ≡ p * h =
+        elim path [
+          inl use-it ↦ rw use-it refl
+        | inr rest ↦ elim rest [
+            inl first ↦ rw (first,initial (grind_qf only (first,issued))) (sym (N.one-mul h))
+          | inr unit ↦ rw (unit,rhs (grind_qf only (unit,issued))) (sym (N.mul-one p)) ] ] in
+    (refl,exact,full,(bound,rw (← exact) full))
+
+pub determinant : (k n : ℕ) (a : A.Mat) (b : A.Vec) (key : ℕ → ℕ) → Tokens key →
+    let fs = R.factors k n a b in
+    let h = R.h k n a b in
+    (f y : ℕ) → Products (length fs) h (key h) 0 1 fs f y →
+    (f ≡ B.F k n a b) × (y ≡ B.F k n a b * h) × B.Allowed k n a b × B.peak 1 (fs ++ (h ∷ []))
+determinant k n a b key keys f y run =
+    let h = R.h k n a b in
+    let completed = product (λ _. refl) (λ eq. keys.injective h 1 (eq ∙ sym keys.single)) run in
+    let factor = completed.0 ∙ B.emitted k n a b in
+    let ok = completed.1 ∙ ap (◌* h) completed.0 in
+    (factor,completed.1 ∙ ap (◌* h) factor,inr (rw (← ok) completed.2),completed.3)
+
+-- An independently checked unfinished prefix promises divisibility,
+-- even when its exact remainder is not observed by the caller. That
+-- weaker relation alone suffices to rule out false width exclusions.
+pub data Prefix (seed : ℕ) (v : E.Seq) : ℕ → ℕ → Type 0 where
+    initial : Prefix seed v 0 seed
+    omit : {i a : ℕ} → Prefix seed v i a → Prefix seed v (suc i) a
+    retain : {i a c : ℕ} → Prefix seed v i a → 0 < c → gcd a (v i) ∣ c →
+        Prefix seed v (suc i) c
+
+pub retained : {seed d : ℕ} {v : E.Seq} {i a : ℕ} → 0 < seed → d ∣ seed →
+    ((j : ℕ) → j < i → d ∣ v j) → Prefix seed v i a → (0 < a) × (d ∣ a)
+retained pos first cells initial = (pos,first)
+retained pos first cells (omit prior) = retained pos first (λ j lt. cells j (omega only lt)) prior
+retained {d = d} {v = v} pos first cells (retain {i} {a} prior positive multiple) =
+    let earlier = retained pos first (λ j lt. cells j (omega only lt)) prior in
+    (positive,N.dvd_trans d (dvd-gcd d a (v i) earlier.1 (cells i omega)) multiple)
+
+pub conservative : (k n : ℕ) (a : A.Mat) (b : A.Vec) (i j p q r c : ℕ) →
+    i < n → j < n → p ≤ n → q ≤ n → 0 < nat_abs (a i j) →
+    Prefix (nat_abs (a i j)) (E.without (a i) j) p r →
+    Prefix (nat_abs (a i j)) (E.without (λ t. a t j) i) q c →
+    E.TooWide (a i j) r c → R.Fits (A.scaled k n a b i j) → ⊥
+conservative k n a b i j p q r c hi hj row col pos left right hit =
+    let u = A.row k n a b i in
+    let t = A.col k n a b j in
+    let rowDiv = (A.row-divides k n a b i).1 in
+    let columnDiv : (l : ℕ) → l < n → t ∣ nat_abs (a l j) =
+        λ l lt. rw (R.factored k n a b l j lt hj)
+          (N.dvd-mul_right_of_dvd t (N.dvd-mul_left t (A.row k n a b l)) _) in
+    let low = retained pos (rowDiv j hj)
+        (λ l lt. E.sample (a i) l j u (rowDiv l (omega only (lt,row)))) left in
+    let high = retained pos (columnDiv i hi)
+        (λ l lt. E.sample (λ m. a m j) l i t (columnDiv l (omega only (lt,col)))) right in
+    let lr = N.le_of_dvd low.0 low.1 in
+    let lc = N.le_of_dvd high.0 high.1 in
+    let bound = (E.test (a i j) r c low.0).0 hit in
+    let live : a i j ≢ 𝟘 = λ e. omega only (pos,ap nat_abs e,Z.nat_abs-of_nat 0) in
+    R.too-wide (a i j) _ u t (B.row-positive k n a b i) (A.live-column k n a b i j hi hj live)
+      (A.scaled-entry k n a b i j hi hj)
+      (rw (magnitude (a i j)) (N.le_trans (N.mul-le-mul_right E.half (N.mul-le-mul lr lc)) bound))
+
+-- The initial column magnitude cannot already pass. Equal, omitted and
+-- over-wide samples keep it unchanged, so skipping their gate cannot
+-- conceal the first hit.
+pub pending : (v : ℤ) (r : ℕ) → 0 < nat_abs v → E.threshold v / r < nat_abs v
+pending v r pos =
+    let cap : E.level v ≤ nat_abs v = rw (← magnitude v) grind_qf in
+    omega only (pos,cap,N.div-le_self (E.threshold v) r)
+
+pub unchanged : (v : ℤ) (r a b w : ℕ) → E.threshold v / r < a → Words b w →
+    W.pair 1 a b w ≡ 1 → E.threshold v / r < E.update 32 a b
+unchanged v r a b w before wide keep =
+    rw ((witness a b w (omega only before) wide).0 keep) before

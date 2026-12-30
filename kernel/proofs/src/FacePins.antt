@@ -1,0 +1,955 @@
+-- Column masks for the two projections of one certified LP. The input
+-- columns retain their original labels throughout. The temporary flag
+-- belongs only to extN images of the requested display spills.
+use RangeControlSpec.Pins as D
+use RangeControlSpec as K
+use Flow.FaceElimination as E
+use Flow.StageCommitReplay as J
+use Flow.SpillOptimalFace as O
+use Flow.Simplex as S
+use Flow.PointOutlet as T
+from Flow.Certificates use On, dot, dot_zero, transpose_rows
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌^◌, bit_or
+from native.Bits use bit_or_assoc, bit_or_self
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Decide use dec_lt
+from native.List use length, get_or, get_or-eq_default
+use native.Rat as Q
+from native.Rat use ℚ, 𝟘, 𝟙, ◌<◌ as ◌<ᵣ◌, ◌≤◌ as ◌≤ᵣ◌, ◌+◌ as ◌+ᵣ◌
+from std.Bool use Bool, false, true, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+abbrev pub Ids : Type 0
+Ids = List ℕ
+
+abbrev pub Point : Type 0
+Point = ℕ → ℚ
+
+-- Membership is invariant under Set insertion, eliminating duplicates
+-- and arbitrary source order.
+abbrev pub Same : Ids → Ids → Type 0
+Same a b = (j : ℕ) → S.Present j a ↔ S.Present j b
+
+pub union : (j : ℕ) (xs ys : Ids) →
+    S.Present j (xs ++ ys) ↔ (S.Present j xs ⊎ S.Present j ys)
+union j [] ys = (inr,λ h. elim h [ inl bad ↦ absurd bad | inr r ↦ r ])
+union j (i ∷ xs) ys =
+    let tail = union j xs ys in
+    (λ h. elim h [
+       inl e ↦ inl (inl e)
+     | inr p ↦ elim (tail.0 p) [ inl q ↦ inl (inr q) | inr q ↦ inr q ] ],
+     λ h. elim h [
+       inl p ↦ elim p [ inl e ↦ inl e | inr rest ↦ inr (tail.1 (inl rest)) ]
+     | inr q ↦ inr (tail.1 (inr q)) ])
+
+each : (xs : Ids) (P : ℕ → Type 0) → ((j : ℕ) → S.Present j xs → P j) → On xs P
+each [] P f = tt
+each (i ∷ xs) P f = (f i (inl refl),each xs P (λ j m. f j (inr m)))
+
+pub selected : (flag : ℕ → Bool) (j : ℕ) (xs : Ids) →
+    S.Present j (O.pending flag xs) ↔ (S.Present j xs × (flag j ≡ true))
+selected flag j [] = (λ bad. absurd bad,λ h. h.0)
+selected flag j (i ∷ xs) =
+    (take (flag i) refl (selected flag j xs).0,λ h. O.selected flag j (i ∷ xs) h.0 h.1)
+  where
+    take : (b : Bool) → flag i ≡ b →
+        (S.Present j (O.pending flag xs) → S.Present j xs × (flag j ≡ true)) →
+        S.Present j (cond b (i ∷ O.pending flag xs) (O.pending flag xs)) →
+        S.Present j (i ∷ xs) × (flag j ≡ true)
+    take true eq ih (inl e) = (inl e,sym (ap flag e) ∙ eq)
+    take true eq ih (inr m) = let y = ih m in (inr y.0,y.1)
+    take false eq ih m = let y = ih m in (inr y.0,y.1)
+
+-- A missing outlet has no original column. The value at a chosen
+-- representative and the import column do not contribute a pin.
+abbrev insert : Option ℕ → Ids → Ids
+insert none xs = xs
+insert (some i) xs = i ∷ xs
+
+abbrev pub images : {M : Type 0} → (M → Option ℕ) → List M → Ids
+images f [] = []
+images f (m ∷ ms) = insert (f m) (images f ms)
+
+pub outlet : {M : Type 0} (f : M → Option ℕ) (ms : List M) (j : ℕ) →
+    S.Present j (images f ms) ↔ ((m : M) × S.Present m ms × (f m ≡ some j))
+outlet f [] j = (λ bad. absurd bad,λ h. absurd h.1)
+outlet {M} f (m ∷ ms) j = step (f m) refl (outlet f ms j)
+  where
+    more : (S.Present j (images f ms) → (u : M) × S.Present u ms × (f u ≡ some j)) →
+        S.Present j (images f ms) → (u : M) × S.Present u (m ∷ ms) × (f u ≡ some j)
+    more ih h = let p = ih h in (p.0,inr p.1,p.2)
+    step : (o : Option ℕ) → f m ≡ o →
+        (S.Present j (images f ms) ↔ ((u : M) × S.Present u ms × (f u ≡ some j))) →
+        S.Present j (insert o (images f ms)) ↔
+        ((u : M) × S.Present u (m ∷ ms) × (f u ≡ some j))
+    step none e ih = (more ih.0,λ h. elim h.1 [
+        inl eq ↦ absurd (grind only (e,ap f eq,h.2))
+      | inr r ↦ ih.1 (h.0,r,h.2) ])
+    step (some i) e ih = (λ x. elim x [
+        inl eq ↦ (m,inl refl,e ∙ ap some eq)
+      | inr r ↦ more ih.0 r ],
+      λ h. elim h.1 [
+        inl eq ↦ inl (grind only (e,ap f eq,h.2))
+      | inr r ↦ inr (ih.1 (h.0,r,h.2)) ])
+
+-- Five low bits encode membership, once per original column. A strong
+-- cost is one retained by the display cutoff. Positive uses strict > 0.
+abbrev pub tag : Bool → Bool → Bool → Bool → Bool → ℕ
+tag prior forced strong spill positive =
+    cond prior 1 0 + cond forced 2 0 + cond strong 4 0 +
+    cond spill 8 0 + cond positive 16 0
+
+abbrev pub first : Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+first cert prior forced strong spill positive =
+    cond prior 1 (cond forced 2 (cond strong 3
+      (cond (cert && spill && positive) 4 (cond positive 5 0))))
+
+pub priority : (cert prior forced strong spill positive : Bool) →
+    D.pin cert (tag prior forced strong spill positive) ≡
+    first cert prior forced strong spill positive
+priority cert prior forced strong spill positive = grind
+
+pub invalid : (cert : Bool) (x : ℕ) → 31 < x → D.pin cert x ≡ 6
+invalid cert x bad = grind
+
+-- Keep source lists separate. In particular, spilling material order
+-- can differ from the column order in the postsolve certificate.
+pub record Inputs : Type 0 where
+  pub prior : Ids
+  pub forced : Ids
+  pub strong : Ids
+  pub spill : Ids
+  pub positive : Ids
+
+abbrev pub seen : ℕ → Ids → Bool
+seen = J.seen
+
+pub found : (j : ℕ) (xs : Ids) → seen j xs ≡ true ↔ S.Present j xs
+found j [] = (λ h. absurd (grind),λ bad. absurd bad)
+found j (i ∷ xs) =
+    let t = found j xs in
+    let e = eqb-eq-true_iff j i in
+    (λ h. elim (either (eqb j i) (seen j xs) h) [
+        inl p ↦ inl (sym (e.0 p)) | inr q ↦ inr (t.0 q) ],
+     λ h. elim h [ inl p ↦ grind only (e.1 (sym p)) | inr q ↦ grind only (t.1 q) ])
+  where
+    either : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+    either true b h = inl refl
+    either false b h = inr h
+
+seen-append : (j : ℕ) (xs ys : Ids) → seen j (xs ++ ys) ≡ (seen j xs || seen j ys)
+seen-append j [] ys = refl
+seen-append j (i ∷ xs) ys = rw (seen-append j xs ys) grind
+
+seen-select : (j : ℕ) (flag : ℕ → Bool) (xs : Ids) →
+    seen j (O.pending flag xs) ≡ (seen j xs && flag j)
+seen-select j flag xs =
+    let a = found j (O.pending flag xs) in
+    let b = selected flag j xs in
+    let c = found j xs in
+    iff (seen j (O.pending flag xs)) (seen j xs) (flag j)
+      (λ h. let r = b.0 (a.0 h) in (c.1 r.0,r.1))
+      (λ h. a.1 (b.1 (c.0 h.0,h.1)))
+  where
+    iff : (a b c : Bool) → (a ≡ true → (b ≡ true) × (c ≡ true)) →
+        ((b ≡ true) × (c ≡ true) → a ≡ true) → a ≡ (b && c)
+    iff a b c l r = grind
+
+abbrev pub byte : Inputs → ℕ → ℕ
+byte s j = tag (seen j s.prior) (seen j s.forced) (seen j s.strong)
+               (seen j s.spill) (seen j s.positive)
+
+abbrev pub answer : Bool → Inputs → ℕ → ℕ
+answer cert s j = first cert (seen j s.prior) (seen j s.forced) (seen j s.strong)
+                         (seen j s.spill) (seen j s.positive)
+
+-- n is the original column count. Every source occurrence has a valid
+-- label. Both calls are checked on these same tags in this same order.
+abbrev pub Source : Inputs → Ids → ℕ → Type 0
+Source s tags n =
+    (length tags ≡ n) × ((j : ℕ) → j < n → get_or tags j 0 ≡ byte s j) ×
+    ((j : ℕ) → (seen j s.prior || seen j s.forced || seen j s.strong ||
+                seen j s.spill || seen j s.positive) ≡ true → j < n)
+
+abbrev pub Commands : Bool → Inputs → Ids → Type 0
+Commands cert s out = (j : ℕ) → get_or out j 0 ≡ answer cert s j
+
+pub packet : (cert : Bool) (s : Inputs) (tags out : Ids) (n : ℕ) →
+    Source s tags n → length out ≡ n → D.Filled cert tags out n → Commands cert s out
+packet cert s tags out n src len valid j =
+    elim (dec_lt j n) [
+       yes h ↦ valid j h ∙ ap (D.pin cert) (src.1 j h) ∙ priority cert _ _ _ _ _
+     | no far ↦ get_or-eq_default out 0 {n = j} (omega only (len,far)) ∙
+         outside cert _ _ _ _ _ (λ any. far (src.2 j any)) ]
+  where
+    outside : (k a b c d e : Bool) → ((a || b || c || d || e) ≡ true → ⊥) →
+        0 ≡ first k a b c d e
+    outside k a b c d e absent = grind
+
+pub agree : (cert : Bool) (s : Inputs) (tags a b : Ids) (n : ℕ) →
+    Source s tags n → length a ≡ n → length b ≡ n →
+    D.Filled cert tags a n → D.Filled cert tags b n →
+    (j : ℕ) → get_or a j 0 ≡ get_or b j 0
+agree cert s tags a b n src la lb left right j =
+    packet cert s tags a n src la left j ∙ sym (packet cert s tags b n src lb right j)
+
+-- Model the host's five passes over the original labels. At one byte
+-- only matching writes matter. A repeated occurrence ORs the same bit.
+abbrev pub mark : ℕ → ℕ → Ids → ℕ → ℕ
+mark j mask [] x = x
+mark j mask (i ∷ xs) x = mark j mask xs (cond (eqb j i) (bit_or x mask) x)
+
+pub marked : (j mask : ℕ) (xs : Ids) (x : ℕ) →
+    mark j mask xs x ≡ cond (seen j xs) (bit_or x mask) x
+marked j mask [] x = refl
+marked j mask (i ∷ xs) x =
+    marked j mask xs _ ∙ step (eqb j i) (seen j xs)
+  where
+    step : (a b : Bool) →
+        let y = cond a (bit_or x mask) x in
+        cond b (bit_or y mask) y ≡ cond (a || b) (bit_or x mask) x
+    step true true = bit_or_assoc x mask mask ∙ ap (bit_or x) (bit_or_self mask)
+    step true false = refl
+    step false b = refl
+
+abbrev pub packed : Inputs → ℕ → ℕ
+packed s j = mark j 16 s.positive (mark j 8 s.spill (mark j 4 s.strong
+              (mark j 2 s.forced (mark j 1 s.prior 0))))
+
+pub encoded : (s : Inputs) (j : ℕ) → packed s j ≡ byte s j
+encoded s j = rw (marked j 16 s.positive _,marked j 8 s.spill _,marked j 4 s.strong _,
+    marked j 2 s.forced _,marked j 1 s.prior 0) grind
+
+pub safe : (s : Inputs) (j : ℕ) → packed s j < 32
+safe s j = rw (encoded s j) grind
+
+-- The readback guard also checks that the selected source bit exists.
+abbrev pub mask : ℕ → ℕ
+mask zero = 0
+mask (suc i) = 2 ^ i
+
+pub checked : (cert : Bool) (s : Inputs) (out : Ids) → Commands cert s out →
+    (j : ℕ) → let k = get_or out j 0 in
+       (k < 6) × (k ≢ 0 → D.has (packed s j) (mask k) ≡ true)
+checked cert s out cmd j = rw (cmd j,encoded s j) (grind,λ nz. grind only nz)
+
+abbrev pub issue : Ids → ℕ → Ids → Ids
+issue out k xs = O.pending (λ j. eqb (get_or out j 0) k) xs
+
+abbrev pub display : Inputs → Ids → Ids
+display s out = issue out 1 s.prior ++ (issue out 2 s.forced ++
+                (issue out 3 s.strong ++ issue out 4 s.spill))
+
+abbrev pub extra : Inputs → Ids → Ids
+extra s out = issue out 5 s.positive
+
+abbrev pub strict : Inputs → Ids → Ids
+strict s out = display s out ++ extra s out
+
+abbrev pub base : Inputs → ℕ → Bool
+base s j = seen j s.prior || seen j s.forced || seen j s.strong
+
+abbrev pub wide : Bool → Inputs → ℕ → Bool
+wide cert s j = base s j || (cert && seen j s.spill && seen j s.positive)
+
+abbrev pub narrow : Inputs → ℕ → Bool
+narrow s j = base s j || seen j s.positive
+
+-- The original (unprioritized) insertions and filter. Read the tag of
+-- the export when promoting a display spill, never the import's tag.
+abbrev pub original : Bool → Inputs → Ids
+original cert s = s.prior ++ (s.forced ++ (s.strong ++
+    O.pending (λ j. cert && seen j s.positive) s.spill))
+
+pub old : (cert : Bool) (s : Inputs) (j : ℕ) →
+    seen j (original cert s) ≡ wide cert s j
+old cert s j = rw (seen-append j s.prior _,seen-append j s.forced _,
+    seen-append j s.strong _,seen-select j _ s.spill) grind
+
+same : (xs ys : Ids) → ((j : ℕ) → seen j xs ≡ seen j ys) → Same xs ys
+same xs ys eq j =
+    (λ h. (found j ys).0 (sym (eq j) ∙ (found j xs).1 h),
+     λ h. (found j xs).0 (eq j ∙ (found j ys).1 h))
+
+filtered : (xs : Ids) (f g : ℕ → Bool) →
+    ((j : ℕ) → seen j xs ≡ true → f j ≡ g j) → O.pending f xs ≡ O.pending g xs
+filtered [] f g eq = refl
+filtered (i ∷ xs) f g eq =
+    let tail = filtered xs f g (λ j h. eq j (grind only h)) in
+    let head = eq i ((found i (i ∷ xs)).1 (inl refl)) in
+    rw (head,tail) refl
+
+mod _ (cert : Bool) (s : Inputs) (out : Ids) (ok : Commands cert s out) where
+  -- When several sets nominate the same label, only the earliest
+  -- eligible source may emit it. Each filter preserves list order.
+  pub order : display s out ≡
+      O.pending (λ _. true) s.prior ++
+      (O.pending (λ j. not (seen j s.prior)) s.forced ++
+       (O.pending (λ j. not (seen j s.prior || seen j s.forced)) s.strong ++
+        O.pending (λ j. not (base s j) && cert && seen j s.positive) s.spill))
+  order =
+      let a = filtered s.prior (λ j. eqb (get_or out j 0) 1)
+          (λ _. true) (λ j h. rw (ok j,h) refl) in
+      let b = filtered s.forced (λ j. eqb (get_or out j 0) 2)
+          (λ j. not (seen j s.prior)) (λ j h. rw (ok j,h) grind) in
+      let c = filtered s.strong (λ j. eqb (get_or out j 0) 3)
+          (λ j. not (seen j s.prior || seen j s.forced)) (λ j h. rw (ok j,h) grind) in
+      let d = filtered s.spill (λ j. eqb (get_or out j 0) 4)
+          (λ j. not (base s j) && cert && seen j s.positive) (λ j h. rw (ok j,h) grind) in
+      rw (a,b,c,d) refl
+
+  pub general : (j : ℕ) → seen j (display s out) ≡ wide cert s j
+  general j = rw (order,seen-append j _ _,seen-select j _ s.prior,
+      seen-append j _ _,seen-select j _ s.forced,
+      seen-append j _ _,seen-select j _ s.strong,seen-select j _ s.spill) grind
+
+  pub broad-set : Same (display s out) (original cert s)
+  broad-set = same _ _ (λ j. general j ∙ sym (old cert s j))
+
+  -- In contrast to the Set of wide pins, the additional array retains
+  -- *every* surviving occurrence in the order of the positive list.
+  pub additional : extra s out ≡ O.pending (λ j. not (seen j (original cert s))) s.positive
+  additional = filtered s.positive (λ j. eqb (get_or out j 0) 5)
+      (λ j. not (seen j (original cert s))) (λ j h. rw (ok j,old cert s j,h) grind)
+
+  pub remainder : (j : ℕ) →
+      seen j (extra s out) ≡ (seen j s.positive && not (wide cert s j))
+  remainder j = rw (additional,seen-select j _ s.positive,old cert s j) refl
+
+  pub disjoint : (j : ℕ) → S.Present j (display s out) → S.Present j (extra s out) → ⊥
+  disjoint j a b =
+      let left = sym (general j) ∙ (found j _).1 a in
+      let right = sym (remainder j) ∙ (found j _).1 b in
+      grind only (left,right)
+
+  pub all : (j : ℕ) → seen j (strict s out) ≡ narrow s j
+  all j = rw (seen-append j (display s out) _,general j,remainder j) grind
+
+  pub narrow-set : Same (strict s out) (original cert s ++ s.positive)
+  narrow-set = same _ _ (λ j. rw (all j,seen-append j (original cert s) _,old cert s j) grind)
+
+  -- An empty extra array means exactly that no strict-cost coordinate
+  -- lies outside the display pins. This also applies to zero columns.
+  pub exhausted : extra s out ≡ [] ↔
+      ((j : ℕ) → S.Present j s.positive → S.Present j (display s out))
+  exhausted =
+      (λ e j p. (found j _).0 (general j ∙
+          (let h = sym (remainder j) ∙ ap (seen j) e in
+           grind only (h,(found j s.positive).1 p))),
+       λ h. empty (extra s out) (λ j m.
+          let r = sym (remainder j) ∙ (found j _).1 m in
+          disjoint j (h j ((found j s.positive).0 (grind only r))) m))
+    where
+      empty : (xs : Ids) → ((j : ℕ) → S.Present j xs → ⊥) → xs ≡ []
+      empty [] nohit = refl
+      empty (j ∷ xs) nohit = absurd (nohit j (inl refl))
+
+-- The Set is a FIFO of first occurrences. The same replay already used
+-- to issue the preliminary unit rows supplies deduplication and order.
+abbrev pub public : Inputs → Ids → Ids
+public s out = J.fifo [] (display s out)
+
+abbrev pub exact : Inputs → Ids → Ids
+exact s out = J.fifo [] (public s out ++ extra s out)
+
+abbrev Includes : Ids → Ids → Type 0
+Includes a b = (j : ℕ) → seen j a ≡ true → seen j b ≡ true
+
+-- A group may drop only entries already inserted by an earlier group.
+-- The continuation sees all labels in both the prefix and this group.
+skip : (xs k left right : Ids) (f : ℕ → Bool) →
+    ((j : ℕ) → seen j k ≡ false → f j ≡ true) →
+    ((z : Ids) → Includes k z → Includes xs z → J.fifo z left ≡ J.fifo z right) →
+    J.fifo k (O.pending f xs ++ left) ≡ J.fifo k (xs ++ right)
+skip [] k left right f hit next = next k (λ j h. h) (λ j h. absurd (grind))
+skip (i ∷ xs) k left right f hit next =
+    elim (Bool-dec (seen i k)) [
+      inl exists ↦ drop (f i) exists (skip xs k left right f hit (λ z prev rest.
+        next z prev (extend z (prev i exists) rest)))
+    | inr fresh ↦
+        let go = skip xs (i ∷ k) left right f (λ j off. hit j (grind only off))
+            (λ z prev rest. next z (λ j h. prev j (grind only h))
+               (extend z (prev i ((found i (i ∷ k)).1 (inl refl))) rest)) in
+        rw (hit i fresh,fresh) (ap (i ∷◌) go) ]
+  where
+    Bool-dec : (a : Bool) → (a ≡ true) ⊎ (a ≡ false)
+    Bool-dec true = inl refl
+    Bool-dec false = inr refl
+    drop : (a : Bool) → seen i k ≡ true →
+        J.fifo k (O.pending f xs ++ left) ≡ J.fifo k (xs ++ right) →
+        J.fifo k (cond a (i ∷ O.pending f xs) (O.pending f xs) ++ left) ≡
+          J.fifo k ((i ∷ xs) ++ right)
+    drop true exists ih = rw exists ih
+    drop false exists ih = rw exists ih
+    extend : (z : Ids) → seen i z ≡ true → Includes xs z → Includes (i ∷ xs) z
+    extend z has rest j h = elim ((found j (i ∷ xs)).0 h) [
+        inl e ↦ ap (λ t. seen t z) (sym e) ∙ has
+      | inr p ↦ rest j ((found j xs).1 p) ]
+
+both : (f g : ℕ → Bool) (xs : Ids) →
+    O.pending (λ j. f j && g j) xs ≡ O.pending f (O.pending g xs)
+both f g [] = refl
+both f g (i ∷ xs) = take (f i) (g i) refl (both f g xs)
+  where
+    take : (a b : Bool) → f i ≡ a →
+        O.pending (λ j. f j && g j) xs ≡ O.pending f (O.pending g xs) →
+        cond (a && b) (i ∷ O.pending (λ j. f j && g j) xs) (O.pending (λ j. f j && g j) xs) ≡
+          O.pending f (cond b (i ∷ O.pending g xs) (O.pending g xs))
+    take true true h ih = rw h (ap (i ∷◌) ih)
+    take false true h ih = rw h ih
+    take true false h ih = ih
+    take false false h ih = ih
+
+pub insertion-order : (cert : Bool) (s : Inputs) (out : Ids) → Commands cert s out →
+    public s out ≡ J.fifo [] (original cert s)
+insertion-order cert s out ok =
+    let wet = λ (j : ℕ). cert && seen j s.positive in
+    let spills = O.pending wet s.spill in
+    let fresh = λ (j : ℕ). not (base s j) in
+    let last = filtered s.spill (λ j. fresh j && cert && seen j s.positive)
+          (λ j. fresh j && wet j) (λ j h. grind) ∙ both fresh wet s.spill in
+    rw (order cert s out ok,last) (
+      skip s.prior [] _ _ (λ _. true) (λ j off. refl) (λ a _ p.
+      skip s.forced a _ _ (λ j. not (seen j s.prior))
+        (λ j off. grind only (p j,off)) (λ b loan q.
+      skip s.strong b _ _ (λ j. not (seen j s.prior || seen j s.forced))
+        (λ j off. grind only (loan j,p j,q j,off)) (λ c hold r.
+         let end = skip spills c [] [] fresh
+              (λ j off. grind only (hold j,loan j,p j,q j,r j,off)) (λ k h t. refl) in
+         ap (J.fifo c) (sym (append-zero (O.pending fresh spills))) ∙ end ∙
+             ap (J.fifo c) (append-zero spills)))))
+  where
+    append-zero : (xs : Ids) → xs ++ [] ≡ xs
+    append-zero [] = refl
+    append-zero (i ∷ xs) = ap (i ∷◌) (append-zero xs)
+
+pub wide-label : (cert : Bool) (s : Inputs) (out : Ids) → Commands cert s out →
+    (j : ℕ) → seen j (public s out) ≡ wide cert s j
+wide-label cert s out ok j = J.coverage [] (display s out) j ∙ general cert s out ok j
+
+pub exact-label : (cert : Bool) (s : Inputs) (out : Ids) → Commands cert s out →
+    (j : ℕ) → seen j (exact s out) ≡ narrow s j
+exact-label cert s out ok j = J.coverage [] (public s out ++ extra s out) j ∙
+    seen-append j (public s out) (extra s out) ∙
+    (rw (wide-label cert s out ok j,remainder cert s out ok j) grind)
+
+-- The outlet review uses all final positive columns without a cutoff.
+abbrev pub final : Inputs → Ids → Ids
+final s out = J.fifo [] (public s out ++ s.positive)
+
+mod _ (cert : Bool) (s : Inputs) (out : Ids) (ok : Commands cert s out) where
+  pub restored :
+      (public s out ≡ J.fifo [] (original cert s)) ×
+      (extra s out ≡ O.pending (λ j. not (seen j (J.fifo [] (original cert s)))) s.positive)
+  restored =
+      (insertion-order cert s out ok,additional cert s out ok ∙
+       filtered s.positive _ _ (λ j h. ap not (sym (J.coverage [] (original cert s) j))))
+
+  pub contains : Includes (public s out) (exact s out)
+  contains j h = exact-label cert s out ok j ∙
+      (let p = sym (wide-label cert s out ok j) ∙ h in grind only p)
+
+  pub positive : Includes s.positive (exact s out)
+  positive j h = exact-label cert s out ok j ∙ (grind only h)
+
+  pub review : Same (final s out) (exact s out)
+  review = same _ _ (λ j. J.coverage [] (public s out ++ s.positive) j ∙
+      seen-append j (public s out) s.positive ∙
+      (rw (wide-label cert s out ok j,exact-label cert s out ok j) grind))
+
+  -- A new display pin, beyond all ordinary sources, is exactly a
+  -- strictly priced outlet in the image of the named temporary set.
+  pub promote : {M : Type 0} (f : M → Option ℕ) (ms : List M) →
+      s.spill ≡ images f ms → (j : ℕ) →
+      (S.Present j (public s out) × (base s j ≡ false)) ↔
+      (cert ≡ true) × (base s j ≡ false) × S.Present j s.positive ×
+      ((m : M) × S.Present m ms × (f m ≡ some j))
+  promote f ms image j =
+      let a = wide-label cert s out ok j in
+      let b = ap (seen j) image in
+      (λ h. let p = sym a ∙ (found j _).1 h.0 in
+         (grind only (p,h.1),h.1,(found j _).0 (grind only (p,h.1)),
+           (outlet f ms j).0 ((found j _).0 (sym b ∙ (grind only (p,h.1))))),
+       λ h. let pos = (found j _).1 h.2 in
+            let temp = b ∙ (found j _).1 ((outlet f ms j).1 h.3) in
+            ((found j _).0 (a ∙ (grind only (h.0,pos,temp))),h.1))
+
+  pub fourth : (j : ℕ) → get_or out j 0 ≡ 4 ↔
+      S.Present j (public s out) × (base s j ≡ false)
+  fourth j = (λ h. let v = sym (ok j) ∙ h in
+        ((found j _).0 (wide-label cert s out ok j ∙ (grind only v)),grind only v),
+      λ h. let p = sym (wide-label cert s out ok j) ∙ (found j _).1 h.0 in
+        ok j ∙ (grind only (p,h.1)))
+
+  -- In particular a temporary outlet with zero reduced cost and no
+  -- hard reason cannot be closed by either selection.
+  pub unpriced : (j : ℕ) → base s j ≡ false → seen j s.positive ≡ false →
+      (get_or out j 0 ≡ 0) × (seen j (public s out) ≡ false) × (seen j (exact s out) ≡ false)
+  unpriced j absent flat =
+      (ok j ∙ (grind only (absent,flat)),
+       wide-label cert s out ok j ∙ (grind only (absent,flat)),
+       exact-label cert s out ok j ∙ (grind only (absent,flat)))
+
+-- Adding temporary outlet requests is monotone for the public mask.
+-- It has no effect on membership in the complete mask.
+pub more : (cert : Bool) (s t : Inputs) (out next : Ids) →
+    Commands cert s out → Commands cert t next →
+    s.prior ≡ t.prior → s.forced ≡ t.forced → s.strong ≡ t.strong →
+    s.positive ≡ t.positive → Includes s.spill t.spill →
+    Includes (public s out) (public t next) × Includes (extra t next) (extra s out) ×
+    Same (exact s out) (exact t next)
+more cert s t out next left right a b c p inc =
+    ((λ j h. let oldMask = sym (wide-label cert s out left j) ∙ h in
+        wide-label cert t next right j ∙ (grind only (oldMask,a,b,c,p,inc j))),
+     (λ j h. let e = sym (remainder cert t next right j) ∙ h in
+        remainder cert s out left j ∙ (grind only (e,a,b,c,p,inc j))),
+     same _ _ (λ j. rw (exact-label cert s out left j,exact-label cert t next right j,a,b,c,p) refl))
+
+pub mode : (s : Inputs) (a b : Ids) → Commands false s a → Commands true s b →
+    Includes (public s a) (public s b) × Same (exact s a) (exact s b)
+mode s a b left right =
+    (λ j h. wide-label true s b right j ∙
+        (let u = sym (wide-label false s a left j) ∙ h in grind only u),
+     same _ _ (λ j. exact-label false s a left j ∙ sym (exact-label true s b right j)))
+
+-- Conditional on a successful immutable source read and the Rattle
+-- postcondition, expose both arrays exactly as consumed by linsolve.
+-- The independent replay, guards and epoch check can withhold a result.
+abbrev pub labels : Inputs → Ids
+labels s = s.prior ++ (s.forced ++ (s.strong ++ (s.spill ++ s.positive)))
+
+pub from-source : (s : Inputs) (tags : Ids) (n : ℕ) → length tags ≡ n →
+    On (labels s) (λ j. j < n) →
+    ((j : ℕ) → j < n → get_or tags j 0 ≡ packed s j) → Source s tags n
+from-source s tags n count valid packedRead =
+    (count,λ j h. packedRead j h ∙ encoded s j,
+     λ j h. O.member j (labels s) (λ i. i < n) ((found j _).0
+        (rw (seen-append j s.prior _,seen-append j s.forced _,
+             seen-append j s.strong _,seen-append j s.spill _) (grind only h))) valid)
+
+pub replay : (cert : Bool) (s : Inputs) (tags out : Ids) (n : ℕ) →
+    length tags ≡ n → length out ≡ n → On (labels s) (λ j. j < n) →
+    ((j : ℕ) → j < n → get_or tags j 0 ≡ packed s j) → D.Filled cert tags out n →
+    Commands cert s out ×
+    (public s out ≡ J.fifo [] (original cert s)) ×
+    (extra s out ≡ O.pending (λ j. not (seen j (J.fifo [] (original cert s)))) s.positive)
+replay cert s tags out n count len valid raw receipt =
+    let h = packet cert s tags out n (from-source s tags n count valid raw) len receipt in
+    let r = restored cert s out h in
+    (h,r.0,r.1)
+
+-- All subsequent facts refer to the original nonnegative equality LP
+-- at the same integer assignment and with the previous exact locks.
+-- For partial certification they apply on the accepted block only.
+-- The display threshold is never used to infer a zero from a sample.
+abbrev pub Face : (Point → Type 0) → Ids → Point → Type 0
+Face P pins x = P x × E.Pinned pins x
+
+read : (xs : Ids) (x : Point) → E.Pinned xs x →
+    (j : ℕ) → seen j xs ≡ true → x j ≡ 𝟘
+read xs x h j m = O.member j xs (λ i. x i ≡ 𝟘) ((found j xs).0 m) h
+
+pub restrict : (P : Point → Type 0) (a b : Ids) → Includes a b →
+    (x : Point) → Face P b x → Face P a x
+restrict P a b inc x h = (h.0,each a _ (λ j m. read b x h.1 j (inc j ((found j a).1 m))))
+
+pub subset : (cert : Bool) (s : Inputs) (out : Ids) → Commands cert s out →
+    (P : Point → Type 0) (x : Point) → Face P (exact s out) x →
+    Face P (public s out) x
+subset cert s out ok P = restrict P _ _ (contains cert s out ok)
+
+pub split : (s : Inputs) (out : Ids) (P : Point → Type 0) (x : Point) →
+    Face P (exact s out) x ↔ (Face P (public s out) x × E.Pinned (extra s out) x)
+split s out P x =
+    let a = public s out in
+    let b = extra s out in
+    let u = λ (j : ℕ). J.coverage [] (a ++ b) j ∙ seen-append j a b in
+    (λ h. ((h.0,each a _ (λ j m. read _ x h.1 j (u j ∙ (grind only ((found j a).1 m))))),
+            each b _ (λ j m. read _ x h.1 j (u j ∙ (grind only ((found j b).1 m))))),
+     λ h. (h.0.0,each (exact s out) _ (λ j m.
+        let p = sym (u j) ∙ (found j (exact s out)).1 m in
+        elim ((union j a b).0 ((found j _).0 (seen-append j a b ∙ p))) [
+           inl left ↦ O.member j a _ left h.0.1
+         | inr right ↦ O.member j b _ right h.1 ])))
+
+-- A threshold comparison may retain fewer columns. Positivity still
+-- follows from any nonnegative cutoff, including a scaled integer one.
+pub threshold : (p c t : ℚ) → 𝟘 ≤ᵣ t → (p +ᵣ t) <ᵣ c → p <ᵣ c
+threshold p c t nonneg high le = high (Q.≤_trans c p _ le
+    (subst (p ≤ᵣ◌) (Q.add_comm t p)
+      (subst (◌≤ᵣ (t +ᵣ p)) (Q.add_comm 𝟘 p ∙ Q.add-zero p) (Q.add_mono 𝟘 t p nonneg))))
+
+-- A preliminary pin is a hard zero only on the domain containing
+-- its actual unit row. This does not use the last problem's dual.
+pub preliminary : {R : Type 0} (rs : List R) (js : Ids) (A : R → Point) (b : R → ℚ)
+    (eq : Discrete ℕ) (i : R) (j : ℕ) → S.Distinct js → S.Present j js →
+    S.Present i rs → A i ≡ S.identity eq j → b i ≡ 𝟘 →
+    O.Zero (S.Equalities rs js A b) (λ x. x j)
+preliminary rs js A b eq i j distinct cj ri row zeroRhs x h =
+    sym (S.identity-dot eq js x j distinct cj) ∙
+    sym (ap (dot js x) row) ∙ O.member i rs (λ r. dot js x (A r) ≡ b r) ri h.1 ∙ zeroRhs
+
+-- p_j = (Aᵀy)_j. Honest is one-sided: reported positives must be
+-- genuine. Completeness is a separate hypothesis. A presolved zero
+-- need not occur in the positive list even if its reduced cost is > 0.
+abbrev pub Honest : Inputs → (Point → Type 0) → Ids → Point → Point → Type 0
+Honest s P js p c =
+    ((j : ℕ) → (seen j s.prior || seen j s.forced) ≡ true → O.Zero P (λ x. x j)) ×
+    Includes s.strong s.positive ×
+    ((j : ℕ) → seen j s.positive ≡ true → S.Present j js × (p j <ᵣ c j))
+
+abbrev pub Covered : Inputs → Ids → Point → Point → Type 0
+Covered s js p c = (j : ℕ) → S.Present j js → p j <ᵣ c j →
+    (seen j s.prior || seen j s.forced || seen j s.positive) ≡ true
+
+abbrev pub Reason : (Point → Type 0) → Ids → Point → Point → ℕ → Type 0
+Reason P js p c j = O.Zero P (λ x. x j) ⊎ (S.Present j js × (p j <ᵣ c j))
+
+mod _ (cert : Bool) (s : Inputs) (out : Ids) (ok : Commands cert s out) where
+  pub reasons : (P : Point → Type 0) (js : Ids) (p c : Point) → Honest s P js p c →
+      (pins : Ids) → Includes pins (exact s out) → On pins (Reason P js p c)
+  reasons P js p c check pins inc =
+      each pins _ (λ j m.
+        let n = sym (exact-label cert s out ok j) ∙ inc j ((found j pins).1 m) in
+        decide j (seen j s.prior || seen j s.forced) refl n)
+    where
+      decide : (j : ℕ) (hard : Bool) → (seen j s.prior || seen j s.forced) ≡ hard →
+          narrow s j ≡ true → Reason P js p c j
+      decide j true e h = inl (check.0 j e)
+      decide j false e h = inr (check.2 j (grind only (e,h,check.1 j)))
+
+  pub complete : (js : Ids) (p c : Point) → Covered s js p c →
+      On js (λ j. p j <ᵣ c j → S.Present j (exact s out))
+  complete js p c cover = each js _ (λ j m pos.
+      (found j _).0 (exact-label cert s out ok j ∙ (grind only (cover j m pos))))
+
+  pub extra-cost : (P : Point → Type 0) (js : Ids) (p c : Point) → Honest s P js p c →
+      (j : ℕ) → S.Present j (extra s out) → S.Present j js × (p j <ᵣ c j)
+  extra-cost P js p c check j m =
+      let hit = sym (remainder cert s out ok j) ∙ (found j _).1 m in
+      check.2 j (grind only hit)
+
+abbrev pub Violation : Ids → Point → Type 0
+Violation xs x = (j : ℕ) × S.Present j xs × (x j ≢ 𝟘)
+
+pub inspect : (xs : Ids) (x : Point) → E.Pinned xs x ⊎ Violation xs x
+inspect [] x = inl tt
+inspect (i ∷ xs) x = elim (Q.ℚ_discrete (x i) 𝟘) [
+    no ne ↦ inr (i,inl refl,ne)
+  | yes z ↦ elim (inspect xs x) [
+       inl h ↦ inl (z,h)
+     | inr h ↦ inr (h.0,inr h.1,h.2) ] ]
+
+-- The auxiliary LP for pending exports appends all final positive
+-- coordinate rows except those already imposed by a preliminary lock.
+-- Its domain agrees with the narrow projection before any new solve.
+abbrev pub rows : Inputs → Ids
+rows s = O.pending (λ j. not (seen j s.prior)) s.positive
+
+mod _ {R : Type 0} (rs : List R) (js : Ids) (A : R → Point) (b : R → ℚ)
+    (eq : Discrete ℕ) (distinct : S.Distinct js)
+    (cert : Bool) (s : Inputs) (out : Ids) (ok : Commands cert s out)
+    (p c : Point) (valid : Honest s (S.Equalities rs js A b) js p c) where
+  abbrev pub Aux : Point → Type 0
+  Aux = S.Equalities (S.augmented rs (rows s)) js (O.append A eq) (S.join b (λ _. 𝟘))
+
+  covers : On (exact s out) (T.Covered rs js (rows s) eq distinct A b)
+  covers = each (exact s out) _ (λ j m.
+      let n = sym (exact-label cert s out ok j) ∙ (found j _).1 m in
+      decide j (seen j s.prior || seen j s.forced) refl n)
+    where
+      decide : (j : ℕ) (hard : Bool) → (seen j s.prior || seen j s.forced) ≡ hard →
+          narrow s j ≡ true → T.Covered rs js (rows s) eq distinct A b j
+      decide j true e h = inl (valid.0 j e)
+      decide j false e h =
+          let pos : seen j s.positive ≡ true = grind only (e,h,valid.1 j) in
+          inr ((valid.2 j pos).0,O.selected (λ i. not (seen i s.prior)) j s.positive
+              ((found j _).0 pos) (grind only e))
+
+  pub auxiliary : O.Same Aux (Face (S.Equalities rs js A b) (exact s out))
+  auxiliary x =
+      (λ h. T.contained rs js (rows s) eq distinct A b x h (exact s out) covers,
+       λ h. O.augmented rs js (rows s) eq distinct A b x h.0 (each (rows s) _ (λ j m.
+          let a = (selected (λ i. not (seen i s.prior)) j s.positive).0 m in
+          let pos = (found j _).1 a.0 in
+          ((valid.2 j pos).0,read (exact s out) x h.1 j (positive cert s out ok j pos)))))
+
+-- The final objective, original rows, primal witness and dual refer to
+-- one LP. No assumption of a unique vertex or nondegeneracy is needed.
+mod _ {R : Type 0} (rs : List R) (js : Ids) (A : R → Point) (b : R → ℚ)
+    (c w : Point) (y : R → ℚ) (primal : S.Equalities rs js A b w)
+    (dual : S.Reduced rs js A b c y) (gap : dot js w c ≡ dot rs y b)
+    (cert : Bool) (s : Inputs) (out : Ids) (ok : Commands cert s out)
+    (honest : Honest s (S.Equalities rs js A b) js (transpose_rows rs A y) c) where
+  abbrev P : Point → Type 0
+  P = S.Equalities rs js A b
+
+  abbrev Best : Point → Type 0
+  Best = S.Best rs js A b c
+
+  abbrev Wide : Point → Type 0
+  Wide = Face P (public s out)
+
+  abbrev Narrow : Point → Type 0
+  Narrow = Face P (exact s out)
+
+  abbrev price : Point
+  price = transpose_rows rs A y
+
+  win : Best w
+  win = S.phase-two-cert rs js A b c w y primal dual gap
+
+  tie : (x : Point) → Best x → O.Pins js price c x
+  tie x h = (O.complement rs js A b c y dual x h.0).0
+      (Q.≤_antisymm _ _ (h.1 w primal) (win.1 x h.0) ∙ gap)
+
+  -- This implication alone needs no completeness of the strict list.
+  pub retain : (x : Point) → Best x → Narrow x
+  retain x h =
+      let issued = reasons cert s out ok P js price c honest (exact s out) (λ j t. t) in
+      (h.0,each (exact s out) _ (λ j m.
+        elim (O.member j (exact s out) (Reason P js price c) m issued) [
+          inl hard ↦ hard x h.0
+        | inr rc ↦ O.member j js (λ i. price i <ᵣ c i → x i ≡ 𝟘) rc.0 (tie x h) rc.1 ]))
+
+  pub display-cover : (x : Point) → Best x → Wide x
+  display-cover x best = subset cert s out ok P x (retain x best)
+
+  pub nonempty : Wide w × Narrow w
+  nonempty = (display-cover w win,retain w win)
+
+  pub fixed : (f : Point → ℚ) (v : ℚ) → O.Determined Wide f v →
+      O.Values Best f v × O.Determined Best f v
+  fixed f v h = ((w,win,h w nonempty.0),λ x t. h x (display-cover x t))
+
+  pub bounds : (f : Point → ℚ) (lo hi : ℚ) → O.Range Wide f lo hi →
+      (x : Point) → Best x → (lo ≤ᵣ f x) × (f x ≤ᵣ hi)
+  bounds f lo hi range x best =
+      let u = display-cover x best in (range.0 x u,range.1 x u)
+
+  -- A feasible point violating an additional pin is strictly more
+  -- expensive, even if its rounded price equals the displayed price.
+  pub loss : (x : Point) → P x → (j : ℕ) → S.Present j (extra s out) →
+      x j ≢ 𝟘 → dot js w c <ᵣ dot js x c
+  loss x h j m nonzero le =
+      let best : Best x = (h,λ z hz. Q.≤_trans _ _ _ le (win.1 z hz)) in
+      nonzero (O.member j (extra s out) (λ i. x i ≡ 𝟘) m
+        ((split s out P x).0 (retain x best)).1)
+
+  -- A near tie has a checkable cause. At least one of any two distinct
+  -- display projections violates a specific extra pin with positive
+  -- flow, positive reduced cost, and strictly greater total cost.
+  pub near : (f : Point → ℚ) (v : ℚ) → O.Determined Narrow f v →
+      (l h : Point) → Wide l → Wide h → f l ≢ f h →
+      (x : Point) × ((x ≡ l) ⊎ (x ≡ h)) × Wide x × ((j : ℕ) ×
+        S.Present j (extra s out) × (𝟘 <ᵣ x j) × (price j <ᵣ c j) ×
+        (dot js w c <ᵣ dot js x c))
+  near f v fixedValue l h left right diff =
+      elim (inspect (extra s out) l) [
+        inr bad ↦ (l,inl refl,left,witness l left bad)
+      | inl a ↦ elim (inspect (extra s out) h) [
+          inr bad ↦ (h,inr refl,right,witness h right bad)
+        | inl z ↦ absurd (diff (fixedValue l ((split s out P l).1 (left,a)) ∙
+                      sym (fixedValue h ((split s out P h).1 (right,z))))) ] ]
+    where
+      witness : (x : Point) → Wide x → Violation (extra s out) x →
+          (j : ℕ) × S.Present j (extra s out) × (𝟘 <ᵣ x j) × (price j <ᵣ c j) ×
+              (dot js w c <ᵣ dot js x c)
+      witness x h bad =
+          let rc = extra-cost cert s out ok P js price c honest bad.0 bad.1 in
+          let sign = O.member bad.0 js (λ j. 𝟘 ≤ᵣ x j) rc.0 h.0.0 in
+          (bad.0,bad.1,(λ le. bad.2 (Q.≤_antisymm _ _ le sign)),rc.1,
+           loss x h.0 bad.0 bad.1 bad.2)
+
+  pub held : (j : ℕ) → seen j (final s out) ≡ true → O.Zero Best (λ x. x j)
+  held j pin x t = O.member j (exact s out) _ ((review cert s out ok j).0
+      ((found j _).0 pin)) (retain x t).1
+
+  -- Command 1 requires both pins. Neither the display bit nor a
+  -- representative net flow of zero is itself a proof of either one.
+  pub direct : (temporary determined vanished : Bool) (i j : ℕ) →
+      K.outlet temporary determined vanished (seen i (final s out)) (seen j (final s out)) ≡ 1 →
+      O.Zero Best (O.net (λ x. x i) (λ x. x j))
+  direct temporary determined vanished i j reply =
+      O.net-zero Best (λ x. x i) (λ x. x j) (held i (grind only reply)) (held j (grind only reply))
+
+  mod _ (cover : Covered s js price c) where
+    -- Recover the entire objective equality from the selected columns.
+    pub optimal : O.Same Narrow Best
+    optimal x =
+        (λ h. let full = complete cert s out ok js price c cover in
+           let pins : O.Pins js price c x = each js _ (λ j m pos.
+                 O.member j (exact s out) (λ i. x i ≡ 𝟘)
+                   (O.member j js (λ i. price i <ᵣ c i → S.Present i (exact s out)) m full pos) h.1) in
+           S.phase-two-cert rs js A b c x y h.0 dual
+             ((O.complement rs js A b c y dual x h.0).1 pins),
+         retain x)
+
+    pub equality : (x : Point) → Best x ↔ (Wide x × E.Pinned (extra s out) x)
+    equality x =
+        (λ h. (split s out P x).0 (retain x h),
+         λ h. (optimal x).0 ((split s out P x).1 h))
+
+    pub unchanged : O.Same Wide Best ↔ ((x : Point) → Wide x → E.Pinned (extra s out) x)
+    unchanged =
+        (λ eq x h. ((equality x).0 ((eq x).0 h)).1,
+         λ allZero x. ((λ h. (equality x).1 (h,allZero x h)),display-cover x))
+
+    pub no-extra : extra s out ≡ [] → O.Same Wide Best
+    no-extra empty = unchanged.1 (λ x h. rw empty tt)
+
+    pub query : {V : Type 0} (f : Point → V) (v : V) →
+        O.Image Narrow f v ↔ O.Image Best f v
+    query = O.image Narrow Best optimal
+
+    pub interval : (f : Point → ℚ) (a z : ℚ) → O.Range Narrow f a z ↔ O.Range Best f a z
+    interval = O.range Narrow Best optimal
+
+    pub pending : (temporary determined vanished : Bool) (i j : ℕ) → S.Present j js →
+        K.outlet temporary determined vanished (seen i (final s out)) (seen j (final s out)) ≡ 2 →
+        O.Zero Best (λ x. x i) × (price j ≡ c j)
+    pending temporary determined vanished i j m reply =
+        let le = O.member j js (λ k. price k ≤ᵣ c k) m dual in
+        (held i (grind only reply),elim (Q.≤_dec (c j) (price j)) [
+            inl rev ↦ Q.≤_antisymm _ _ le rev
+          | inr gt ↦
+              let pin = O.member j js (λ k. price k <ᵣ c k → S.Present k (exact s out)) m
+                    (complete cert s out ok js price c cover) gt in
+              let e = (found j _).1 ((review cert s out ok j).1 pin) in
+              absurd (grind only (reply,e)) ])
+
+    mod _ (eq : Discrete ℕ) (distinct : S.Distinct js) where
+      -- Every pending export is optimized on exactly the same optimal
+      -- face. Dropping the columns from the equations merely because
+      -- the chosen witness has zero export would change this statement.
+      abbrev Domain : Point → Type 0
+      Domain = Aux rs js A b eq distinct cert s out ok price c honest
+
+      pub equivalent : O.Same Domain Best
+      equivalent x =
+          let u = auxiliary rs js A b eq distinct cert s out ok price c honest x in
+          ((λ h. (optimal x).0 (u.0 h)),λ h. u.1 (retain x h))
+
+      pub resolved : (flag : ℕ → Bool) (trial : Point) →
+          S.Best (S.augmented rs (rows s)) js (O.append A eq) (S.join b (λ _. 𝟘))
+            (λ j. O.price (flag j)) trial →
+          E.Pinned (O.pending flag js) trial →
+          (i j : ℕ) → S.Present j js → flag j ≡ true →
+          (temporary determined vanished : Bool) →
+          K.outlet temporary determined vanished (seen i (final s out)) (seen j (final s out)) ≡ 2 →
+          O.Zero Best (O.net (λ x. x i) (λ x. x j))
+      resolved flag trial best zeros i j m chosen t d z cmd =
+          let bound = O.maximum flag (S.augmented rs (rows s)) js (O.append A eq)
+                 (S.join b (λ _. 𝟘)) trial best zeros in
+          let zeroOut = O.aggregate Domain (O.pending flag js) (λ x. x)
+                (λ x h. O.filtered flag js (λ k. 𝟘 ≤ᵣ x k) h.0)
+                bound j (O.selected flag j js m chosen) in
+          O.net-zero Best (λ x. x i) (λ x. x j) (pending t d z i j m cmd).0
+              (λ x h. zeroOut x ((equivalent x).1 h))
+
+-- Supply the exact hypotheses consumed by the existing echelon proof.
+-- Omitted rows are justified by its independent Trace witness.
+mod _ {R : Type 0} (js : Ids) (A : R → Point) (b : R → ℚ)
+    (es : List (E.Event R ℕ)) (c : Point) (y : R → ℚ)
+    (dual : S.Reduced (E.originals es) js A b c y)
+    (cert : Bool) (s : Inputs) (out : Ids) (ok : Commands cert s out)
+    (valid : Honest s (S.Equalities (E.originals es) js A b) js (transpose_rows (E.originals es) A y) c)
+    (cover : Covered s js (transpose_rows (E.originals es) A y) c) where
+  pub elimination-pins :
+      E.Allowed js A b (public s out) es c y dual ×
+      E.Allowed js A b (exact s out) es c y dual ×
+      E.Complete js A b (exact s out) es c y dual
+  elimination-pins =
+      (reasons cert s out ok _ js _ c valid _ (contains cert s out ok),
+       reasons cert s out ok _ js _ c valid _ (λ j h. h),
+       complete cert s out ok js _ c cover)
+
+  pub eliminated : (w : Point) → S.Equalities (E.originals es) js A b w →
+      dot js w c ≡ dot (E.originals es) y b →
+      E.Trace js A (E.kept js A b (exact s out) es) [] es →
+      O.Same (S.Best (E.originals es) js A b c) (E.kept js A b (exact s out) es)
+  eliminated = E.optimal-face js A b (exact s out) es c y dual elimination-pins.1 elimination-pins.2
+
+-- A two-column boundary test: x₀+x₁=1 and price t·x₁. When a positive
+-- t is below the display cutoff, the public projection can still vary.
+-- Marking column 1 as an export promotes its pin only for a certified
+-- request. At exactly zero price the same two endpoints really tie.
+abbrev unity : ℕ → ℚ
+unity _ = 𝟙
+
+abbrev mat : ℕ → Point
+mat _ = unity
+
+abbrev line : Point → Type 0
+line = S.Equalities [ 0 ] [ 0,1 ] mat unity
+
+abbrev pair : ℚ → ℚ → Point
+pair a b zero = a
+pair a b (suc j) = b
+
+abbrev trial : Ids → Ids → Inputs
+trial outlets hot = record {
+    prior = []; forced = []; strong = []; spill = outlets; positive = hot
+  }
+
+ends : line (pair 𝟙 𝟘) × line (pair 𝟘 𝟙)
+unfolding dot Q.computes
+ends =
+    let pos = Q.total 𝟙 𝟘 Q.zero-lt-one in
+    (((pos,(Q.≤_refl 𝟘,tt)),(Q.sound refl,tt)),
+     ((Q.≤_refl 𝟘,(pos,tt)),(Q.sound refl,tt)))
+
+ordinary : Commands true (trial [] [ 1 ]) [ 0,5 ]
+ordinary zero = refl
+ordinary (suc zero) = refl
+ordinary (suc (suc j)) = grind
+
+abbrev free : Point → Type 0
+free = Face line (public (trial [] [ 1 ]) [ 0,5 ])
+
+abbrev pruned : Point → Type 0
+pruned = Face line (exact (trial [] [ 1 ]) [ 0,5 ])
+
+abbrev spill : Point → Type 0
+spill = Face line (public (trial [ 1 ] [ 1 ]) [ 0,4 ])
+
+pub near-example : (t : ℚ) → 𝟘 <ᵣ t →
+    (D.pin true 16 ≡ 5) × (D.pin true 24 ≡ 4) × (D.pin false 24 ≡ 5) ×
+    O.Multiple free (λ x. x 1) × O.Zero spill (λ x. x 1) × O.Same spill pruned ×
+    O.Same pruned (S.Best [ 0 ] [ 0,1 ] mat unity (pair 𝟘 t))
+unfolding dot Q.computes
+near-example t pos =
+    let zy = λ (_ : ℕ). 𝟘 in
+    let y0 : (i : ℕ) → transpose_rows [ 0 ] mat zy i ≡ 𝟘 = λ i. Q.sound refl in
+    let dual : S.Reduced [ 0 ] [ 0,1 ] mat unity (pair 𝟘 t) zy =
+          (Q.≤_of_≡ (transpose_rows [ 0 ] mat zy 0) 𝟘 (y0 0),(subst (◌≤ᵣ t) (sym (y0 1)) (Q.total t 𝟘 pos),tt)) in
+    let gap : dot [ 0,1 ] (pair 𝟙 𝟘) (pair 𝟘 t) ≡ dot [ 0 ] zy unity =
+          rw (Q.zero-mul t) (Q.sound refl) in
+    let prices : Honest (trial [] [ 1 ]) line [ 0,1 ] (transpose_rows [ 0 ] mat zy) (pair 𝟘 t) =
+          ((λ j impossible. absurd (grind)),(λ j impossible. absurd (grind)),
+            λ j h. let eq : j ≡ 1 = grind only h in
+              rw eq (inr (inl refl),subst (◌<ᵣ t) (sym (y0 1)) pos)) in
+    let cover : Covered (trial [] [ 1 ]) [ 0,1 ] (transpose_rows [ 0 ] mat zy) (pair 𝟘 t) =
+          λ j m h. elim m [
+            inl z ↦ absurd (h (Q.≤_of_≡ (pair 𝟘 t j) (transpose_rows [ 0 ] mat zy j) (rw (sym z) (sym (y0 0)))))
+          | inr r ↦ elim r [ inl e ↦ rw (sym e) refl | inr bad ↦ absurd bad ] ] in
+    (refl,refl,refl,
+     (pair 𝟙 𝟘,pair 𝟘 𝟙,(ends.0,tt),(ends.1,tt),λ e. Q.zero-lt-one (Q.≤_of_≡ 𝟙 𝟘 (sym e))),
+     (λ x h. h.1.0),(λ x. (λ h. h,λ h. h)),
+     optimal [ 0 ] [ 0,1 ] mat unity (pair 𝟘 t) (pair 𝟙 𝟘) zy ends.0 dual gap
+          true (trial [] [ 1 ]) [ 0,5 ] ordinary prices cover)
+
+pub tie-example :
+    (D.pin true 8 ≡ 0) × (public (trial [ 1 ] []) [ 0,0 ] ≡ []) ×
+    (exact (trial [ 1 ] []) [ 0,0 ] ≡ []) ×
+    O.Multiple (S.Best [ 0 ] [ 0,1 ] mat unity (λ _. 𝟘)) (λ x. x 1)
+tie-example =
+    (refl,refl,refl,(pair 𝟙 𝟘,pair 𝟘 𝟙,(ends.0,least (pair 𝟙 𝟘)),(ends.1,least (pair 𝟘 𝟙)),
+       λ e. Q.zero-lt-one (Q.≤_of_≡ 𝟙 𝟘 (sym e))))
+  where
+    least : (x z : Point) → line z →
+        dot [ 0,1 ] x (λ _. 𝟘) ≤ᵣ dot [ 0,1 ] z (λ _. 𝟘)
+    least x z h = Q.≤_of_≡ _ _ (dot_zero [ 0,1 ] x ∙ sym (dot_zero [ 0,1 ] z))

@@ -1,0 +1,584 @@
+-- Synchronous boundary of legacySolve and withSolverScope. Assumes the
+-- guard precedes each legacy solver body. A route identifies the actual
+-- attempted call (including its exception identity if needed). This is
+-- a finite execution trace, not a test that the JS call sites are covered.
+use Flow.Partition as P
+use Flow.Certificates as C
+from native.Rat use ℚ
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.List.Memᴰ use Memᴰ, not-nil, head, tail
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Option use Option, none, some, none-ne-some, some-injective
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+-- A bill records integer nodes and fallback probes, in order. Compute,
+-- encode, inspect, verify and invoke a Rattle operation are ordinary
+-- steps. A guard throws before entering its body, hence two different
+-- continuations. The throwing path includes catches and finally blocks,
+-- even a catch that fabricates a normal result. Sequence shares the
+-- current frame. Only an explicit scoped call temporarily pushes a frame.
+abbrev pub Bill : Type 0
+Bill = ℕ × ℕ
+abbrev pub Bills : Type 0
+Bills = List Bill
+abbrev pub Mark : Type 0
+Mark = Option ℕ
+abbrev pub Stack : Type 0
+Stack = List Mark
+abbrev pub Log : Type 0
+Log = List ℕ
+
+pub data Trace : Type 0 where
+  stop : Trace
+  pay : Bill → Trace
+  guard : ℕ → Trace → Trace → Trace
+  seq : Trace → Trace → Trace
+  scoped : Trace → Trace
+
+abbrev pub save : Mark → ℕ → Mark
+save none r = some r
+save (some f) _ = some f
+
+abbrev pub stick : Stack → ℕ → Stack
+stick [] r = []
+stick (x ∷ xs) r = save x r ∷ xs
+
+-- State after running a callback, bills actually incurred, and entries
+-- into legacy solver bodies. The enforcer records a violation even if
+-- the caller catches it and never reaches a second guard.
+abbrev pub Run : Type 0
+Run = Stack × Bills × Log
+
+abbrev pub execute : Bool → Trace → Stack → Run
+execute _ stop st = (st,[],[])
+execute _ (pay fee) st = (st,fee ∷ [],[])
+execute true (guard r old caught) st = execute true caught (stick st r)
+execute false (guard r old caught) st =
+    let x = execute false old st in (x.0,x.1,r ∷ x.2)
+execute mode (seq p q) st =
+    let x = execute mode p st in
+    let y = execute mode q x.0 in
+    (y.0,x.1 ++ y.1,x.2 ++ y.2)
+execute mode (scoped p) st =
+    let x = execute mode p (none ∷ st) in (st,x.1,x.2)
+
+-- Independently scan the strict branch of the trace. Nested independent
+-- calls contribute bills but their local failures belong to other scopes.
+abbrev pub requests : Trace → Log
+requests stop = []
+requests (pay fee) = []
+requests (guard r _ caught) = r ∷ requests caught
+requests (seq p q) = requests p ++ requests q
+requests (scoped p) = []
+
+abbrev pub charges : Trace → Bills
+charges stop = []
+charges (pay fee) = fee ∷ []
+charges (guard r _ caught) = charges caught
+charges (seq p q) = charges p ++ charges q
+charges (scoped p) = charges p
+
+abbrev pub first : Mark → Log → Mark
+first (some r) _ = some r
+first none [] = none
+first none (r ∷ _) = some r
+
+pub compose : (x : Mark) (rs ss : Log) →
+    first x (rs ++ ss) ≡ first (first x rs) ss
+compose none [] ss = refl
+compose none (r ∷ rs) ss = refl
+compose (some r) rs ss = refl
+
+pub next : (x : Mark) (r : ℕ) (rs : Log) →
+    first (save x r) rs ≡ first x (r ∷ rs)
+next none r rs = refl
+next (some f) r rs = refl
+
+pub idle : (x : Mark) → first x [] ≡ x
+idle none = refl
+idle (some _) = refl
+
+abbrev followed : Run → Run → Run
+followed x y = (y.0,x.1 ++ y.1,x.2 ++ y.2)
+
+-- For any stack depth the tail is invariant. No call to the allow
+-- continuation can affect this equation, regardless of its cost.
+pub strict : (p : Trace) (x : Mark) (xs : Stack) →
+    execute true p (x ∷ xs) ≡ (first x (requests p) ∷ xs,charges p,[])
+strict stop x xs = ap (λ m. (m ∷ xs,[],[])) (sym (idle x))
+strict (pay fee) x xs = ap (λ m. (m ∷ xs,fee ∷ [],[])) (sym (idle x))
+strict (guard r old caught) x xs = strict caught (save x r) xs ∙
+    ap (λ m. (m ∷ xs,charges caught,[])) (next x r (requests caught))
+strict (seq p q) x xs =
+    ap (λ y. followed y (execute true q y.0)) (strict p x xs) ∙
+    ap (followed (first x (requests p) ∷ xs,charges p,[]))
+      (strict q (first x (requests p)) xs) ∙
+    ap (λ m. (m ∷ xs,charges (seq p q),[])) (sym (compose x (requests p) (requests q)))
+strict (scoped p) x xs =
+    ap (λ y. (x ∷ xs,y.1,y.2)) (strict p none (x ∷ xs)) ∙
+    ap (λ m. (m ∷ xs,charges p,[])) (sym (idle x))
+
+pub first-sticks : (p : Trace) (r : ℕ) (outer : Stack) →
+    execute true p (some r ∷ outer) ≡ (some r ∷ outer,charges p,[])
+first-sticks p r outer = strict p (some r) outer
+
+-- An independent invocation never changes its caller's marker, even
+-- when it rethrows. Outside a scope a guard still cannot enter the body.
+pub isolated : (p : Trace) (outer : Stack) →
+    execute true (scoped p) outer ≡ (outer,charges p,[])
+isolated p outer = ap (λ y. (outer,y.1,y.2)) (strict p none outer)
+
+pub outside : (p : Trace) → execute true p [] ≡ ([],charges p,[])
+outside stop = refl
+outside (pay fee) = refl
+outside (guard r old caught) = outside caught
+outside (seq p q) =
+    ap (λ y. followed y (execute true q y.0)) (outside p) ∙
+    ap (followed ([],charges p,[])) (outside q)
+outside (scoped p) = isolated p []
+
+-- Original mixed mode is an ordered interpretation with the guard
+-- erased. An independent description exposes the exact old entries.
+abbrev pub original : Trace → Bills × Log
+original stop = ([],[])
+original (pay fee) = (fee ∷ [],[])
+original (guard r body _) =
+    let y = original body in (y.0,r ∷ y.1)
+original (seq p q) =
+    let y = original p in
+    let z = original q in
+    (y.0 ++ z.0,y.1 ++ z.1)
+original (scoped p) = original p
+
+pub compatible : (p : Trace) (xs : Stack) →
+    execute false p xs ≡ (xs,(original p).0,(original p).1)
+compatible stop xs = refl
+compatible (pay fee) xs = refl
+compatible (guard r body _) xs = ap (λ y. (y.0,y.1,r ∷ y.2)) (compatible body xs)
+compatible (seq p q) xs =
+    ap (λ y. followed y (execute false q y.0)) (compatible p xs) ∙
+    ap (followed (xs,(original p).0,(original p).1)) (compatible q xs)
+compatible (scoped p) xs = ap (λ y. (xs,y.1,y.2)) (compatible p (none ∷ xs))
+
+-- The payload represents the callback result after arbitrary local
+-- exception handling. It need not be trustworthy or even a success.
+-- The outer marker is restored on either exit, before the observer runs.
+pub data Exit (A : Type 0) : Type 0 where
+  returned : A → Exit A
+  raised : ℕ → Exit A
+  denied : ℕ → Exit A
+
+abbrev peek : Stack → Mark
+peek [] = none
+peek (x ∷ _) = x
+
+mod _ {A : Type 0} where
+  abbrev pub close : Mark → Exit A → Exit A
+  close none value = value
+  close (some r) _ = denied r
+
+  abbrev pub finish : Stack → Exit A → Run → Exit A × Stack × Bills × Log
+  finish outer value y = (close (peek y.0) value,outer,y.1,y.2)
+
+  abbrev pub scope : Bool → Stack → Trace → Exit A → Exit A × Stack × Bills × Log
+  scope mode outer p value = finish outer value (execute mode p (none ∷ outer))
+
+  pub boundary : (outer : Stack) (p : Trace) (v : Exit A) →
+      scope true outer p v ≡ (close (first none (requests p)) v,outer,charges p,[])
+  boundary outer p v = ap (finish outer v) (strict p none outer)
+
+  pub mixed : (outer : Stack) (p : Trace) (v : Exit A) →
+      scope false outer p v ≡ (v,outer,(original p).0,(original p).1)
+  mixed outer p v = ap (finish outer v) (compatible p (none ∷ outer))
+
+  pub clean : (outer : Stack) (p : Trace) (v : Exit A) → requests p ≡ [] →
+      scope true outer p v ≡ (v,outer,charges p,[])
+  clean outer p v ok = boundary outer p v ∙
+      ap (λ xs. (close (first none xs) v,outer,charges p,[])) ok
+
+  pub caught : (outer : Stack) (p : Trace) (v : Exit A) (r : ℕ) (rs : Log) →
+      requests p ≡ r ∷ rs →
+      scope true outer p v ≡ (denied r,outer,charges p,[])
+  caught outer p v r rs hit = boundary outer p v ∙
+      ap (λ xs. (close (first none xs) v,outer,charges p,[])) hit
+
+  -- Ordinary nested calls do not start over. A later guard, another
+  -- exception or a fabricated success all have the same first denial.
+  pub priority : (outer : Stack) (before old handler after : Trace) (r : ℕ)
+      (v : Exit A) → requests before ≡ [] →
+      let p = seq before (seq (guard r old handler) after) in
+      scope true outer p v ≡ (denied r,outer,charges before ++ (charges handler ++ charges after),[])
+  priority outer before old handler after r v ok =
+      caught outer (seq before (seq (guard r old handler) after)) v r (requests handler ++ requests after)
+        (ap (λ prefix. prefix ++ ((r ∷ requests handler) ++ requests after)) ok)
+
+  -- An explicit child invocation may fail while the parent succeeds,
+  -- or vice versa. This is conditional on the parent's own callback
+  -- outcome after handling the child's return or exception.
+  pub nested : (outer : Stack) (before child after : Trace) (v : Exit A) →
+      scope true outer (seq before (seq (scoped child) after)) v ≡
+        (close (first none (requests before ++ requests after)) v,outer,
+         charges before ++ (charges child ++ charges after),[])
+  nested outer before child after v =
+      boundary outer (seq before (seq (scoped child) after)) v
+
+-- A downstream verifier or cache admission test may reject additional
+-- results. It must only see returned values. A rejected scope cannot
+-- authorize even an otherwise perfectly acceptable answer.
+mod _ {A B : Type 0} (check : A → Option B) where
+  abbrev pub observe : Exit A → Option B
+  observe (returned a) = check a
+  observe (raised _) = none
+  observe (denied _) = none
+
+  abbrev pub read : Stack → Trace → Exit A → Option B
+  read st p v = observe (scope true st p v).0
+
+  pub admission : (st : Stack) (p : Trace) (v : Exit A) (b : B) →
+      (read st p v ≡ some b) ↔ ((requests p ≡ []) × (observe v ≡ some b))
+  admission st p v b = (required (requests p) refl,accepted)
+    where
+      required : (xs : Log) → requests p ≡ xs → read st p v ≡ some b →
+          (requests p ≡ []) × (observe v ≡ some b)
+      required [] ok eq = (ok,sym (ap (λ y. observe y.0) (clean st p v ok)) ∙ eq)
+      required (r ∷ rs) hit eq =
+          absurd (none-ne-some _ (sym (ap (λ y. observe y.0) (caught st p v r rs hit)) ∙ eq))
+      accepted : (requests p ≡ []) × (observe v ≡ some b) → read st p v ≡ some b
+      accepted ok = ap (λ y. observe y.0) (clean st p v ok.0) ∙ ok.1
+
+  pub invalid : (st : Stack) (p : Trace) (v : Exit A) →
+      observe v ≡ none → read st p v ≡ none
+  invalid st p v bad = go (requests p) refl
+    where
+      go : (xs : Log) → requests p ≡ xs → read st p v ≡ none
+      go [] eq = ap (λ y. observe y.0) (clean st p v eq) ∙ bad
+      go (r ∷ rs) eq = ap (λ y. observe y.0) (caught st p v r rs eq)
+
+  pub withheld : (st : Stack) (p : Trace) (v : Exit A) (r : ℕ) →
+      Memᴰ r (requests p) → read st p v ≡ none
+  withheld st p v r hit = go (requests p) refl hit
+    where
+      go : (xs : Log) → requests p ≡ xs → Memᴰ r xs → read st p v ≡ none
+      go [] ok mem = absurd (not-nil mem)
+      go (x ∷ rest) ok _ = ap (λ y. observe y.0) (caught st p v x rest ok)
+
+-- At the component boundary an ordinary exception propagates. A
+-- LegacySolveBlocked is instead mapped to a missing component with no
+-- cacheable payload. There is no conflict certificate in that branch.
+-- Group-level withholding is recomputed even for a previous cache hit.
+mod _ {A : Type 0} where
+  abbrev pub attempt : Exit A → ℕ ⊎ Option A
+  attempt (returned a) = inr (some a)
+  attempt (raised e) = inl e
+  attempt (denied _) = inr none
+
+  abbrev pub blocked : Exit A → Bool
+  blocked (returned _) = false
+  blocked (raised _) = false
+  blocked (denied _) = true
+
+  abbrev pub conflict : (A → Bool) → Exit A → Bool
+  conflict check (returned a) = check a
+  conflict _ (raised _) = false
+  conflict _ (denied _) = false
+
+  pub incomplete : (st : Stack) (p : Trace) (v : Exit A) (r : ℕ) (rs : Log)
+      (check : A → Bool) → requests p ≡ r ∷ rs →
+      let res = (scope true st p v).0 in
+      (attempt res ≡ inr none) × (blocked res ≡ true) × (conflict check res ≡ false)
+  incomplete st p v r rs check hit =
+      let eq = caught st p v r rs hit in
+      (ap (λ y. attempt y.0) eq, ap (λ y. blocked y.0) eq, ap (λ y. conflict check y.0) eq)
+
+-- Filter by publication key after the whole linear pass, including
+-- temperature and owner incidences. A component may already have been
+-- solved or cached when another component with the same key is refused.
+abbrev pub Entries : Type 0 → Type 0
+Entries A = List (ℕ × Exit A)
+
+mod _ {A : Type 0} where
+  abbrev pub has : (Exit A → Bool) → ℕ → Entries A → Bool
+  has test k [] = false
+  has test k (e ∷ rest) = (eqb k e.0 && test e.1) || has test k rest
+
+  pub unaffected : (test : Exit A → Bool) (k j : ℕ) (xs ys : Entries A)
+      (v : Exit A) → k ≢ j → has test k (xs ++ ((j,v) ∷ ys)) ≡ has test k (xs ++ ys)
+  unaffected test k j [] ys v diff = ap (λ b. (b && test v) || has test k ys)
+      ((eqb-eq-false_iff k j).1 diff)
+  unaffected test k j (e ∷ xs) ys v diff =
+      ap (λ b. (eqb k e.0 && test e.1) || b) (unaffected test k j xs ys v diff)
+
+  pub refused : (k : ℕ) (xs ys : Entries A) (r : ℕ) →
+      has blocked k (xs ++ ((k,denied r) ∷ ys)) ≡ true
+  refused k [] ys r =
+      ap (λ b. (b && true) || has blocked k ys) ((eqb-eq-true_iff k k).1 refl)
+  refused k (e ∷ xs) ys r = ap (λ b. (eqb k e.0 && blocked e.1) || b)
+      (refused k xs ys r) ∙ done (eqb k e.0 && blocked e.1)
+    where
+      done : (b : Bool) → (b || true) ≡ true
+      done true = refl
+      done false = refl
+
+  pub no-conflict : (check : A → Bool) (k j : ℕ) (xs ys : Entries A) (r : ℕ) →
+      has (conflict check) k (xs ++ ((j,denied r) ∷ ys)) ≡ has (conflict check) k (xs ++ ys)
+  no-conflict check k j [] ys r = go (eqb k j)
+    where
+      go : (b : Bool) → ((b && false) || has (conflict check) k ys) ≡ has (conflict check) k ys
+      go true = refl
+      go false = refl
+  no-conflict check k j (e ∷ xs) ys r =
+      ap (λ b. (eqb k e.0 && conflict check e.1) || b) (no-conflict check k j xs ys r)
+
+  abbrev pub publish : (A → Bool) → ℕ → Entries A → Option A → Option A
+  publish check k xs value =
+      cond (has blocked k xs || has (conflict check) k xs) none value
+
+  pub suppress : (check : A → Bool) (k : ℕ) (xs ys : Entries A) (r : ℕ) (v : Option A) →
+      publish check k (xs ++ ((k,denied r) ∷ ys)) v ≡ none
+  suppress check k xs ys r v =
+      ap (λ b. cond (b || has (conflict check) k (xs ++ ((k,denied r) ∷ ys))) none v)
+        (refused k xs ys r)
+
+  pub preserve : (check : A → Bool) (k j : ℕ) (xs ys : Entries A) (r : ℕ) (v : Option A) →
+      k ≢ j → publish check k (xs ++ ((j,denied r) ∷ ys)) v ≡ publish check k (xs ++ ys) v
+  preserve check k j xs ys r v diff =
+      ap₂ (λ a b. cond (a || b) none v) (unaffected blocked k j xs ys (denied r) diff)
+        (no-conflict check k j xs ys r)
+
+-- The graph here is the publication graph. Its incidences include
+-- ownership and heat links as well as the ordinary linear dependencies.
+-- Key equality must reflect block equality on the emitted blocks only.
+mod _ {V : Type 0} (edge : V → V → Type 0)
+    (undirected : (u v : V) → edge u v → edge v u) where
+  travel : {r x : V} → P.Walk edge r x → (v : V) → P.Walk edge v x → P.Walk edge v r
+  travel (P.stay {v = x} p) v h = subst (P.Walk edge v) p h
+  travel (P.follow {x} {y} old e) v h = travel old v (P.follow h (undirected x y e))
+
+  bridge : {r y : V} → P.Walk edge r y → (x : V) → P.Walk edge x r → P.Walk edge x y
+  bridge (P.stay p) x h = subst (P.Walk edge x) (sym p) h
+  bridge (P.follow old e) x h = P.follow (bridge old x h) e
+
+  pub connected : (b : P.Block edge) (x y : V) → Memᴰ x b.members →
+      Memᴰ y b.members → P.Walk edge x y
+  connected b x y hx hy = bridge (P.bfs_sound edge b y hy) x
+      (travel (P.bfs_sound edge b x hx) x (P.stay refl))
+
+  walk-member : (b : P.Block edge) {x y : V} → P.Walk edge x y →
+      Memᴰ x b.members → Memᴰ y b.members
+  walk-member b (P.stay p) hx = subst (λ v. Memᴰ v b.members) (sym p) hx
+  walk-member b (P.follow {x} {y} old e) hx =
+      P.bfs_closed edge b x y (walk-member b old hx) e
+
+  pub group : (vs : List V) (bs : List (P.Block edge)) → P.Sweep edge vs bs →
+      (key : P.Block edge → ℕ) →
+      ((a b : P.Block edge) → Memᴰ a bs → Memᴰ b bs → key a ≡ key b → a ≡ b) →
+      (a b : P.Block edge) → Memᴰ a bs → Memᴰ b bs →
+      (x y : V) → Memᴰ x a.members → Memᴰ y b.members →
+      (key a ≡ key b) ↔ P.Walk edge x y
+  group vs bs sweep key keys a b i j x y hx hy =
+      (λ same. connected b x y (subst (λ z. Memᴰ x z.members) (keys a b i j same) hx) hy,
+       λ walk. ap key (P.unique_block edge undirected sweep a b i j y (walk-member a walk hx) hy))
+
+  -- Inserting the actual result of a denied scope in any position
+  -- removes exactly its connected group's permission to publish.
+  -- For other keys the comparison fixes their observations and budgets.
+  pub components : {A : Type 0} (vs : List V) (bs : List (P.Block edge)) →
+      P.Sweep edge vs bs →
+      (key : P.Block edge → ℕ) →
+      ((a b : P.Block edge) → Memᴰ a bs → Memᴰ b bs → key a ≡ key b → a ≡ b) →
+      (a b : P.Block edge) → Memᴰ a bs → Memᴰ b bs →
+      (x y : V) → Memᴰ x a.members → Memᴰ y b.members →
+      (st : Stack) (p : Trace) (v : Exit A) (r : ℕ) (rs : Log) →
+      requests p ≡ r ∷ rs →
+      (xs ys : Entries A) (check : A → Bool) (page : Option A) →
+      let pending = xs ++ ((key b,(scope true st p v).0) ∷ ys) in
+      let base = xs ++ ys in
+      (has (conflict check) (key a) pending ≡ has (conflict check) (key a) base) ×
+      (P.Walk edge x y → (has blocked (key a) pending ≡ true) ×
+                           (publish check (key a) pending page ≡ none)) ×
+      ((P.Walk edge x y → ⊥) →
+         (has blocked (key a) pending ≡ has blocked (key a) base) ×
+         (publish check (key a) pending page ≡ publish check (key a) base page))
+  components {A} vs bs sweep key keys a b i j x y hx hy st p v r rs hit xs ys check page =
+      let same = group vs bs sweep key keys a b i j x y hx hy in
+      let position : ℕ → Exit A → Entries A = λ k out. xs ++ ((k,out) ∷ ys) in
+      let place = ap (λ run. position (key b) run.0) (caught st p v r rs hit) in
+      let shown = λ (zs : Entries A). publish check (key a) zs page in
+      (ap (has (conflict check) (key a)) place ∙ no-conflict check (key a) (key b) xs ys r,
+       λ walk.
+         let eq = place ∙ ap (λ k. position k (denied r)) (sym (same.1 walk)) in
+         (ap (has blocked (key a)) eq ∙ refused (key a) xs ys r,
+          ap shown eq ∙ suppress check (key a) xs ys r page),
+       λ apart.
+         let diff = λ (e : key a ≡ key b). apart (same.0 e) in
+         (ap (has blocked (key a)) place ∙ unaffected blocked (key a) (key b) xs ys (denied r) diff,
+          ap shown place ∙ preserve check (key a) (key b) xs ys r page diff))
+
+-- Observer reentry happens after the marker write. Its own exception
+-- cannot defeat the guard's finally. The protected body is never used.
+abbrev pub signal : Mark → ℕ → ℕ
+signal none r = r
+signal (some f) _ = f
+
+abbrev pub notify : Stack → ℕ → Trace → ℕ × Run
+notify st r listener = (signal (peek st) r,execute true listener (stick st r))
+
+pub listener : (st : Stack) (x : Mark) (r : ℕ) (p : Trace) →
+    let f = signal x r in
+    notify (x ∷ st) r p ≡ (f,(some f ∷ st,charges p,[]))
+listener st none r p = ap (λ y. (r,y)) (first-sticks p r st)
+listener st (some f) r p = ap (λ y. (f,y)) (first-sticks p f st)
+
+pub instrumented : (st : Stack) (x : Mark) (r : ℕ) (old listener recovery : Trace) →
+    let f = signal x r in
+    execute true (guard r old (seq listener recovery)) (x ∷ st) ≡
+      (some f ∷ st,charges listener ++ charges recovery,[])
+instrumented st none r old callback recovery = first-sticks (seq callback recovery) r st
+instrumented st (some f) r old callback recovery = first-sticks (seq callback recovery) f st
+
+-- A component spends real debits in order. If an integer search
+-- could have been interrupted without a usage report, its remaining
+-- integer allowance is withheld. A blocked callback cannot refund
+-- another component's debits or replenish the probe budget.
+abbrev pub debit : Bill → Bills → Bill
+debit b [] = b
+debit b (a ∷ xs) = debit (b.0 - a.0,b.1 - a.1) xs
+
+abbrev pub reserve : Bool → Bool → Bill → Bill
+reserve integral unaudited b = (cond (integral && unaudited) 0 b.0,b.1)
+
+abbrev pub remaining : {A : Type 0} → Bill → Bool → (Exit A × Stack × Bills × Log) → Bill
+remaining b integral run = reserve integral (blocked run.0) (debit b run.2)
+
+pub append : (b : Bill) (xs ys : Bills) → debit b (xs ++ ys) ≡ debit (debit b xs) ys
+append b [] ys = refl
+append b (x ∷ xs) ys = append (b.0 - x.0,b.1 - x.1) xs ys
+
+pub decreases : (b : Bill) (xs : Bills) →
+    ((debit b xs).0 ≤ b.0) × ((debit b xs).1 ≤ b.1)
+decreases b [] = (omega,omega)
+decreases b (x ∷ xs) =
+    let ih = decreases (b.0 - x.0,b.1 - x.1) xs in (omega ih.0,omega ih.1)
+
+pub spent : (b : Bill) (integral unaudited : Bool) (xs : Bills) →
+    let q = reserve integral unaudited (debit b xs) in
+    ((b.0 - q.0) + q.0 ≡ b.0) × ((b.1 - q.1) + q.1 ≡ b.1)
+spent b integral unaudited xs = go (integral && unaudited)
+  where
+    go : (flag : Bool) →
+        let q : Bill = (cond flag 0 (debit b xs).0,(debit b xs).1) in
+        ((b.0 - q.0) + q.0 ≡ b.0) × ((b.1 - q.1) + q.1 ≡ b.1)
+    go true = (omega,omega (decreases b xs).1)
+    go false = (omega (decreases b xs).0,omega (decreases b xs).1)
+
+pub counted : {A : Type 0} (b : Bill) (integral : Bool) (st : Stack)
+    (p : Trace) (v : Exit A) (r : ℕ) (rs : Log) →
+    requests p ≡ r ∷ rs →
+    let q = remaining b integral (scope true st p v) in
+    (q ≡ (cond integral 0 (debit b (charges p)).0,(debit b (charges p)).1)) ×
+    ((b.0 - q.0) + q.0 ≡ b.0) × ((b.1 - q.1) + q.1 ≡ b.1)
+counted b integral st p v r rs hit =
+    let eq = ap (remaining b integral) (caught st p v r rs hit) in
+    let fees = spent b integral true (charges p) in
+    (eq ∙ ap (λ flag. (cond flag 0 (debit b (charges p)).0,(debit b (charges p)).1)) (same integral),
+     ap (λ q. (b.0 - q.0) + q.0) eq ∙ fees.0,ap (λ q. (b.1 - q.1) + q.1) eq ∙ fees.1)
+  where
+    same : (flag : Bool) → (flag && true) ≡ flag
+    same true = refl
+    same false = refl
+
+-- Concrete specialization. The exact LP acceptance tests use the
+-- original rows and prices. Even a valid witness cannot pass this
+-- boundary if any shared callback attempted an old solve.
+mod _ {A : Type 0} {Good : A → Type 0} (test : (a : A) → Dec (Good a)) where
+  abbrev select : (a : A) → Dec (Good a) → Option A
+  select a (yes _) = some a
+  select a (no _) = none
+
+  abbrev pub checked : A → Option A
+  checked a = select a (test a)
+
+  pub authentic : (st : Stack) (p : Trace) (a b : A) →
+      (read checked st p (returned a) ≡ some b) ↔
+      ((requests p ≡ []) × Good a × (a ≡ b))
+  authentic st p a b =
+      let iff = admission checked st p (returned a) b in
+      (λ ok. let h = iff.0 ok in
+          let k = exact (test a) h.1 in (h.0,k.0,k.1),
+       λ h. iff.1 (h.0,present (test a) h.1 h.2))
+    where
+      exact : (d : Dec (Good a)) → select a d ≡ some b → Good a × (a ≡ b)
+      exact (yes good) eq = (good,some-injective _ _ eq)
+      exact (no _) eq = absurd (none-ne-some _ eq)
+      present : (d : Dec (Good a)) → Good a → a ≡ b → select a d ≡ some b
+      present (yes _) good eq = ap some eq
+      present (no reject) good eq = absurd (reject good)
+
+mod _ {I J : Type 0} (rows : List I) (cols : List J)
+    (a : I → J → ℚ) (b : I → ℚ) where
+  abbrev pub costCheck : (J → ℚ) → ((J → ℚ) × (I → ℚ)) → Option ((J → ℚ) × (I → ℚ))
+  costCheck c = checked {Good = λ z. C.OptimalCert rows cols a b c z.0 z.1}
+      (λ z. C.check_optimal rows cols a b c z.0 z.1)
+
+  pub minimum : (c : J → ℚ) (st : Stack) (p : Trace)
+      (got answer : (J → ℚ) × (I → ℚ)) →
+      read (costCheck c) st p (returned got) ≡ some answer →
+      (requests p ≡ []) × (got ≡ answer) × C.Minimum rows cols a b c answer.0
+  minimum c st p got answer accepted =
+      let h = (authentic {Good = λ z. C.OptimalCert rows cols a b c z.0 z.1}
+          (λ z. C.check_optimal rows cols a b c z.0 z.1) st p got answer).0 accepted in
+      (h.0,h.2,subst (λ z. C.Minimum rows cols a b c z.0) h.2
+         (C.optimal rows cols a b c got.0 got.1 h.1))
+
+  pub impossible : (st : Stack) (p : Trace) (got answer : I → ℚ) →
+      read (checked (C.check_conflict rows cols a b)) st p (returned got) ≡ some answer →
+      (requests p ≡ []) × (got ≡ answer) × ((x : J → ℚ) → C.Primal rows cols a b x → ⊥)
+  impossible st p got answer accepted =
+      let h = (authentic (C.check_conflict rows cols a b) st p got answer).0 accepted in
+      (h.0,h.2,C.infeasible rows cols a b got h.1)
+
+-- A fixed-mode Worker starts with an empty component cache. The model
+-- tracks values read through structural cloning, not object identities.
+-- Deletion, eviction and a hit moving the entry to the end may reorder
+-- or drop entries, but none can introduce a new key/value pair.
+abbrev pub Store : Type 0 → Type 0
+Store B = List (ℕ × B)
+
+mod _ {A B : Type 0} (allow : ℕ → A → Option B) where
+  pub data Cache : Store B → Type 0 where
+    empty : Cache []
+    retain : {old fresh : Store B} → Cache old →
+        ((e : ℕ × B) → Memᴰ e fresh → Memᴰ e old) → Cache fresh
+    write : {old : Store B} {k : ℕ} {b : B} → Cache old → (st : Stack) →
+        (p : Trace) (v : Exit A) → read (allow k) st p v ≡ some b → Cache ((k,b) ∷ old)
+
+  abbrev pub Origin : (ℕ × B) → Type 0
+  Origin e = (st : Stack) × (p : Trace) × (v : Exit A) ×
+      (requests p ≡ []) × (scope true st p v ≡ (v,st,charges p,[])) ×
+      (observe (allow e.0) v ≡ some e.1)
+
+  pub replay : {entries : Store B} → Cache entries →
+      (e : ℕ × B) → Memᴰ e entries → Origin e
+  replay empty e m = absurd (not-nil m)
+  replay (retain old known) e m = replay old e (known e m)
+  replay (write {k} {b} old st p v ok) e (head eq) =
+      let h = (admission (allow k) st p v b).0 ok in
+      subst Origin (sym eq) (st,p,v,h.0,clean st p v h.0,h.1)
+  replay (write old st p v ok) e (tail m) = replay old e m
+
+-- Both guards can be caught locally. The inner independent scope and
+-- the second guard do not replace the first error. Only the two real
+-- charges survive, and a preexisting outer denial is restored verbatim.
+pub regression :
+    let inner = guard 33 (pay (100,0)) (pay (2,0)) in
+    let p = seq (guard 11 (pay (200,0)) (pay (3,0)))
+                (seq (scoped inner) (guard 22 (pay (400,0)) stop)) in
+    let st = some 7 ∷ [] in
+    (scope {A = ℕ} true st p (returned 9) ≡ (denied 11,st,(3,0) ∷ (2,0) ∷ [],[])) ×
+    (scope {A = ℕ} true st p (raised 17) ≡ (denied 11,st,(3,0) ∷ (2,0) ∷ [],[])) ×
+    (scope {A = ℕ} false st p (returned 9) ≡
+       (returned 9,st,(200,0) ∷ (100,0) ∷ (400,0) ∷ [],11 ∷ 33 ∷ 22 ∷ []))
+regression = (refl,refl,refl)

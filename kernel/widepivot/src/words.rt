@@ -1,0 +1,286 @@
+ghost { from Rattle.widepivot.specs.Words use low, power, radix, part, signed, cell, normal, frame };
+
+// The active-prefix product and its carry invariant follow limbroot.
+// The u64 accumulator fits exactly even for four maximal u32 operands.
+fn clear(out: &mut [u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Multiply by the suffix starting at j=start. An all-zero row still
+// initializes its last word, which may be dirty from a previous call.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], m: usize, start: usize)
+    requires { i + m < length out.old × start ≤ m × m ≤ length ys.now }
+    ensures {
+        low out.new (i + m + 1) + power i * a * low ys.now start ≡
+        low out.old (i + m) + power i * a * low ys.now m
+    }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { m } else { start };
+    while j < m {
+        // Inline mac in this hot loop so the compiled Wasm does not
+        // rely on the engine inlining a multi-result call per product.
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[i + j] = carry;
+}
+
+fn multiply(xs: &[u32], n: usize, ys: &[u32], m: usize, out: &mut [u32])
+    requires { n ≤ length xs.now × m ≤ length ys.now × n + m ≤ length out.old }
+    ensures { low out.new (n + m) ≡ low xs.now n * low ys.now m }
+{
+    clear(out, m);
+    let mut i = 0usize;
+    while i < n {
+        add_row(out, i, xs[i], ys, m, 0);
+        i += 1;
+    }
+}
+
+// Proof-only bound on a prefix of u32 digits.
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { low a.now n < power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ low b.now n ≤ low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+// A short product is padded to the full destination width before saving.
+fn pad(out: &mut [u32], start: usize, end: usize)
+    requires { start ≤ end × end ≤ length out.old }
+    ensures { low out.new end ≡ low out.old start }
+{
+    let mut i = start;
+    while i < end {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+fn digit(x: u32, y: u32, c: u32, sub: bool) -> (u32, u32)
+    requires { c ≤ 1 }
+    ensures bound { result.1 ≤ 1 }
+    ensures plus { sub ≡ false → x + y + c ≡ result.0 + radix * result.1 }
+    ensures minus { sub ≡ true → x + radix * result.1 ≡ y + c + result.0 }
+{
+    if sub {
+        let z = (x as u64) + 4294967296 - (y as u64) - (c as u64);
+        if z < 4294967296 { return (z as u32, 1); }
+        return ((z - 4294967296) as u32, 0);
+    }
+    let z = (x as u64) + (y as u64) + (c as u64);
+    if z < 4294967296 { return (z as u32, 0); }
+    ((z - 4294967296) as u32, 1)
+}
+
+fn combine(a: &[u32], b: &[u32], sub: bool, n: usize, out: &mut [u32]) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now × n ≤ length out.old }
+    ensures plus { result ≡ true → sub ≡ false → low out.new n ≡ low a.now n + low b.now n }
+    ensures minus { result ≡ true → sub ≡ true → low a.now n ≡ low b.now n + low out.new n }
+{
+    let mut c = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        let (x,next) = digit(a[i],b[i],c,sub);
+        out[i] = x;
+        c = next;
+        i += 1;
+    }
+    c == 0
+}
+
+// True if all digits in [start,end) vanish.
+fn empty(a: &[u32], start: usize, end: usize) -> bool
+    requires { start ≤ end × end ≤ length a.now }
+    ensures { result ≡ true ↔ low a.now start ≡ low a.now end }
+{
+    let mut i = end;
+    while i > start {
+        i -= 1;
+        if a[i] != 0 {
+            bounded(a,i);
+            return false;
+        }
+    }
+    true
+}
+
+fn place(mem: &[u32], w: usize, idx: usize) -> Option<usize>
+    ensures { (k : ℕ) → result ≡ Some k → (k ≡ idx * w) × (k + w ≤ length mem.now) }
+{
+    let Some(base) = idx.checked_mul(w) else { return None; };
+    if base > mem.len() || w > mem.len() - base { return None; }
+    Some(base)
+}
+
+// Record the significant prefix while copying. Zero has length zero.
+// The sign check covers every digit, even when the sign word says zero.
+fn load(mem: &[u32], off: usize, n: usize, out: &mut [u32]) -> usize
+    requires { off + n ≤ length mem.now × n ≤ length out.old }
+    ensures { low out.new n ≡ part mem.now off n × result ≤ n × low out.new result ≡ low out.new n }
+{
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while i < n {
+        let x = mem[off + i];
+        out[i] = x;
+        i += 1;
+        if x != 0 { k = i; }
+    }
+    k
+}
+
+// The destination need not contain an initialized number. Every word of
+// this slot is overwritten, and the other slots retain their old values.
+fn save(mem: &mut [u32], w: usize, z: usize, off: usize, neg: bool, a: &[u32], zero: bool)
+    requires {
+        off ≡ z * w × off + w ≤ length mem.old × 2 ≤ w × w - 1 ≤ length a.now ×
+        (zero ≡ true ↔ low a.now (w - 1) ≡ 0)
+    }
+    ensures exact { cell mem.new w z ≡ signed neg (low a.now (w - 1)) }
+    ensures shape { normal mem.new w z }
+    ensures outside { frame mem.old mem.new w z }
+{
+    let n = w - 1;
+    let sign = if zero { 0u32 } else if neg { 2 } else { 1 };
+    mem[off] = sign;
+    let mut i = 0usize;
+    while i < n {
+        mem[off + 1 + i] = a[i];
+        i += 1;
+    }
+}
+
+type Magnitude = [u32;256];
+
+fn read_arg(mem: &[u32], w: usize, x: usize, a: &mut Magnitude) -> Option<(bool,usize)>
+    requires { 2 ≤ w × w ≤ 257 }
+    ensures shape { (s : Bool) (k : ℕ) → result ≡ Some (s,k) → normal mem.now w x }
+    ensures size {
+        (s : Bool) (k : ℕ) → result ≡ Some (s,k) →
+        k < w × low a.new k ≡ low a.new (w - 1) × (k ≡ 0 ↔ low a.new k ≡ 0)
+    }
+    ensures exact { (s : Bool) (k : ℕ) → result ≡ Some (s,k) → cell mem.now w x ≡ signed s (low a.new (w - 1)) }
+{
+    let Some(off) = place(mem,w,x) else { return None; };
+    let sign = mem[off];
+    if sign > 2 { return None; }
+    let k = load(mem,off+1,w-1,a);
+    let zero = empty(a,0,k);
+    if (sign == 0) != zero { return None; }
+    Some((sign == 2, if zero { 0 } else { k }))
+}
+
+fn product(a: &Magnitude, u: usize, b: &Magnitude, v: usize, n: usize, out: &mut [u32;512]) -> bool
+    requires { u ≤ n × v ≤ n × n ≤ 256 }
+    ensures { result ≡ true → low out.new n ≡ low a.now u * low b.now v }
+{
+    multiply(a,u,b,v,out);
+    if u + v < n { pad(out,u+v,n); return true; }
+    empty(out,n,u+v)
+}
+
+pub fn mul(mem: &mut [u32], w: usize, z: usize, x: usize, y: usize) -> bool
+    ensures value { result ≡ true → cell mem.new w z ≡ cell mem.old w x *ℤ cell mem.old w y }
+    ensures shape { result ≡ true → normal mem.new w z }
+    ensures outside { result ≡ true → frame mem.old mem.new w z }
+    ensures declined { result ≡ false → mem.new ≡ mem.old }
+{
+    if w < 2 || w > 257 || z == x || z == y { return false; }
+    let Some(off) = place(mem,w,z) else { return false; };
+    let mut a = [0u32;256];
+    let mut b = [0u32;256];
+    let Some((s,u)) = read_arg(mem,w,x,&mut a) else { return false; };
+    let Some((t,v)) = read_arg(mem,w,y,&mut b) else { return false; };
+    // Artificial columns and zero prices often reduce a product to a copy.
+    if u == 0 { save(mem,w,z,off,false,&a,true); return true; }
+    if v == 0 { save(mem,w,z,off,false,&b,true); return true; }
+    if u == 1 && a[0] == 1 { save(mem,w,z,off,s != t,&b,false); return true; }
+    if v == 1 && b[0] == 1 { save(mem,w,z,off,s != t,&a,false); return true; }
+    let mut out = [0u32;512];
+    if !product(&a,u,&b,v,w-1,&mut out) { return false; }
+    save(mem,w,z,off,s != t,&out,false);
+    true
+}
+
+pub fn add(mem: &mut [u32], w: usize, z: usize, x: usize, y: usize, sub: bool) -> bool
+    ensures value {
+        result ≡ true →
+        cell mem.new w z ≡ cond sub (cell mem.old w x -ℤ cell mem.old w y) (cell mem.old w x +ℤ cell mem.old w y)
+    }
+    ensures shape { result ≡ true → normal mem.new w z }
+    ensures outside { result ≡ true → frame mem.old mem.new w z }
+    ensures declined { result ≡ false → mem.new ≡ mem.old }
+{
+    if w < 2 || w > 257 || z == x || z == y { return false; }
+    let Some(off) = place(mem,w,z) else { return false; };
+    let mut a = [0u32;256];
+    let mut b = [0u32;256];
+    let Some((s,u)) = read_arg(mem,w,x,&mut a) else { return false; };
+    let Some((t,v)) = read_arg(mem,w,y,&mut b) else { return false; };
+    let reverse = t != sub;
+    if u == 0 { save(mem,w,z,off,reverse,&b,v == 0); return true; }
+    if v == 0 { save(mem,w,z,off,s,&a,false); return true; }
+    let mut out = [0u32;256];
+    let minus = s != reverse;
+    if minus && (u < v || (u == v && !ge(&a,&b,u))) {
+        if !combine(&b,&a,true,w-1,&mut out) { return false; }
+        save(mem,w,z,off,reverse,&out,empty(&out,0,w-1));
+    } else {
+        if !combine(&a,&b,minus,w-1,&mut out) { return false; }
+        save(mem,w,z,off,s,&out,empty(&out,0,w-1));
+    }
+    true
+}
+
+pub fn unit(mem: &mut [u32], w: usize, z: usize, one: bool) -> bool
+    ensures value { result ≡ true → cell mem.new w z ≡ cond one (pos 1) (pos 0) }
+    ensures shape { result ≡ true → normal mem.new w z }
+    ensures outside { result ≡ true → frame mem.old mem.new w z }
+    ensures declined { result ≡ false → mem.new ≡ mem.old }
+{
+    if w < 2 || w > 257 { return false; }
+    let Some(off) = place(mem,w,z) else { return false; };
+    let mut out = [0u32;256];
+    out[0] = if one { 1 } else { 0 };
+    pad(&mut out,1,w-1);
+    save(mem,w,z,off,false,&out,empty(&out,0,w-1));
+    true
+}
+
+pub fn valid(mem: &[u32], w: usize, x: usize) -> bool
+    ensures shape { result ≡ true → normal mem.now w x }
+{
+    if w < 2 || w > 257 { return false; }
+    let mut a = [0u32;256];
+    let Some((_sign,_k)) = read_arg(mem,w,x,&mut a) else { return false; };
+    true
+}

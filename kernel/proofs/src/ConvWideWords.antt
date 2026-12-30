@@ -1,0 +1,555 @@
+-- Signed 24-bit convolution. The two operands can have different
+-- slot widths, and normalization is delayed until the whole diagonal
+-- has accumulated. Input and output use the same paired host decoder.
+use ConvWideSpec as S
+use ModWideSpec as D
+use AffineWideSpec as A
+use Flow.ModWideWords as R
+use Flow.AffineWideWords as W
+use Flow.MachineInt as M
+use Flow.InterpolateChecked as I
+use Flow.NormWideWords as L
+use RattleIntegers.Integer as T
+from RattleIntegers.Integer use pos, ◌+ℤ◌, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+use native.Int as Z
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌/◌, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Int use ℤ, 𝟘, ◌≤◌ as ◌≤ᶻ◌, nat_abs, linear, ring_laws, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌
+from native.List use set, get_or-set-ne, get_or-set_same, length, length-set,
+    replicate, length-replicate, get_or-replicate
+from native.Decide use dec_lt
+from std.Bool use false
+from std.Logic use ◌≢◌
+from std.Path use ap, sym, refl, ◌∙◌, ◌≡◌
+
+digits : (a : S.Vec) (n : ℕ) → S.valid a n → D.valid a n
+digits a zero h = tt
+digits a (suc k) h = (digits a k h.0,h.1)
+
+pub valid : (a : S.Vec) (n : ℕ) → S.valid a n → A.valid a n
+valid a n h = R.valid a n (digits a n h)
+
+pub paired : (y : S.Vec) (s k : ℕ) → S.valid y (length y) → k * s + s ≤ length y →
+    (R.pairs y (k * s) s ≡ W.read y s k) × (nat_abs (W.read y s k) < 2 ^ (24 * s))
+paired y s k good room =
+    (R.pair-law y (k * s) s ∙ W.readback y s k,
+     rw (sym (W.bits s)) (W.bound y (k * s) s (valid y (length y) good) room))
+
+pub bound : (a : S.Vec) (w n i : ℕ) → S.valid a (length a) → length a ≡ n * w → i < n →
+    nat_abs (W.read a w i) < 2 ^ (24 * w)
+bound a w n i good len lt =
+    (paired a w i good (omega only (len,N.suc-mul i w,N.mul-le-mul_right w lt))).1
+
+pub pair-bound : (a : S.Vec) (i : ℕ) → S.valid a (length a) → suc i < length a →
+    nat_abs (R.pair a i) < 281474976710656
+pair-bound a i good hi = R.pair-bound a i (digits a (length a) good) hi
+
+-- Identify the physical writes, including both nonzero source offsets.
+pub accum : (a t : S.Vec) (src dst : ℕ) (c : T.ℤ) (n : ℕ) →
+    S.accum a t src dst c n ≡ D.accum a t src dst c n
+accum a t src dst c zero = refl
+accum a t src dst c (suc i) =
+    ap (λ z. set z (dst + i) (S.at z (dst + i) +ℤ S.at a (src + i) *ℤ c))
+       (accum a t src dst c i)
+
+rows : (a : S.Vec) (src w : ℕ) (b : S.Vec) (off : ℕ) (t : S.Vec) (h : ℕ) →
+    S.product a src w b off false t h ≡ D.product a src w b off false t h
+rows a src w b off t zero = refl
+rows a src w b off t (suc i) =
+    let z = S.product a src w b off false t i in
+    let x = S.at b (off + i) in
+    accum a z src i x w ∙ ap (λ u. D.accum a u src i x w) (rows a src w b off t i)
+
+pub product : (a b : S.Vec) (w h i j : ℕ) (t : S.Vec) → length t ≡ w + h + 1 →
+    let s = w + h + 1 in
+    let z = S.product a (i * w) w b (j * h) false t h in
+    (length z ≡ s) × (W.value z 0 s ≡ W.value t 0 s +ᶻ W.read a w i *ᶻ W.read b h j)
+product a b w h i j t len =
+    let s = w + h + 1 in
+    let eq = rows a (i * w) w b (j * h) t h in
+    let p = R.product a (i * w) w b (j * h) false t h s omega (omega only len) in
+    (ap length eq ∙ p.0 ∙ len,
+     ap (λ z. W.value z 0 s) eq ∙ p.1 ∙ ap (W.value t 0 s +ᶻ◌) (Z.mul_comm (W.read b h j) (W.read a w i)))
+
+-- Only pairs along the contributing interval of this diagonal are read.
+abbrev pub value : S.Vec → S.Vec → ℕ → ℕ → ℕ → ℕ → ℕ → ℤ
+value a b m w h k zero = 𝟘
+value a b m w h k (suc j) =
+    let i = S.start m k + j in
+    value a b m w h k j +ᶻ W.read a w i *ᶻ W.read b h (k - i)
+
+pub dot : (a b : S.Vec) (m w h k j : ℕ) →
+    let s = w + h + 1 in
+    let z = S.dot a b m w h k j in
+    (length z ≡ s) × (W.value z 0 s ≡ value a b m w h k j)
+dot a b m w h k zero =
+    let s = w + h + 1 in
+    let t = replicate s (pos 0) in
+    (length-replicate s (pos 0),
+     W.zeros t 0 s (λ j lt. get_or-replicate (pos 0) (pos 0) s (omega only lt)))
+dot a b m w h k (suc j) =
+    let t = S.dot a b m w h k j in
+    let i = S.start m k + j in
+    let prev = dot a b m w h k j in
+    let p = product a b w h i (k - i) t prev.0 in
+    (p.0,p.1 ∙ ap (◌+ᶻ W.read a w i *ᶻ W.read b h (k - i)) prev.1)
+
+pub normal : (a : S.Vec) (n : ℕ) → S.normal a n ≡ A.normal a n
+normal a zero = refl
+normal a (suc i) =
+    let step : S.Vec × T.ℤ → S.Vec × T.ℤ = λ z.
+        let t = S.at z.0 i +ℤ z.1 in
+        let q = t /ℤ S.radix in
+        (set z.0 i (t -ℤ q *ℤ S.radix),q) in
+    ap step (normal a i)
+
+pub carry : (a b : S.Vec) (n m w h k : ℕ) →
+    let s = w + h + 1 in
+    let z = S.packed a b n m w h k in
+    W.value z.0 0 s +ᶻ W.pow s *ᶻ M.value z.1 ≡ value a b m w h k (S.count n m k)
+carry a b n m w h k =
+    let t = S.dot a b m w h k (S.count n m k) in
+    let eq = dot a b m w h k (S.count n m k) in
+    let s = w + h + 1 in
+    rw (normal t s) (W.normal t s (omega only eq.0) ∙ eq.1)
+
+pub packed : (a b : S.Vec) (n m w h k : ℕ) → (S.packed a b n m w h k).1 ≡ pos 0 →
+    W.value (S.packed a b n m w h k).0 0 (w + h + 1) ≡ value a b m w h k (S.count n m k)
+packed a b n m w h k fit =
+    let s = w + h + 1 in
+    let z = S.packed a b n m w h k in
+    let x = W.value z.0 0 s in
+    let e : x ≡ x +ᶻ W.pow s *ᶻ M.value z.1 = rw fit (simp ring_laws (omega linear)) in
+    e ∙ carry a b n m w h k
+
+-- Previously computed coefficients survive each new slot copy.
+copy-size : (x p : S.Vec) (dst n : ℕ) → length (S.copy x p dst n) ≡ length p
+copy-size x p dst zero = refl
+copy-size x p dst (suc k) = length-set _ _ _ ∙ copy-size x p dst k
+
+copy-word : (x p : S.Vec) (dst n j : ℕ) → dst + j < length p → j < n →
+    S.at (S.copy x p dst n) (dst + j) ≡ S.at x j
+copy-word x p dst zero j fit lt = absurd (omega only lt)
+copy-word x p dst (suc k) j fit lt =
+    let b = S.copy x p dst k in
+    elim (dec_lt j k) [
+        yes lo ↦ get_or-set-ne b (dst + k) (dst + j) (S.at x k) (pos 0)
+                   (λ e. omega only (lo,e)) ∙ copy-word x p dst k j fit lo
+      | no ge ↦ let e : j ≡ k = omega only (ge,lt) in
+                rw e (get_or-set_same b (dst + k) (S.at x k) (pos 0)
+                        (omega only (fit,e,copy-size x p dst k))) ]
+
+copy-rest : (x p : S.Vec) (dst n k : ℕ) → (dst ≤ k → dst + n ≤ k) →
+    S.at (S.copy x p dst n) k ≡ S.at p k
+copy-rest x p dst zero k h = refl
+copy-rest x p dst (suc i) k h =
+    get_or-set-ne _ (dst + i) k (S.at x i) (pos 0) (λ e. omega only (e,h))
+      ∙ copy-rest x p dst i k (λ le. omega only (h le))
+
+pub run-size : (a b : S.Vec) (n m w h : ℕ) (out : S.Vec) (k : ℕ) →
+    length (S.run a b n m w h out k) ≡ length out
+run-size a b n m w h out zero = refl
+run-size a b n m w h out (suc k) =
+    let s = w + h + 1 in
+    copy-size (S.packed a b n m w h k).0 (S.run a b n m w h out k) (k * s) s
+      ∙ run-size a b n m w h out k
+
+pub away : (a b : S.Vec) (n m w h : ℕ) (out : S.Vec) (k j : ℕ) → k ≢ j →
+    let s = w + h + 1 in
+    W.read (S.run a b n m w h out (suc k)) s j ≡ W.read (S.run a b n m w h out k) s j
+away a b n m w h out k j ne =
+    let s = w + h + 1 in
+    let x = (S.packed a b n m w h k).0 in
+    let y = S.run a b n m w h out k in
+    W.same (S.run a b n m w h out (suc k)) y (j * s) (j * s) s (λ r lt.
+        copy-rest x y (k * s) s (j * s + r) (λ lo. elim (dec_lt j k) [
+            yes before ↦ omega only (lo,lt,N.mul-le-mul_right s before,N.suc-mul j s)
+          | no ge ↦ let e : suc k ≤ j = omega only (ge,ne) in
+                    omega only (N.mul-le-mul_right s e,N.suc-mul k s) ]))
+
+pub cell : (a b : S.Vec) (n m w h : ℕ) (out : S.Vec) (k : ℕ) →
+    let s = w + h + 1 in
+    k * s + s ≤ length out → (S.packed a b n m w h k).1 ≡ pos 0 →
+    W.read (S.run a b n m w h out (suc k)) s k ≡ value a b m w h k (S.count n m k)
+cell a b n m w h out k size fit =
+    let s = w + h + 1 in
+    let x = (S.packed a b n m w h k).0 in
+    let y = S.run a b n m w h out k in
+    let len = run-size a b n m w h out k in
+    W.same (S.run a b n m w h out (suc k)) x (k * s) 0 s
+      (λ j lt. rw (N.zero-add j) (copy-word x y (k * s) s j (omega only (size,lt,len)) lt))
+      ∙ packed a b n m w h k fit
+
+digit : (x : T.ℤ) → nat_abs (M.value x) < 16777216 → S.digit x
+digit (pos n) h =
+    ((M.le _ _).1 (omega (linear,M.sub (pos 0) (pos 16777215))),
+     (M.le _ _).1 (omega (linear,h,Z.nat_abs-of_nat n)))
+digit (T.negsuc n) h =
+    ((M.le _ _).1 (omega (linear,h,M.sub (pos 0) (pos 16777215),
+                 Z.nat_abs-neg (Z.of_nat (suc n)),Z.nat_abs-of_nat (suc n))),
+     (M.le _ _).1 (omega linear))
+
+extract : (p : S.Vec) (n : ℕ) → S.valid p n → (j : ℕ) → j < n → S.digit (S.at p j)
+extract p zero h j lt = absurd (omega only lt)
+extract p (suc i) h j lt = elim (dec_lt j i) [
+    yes lo ↦ extract p i h.0 j lo
+  | no ge ↦ let e : j ≡ i = omega only (ge,lt) in rw e h.1 ]
+
+build : (p : S.Vec) (n : ℕ) → ((j : ℕ) → j < n → S.digit (S.at p j)) → S.valid p n
+build p zero h = tt
+build p (suc i) h = (build p i (λ j lt. h j (omega only lt)),h i omega)
+
+-- The unfilled suffix of the caller's scratch array need not be valid.
+pub run-valid : (a b : S.Vec) (n m w h : ℕ) (out : S.Vec) (k : ℕ) →
+    let s = w + h + 1 in
+    k * s ≤ length out → S.valid (S.run a b n m w h out k) (k * s)
+run-valid a b n m w h out zero size = rw (N.zero-mul (w + h + 1)) tt
+run-valid a b n m w h out (suc k) size =
+    let s = w + h + 1 in
+    let off = k * s in
+    let len = N.suc-mul k s in
+    let prev = S.run a b n m w h out k in
+    let stable = run-size a b n m w h out k in
+    let good = run-valid a b n m w h out k (omega only (size,len)) in
+    let t = S.dot a b m w h k (S.count n m k) in
+    let z = (S.packed a b n m w h k).0 in
+    let e = (dot a b m w h k (S.count n m k)).0 in
+    let low = W.normal-bound t s (omega only e) in
+    let small : (j : ℕ) → j < s → S.digit (S.at z j) = λ j lt.
+            rw (normal t s) (digit _ (low j lt)) in
+    build (S.run a b n m w h out (suc k)) (suc k * s) (λ i lt.
+        elim (dec_lt i off) [
+          yes earlier ↦ rw (copy-rest z prev off s i (λ ge. omega only (ge,earlier)))
+                           (extract prev off good i earlier)
+        | no after ↦ let j = i - off in
+                     let hi : j < s = omega only (lt,len,after) in
+                     let at : i ≡ off + j = omega only after in
+                     rw (at,copy-word z prev off s j (omega only (size,lt,at,stable)) hi)
+                        (small j hi) ])
+
+-- Fixed output word r can only receive products with row index
+-- in [r+1-w, r+1). Count the intersection with the first j rows.
+abbrev pub visits : ℕ → ℕ → ℕ → ℕ
+visits w j r = (r + 1 - (r + 1 - j)) - (r + 1 - w)
+
+pub slots : (n m w h k r : ℕ) → n * m * w * h ≤ 536870912 →
+    S.count n m k * visits w h r ≤ 23170
+slots n m w h k r limit =
+    let c = S.count n m k in
+    let d = visits w h r in
+    let cn : c ≤ n = omega only (N.min-le_left n (k + 1)) in
+    let cm : c ≤ m = omega only (N.min-le_right n (k + 1)) in
+    let dw : d ≤ w = omega in
+    let dh : d ≤ h = omega in
+    let swap : c * d * (c * d) ≡ c * c * d * d =
+        N.mul_assoc c d (c * d) ∙ ap (c *◌) (sym (N.mul_assoc d c d)
+          ∙ ap (◌* d) (N.mul_comm d c) ∙ N.mul_assoc c d d)
+        ∙ sym (N.mul_assoc c c (d * d)) ∙ sym (N.mul_assoc (c * c) d d) in
+    let sq = N.mul-le-mul (N.mul-le-mul (N.mul-le-mul cn cm) dw) dh in
+    elim (dec_lt (c * d) 23171) [
+        yes hi ↦ omega only hi
+      | no ge ↦ let lo : 23171 ≤ c * d = omega only ge in
+                absurd (omega only (swap,sq,limit,N.mul-le-mul lo lo)) ]
+
+disjoint : (a t : S.Vec) (src j : ℕ) (x : T.ℤ) (w r : ℕ) →
+    (j ≤ r → j + w ≤ r) → S.at (S.accum a t src j x w) r ≡ S.at t r
+disjoint a t src j x zero r apart = refl
+disjoint a t src j x (suc w) r apart =
+    get_or-set-ne _ (j + w) r _ (pos 0) (λ e. omega only (apart,e))
+      ∙ disjoint a t src j x w r (λ le. omega only (apart le))
+
+-- Each multiplication charges exactly those rows which could write r.
+-- The bound also holds when only u of the current w words were added.
+pub row-bound : (a t : S.Vec) (src w j : ℕ) (x : T.ℤ) (u r : ℕ) →
+    u ≤ w → R.small a src w → nat_abs (M.value x) < 16777216 → j + w ≤ length t →
+    R.mag (S.accum a t src j x u) r + visits w j r * 281474976710656 ≤
+    R.mag t r + visits w (suc j) r * 281474976710656
+row-bound a t src w j x u r le good hx size =
+    let skip : (j ≤ r → j + w ≤ r) →
+        R.mag (S.accum a t src j x u) r + visits w j r * 281474976710656 ≤
+        R.mag t r + visits w (suc j) r * 281474976710656 =
+        λ apart. omega only (ap (λ c. nat_abs (M.value c))
+                 (disjoint a t src j x u r (λ h. omega only (apart h,le)))) in
+    elim (dec_lt r j) [
+        yes before ↦ skip (λ ge. omega only (ge,before))
+      | no start ↦ elim (dec_lt r (j + w)) [
+           no after ↦ skip (λ _. omega only after)
+         | yes hit ↦
+            let b = R.row-bound a t src j x u r (λ i hi. good i (omega only (hi,le))) hx
+                       (omega only (le,size)) in
+            let eq = ap (λ z. R.mag z r) (accum a t src j x u) in
+            omega only (start,hit,b,eq) ] ]
+
+pub product-bound : (a : S.Vec) (src w : ℕ) (b : S.Vec) (off : ℕ) (t : S.Vec) (j r : ℕ) →
+    R.small a src w → R.small b off j → w + j ≤ length t →
+    R.mag (S.product a src w b off false t j) r ≤ R.mag t r + visits w j r * 281474976710656
+product-bound a src w b off t zero r u v size = omega
+product-bound a src w b off t (suc j) r u v size =
+    let z = S.product a src w b off false t j in
+    let x = S.at b (off + j) in
+    let prev = product-bound a src w b off t j r u
+                (λ i lt. v i (omega only lt)) (omega only size) in
+    let len = ap length (rows a src w b off t j)
+               ∙ (R.product a src w b off false t j (length t) (omega only size) omega).0 in
+    let step = row-bound a z src w j x w r omega u (v j omega) (omega only (size,len)) in
+    omega only (step,prev)
+
+pub sources : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k j : ℕ) →
+    S.Shape a b n m w h out tmp → j < S.count n m k →
+    let i = S.start m k + j in
+    let src = i * w in
+    let off = (k - i) * h in
+    (i ≤ k) × (src ≤ 100000) × (src + w ≤ length a) × (off + h ≤ length b) ×
+    R.small a src w × R.small b off h
+sources a b n m w h out tmp k j shape lt =
+    let i = S.start m k + j in
+    let hi : i ≤ k = omega only (lt,N.min-le_right n (k + 1)) in
+    let u : i < n = omega only (lt,N.min-le_left n (k + 1)) in
+    let v : k - i < m = omega only (hi,shape.0.2) in
+    let x : i * w + w ≤ length a = omega only (N.mul-le-mul_right w u,N.suc-mul i w,shape.0.8) in
+    let y : (k - i) * h + h ≤ length b =
+              omega only (N.mul-le-mul_right h v,N.suc-mul (k - i) h,shape.0.9) in
+    (hi,omega only (x,shape.0.8,N.mul-le-mul shape.0.1 shape.0.5),x,y,
+     R.region a (i * w) w (digits a (length a) shape.1) x,
+     R.region b ((k - i) * h) h (digits b (length b) shape.2) y)
+
+pub prefix : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k j r : ℕ) →
+    S.Shape a b n m w h out tmp → j ≤ S.count n m k → r < w + h + 1 →
+    R.mag (S.dot a b m w h k j) r ≤ j * visits w h r * 281474976710656
+prefix a b n m w h out tmp k zero r shape le hr =
+    let e = ap (λ x. nat_abs (M.value x))
+         (get_or-replicate (pos 0) (pos 0) (w + h + 1) hr) ∙ Z.nat_abs-of_nat 0 in
+    omega only e
+prefix a b n m w h out tmp k (suc j) r shape le hr =
+    let i = S.start m k + j in
+    let t = S.dot a b m w h k j in
+    let u = sources a b n m w h out tmp k j shape le in
+    let prev = prefix a b n m w h out tmp k j r shape (omega only le) hr in
+    let step = product-bound a (i * w) w b ((k - i) * h) t h r u.4 u.5
+                    (omega only (dot a b m w h k j).0) in
+    omega only (prev,step,N.suc-mul j (visits w h r))
+
+-- All partial writes, including a partly completed row, stay inside
+-- the signed i64 range. No cancellation between terms is required.
+pub partial : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k j v u r : ℕ) →
+    S.Shape a b n m w h out tmp → j < S.count n m k → v < h → u ≤ w → r < w + h + 1 →
+    let i = S.start m k + j in
+    let off = (k - i) * h in
+    let t = S.dot a b m w h k j in
+    let z = S.product a (i * w) w b off false t v in
+    R.mag (S.accum a z (i * w) v (S.at b (off + v)) u) r < 6917529027641081856
+partial a b n m w h out tmp k j v u r shape lt hv hu hr =
+    let i = S.start m k + j in
+    let src = i * w in
+    let off = (k - i) * h in
+    let t = S.dot a b m w h k j in
+    let z = S.product a src w b off false t v in
+    let size = (dot a b m w h k j).0 in
+    let len = ap length (rows a src w b off t v)
+               ∙ (R.product a src w b off false t v (length t) (omega only (size,hv)) omega).0 in
+    let good = sources a b n m w h out tmp k j shape lt in
+    let prev = prefix a b n m w h out tmp k j r shape (omega only lt) hr in
+    let within = product-bound a src w b off t v r good.4 (λ q hq. good.5 q (omega only (hq,hv)))
+                       (omega only (size,hv)) in
+    let step = row-bound a z src w v (S.at b (off + v)) u r hu good.4 (good.5 v hv)
+                    (omega only (len,size,hv)) in
+    let more : visits w (suc v) r ≤ visits w h r = omega only hv in
+    let max = slots n m w h k r shape.0.12 in
+    omega only (prev,within,step,more,max,N.suc-mul j (visits w h r),
+                N.mul-le-mul_right (visits w h r) lt)
+
+-- A signed division truncates towards zero, so the outgoing carry
+-- times the radix is never larger in magnitude than the dividend.
+pub quotient : (x : T.ℤ) →
+    nat_abs (M.value (x /ℤ S.radix)) * 16777216 ≤ nat_abs (M.value x)
+quotient (pos n) =
+    omega only (N.div-add-mod' n 16777216,Z.nat_abs-of_nat n,Z.nat_abs-of_nat (n / 16777216))
+quotient (T.negsuc n) =
+    let q = suc n / 16777216 in
+    let e = ap nat_abs (I.minus q) ∙ Z.nat_abs-neg (Z.of_nat q) ∙ Z.nat_abs-of_nat q in
+    omega only (e,N.div-add-mod' (suc n) 16777216,
+                Z.nat_abs-neg (Z.of_nat (suc n)),Z.nat_abs-of_nat (suc n))
+
+normal-rest : (a : S.Vec) (i j : ℕ) → i ≤ j → S.at (S.normal a i).0 j ≡ S.at a j
+normal-rest a zero j le = refl
+normal-rest a (suc i) j le =
+    get_or-set-ne _ i j _ (pos 0) (λ e. omega only (le,e))
+        ∙ normal-rest a i j (omega only le)
+
+abbrev pub high : S.Vec → ℕ → ℕ
+high a i = nat_abs (M.value (S.normal a i).1)
+
+pub normalize-step : (a : S.Vec) (i : ℕ) →
+    let z = S.normal a i in
+    let t = S.at z.0 i +ℤ z.1 in
+    (nat_abs (M.value t) ≤ R.mag a i + high a i) ×
+    (high a (suc i) * 16777216 ≤ nat_abs (M.value t))
+normalize-step a i =
+    let z = S.normal a i in
+    let x = S.at z.0 i in
+    let t = x +ℤ z.1 in
+    let eq = ap (λ v. nat_abs (M.value v)) (normal-rest a i i omega) in
+    (omega only (eq,ap nat_abs (M.add x z.1),Z.nat_abs-add-le (M.value x) (M.value z.1)),
+     quotient t)
+
+pub carry-bound : (a : S.Vec) (i : ℕ) →
+    ((j : ℕ) → j < i → R.mag a j < 6917529027641081856) →
+    high a i < 549755813888
+carry-bound a zero small = omega only (Z.nat_abs-of_nat 0)
+carry-bound a (suc i) small =
+    let prev = carry-bound a i (λ j lt. small j (omega only lt)) in
+    let e = normalize-step a i in
+    omega only (e.0,e.1,prev,small i omega)
+
+pub physical : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k r : ℕ) →
+    S.Shape a b n m w h out tmp → r < w + h + 1 →
+    let t = S.dot a b m w h k (S.count n m k) in
+    (R.mag t r < 6917529027641081856) × (w + h ≤ r + 1 → R.mag t r ≡ 0)
+physical a b n m w h out tmp k r shape hr =
+    let cap = slots n m w h k r shape.0.12 in
+    let bound = prefix a b n m w h out tmp k (S.count n m k) r shape omega hr in
+    (omega only (cap,bound),λ hi.
+        let z : visits w h r ≡ 0 = omega only hi in
+        let e = ap (S.count n m k *◌) z ∙ N.mul-zero (S.count n m k) in
+        omega only (bound,e))
+
+-- Addition, quotient test, multiplication by the radix and subtraction
+-- in the real normalizer all remain inside their respective limits.
+pub safe : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k j : ℕ) →
+    S.Shape a b n m w h out tmp → j < w + h + 1 →
+    let z = S.normal (S.dot a b m w h k (S.count n m k)) j in
+    let t = S.at z.0 j +ℤ z.1 in
+    let q = t /ℤ S.radix in
+    (nat_abs (M.value t) < 9223372036854775808) ×
+    (nat_abs (M.value q) < 549755813888) ×
+    (nat_abs (M.value (q *ℤ S.radix)) < 9223372036854775808) ×
+    (nat_abs (M.value (t -ℤ q *ℤ S.radix)) < 16777216)
+safe a b n m w h out tmp k j shape hj =
+    let x = S.dot a b m w h k (S.count n m k) in
+    let z = S.normal x j in
+    let t = S.at z.0 j +ℤ z.1 in
+    let q = t /ℤ S.radix in
+    let good : (r : ℕ) → r < suc j → R.mag x r < 6917529027641081856 =
+        λ r hr. (physical a b n m w h out tmp k r shape (omega only (hr,hj))).0 in
+    let prev = carry-bound x j (λ r hr. good r (omega only hr)) in
+    let eq = ap nat_abs (M.mul q S.radix) ∙ Z.nat_abs-mul (M.value q) W.base
+             ∙ ap (nat_abs (M.value q) *◌) (Z.nat_abs-of_nat 16777216) in
+    let small : nat_abs (M.value t) < 9223372036854775808 =
+          omega only ((normalize-step x j).0,prev,good j omega) in
+    (small,carry-bound x (suc j) good,omega only (small,quotient t,eq),L.small t 16777216 omega)
+
+zero-word : (x : T.ℤ) → nat_abs (M.value x) ≡ 0 → x ≡ pos 0
+zero-word (pos n) z = ap pos (omega only (z,Z.nat_abs-of_nat n))
+zero-word (T.negsuc n) z =
+    absurd (omega only (z,Z.nat_abs-neg (Z.of_nat (suc n)),Z.nat_abs-of_nat (suc n)))
+
+-- No pair of digits can reach indices w+h-1 or w+h. These two
+-- originally blank words suffice to absorb even a signed carry.
+pub flush : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k : ℕ) →
+    S.Shape a b n m w h out tmp → (S.packed a b n m w h k).1 ≡ pos 0
+flush a b n m w h out tmp k shape =
+    let t = S.dot a b m w h k (S.count n m k) in
+    let j = w + h - 1 in
+    let last : suc j ≡ w + h = omega only shape.0.4 in
+    let blank = (physical a b n m w h out tmp k j shape omega).1 omega in
+    let next = (physical a b n m w h out tmp k (w + h) shape omega).1 omega in
+    let bound = carry-bound t j (λ r hr.
+          (physical a b n m w h out tmp k r shape (omega only hr)).0) in
+    let step = normalize-step t j in
+    let carried : high t (w + h) < 32768 =
+        omega only (ap (high t) last,blank,bound,step.0,step.1) in
+    let end = normalize-step t (w + h) in
+    let z : high t (suc (w + h)) ≡ 0 = omega only (next,carried,end.0,end.1) in
+    let e : w + h + 1 ≡ suc (w + h) = omega in
+    zero-word (S.packed a b n m w h k).1 (ap (high t) e ∙ z)
+
+all-flushed : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (j : ℕ) →
+    S.Shape a b n m w h out tmp → S.complete a b n m w h j
+all-flushed a b n m w h out tmp zero shape = tt
+all-flushed a b n m w h out tmp (suc j) shape =
+    (all-flushed a b n m w h out tmp j shape,flush a b n m w h out tmp j shape)
+
+pub complete : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) →
+    S.Shape a b n m w h out tmp → S.complete a b n m w h (n + m - 1)
+complete a b n m w h out tmp = all-flushed a b n m w h out tmp (n + m - 1)
+
+-- Address and work limits that the entry point checks separately from
+-- the digit tests. Even the last output slot fits the provided buffer.
+pub layout : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) →
+    S.Shape a b n m w h out tmp → (k : ℕ) → k < n + m - 1 →
+    (n * m * w ≤ 25165824) × (k ≤ 510) × (0 < S.count n m k) ×
+    (k * length tmp + length tmp ≤ length out)
+layout a b n m w h out tmp shape k lt =
+    let limits = shape.0 in
+    let e = N.mul-le-mul (N.mul-le-mul limits.1 limits.3) limits.5 in
+    let len = N.mul-le-mul_right (length tmp) lt in
+    (e,omega only (limits.1,limits.3,lt),omega only (lt,limits.0,limits.2),
+     omega only (limits.10,N.suc-mul k (length tmp),len,
+                 ap ((n + m - 1) *◌) limits.11))
+
+-- At the exact checked_add in product_row, the multiplication is
+-- representable on its own, and so is the updated accumulator.
+pub checked-add : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k j v u : ℕ) →
+    S.Shape a b n m w h out tmp → j < S.count n m k → v < h → u < w →
+    let i = S.start m k + j in
+    let src = i * w in
+    let off = (k - i) * h in
+    let t = S.dot a b m w h k j in
+    let z = S.product a src w b off false t v in
+    let factor = S.at b (off + v) in
+    let x = S.at a (src + u) in
+    let old = S.at (S.accum a z src v factor u) (v + u) in
+    (nat_abs (M.value (x *ℤ factor)) < 281474976710656) ×
+    (nat_abs (M.value (old +ℤ x *ℤ factor)) < 9223372036854775808)
+checked-add a b n m w h out tmp k j v u shape lt hv hu =
+    let i = S.start m k + j in
+    let src = i * w in
+    let off = (k - i) * h in
+    let t = S.dot a b m w h k j in
+    let z = S.product a src w b off false t v in
+    let factor = S.at b (off + v) in
+    let x = S.at a (src + u) in
+    let buf = S.accum a z src v factor u in
+    let y = S.at buf (v + u) +ℤ x *ℤ factor in
+    let good = sources a b n m w h out tmp k j shape lt in
+    let left : nat_abs (M.value x) ≤ 16777215 = omega only (good.4 u hu) in
+    let right : nat_abs (M.value factor) ≤ 16777215 = omega only (good.5 v hv) in
+    let prod = ap nat_abs (M.mul x factor) ∙ Z.nat_abs-mul (M.value x) (M.value factor) in
+    let size = (dot a b m w h k j).0 in
+    let len = ap length (rows a src w b off t v)
+               ∙ (R.product a src w b off false t v (length t) (omega only (size,hv)) omega).0 in
+    let same = ap length (accum a z src v factor u)
+               ∙ ap length (R.accum a z src v factor u) ∙ W.accum-size a z src v factor u in
+    let word = get_or-set_same buf (v + u) y (pos 0) (omega only (hu,hv,size,len,same)) in
+    let safe = partial a b n m w h out tmp k j v (suc u) (v + u) shape lt hv hu
+                                  (omega only (hv,hu)) in
+    (omega only (prod,N.mul-le-mul left right),
+     omega only (safe,ap (λ q. nat_abs (M.value q)) word))
+
+-- The accumulator before adding a product also fits the pre-addition
+-- guard with a whole 48-bit product reserved in either direction.
+pub guard : (a b : S.Vec) (n m w h : ℕ) (out tmp : S.Vec) (k j v u : ℕ) →
+    S.Shape a b n m w h out tmp → j < S.count n m k → v < h → u < w →
+    let i = S.start m k + j in
+    let src = i * w in
+    let off = (k - i) * h in
+    let t = S.dot a b m w h k j in
+    let z = S.product a src w b off false t v in
+    let acc = S.accum a z src v (S.at b (off + v)) u in
+    let before = M.value (S.at acc (v + u)) in
+    (Z.neg (Z.of_nat 9223090561878065152) ≤ᶻ before) ×
+    (before ≤ᶻ Z.of_nat 9223090561878065151)
+guard a b n m w h out tmp k j v u shape lt hv hu =
+    let i = S.start m k + j in
+    let src = i * w in
+    let off = (k - i) * h in
+    let t = S.dot a b m w h k j in
+    let z = S.product a src w b off false t v in
+    let acc = S.accum a z src v (S.at b (off + v)) u in
+    let x = M.value (S.at acc (v + u)) in
+    let small = partial a b n m w h out tmp k j v u (v + u) shape lt hv
+                   (omega only hu) (omega only (hv,hu)) in
+    elim (Z.dec_le 𝟘 x) [
+      yes ge ↦ (omega linear,omega (linear,small,Z.abs_of_nonneg ge))
+    | no neg ↦ let lo : x ≤ᶻ 𝟘 = omega linear in
+               (omega (linear,small,Z.abs_of_nonpos lo),omega linear) ]

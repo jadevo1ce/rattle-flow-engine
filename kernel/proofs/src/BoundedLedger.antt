@@ -1,0 +1,266 @@
+-- A single ledger carries both material histories and exact-unit quantities.
+-- Group the transfers by increasing cardinality of the joined history.
+from Flow.Growth use
+    Batch, Every, Ledger, Rate, Split, arrival, credited, dormant, forwarded, settled,
+    settled-bound, settled-zero-source, supported, total, uniform-rational, used
+from Flow.Visits use Above, ByRank, Input, input_at, joined, joined_round, layer_bound, rank
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bridge use le_prop
+from native.List use length, length-map
+from std.Bool use Bool, Bool-discrete, Bool-set, decide, false, true
+from std.HLevel use Discrete
+from std.List use List, Mem, Perm, [], eq-or-mem_of_mem-cons, flat_map, map, map-append, map-id, map-map, mem-cons_of_mem, mem-cons_self, not-mem-nil, ◌++◌, ◌∷◌
+use std.List.Perm
+use std.Logic.Or
+from std.Path use ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Portion (A : Type 0) : Type 0 where
+  pub key : Input A
+  pub amount : ℕ
+
+-- The same share drives both the history update and the quantity ledger.
+-- Only outputs still carrying a task are included among products.
+pub record Transfer (A : Type 0) : Type 0 where
+  pub first : Portion A
+  pub others : List (Portion A)
+  pub fresh : (i : Input A) → Mem i (first.key ∷ map (λ p. p.key) others)
+      → i.seen i.place ≡ false
+  pub products : List (A × ℕ)
+
+pub record Distribution (A : Type 0) : Type 0 where
+  pub key : Input A
+  pub split : Split
+
+mod _ {A : Type 0} where
+  abbrev pub keys : Transfer A → List (Input A)
+  keys t = t.first.key ∷ map (λ p. p.key) t.others
+
+  abbrev pub amounts : List (Portion A) → List ℕ
+  amounts ps = map (λ p. p.amount) ps
+
+  abbrev pub draws : Transfer A → List (Portion A)
+  draws t = t.first ∷ t.others
+
+  abbrev pub batch : Transfer A → Batch
+  batch t = record { inputs = amounts (draws t); outputs = map (λ p. p.1) t.products }
+
+  abbrev pub erase : List (List (Transfer A)) → Ledger
+  erase layers = map (map batch) layers
+
+  abbrev pub has : List (Transfer A) → List (Input A) → Type 0
+  has layer marks = (t : Transfer A) × Mem t layer × (keys t ≡ marks)
+
+  -- Number of occupied ranks, derived from actual participating inputs.
+  pub occupied : (xs : List A) → ((x : A) → Mem x xs) → (eq : Discrete A)
+      → (layers : List (List (Transfer A))) → ByRank xs eq has layers
+      → length (erase layers) ≤ length xs
+  occupied xs covers eq layers sorted =
+      let valid : (l : List (Transfer A)) → Mem l layers → (marks : List (Input A)) → has l marks
+            → (i : Input A) × Mem i marks × (i.seen i.place ≡ false)
+          = λ l m marks h. (h.0.first.key,
+              subst (Mem h.0.first.key) h.2 mem-cons_self, h.0.fresh h.0.first.key mem-cons_self) in
+      omega (layer_bound xs eq has covers layers sorted valid, length-map layers (map batch))
+
+  abbrev pub Conclusion : List A → Rate → List ℕ → ℕ → Ledger → Type 0
+  Conclusion xs r pool cap ledger =
+      (length ledger ≤ length xs)
+      × (r.den ^ length xs * credited ledger ≤ (r.den + r.num) ^ length xs * cap)
+      × (total pool ≡ 0 → (credited ledger ≡ 0) × (forwarded ledger ≡ 0)
+          × Every (Every dormant) ledger)
+
+  -- An amount-only settlement already suffices for the upper bound.
+  pub bounded : (xs : List A) → ((x : A) → Mem x xs) → (eq : Discrete A)
+      → (r : Rate) (pool : List ℕ) (cap : ℕ) (layers : List (List (Transfer A)))
+      → ByRank xs eq has layers → settled r pool (erase layers) → total pool ≤ cap
+      → Conclusion xs r pool cap (erase layers)
+  bounded xs covers eq r pool cap layers sorted local enough =
+      let depth = occupied xs covers eq layers sorted in
+      (depth, settled-bound r pool cap (length xs) (erase layers) local enough depth,
+        settled-zero-source r pool (erase layers) local)
+
+  abbrev pub portion : Input A → ℕ → Portion A
+  portion i n = record { key = i; amount = n }
+
+  abbrev pub account : Distribution A → Portion A
+  account row = portion row.key (arrival row.split)
+
+  abbrev pub splits : Distribution A → List (Portion A)
+  splits row = map (portion row.key) row.split.shares
+
+  abbrev pub carry : Distribution A → Portion A
+  carry row = portion row.key row.split.pending
+
+  -- Assign the same joined history and maximum updated round to every
+  -- propagated product. A marked product cannot satisfy Transfer.fresh.
+  abbrev pub output : Discrete A → (A → Bool) → Transfer A → (A × ℕ) → Portion A
+  output eq cut t p =
+      portion (input_at p.0 (joined eq (keys t)) (joined_round (keys t)) (cut p.0)) p.1
+
+  abbrev pub products : Discrete A → (A → Bool) → Transfer A → List (Portion A)
+  products eq cut t = map (output eq cut t) t.products
+
+  -- Permuting full keys *and* amounts prevents swapping two equally sized
+  -- packets with different histories. Each row is settled once per rank.
+  abbrev pub Traced : Discrete A → (A → Bool) → Rate → List (Portion A)
+      → List (List (Transfer A)) → Type 0
+  Traced eq cut r pool [] = Unit {0}
+  Traced eq cut r pool (layer ∷ rest) =
+      (rows : List (Distribution A)) × Perm (map account rows) pool
+        × Perm (flat_map splits rows) (flat_map draws layer)
+        × supported r (map batch layer)
+        × Traced eq cut r (map carry rows ++ flat_map (products eq cut) layer) rest
+
+  erase_flat : {B C : Type 0} (f : B → List (Portion A)) (g : B → C) (h : C → List ℕ)
+      → ((b : B) → amounts (f b) ≡ h (g b))
+      → (bs : List B) → amounts (flat_map f bs) ≡ flat_map h (map g bs)
+  unfolding flat_map
+  erase_flat f g h one [] = refl
+  erase_flat f g h one (b ∷ bs) =
+      map-append (λ p. p.amount) (f b) (flat_map f bs)
+        ∙ ap₂ ◌++◌ (one b) (erase_flat f g h one bs)
+
+  erase_accounts : (rows : List (Distribution A)) (pool : List (Portion A))
+      → Perm (map account rows) pool
+      → Perm (map arrival (map (λ row. row.split) rows)) (amounts pool)
+  erase_accounts rows pool p =
+      let same : amounts (map account rows) ≡ map arrival (map (λ row. row.split) rows) =
+            map-map (λ p. p.amount) account rows ∙ sym (map-map arrival (λ row. row.split) rows) in
+      subst (λ ns. Perm ns (amounts pool)) same (Perm.map (λ p. p.amount) p)
+
+  erase_splits : (rows : List (Distribution A)) (layer : List (Transfer A))
+      → Perm (flat_map splits rows) (flat_map draws layer)
+      → Perm (flat_map (λ a. a.shares) (map (λ row. row.split) rows))
+          (flat_map (λ b. b.inputs) (map batch layer))
+  erase_splits rows layer p =
+      let lhs = erase_flat splits (λ row. row.split) (λ a. a.shares)
+            (λ row. map-map (λ v. v.amount) (portion row.key) row.split.shares
+              ∙ map-id row.split.shares) rows in
+      let rhs = erase_flat draws batch (λ b. b.inputs) (λ _. refl) layer in
+      rw (← lhs, ← rhs) (Perm.map (λ v. v.amount) p)
+
+  erase_next : (eq : Discrete A) (cut : A → Bool)
+      → (rows : List (Distribution A)) (layer : List (Transfer A))
+      → amounts (map carry rows ++ flat_map (products eq cut) layer)
+          ≡ map (λ a. a.pending) (map (λ row. row.split) rows)
+              ++ flat_map (λ b. b.outputs) (map batch layer)
+  erase_next eq cut rows layer =
+      map-append (λ v. v.amount) (map carry rows) (flat_map (products eq cut) layer)
+        ∙ ap₂ ◌++◌
+          (map-map (λ p. p.amount) carry rows
+            ∙ sym (map-map (λ a. a.pending) (λ row. row.split) rows))
+          (erase_flat (products eq cut) batch (λ b. b.outputs)
+            (λ t. map-map (λ v. v.amount) (output eq cut t) t.products) layer)
+
+  -- Erasing histories is a proved projection, not a second ledger assumption.
+  pub project : (eq : Discrete A) (cut : A → Bool) (r : Rate)
+      → (pool : List (Portion A)) (layers : List (List (Transfer A)))
+      → Traced eq cut r pool layers → settled r (amounts pool) (erase layers)
+  unfolding settled
+  project eq cut r pool [] p = tt
+  project eq cut r pool (layer ∷ rest) p =
+      (map (λ row. row.split) p.0,
+       erase_accounts p.0 pool p.1,
+       erase_splits p.0 layer p.2,
+       p.3,
+       subst (λ ns. settled r ns (erase rest)) (erase_next eq cut p.0 layer)
+         (project eq cut r (map carry p.0 ++ flat_map (products eq cut) layer) rest p.4))
+
+  -- Joint theorem. No aggregate budget or layer count is supplied.
+  pub bounded_traces : (xs : List A) → ((x : A) → Mem x xs) → (eq : Discrete A)
+      → (cut : A → Bool) (r : Rate) (pool : List (Portion A)) (cap : ℕ)
+      → (layers : List (List (Transfer A)))
+      → ByRank xs eq has layers → Traced eq cut r pool layers → total (amounts pool) ≤ cap
+      → Conclusion xs r (amounts pool) cap (erase layers)
+  bounded_traces xs covers eq cut r pool cap layers sorted trace enough =
+      bounded xs covers eq r (amounts pool) cap layers sorted
+        (project eq cut r pool layers trace) enough
+
+  -- One rational upper bound, chosen before the candidate, its scale u,
+  -- the branching width, and the particular route through the recipes.
+  pub common_bound : (xs : List A) → ((x : A) → Mem x xs) → (r cap : Rate)
+      → (limit : Rate) × ((eq : Discrete A) (cut : A → Bool) (u : ℕ)
+        → (pool : List (Portion A)) (layers : List (List (Transfer A)))
+        → ByRank xs eq has layers → Traced eq cut r pool layers
+        → 0 < u → cap.den * total (amounts pool) ≤ cap.num * u
+        → limit.den * credited (erase layers) ≤ limit.num * u)
+  common_bound xs covers r cap =
+      let limit = uniform-rational r cap (length xs) in
+      (limit.0, λ eq cut u pool layers sorted trace pos enough.
+        limit.1 (amounts pool) u (erase layers) (project eq cut r pool layers trace) pos enough
+          (occupied xs covers eq layers sorted))
+
+-- A concrete two-layer ledger. One unit is turned into two at the
+-- second location. They are consumed there, with no further forwarding.
+single : {A P : Type 0} → (x y : A) → Mem x [ y ] → IsProp P → (x ≡ y → P) → P
+single x y m prop go =
+    Or.elim prop (eq-or-mem_of_mem-cons m) go λ impossible. absurd (not-mem-nil impossible)
+
+fresh_one : (k : Input Bool) → k.seen k.place ≡ false
+    → (i : Input Bool) → Mem i [ k ] → i.seen i.place ≡ false
+fresh_one k fresh i m = single i k m (Bool-set _ _) λ e. rw e fresh
+
+abbrev cuts : Bool → Bool
+cuts x = true
+
+abbrev rate : Rate
+rate = record { num = 2; den = 1; positive = omega }
+
+abbrev seed : Portion Bool
+seed = portion (input_at false (λ _. false) 0 true) 1
+
+abbrev first : Transfer Bool
+first = record {
+  first = seed; others = []; fresh = fresh_one seed.key refl; products = [ (true, 2) ];
+}
+
+abbrev product : Portion Bool
+product = output Bool-discrete cuts first (true, 2)
+
+abbrev second : Transfer Bool
+unfolding decide
+second = record {
+  first = product; others = []; fresh = fresh_one product.key refl; products = [];
+}
+
+abbrev example : List (List (Transfer Bool))
+example = [ [ first ], [ second ] ]
+
+covers_both : (x : Bool) → Mem x [ false, true ]
+covers_both false = mem-cons_self
+covers_both true = mem-cons_of_mem false mem-cons_self
+
+later : Above [ false, true ] Bool-discrete has [ [ second ] ]
+    (rank [ false, true ] (joined Bool-discrete (keys first)))
+unfolding decide
+later layer m marks h =
+    single layer [ second ] m le_prop λ e.
+      single h.0 second (subst (Mem h.0) e h.1) le_prop λ q. rw (← h.2, q) omega
+
+sorted_example : ByRank [ false, true ] Bool-discrete has example
+sorted_example =
+    (keys first, (first, mem-cons_self, refl), later,
+      (keys second, (second, mem-cons_self, refl), (λ l m b h. absurd (not-mem-nil m)), tt))
+
+abbrev spend : Input Bool → List ℕ → Distribution Bool
+spend k ns = record {
+  key = k; split = record { shares = ns; blocked = 0; inventory = 0; pending = 0 };
+}
+
+traced_example : Traced Bool-discrete cuts rate [ seed ] example
+unfolding supported total arrival flat_map second
+traced_example =
+    ([ spend seed.key [ 1 ] ], Perm.rfl, Perm.rfl,
+      (record {
+        ticks = 1; scale = 1; scaled = omega; need = 1; consumes = omega;
+        yieldCap = 2; backed = omega; emitted = omega; ratio = omega;
+      }, tt),
+      ([ spend seed.key [], spend product.key [ 2 ] ], Perm.rfl, Perm.rfl,
+        (record {
+          ticks = 2; scale = 1; scaled = omega; need = 1; consumes = omega;
+          yieldCap = 2; backed = omega; emitted = omega; ratio = omega;
+        }, tt), tt))
+
+worked : Conclusion [ false, true ] rate [ 1 ] 1 (erase example) × (credited (erase example) ≡ 3)
+unfolding total credited used second
+worked = (bounded_traces [ false, true ] covers_both Bool-discrete cuts rate [ seed ] 1 example
+    sorted_example traced_example omega, refl)

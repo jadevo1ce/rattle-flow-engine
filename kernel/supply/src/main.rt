@@ -1,0 +1,505 @@
+#![total]
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+fn directional(input: bool, net: Scalar) -> Scalar
+    ensures { result ≡ specs.directional input net }
+{
+    let x = if input { -net } else { net };
+    if x <= 0.0 { 0.0 } else { x }
+}
+
+pub fn gross(explicit: bool, input: bool, value: Scalar) -> Scalar
+    ensures { result ≡ cond explicit value (specs.directional input value) }
+{
+    if explicit { return value; }
+    directional(input, value)
+}
+
+// Only a one-way port with the matching signed rate can inherit a
+// net source formula. Two nonzero sides need separate evidence.
+pub fn single_side(input: Scalar, output: Scalar, net: Scalar) -> bool
+    ensures { result ≡ specs.single_side input output net }
+{
+    (net.abs() < MaybeNan::new(f64::INFINITY)) &
+        (((input > 0.0) & (output == 0.0) & (input == -net)) |
+         ((output > 0.0) & (input == 0.0) & (output == net)))
+}
+
+// 0 ordinary, 1 explicit supply only, 2 explicit with a target.
+pub fn supply_class(hold: bool, maximize: bool, penalty: Scalar,
+                    bounded: bool, limit: Scalar, tol: Scalar) -> u32
+    ensures { result ≡ specs.supply_class hold maximize penalty bounded limit tol }
+    ensures explicit { (0 < result) ↔ (specs.explicit_supply hold maximize penalty ≡ true) }
+    ensures target { result ≡ 2 → bounded ≡ true × hold ≡ false }
+{
+    if hold | !(maximize | (penalty < 0.0)) { return 0; }
+    if bounded & (limit > tol) { return 2; }
+    1
+}
+
+// 1 anchors consumers, 2 anchors producers, 0 is a limit without a task.
+pub fn boundary_role(limit: Scalar, penalty: Scalar, maximize: bool, demand: bool) -> u32
+    ensures { result ≡ specs.role limit penalty maximize demand }
+{
+    if (limit >= 0.0) & (maximize | (penalty < 0.0)) { return 1; }
+    if demand | (limit < 0.0) { return 2; }
+    0
+}
+
+// 0 free, 1 user pin, 2 solver pin, 3 explicit supply or demand.
+// The boundary limit has already determined the role. A zero-valued limit
+// still anchors this driver when the corresponding gross port is positive.
+fn source_mark(old: u8, tag: u8, rate: Scalar) -> u8
+    ensures { result ≡ specs.source-mark old tag rate }
+    ensures anchor {
+        (result ≡ 1 ⊎ result ≡ 3) ↔
+        ((old ≡ 1 ⊎ old ≡ 3) ⊎ (tag ≡ 1 ⊎ (tag ≡ 3 × specs.positive rate ≡ true)))
+    }
+{
+    if (old == 3) | ((tag == 3) & (rate > 0.0)) { return 3; }
+    if (old == 1) | (tag == 1) { return 1; }
+    if (old == 2) | (tag == 2) { return 2; }
+    0
+}
+
+pub fn mark_sources(marks: &mut [u8], slots: &[u32], tags: &[u8], rates: &[Scalar]) -> usize
+    requires { length slots.now ≡ length tags.now }
+    requires { length slots.now ≡ length rates.now }
+    ensures { marks.new ≡ specs.source-marks marks.old slots.now tags.now rates.now (length slots.now) }
+    ensures { result ≡ length slots.now }
+{
+    let mut i = 0;
+    while i < slots.len() {
+        let slot = slots[i] as usize;
+        if slot < marks.len() {
+            marks[slot] = source_mark(marks[slot], tags[i], rates[i]);
+        }
+        i += 1;
+    }
+    i
+}
+
+pub fn review_mark_sources(marks: &mut [u8], slots: &[u32], tags: &[u8], rates: &[Scalar]) -> usize
+    requires { length slots.now ≡ length tags.now }
+    requires { length slots.now ≡ length rates.now }
+    ensures { marks.new ≡ specs.source-marks marks.old slots.now tags.now rates.now (length slots.now) }
+    ensures { result ≡ length slots.now }
+{
+    mark_sources(marks, slots, tags, rates)
+}
+
+pub fn probe_limit(n: u32) -> u32
+    ensures { result ≡ specs.budget n }
+    ensures { (64 ≤ result) × (result ≤ 256) }
+{
+    if n < 16 { return 64; }
+    if n >= 64 { return 256; }
+    n * 4
+}
+
+// The low bit denotes the first undecided port. A fair first step
+// already uses every port, so all later masks are proper subsets.
+pub fn supply_branch(variable: u32, forced_export: bool, multiple: bool, step: u32) -> (u32,u32)
+    ensures { result ≡ specs.branch variable forced_export multiple step }
+{
+    if variable > 12 { return (3,0); }
+    let count = 1u32 << variable;
+    prove! { (count ≡ 2 ^ variable) × (0 < count) × (count ≤ 4096) };
+    if step >= count { return (0,0); }
+    if !forced_export & (multiple | (variable == 0)) {
+        if step == 0 { return (1,count - 1); }
+        return (2,step - 1);
+    }
+    (2,step)
+}
+
+// Invert the claimed mask into its unique ordinal instead of replaying
+// the producer. Even an exhausted or over-budget receipt has a fixed mask.
+pub fn review_supply_branch(variable: u32, forced_export: bool, multiple: bool, step: u32,
+                            kind: u32, mask: u32) -> bool
+    ensures { result ≡ true ↔ (kind,mask) ≡ specs.branch variable forced_export multiple step }
+{
+    if variable > 12 { return (kind == 3) & (mask == 0); }
+    // Recover the width from the largest supported plan, independently
+    // of the producer's left shift.
+    let count = 4096u32 >> (12 - variable);
+    prove! { count ≡ 2 ^ variable };
+    if kind == 0 { return (step >= count) & (mask == 0); }
+    if mask >= count { return false; }
+    if forced_export | (!multiple & (variable != 0)) {
+        return (kind == 2) & (step == mask);
+    }
+    if mask + 1 == count { return (kind == 1) & (step == 0); }
+    (kind == 2) & (step == mask + 1)
+}
+
+pub fn retry_projection(conflict: bool, missing: u32, numeric: bool, basis_issue: bool) -> bool
+    ensures { result ≡ (not conflict && ltb 0 missing && (numeric || basis_issue)) }
+{
+    !conflict & (missing > 0) & (numeric | basis_issue)
+}
+
+// Compare whole joint solutions. A tie retains the original one.
+pub fn prefer_retry(conflict: bool, missing: u32, original: u32) -> bool
+    ensures { result ≡ (not conflict && ltb missing original) }
+{
+    !conflict & (missing < original)
+}
+
+fn admit(amount: Scalar, tol: Scalar, upper: bool, fallback: bool) -> u32
+    ensures { result ≡ specs.admit amount tol upper fallback }
+{
+    if !(amount.abs() < MaybeNan::new(f64::INFINITY)) { return 0; }
+    if amount <= tol { return if fallback { 2 } else { 1 }; }
+    if upper { return if fallback { 6 } else { 4 }; }
+    if fallback { 5 } else { 3 }
+}
+
+// 0 failed, 1/2 omitted, 3/4 certified primary/upper, 5/6 numeric primary/upper.
+// Numeric fallback requires a verified joint primal and never carries an exact cap.
+pub fn select_target(available: bool, numeric: bool, verified: bool, fixed: bool, ranged: bool,
+                     value: Scalar, hi: Scalar, tol: Scalar) -> u32
+    ensures exact { result ≡ specs.decision available numeric verified fixed ranged value hi tol }
+    ensures blocked { numeric ≡ true → verified ≡ false → result ≡ 0 }
+{
+    if !available | (numeric & !verified) { return 0; }
+    if fixed { return admit(value, tol, false, numeric); }
+    if ranged { return admit(hi, tol, true, numeric); }
+    if numeric { return admit(value, tol, false, true); }
+    0
+}
+
+// Conflict is terminal. A missing certificate overrides a numeric fallback.
+pub fn verification_state(conflict: bool, failed: bool, numeric: bool) -> u32
+    ensures { result ≡ cond conflict 0 (cond failed 2 (cond numeric 1 0)) }
+{
+    if conflict { return 0; }
+    if failed { return 2; }
+    if numeric { return 1; }
+    0
+}
+
+fn write(kind: u32, old: Scalar, x: Scalar) -> Scalar
+    ensures { result ≡ specs.write kind old x }
+{
+    if kind == 0 { return old + x; }
+    if kind == 1 { return old + 1.0; }
+    if kind == 2 { return old - directional(true, x); }
+    if kind == 3 { return old - directional(false, x); }
+    if kind == 4 { return old - x; }
+    1.0
+}
+
+// Apply sparse row contributions in caller order, including repeated indices.
+pub fn assemble(row: &mut [Scalar], slots: &[u32], kinds: &[u32], rates: &[Scalar])
+    requires { length slots.now ≡ length kinds.now }
+    requires { length slots.now ≡ length rates.now }
+    ensures { row.new ≡ specs.assembled row.old slots.now kinds.now rates.now (length slots.now) }
+{
+    let mut i = 0;
+    while i < slots.len() {
+        let col = slots[i] as usize;
+        if col < row.len() {
+            row[col] = write(kinds[i], row[col], rates[i]);
+        }
+        i += 1;
+    }
+}
+
+fn main() {
+    assert!(magnitude(-3.0,5.0).0 == 0.0);
+    assert!(review_magnitude(-7.0,-3.0).1 == 7.0);
+    assert!(port_face(false,false,true,true) == 2);
+    assert!(review_port_face(false,false,true,false) == 1);
+    let first = supply_branch(12, false, true, 0);
+    assert!(first.0 == 1 && first.1 == 4095);
+    assert!(review_supply_branch(12, false, true, 0, first.0, first.1));
+    assert!(!review_supply_branch(12, false, true, 4096, 2, 4095));
+    assert!(review_supply_branch(12, true, true, 4095, 2, 4095));
+    assert!(review_supply_branch(13, false, true, 0, 3, 0));
+    assert!(review_supply_branch(0, false, false, 0, 1, 0));
+    assert!(review_supply_branch(0, true, false, 0, 2, 0));
+    assert!(review_supply_branch(0, true, false, 1, 0, 0));
+    let mut marks: [u8; 4] = [255, 255, 255, 255];
+    let applied = review_mark_sources(&mut marks, &[0, 1, 2, 3, 0, 2, 1, 3],
+        &[2, 1, 2, 0, 3, 1, 2, 3], &[0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, -0.0]);
+    assert!(applied == 8 && marks[0] == 3 && marks[1] == 1 && marks[2] == 1 && marks[3] == 0);
+    assert!(review_probe_limit(0) == 64 && probe_limit(500) == 256);
+    assert!(review_retry_projection(false, 1, true, false));
+    assert!(!review_prefer_retry(false, 1, 1));
+    assert!(review_verification_state(false, true, true) == 2);
+    assert!(review_select_target(true, true, false, false, false, 8.0, 0.0, 1e-7) == 0);
+    assert!(select_target(true, true, true, false, false, 8.0, 0.0, 1e-7) == 5);
+    assert!(select_target(true, false, false, false, true, 0.0, 8.0, 1e-7) == 4);
+    assert!(review_supply_class(false, true, 0.0, true, 5.0, 1e-7) == 2);
+    assert!(supply_class(false, false, -1.0, true, 1e-7, 1e-7) == 1);
+    assert!(supply_class(false, true, 0.0, false, 5.0, 1e-7) == 1);
+    assert!(supply_class(true, true, -1.0, true, 5.0, 1e-7) == 0);
+    assert!(review_boundary_role(5.0, 0.0, false, false) == 0);
+    assert!(review_gross(true, false, 10.0) == 10.0);
+    assert!(review_single_side(0.0, 5.0, 5.0));
+    assert!(single_side(5.0, 0.0, -5.0));
+    assert!(!single_side(10.0, 5.0, -5.0));
+    assert!(!single_side(5.0, 0.0, 5.0));
+    let mut row: [Scalar; 2] = [0.0, 0.0];
+    review_assemble(&mut row, &[0, 0, 1], &[0, 0, 1], &[10.0, -9.0, 0.0]);
+    assert!(row[0] == 1.0 && row[1] == 1.0);
+    let rhs = review_source_row(&mut row, &[1, 2], 1, false, false, 1.5, 2.0, -2.0, 2.0, 3.0, 0.0);
+    assert!(rhs == 3.0 && row[0] == 2.0 && row[1] == -2.0);
+    let aux = review_source_part(&mut row, 0, 1, true, 3.0);
+    assert!(aux == 0.0 && row[0] == 1.0 && row[1] == -3.0);
+    review_clear_row(&mut row, 0, 1, true, -6.0);
+    assert!(row[1] == 1.0);
+}
+
+fn slack(fair: bool, x: Scalar) -> Scalar
+    ensures { result ≡ specs.slack fair x }
+{
+    if fair { -x } else { x }
+}
+
+// A direct certificate supplies three independent coefficients. A factored
+// certificate supplies a multiplier and the sign of every auxiliary term.
+fn external(role: u32, encoding: u32, fair: bool, target_value: Scalar, a: Scalar, b: Scalar,
+            c: Scalar, rhs: Scalar, sign: Scalar) -> Scalar
+    ensures { result ≡ specs.external role encoding fair target_value a b c rhs sign }
+{
+    if encoding == 1 {
+        if role == 1 { return a; }
+        if role == 2 { return b; }
+        if role == 3 { return slack(fair, c); }
+        if role == 4 { return -rhs; }
+        return 0.0;
+    }
+    if encoding == 2 {
+        if role == 1 { return a; }
+        if role == 2 { return -a; }
+        if role == 3 { return slack(fair, a); }
+        if role == 5 { return -sign; }
+        return 0.0;
+    }
+    if role == 1 { return 1.0; }
+    if role == 2 { return -1.0; }
+    if role == 3 { return slack(fair, 1.0); }
+    if role == 4 { return MaybeNan::new(0.0) - target_value; }
+    0.0
+}
+
+fn raw_cut(role: u32, fair: bool, target_value: Scalar) -> Scalar
+    ensures { result ≡ specs.raw-cut role fair target_value }
+{
+    if role == 1 { return 1.0; }
+    if role == 3 { return slack(fair, 1.0); }
+    if role == 4 { return -target_value; }
+    0.0
+}
+
+fn cut_cell(role: u32, encoding: u32, fair: bool, target_value: Scalar,
+            factor: Scalar, rhs: Scalar, sign: Scalar) -> Scalar
+    ensures { result ≡ specs.cut-cell role encoding fair target_value factor rhs sign }
+{
+    let raw = raw_cut(role, fair, target_value);
+    if encoding == 0 { return raw; }
+    let scaled = raw * factor;
+    if role == 4 { return if encoding == 1 { -rhs } else { 0.0 }; }
+    if (encoding == 2) & (role == 5) { return -sign; }
+    scaled
+}
+
+fn cell(role: u32, encoding: u32, fair: bool, cut: bool, target_value: Scalar,
+        a: Scalar, b: Scalar, c: Scalar, rhs: Scalar, sign: Scalar) -> Scalar
+    ensures { result ≡ specs.cell role encoding fair cut target_value a b c rhs sign }
+{
+    if cut { return cut_cell(role, encoding, fair, target_value, a, rhs, sign); }
+    external(role, encoding, fair, target_value, a, b, c, rhs, sign)
+}
+
+// Every column is overwritten, including the unused columns. The return
+// value is the equation RHS, never the rounded surrogate of a sourced cap.
+pub fn source_row(row: &mut [Scalar], roles: &[u32], encoding: u32, fair: bool, cut: bool,
+                  target_value: Scalar, a: Scalar, b: Scalar, c: Scalar, rhs: Scalar, sign: Scalar) -> Scalar
+    requires { length row.old ≡ length roles.now }
+    ensures coefficients {
+        row.new ≡ specs.build row.old roles.now
+        (λ k. specs.cell k encoding fair cut target_value a b c rhs sign) (length roles.now)
+    }
+    ensures value { result ≡ specs.right encoding fair target_value rhs }
+{
+    let mut i = 0;
+    while i < roles.len() {
+        row[i] = cell(roles[i], encoding, fair, cut, target_value, a, b, c, rhs, sign);
+        i += 1;
+    }
+    if fair | (encoding == 2) { return 0.0; }
+    if encoding == 1 { return rhs; }
+    if encoding == 3 { return directional(false, target_value); }
+    target_value
+}
+
+fn assign(row: &mut [Scalar], col: usize, value: Scalar)
+    ensures { row.new ≡ specs.sparse row.old col value }
+{
+    if col < row.len() { row[col] = value; }
+}
+
+// Auxiliary rows are either p = value or p − value·u = 0. The caller
+// supplies a fresh zero row so all other variables stay unconstrained.
+pub fn source_part(row: &mut [Scalar], col: usize, util: usize, fair: bool, value: Scalar) -> Scalar
+    ensures { row.new ≡ specs.auxiliary row.old col util fair value }
+    ensures { result ≡ cond fair specs.zero64 value }
+{
+    assign(row, col, 1.0);
+    if fair {
+        assign(row, util, -value);
+        return 0.0;
+    }
+    value
+}
+
+// Process-all fixes excess only, so an enabled demand pins its slack.
+// A disabled demand, a supply cap or an ordinary direction pins the port.
+pub fn clear_row(row: &mut [Scalar], normal: usize, demand: usize, pinned: bool, limit: Scalar)
+    ensures { row.new ≡ specs.cleared row.old normal demand pinned limit }
+{
+    let col = if pinned & (limit < 0.0) { demand } else { normal };
+    assign(row, col, 1.0);
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_gross(explicit: bool, input: bool, value: Scalar) -> Scalar
+    ensures { result ≡ cond explicit value (specs.directional input value) }
+{
+    gross(explicit,input,value)
+}
+
+pub fn review_single_side(input: Scalar, output: Scalar, net: Scalar) -> bool
+    ensures { result ≡ specs.single_side input output net }
+{
+    single_side(input,output,net)
+}
+
+pub fn review_supply_class(hold: bool, maximize: bool, penalty: Scalar,
+                    bounded: bool, limit: Scalar, tol: Scalar) -> u32
+    ensures { result ≡ specs.supply_class hold maximize penalty bounded limit tol }
+    ensures explicit { (0 < result) ↔ (specs.explicit_supply hold maximize penalty ≡ true) }
+    ensures target { result ≡ 2 → bounded ≡ true × hold ≡ false }
+{
+    supply_class(hold,maximize,penalty,bounded,limit,tol)
+}
+
+pub fn review_boundary_role(limit: Scalar, penalty: Scalar, maximize: bool, demand: bool) -> u32
+    ensures { result ≡ specs.role limit penalty maximize demand }
+{
+    boundary_role(limit,penalty,maximize,demand)
+}
+
+pub fn review_probe_limit(n: u32) -> u32
+    ensures { result ≡ specs.budget n }
+    ensures { (64 ≤ result) × (result ≤ 256) }
+{
+    probe_limit(n)
+}
+
+pub fn review_retry_projection(conflict: bool, missing: u32, numeric: bool, basis_issue: bool) -> bool
+    ensures { result ≡ (not conflict && ltb 0 missing && (numeric || basis_issue)) }
+{
+    retry_projection(conflict,missing,numeric,basis_issue)
+}
+
+pub fn review_prefer_retry(conflict: bool, missing: u32, original: u32) -> bool
+    ensures { result ≡ (not conflict && ltb missing original) }
+{
+    prefer_retry(conflict,missing,original)
+}
+
+pub fn review_select_target(available: bool, numeric: bool, verified: bool, fixed: bool, ranged: bool,
+                     value: Scalar, hi: Scalar, tol: Scalar) -> u32
+    ensures exact { result ≡ specs.decision available numeric verified fixed ranged value hi tol }
+    ensures blocked { numeric ≡ true → verified ≡ false → result ≡ 0 }
+{
+    select_target(available,numeric,verified,fixed,ranged,value,hi,tol)
+}
+
+pub fn review_verification_state(conflict: bool, failed: bool, numeric: bool) -> u32
+    ensures { result ≡ cond conflict 0 (cond failed 2 (cond numeric 1 0)) }
+{
+    verification_state(conflict,failed,numeric)
+}
+
+pub fn review_assemble(row: &mut [Scalar], slots: &[u32], kinds: &[u32], rates: &[Scalar])
+    requires { length slots.now ≡ length kinds.now }
+    requires { length slots.now ≡ length rates.now }
+    ensures { row.new ≡ specs.assembled row.old slots.now kinds.now rates.now (length slots.now) }
+{
+    assemble(row,slots,kinds,rates)
+}
+
+pub fn review_source_row(row: &mut [Scalar], roles: &[u32], encoding: u32, fair: bool, cut: bool,
+                  target_value: Scalar, a: Scalar, b: Scalar, c: Scalar, rhs: Scalar, sign: Scalar) -> Scalar
+    requires { length row.old ≡ length roles.now }
+    ensures coefficients {
+        row.new ≡ specs.build row.old roles.now
+        (λ k. specs.cell k encoding fair cut target_value a b c rhs sign) (length roles.now)
+    }
+    ensures value { result ≡ specs.right encoding fair target_value rhs }
+{
+    source_row(row,roles,encoding,fair,cut,target_value,a,b,c,rhs,sign)
+}
+
+pub fn review_source_part(row: &mut [Scalar], col: usize, util: usize, fair: bool, value: Scalar) -> Scalar
+    ensures { row.new ≡ specs.auxiliary row.old col util fair value }
+    ensures { result ≡ cond fair specs.zero64 value }
+{
+    source_part(row,col,util,fair,value)
+}
+
+pub fn review_clear_row(row: &mut [Scalar], normal: usize, demand: usize, pinned: bool, limit: Scalar)
+    ensures { row.new ≡ specs.cleared row.old normal demand pinned limit }
+{
+    clear_row(row,normal,demand,pinned,limit)
+}
+
+// An absolute range is formed only after projecting onto a fixed face.
+// Zero must be tested before taking either absolute endpoint.
+pub fn magnitude(lo: Scalar, hi: Scalar) -> (Scalar, Scalar)
+    ensures { result ≡ specs.magnitude lo hi }
+    ensures crossing { (specs.straddles lo hi ≡ true) → result.0 ≡ specs.zero64 }
+{
+    let a = lo.abs();
+    let b = hi.abs();
+    let lower: Scalar = if lo <= 0.0 && hi >= 0.0 { 0.0 } else if a < b { a } else { b };
+    (lower, if a < b { b } else { a })
+}
+
+pub fn review_magnitude(lo: Scalar, hi: Scalar) -> (Scalar, Scalar)
+    ensures { result ≡ specs.magnitude lo hi }
+{
+    let a = lo.abs();
+    let b = hi.abs();
+    let pair = if a < b { (a,b) } else { (b,a) };
+    if hi >= 0.0 && lo <= 0.0 { (0.0,pair.1) } else { pair }
+}
+
+// 0 keep, 1 zero utilization, 2 search both sign faces.
+pub fn port_face(into: bool, out: bool, produces: bool, consumes: bool) -> u32
+    ensures { result ≡ specs.port_face into out produces consumes }
+    ensures search { result ≡ 2 ↔ (into ≡ false × out ≡ false × produces ≡ true × consumes ≡ true) }
+    ensures omit { result ≡ 1 ↔ (into ≡ false × (out ≡ true ⊎ consumes ≡ false)) }
+{
+    if into { return 0; }
+    if out || !consumes { return 1; }
+    if produces { 2 } else { 0 }
+}
+
+pub fn review_port_face(into: bool, out: bool, produces: bool, consumes: bool) -> u32
+    ensures { result ≡ specs.port_face into out produces consumes }
+{
+    if !into {
+        if !consumes || out { return 1; }
+        if produces { return 2; }
+    }
+    0
+}

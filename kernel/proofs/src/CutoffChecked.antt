@@ -1,0 +1,242 @@
+-- The cutoff kernel receives a nonnegative scaled dual threshold in
+-- little-endian radix 2^32. Interpret its actual output, including all
+-- padding and an arbitrary initial destination, before comparing prices.
+use CutoffSpec as C
+use Flow.MultiDivision as M
+use Flow.SlabScan as S
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.List use length, get_or, get_or-set-ne, get_or-set_same, length-set
+from std.List use List, [], ◌∷◌
+from std.Bool use true
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+
+abbrev pub B : ℕ
+B = M.B
+
+positive : (i : ℕ) → 0 < 2 ^ i
+positive zero = omega
+positive (suc i) = rw (N.two-pow-succ i) (omega only (positive i))
+
+abbrev pub at : ℕ → ℕ → ℕ
+at x i = x / 2 ^ (32 * i) % B
+
+first : (x : ℕ) → at x 0 ≡ x % B
+first x = ap (◌% B) (N.div-one x)
+
+tail : (x i : ℕ) → at x (suc i) ≡ at (x / B) i
+tail x i =
+    let e : 32 * suc i ≡ 32 + 32 * i = omega in
+    rw (e, N.pow-add 2 32 (32 * i), N.div-div-eq-div-mul x B (2 ^ (32 * i))) refl
+
+-- Every native input digit agrees with the numerical representation,
+-- including the implicit zeros above the top limb.
+pub read : (xs : List ℕ) → M.Words xs → (i : ℕ) →
+    get_or xs i 0 ≡ at (M.value xs) i
+read [] h i = rw (N.zero-div (2 ^ (32 * i))) refl
+read (x ∷ xs) h zero =
+    sym (first (M.value (x ∷ xs)) ∙ N.add-mul-mod_self_left x B (M.value xs) ∙ N.mod-eq_of_lt h.0)
+read (x ∷ xs) h (suc i) =
+    let d : M.value (x ∷ xs) / B ≡ M.value xs =
+          N.add-mul-div_left x (M.value xs) {y = B} (omega) ∙
+          (rw (N.div-eq_of_lt h.0, N.zero-add (M.value xs)) refl) in
+    read xs h.1 i ∙ sym (tail (M.value (x ∷ xs)) i ∙ ap (λ y. at y i) d)
+
+-- Conversely, agreeing on each digit and bounding the quotient suffices
+-- to recover the whole output, without assuming any trusted output word.
+pub decode : (xs : List ℕ) (q : ℕ) →
+    ((i : ℕ) → i < length xs → get_or xs i 0 ≡ at q i) →
+    q < 2 ^ (32 * length xs) → M.value xs ≡ q
+decode [] q digits h = omega only h
+decode (x ∷ xs) q digits h =
+    let lead : x ≡ q % B = digits 0 (omega) ∙ first q in
+    let e : 32 * length (x ∷ xs) ≡ 32 * length xs + 32 = omega in
+    let room : q / B < 2 ^ (32 * length xs) =
+          (N.div-lt_iff_lt-mul {k = B} {x = q} {y = 2 ^ (32 * length xs)} (omega)).1
+            (rw (e, N.pow-add 2 (32 * length xs) 32) at h) in
+    let high = decode xs (q / B) (λ i hi. digits (suc i) (omega only hi) ∙ tail q i) room in
+    rw (lead, high) (N.mod-add-div q B)
+
+-- The two reduction identities also describe the independent check.
+pub grow : (x a b : ℕ) → b ≤ a → x * 2 ^ a / 2 ^ b ≡ x * 2 ^ (a - b)
+grow x a b h =
+    let e : 2 ^ a ≡ 2 ^ (a - b) * 2 ^ b =
+          ap (2 ^◌) (omega only h) ∙ N.pow-add 2 (a - b) b in
+    rw (e, ← N.mul_assoc x (2 ^ (a - b)) (2 ^ b)) (N.mul-div_cancel _ (positive b))
+
+pub shrink : (x a b : ℕ) → a ≤ b → x * 2 ^ a / 2 ^ b ≡ x / 2 ^ (b - a)
+shrink x a b h =
+    let e : 2 ^ b ≡ 2 ^ (b - a) * 2 ^ a =
+          ap (2 ^◌) (omega only h) ∙ N.pow-add 2 (b - a) a in
+    rw e (N.mul-div-mul_right x (2 ^ (b - a)) (positive a))
+
+padding : (x j : ℕ) → j < 66 → at (x * 2 ^ 2112) j ≡ 0
+padding x j h =
+    let m = 2112 - 32 * j - 32 in
+    let p : 2 ^ (2112 - 32 * j) ≡ 2 ^ m * B =
+          ap (2 ^◌) (omega only h) ∙ N.pow-add 2 m 32 in
+    rw (grow x 2112 (32 * j) (omega only h), p, ← N.mul_assoc x (2 ^ m) B)
+      (ap (◌% B) (sym (N.zero-add (x * 2 ^ m * B))) ∙ N.add-mul-mod_self_right 0 (x * 2 ^ m) B ∙ refl)
+
+pub padded : (xs : List ℕ) → M.Words xs → (j : ℕ) →
+    C.word xs j ≡ at (M.value xs * 2 ^ 2112) j
+padded xs h j =
+    let cases : (j < 66) ⊎ (66 ≤ j) = omega in
+    elim cases [
+      inl small ↦ grind only (small, padding (M.value xs) j small)
+    | inr big ↦
+        let q = M.value xs in
+        let d : 32 * j - 2112 ≡ 32 * (j - 66) = omega only big in
+        grind only (big, d, read xs h (j - 66), shrink q 2112 (32 * j) (omega only big))
+    ]
+
+-- Division by the intra-word power of two cannot move bits above the
+-- second limb into the low output word.
+pub pair : (x s : ℕ) → s < 32 →
+    (x / B % B * B + x % B) / 2 ^ s % B ≡ x / 2 ^ s % B
+pair x s hs =
+    let low = x / B % B * B + x % B in
+    let skip = 2 ^ (32 - s) in
+    let z = x / B / B * skip in
+    let split : 32 - s + s ≡ 32 = omega only hs in
+    let e : skip * 2 ^ s ≡ B = sym (N.pow-add 2 (32 - s) s) ∙ ap (2 ^◌) split in
+    let hi : z * 2 ^ s ≡ x / B / B * B =
+          N.mul_assoc (x / B / B) skip (2 ^ s) ∙ ap (x / B / B *◌) e in
+    let v : (x / B % B + z * 2 ^ s) ≡ x / B =
+          ap (x / B % B +◌) hi ∙ N.mod-add-div' (x / B) B in
+    let t : low + B * z * 2 ^ s ≡ x =
+          omega only (ap (◌* B) v, N.mod-add-div' x B) in
+    sym (ap (λ a. a / 2 ^ s % B) (sym t) ∙
+        ap (◌% B) (N.add-mul-div_right low (B * z) (positive s)) ∙
+        N.add-mul-mod_self_left (low / 2 ^ s) B z)
+
+pub window : (xs : List ℕ) → M.Words xs → (k : ℕ) →
+    C.window xs k ≡ (M.value xs * 2 ^ 2112) / 2 ^ k % B
+window xs h k =
+    let j = k / 32 in
+    let s = k % 32 in
+    let x = M.value xs * 2 ^ 2112 in
+    let q = x / 2 ^ (32 * j) in
+    let pos : 32 * (j + 1) ≡ 32 * j + 32 = omega in
+    let adj : C.word xs (j + 1) ≡ q / B % B =
+          padded xs h (j + 1) ∙ ap (λ a. x / a % B) (ap (2 ^◌) pos ∙ N.pow-add 2 (32 * j) 32) ∙
+          ap (◌% B) (sym (N.div-div-eq-div-mul x (2 ^ (32 * j)) B)) in
+    let step : q / 2 ^ s ≡ x / 2 ^ k =
+          N.div-div-eq-div-mul x (2 ^ (32 * j)) (2 ^ s) ∙
+          ap (x /◌) (sym (N.pow-add 2 (32 * j) s) ∙ ap (2 ^◌) (N.div-add-mod k 32)) in
+    rw (adj, padded xs h j) (pair q s (N.mod-lt k (omega)) ∙ ap (◌% B) step)
+
+-- Cancelling the fixed low padding leaves the precise signed shift.
+abbrev pub target : ℕ → ℕ → ℕ → ℕ
+target x l r = x * 2 ^ l / 2 ^ r
+
+position : (x l r i : ℕ) → l ≤ 2112 →
+    x * 2 ^ 2112 / 2 ^ (i * 32 + 2112 + r - l) ≡ target x l r / 2 ^ (32 * i)
+position x l r i hl =
+    let offset = 2112 - l in
+    let e : 2112 ≡ l + offset = omega only hl in
+    let f : i * 32 + 2112 + r - l ≡ r + 32 * i + offset = omega only hl in
+    let p : x * 2 ^ 2112 ≡ x * 2 ^ l * 2 ^ offset =
+          ap (x *◌) (ap (2 ^◌) e ∙ N.pow-add 2 l offset) ∙ sym (N.mul_assoc x (2 ^ l) (2 ^ offset)) in
+    let d = ap (2 ^◌) f ∙ N.pow-add 2 (r + 32 * i) offset in
+    rw (p, d, N.mul-div-mul_right (x * 2 ^ l) (2 ^ (r + 32 * i)) (positive offset),
+        N.pow-add 2 r (32 * i), N.div-div-eq-div-mul (x * 2 ^ l) (2 ^ r) (2 ^ (32 * i))) refl
+
+pub digit : (xs : List ℕ) (l r i : ℕ) → M.Words xs → l ≤ 2112 →
+    C.digit xs l r i ≡ at (target (M.value xs) l r) i
+digit xs l r i hx hl =
+    window xs hx (i * 32 + 2112 + r - l) ∙ ap (◌% B) (position (M.value xs) l r i hl)
+
+size : (xs out : List ℕ) (l r n : ℕ) → length (C.write xs l r out n) ≡ length out
+size xs out l r zero = refl
+size xs out l r (suc i) = length-set (C.write xs l r out i) i (C.digit xs l r i) ∙ size xs out l r i
+
+written : (xs out : List ℕ) (l r n : ℕ) → n ≤ length out →
+    (i : ℕ) → i < n → get_or (C.write xs l r out n) i 0 ≡ C.digit xs l r i
+written xs out l r zero h i b = absurd (omega only b)
+written xs out l r (suc n) h i b =
+    let cases : (i < n) ⊎ (i ≡ n) = omega only b in
+    elim cases [
+      inl lt ↦ get_or-set-ne (C.write xs l r out n) n i (C.digit xs l r n) 0
+          (λ eq. omega only (eq,lt)) ∙ written xs out l r n (omega only h) i lt
+    | inr eq ↦ rw eq (get_or-set_same (C.write xs l r out n) n (C.digit xs l r n) 0
+          (omega only (h, size xs out l r n)))
+    ]
+
+capacity : (xs : List ℕ) → M.space xs ≡ 2 ^ (32 * length xs)
+capacity [] = refl
+capacity (x ∷ xs) =
+    let e : 32 * length (x ∷ xs) ≡ 32 + 32 * length xs = omega in
+    ap (B *◌) (capacity xs) ∙ sym (ap (2 ^◌) e ∙ N.pow-add 2 32 (32 * length xs))
+
+pub room : (xs : List ℕ) (l r : ℕ) → M.Words xs → l ≤ 2112 →
+    target (M.value xs) l r < 2 ^ (32 * (length xs + 66))
+room xs l r hx hl =
+    let x = M.value xs in
+    let e : 32 * (length xs + 66) ≡ 32 * length xs + 2112 = omega in
+    let width : 2 ^ (32 * (length xs + 66)) ≡ M.space xs * 2 ^ 2112 =
+          ap (2 ^◌) e ∙ N.pow-add 2 (32 * length xs) 2112 ∙ ap (◌* 2 ^ 2112) (sym (capacity xs)) in
+    let top = N.mul-lt-mul_of_pos_right (M.room xs hx) (positive 2112) in
+    let pad : l + (2112 - l) ≡ 2112 = omega only hl in
+    let wide : 2 ^ l ≤ 2 ^ 2112 =
+          omega only (N.le-mul_of_pos_right (2 ^ l) (positive (2112 - l)),
+            N.pow-add 2 l (2112 - l), ap (2 ^◌) pad) in
+    omega only (width, top, N.mul-le-mul_left x wide, N.div-le_self (x * 2 ^ l) (2 ^ r))
+
+-- Connect the checked kernel's exact slice postcondition to the complete
+-- natural value. No hypothesis about the contents of the output is needed.
+pub exact : (xs init out : List ℕ) (l r : ℕ) → M.Words xs →
+    C.valid (length xs) l r (length init) ≡ true →
+    out ≡ C.write xs l r init (length init) →
+    M.value out ≡ target (M.value xs) l r
+exact xs init out l r hx valid receipt =
+    let hl : l ≤ 2112 = grind only valid in
+    let n : length init ≡ length xs + 66 = grind only valid in
+    let eq = ap length receipt ∙ size xs init l r (length init) in
+    decode out (target (M.value xs) l r)
+       (λ i hi. ap (λ ys. get_or ys i 0) receipt ∙
+           written xs init l r (length init) (omega) i (omega only (hi,eq)) ∙ digit xs l r i hx hl)
+       (rw (eq,n) (room xs l r hx hl))
+
+-- The strict comparison against the original unrounded dyadic threshold.
+-- An equality at the cutoff is never enough to force a zero column.
+pub classified : (xs init out : List ℕ) (l r v : ℕ) → M.Words xs →
+    C.valid (length xs) l r (length init) ≡ true →
+    out ≡ C.write xs l r init (length init) →
+    (S.action 0 v (M.value out) ≡ 2) ↔ (M.value xs * 2 ^ l < v * 2 ^ r)
+classified xs init out l r v hx valid receipt =
+    let q = target (M.value xs) l r in
+    let price = (S.price v q).2 in
+    let cmp = N.div-lt_iff_lt-mul {k = 2 ^ r} {x = M.value xs * 2 ^ l} {y = v} (positive r) in
+    rw (exact xs init out l r hx valid receipt)
+       (λ mark. cmp.0 (price.0 mark), λ lt. price.1 (cmp.1 lt))
+
+-- The independent arithmetic check is unique on either side of the
+-- shared exponent. A different numerical receipt cannot pass both.
+pub replay : (x l r q : ℕ) →
+    ((l < r) × (q ≡ x / 2 ^ (r - l))) ⊎ ((r ≤ l) × (q ≡ x * 2 ^ (l - r))) →
+    q ≡ target x l r
+replay x l r q proof =
+    elim proof [
+      inl right ↦ right.1 ∙ sym (shrink x l r (omega only right.0))
+    | inr left ↦ left.1 ∙ sym (grow x l r left.0)
+    ]
+
+-- When the division module is unavailable, a nonnegative fused residual
+-- below the divisor is both sufficient and necessary for the same target.
+pub residual : (x l r q t : ℕ) → l < r →
+    x ≡ q * 2 ^ (r - l) + t → t < 2 ^ (r - l) → q ≡ target x l r
+residual x l r q t right eq small =
+    let k = 2 ^ (r - l) in
+    let correct : x / k ≡ q =
+          N.div-eq_of_lt-le {k = q} k {m = x} (omega only eq)
+            (omega only (eq, small)) in
+    replay x l r q (inl (right, sym correct))
+
+pub residual-total : (x l r : ℕ) → l < r →
+    (t : ℕ) × (x ≡ target x l r * 2 ^ (r - l) + t) × (t < 2 ^ (r - l))
+residual-total x l r right =
+    let k = 2 ^ (r - l) in
+    (x % k, rw (shrink x l r (omega only right)) (sym (N.div-add-mod' x k)),
+     N.mod-lt x (positive (r - l)))

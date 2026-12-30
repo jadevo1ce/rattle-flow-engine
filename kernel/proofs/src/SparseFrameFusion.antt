@@ -1,0 +1,117 @@
+-- Bind both parts of one sparse_frame reply to the same augmented
+-- matrix. The capacity premise on code generation follows from the
+-- checked row schedule, including when no row needs elimination.
+use SparsePlanSpec as G
+use Flow.SparsePlan as P
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use ltb-eq-true_iff, ltb-eq-false_iff
+from native.List use length
+from native.Nat use mul-le-mul, suc-mul, mul-add
+from std.Bool use Bool, true, false, cond
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from std.Path use ◌≡◌
+
+-- The four existing plan clauses, followed by idle, range, program
+-- and complete in sparse_frame. A short tape can still receive a plan.
+abbrev pub Issued : ℕ → G.Vec → G.Vec → G.Vec → G.Vec → ℕ → G.Vec → ℕ → G.Vec → Type 0
+Issued j ws ms out tape status plan used code =
+    let n = length ws in
+    P.Contract j ws ms out status plan ×
+    (status < 2 → used ≡ 0 × code ≡ tape) ×
+    (used ≤ length code) ×
+    (used ≢ 0 → 2 ≤ status × (used,code) ≡ G.tape n j plan tape) ×
+    (2 ≤ status → G.Fits n j plan → G.capacity n ≤ length tape →
+        length tape ≤ 1048576 → used ≢ 0)
+
+size : (n : ℕ) → n ≤ 512 → G.capacity n ≤ 1048576
+size n le =
+    let step : n + 6 ≤ 518 = omega only le in
+    omega only (mul-le-mul le step)
+
+-- Compare cursors, independently of the machine allocation and of any
+-- previous writes to the leased arrays. Forward emits at most one word
+-- per live column. Reverse emits at most one SYNC/SUB pair.
+scan-size : (bits : G.Vec) (base lo : ℕ) (back : Bool) (s : G.State) (k : ℕ) →
+    let t = G.scan bits base lo back s k in
+    (s.0 ≤ t.0) × (t.0 ≤ s.0 + (cond back 2 1) * (k - lo - 1))
+scan-size bits base lo back s zero = (omega,omega)
+scan-size bits base lo false s (suc k) =
+    let h = scan-size bits base lo false s k in
+    grind_qf only (h.0,h.1)
+scan-size bits base lo true s (suc k) =
+    let h = scan-size bits base lo true s k in
+    grind_qf only (h.0,h.1)
+
+forward-size : (n j : ℕ) (plan tape : G.Vec) (k : ℕ) →
+    let t = G.forward n j plan tape k in
+    (1 + k ≤ t.0) × (t.0 ≤ 1 + k * (n - j + 1))
+forward-size n j plan tape zero = (omega,omega)
+forward-size n j plan tape (suc k) =
+    let t = G.forward n j plan tape k in let pos = G.start n k in
+    let h = forward-size n j plan tape k in
+    let row = scan-size plan (pos + 1) j false (G.emit t (2048 + G.at plan pos)) (n + 1) in
+    omega only (h.0,h.1,row.0,row.1,suc-mul k (n - j + 1))
+
+triangular-size : (n : ℕ) (ms tape : G.Vec) (k : ℕ) → k ≤ n →
+    let t = G.triangular n ms tape k in
+    (5 * k ≤ t.0) × (t.0 ≤ k * (k + 4))
+triangular-size n ms tape zero le = (omega,omega)
+triangular-size n ms tape (suc k) le =
+    let t = G.triangular n ms tape k in let i = n - k - 1 in
+    let h = triangular-size n ms tape k (omega only le) in
+    let row = scan-size ms (i * G.words n) i true (G.emit t (4096 + i)) n in
+    omega only (le,h.0,h.1,row.0,row.1,G.back-step k)
+
+settle-size : (s : G.State) (n : ℕ) → (G.settle s n).0 ≡ s.0 + n
+settle-size s zero = omega
+settle-size s (suc n) = omega only (settle-size s n)
+
+-- For the full workspace a real pivot always issues instructions.
+-- The two outcomes are mutually exclusive. The nonempty tape is the
+-- old forward transcript, down to the cursor and untouched suffix.
+pub forward : (j : ℕ) (a : P.Matrix) (ws ms out tape : G.Vec)
+    (status : ℕ) (plan : G.Vec) (used : ℕ) (code : G.Vec) →
+    let n = length ws in
+    P.Encoded n a ws ms → G.shape j ws ms out → length tape ≡ G.capacity n →
+    Issued j ws ms out tape status plan used code →
+    P.Verified n j ws ms status plan ×
+      (((status ≡ 1) × (plan ≡ out) × P.Singular n j a × (used ≡ 0) × (code ≡ tape)) ⊎
+       (P.Success n j a ms out status plan × (status ≤ used) ×
+        (used ≤ 2 + G.at plan 1 * (n - j + 1)) × (used ≤ length code) ×
+        ((used,code) ≡ G.emit (G.forward n j plan tape (G.at plan 1)) (11265 + j))))
+forward j a ws ms out tape status plan used code fit shape room h =
+    let n = length ws in
+    let checked = P.accepts j a ws ms out status plan fit shape h.0 in
+    let outcome = P.result j a ws ms out status plan fit shape (h.0.2 (h.0.0 shape)) in
+    (checked,elim outcome [
+      inl none ↦
+        let idle = h.1 (omega only none.0) in
+        inl (none.0,none.1,none.2,idle.0,idle.1)
+    | inr some ↦
+        let good : G.Fits n j plan =
+            (some.1.0.1,some.3.2,λ k lt.
+                let row = some.3.4.0 k lt in (row.0,row.1)) in
+        let nz = h.4 some.0 good (omega only room) (omega only (room,size n shape.1)) in
+        let exact = (h.3 nz).1 in
+        let eq = rw ((ltb-eq-true_iff j n).1 shape.0) at exact in
+        let count = forward-size n j plan tape (G.at plan 1) in
+        inr (some,grind_qf only (eq,count.0,some.3.1),grind_qf only (eq,count.1),h.2,eq) ])
+
+-- The terminal call is sparse_tape at frame n, with triangular masks
+-- instead of the last pivot plan. No live-column count is assumed.
+pub backward : (n : ℕ) (ms tape : G.Vec) (used : ℕ) (code : G.Vec) →
+    0 < n → n ≤ 512 → length ms ≡ n * G.words n → length tape ≡ G.capacity n →
+    (used ≤ length code) →
+    (used ≢ 0 → (used,code) ≡ G.tape n n ms tape) →
+    (0 < n → n ≤ 512 → length ms ≡ n * G.words n →
+        G.capacity n ≤ length tape → length tape ≤ 1048576 → used ≢ 0) →
+    (6 * n + 1 ≤ used) × (used ≤ n * (n + 5) + 1) × (used ≤ length code) ×
+    ((used,code) ≡ G.emit (G.settle (G.triangular n ms tape n) n) 12288)
+backward n ms tape used code pos le masks room range exact full =
+    let nz = full pos le masks (omega only room) (omega only (room,size n le)) in
+    let issued = exact nz in
+    let eq = rw ((ltb-eq-false_iff n n).1 omega) at issued in
+    let count = triangular-size n ms tape n omega in
+    let settled = settle-size (G.triangular n ms tape n) n in
+    (grind_qf only (eq,count.0,settled),grind_qf only (eq,count.1,settled,mul-add n (n + 4) 1),
+     range,eq)

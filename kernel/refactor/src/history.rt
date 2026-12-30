@@ -1,0 +1,202 @@
+use crate::{Scalar, polish};
+
+ghost { from Rattle.refactor.specs.History use read, Same, Aside, Delta, Distinct, Move, Walk, Seed, Zeros, Safe, Replaced, Absent, count };
+ghost { from Rattle.refactor.specs.Polish use Physical };
+ghost { from RattleIeee.Compare use lt };
+ghost { from Rattle.refactor.specs use zero64 };
+
+fn first(history: &[u32], a: usize, b: usize, rows: usize) -> usize
+    requires { (a + rows ≤ length history.now) × (b + rows ≤ length history.now) }
+    ensures upper { result ≤ rows }
+    ensures same { Same history.now a b result }
+    ensures delta { result < rows → Delta history.now a b rows result }
+{
+    let mut j = 0usize;
+    while j < rows {
+        if history[a+j] != history[b+j] { return j; }
+        j += 1;
+    }
+    rows
+}
+
+fn single(history: &[u32], a: usize, b: usize, j: usize, rows: usize) -> bool
+    requires { (a + rows ≤ length history.now) × (b + rows ≤ length history.now) × (j < rows) }
+    ensures { result ≡ true → Aside history.now a b j rows }
+{
+    let mut i = 0usize;
+    while i < rows {
+        if history[a+i] == history[b+j] { return false; }
+        if i != j && history[a+i] != history[b+i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Only equality at the changed position can require a full comparison.
+// An exact recurrence is forbidden even across the resume boundary.
+fn different(history: &[u32], a: usize, b: usize, j: usize, rows: usize) -> bool
+    requires { (a + rows ≤ length history.now) × (b + rows ≤ length history.now) × (j < rows) }
+    ensures { result ≡ true → ¬ Same history.now a b rows }
+{
+    if history[a+j] != history[b+j] { return true; }
+    first(history,a,b,rows) < rows
+}
+
+fn offset(t: usize, m: usize, steps: usize) -> usize
+    requires { (t ≤ steps) × (steps ≤ 512) × (m ≤ 192) }
+    ensures { (result ≡ t * m) × (result + m ≤ (steps + 1) * m) }
+{
+    t * m
+}
+
+fn unseen(history: &[u32], rows: usize, j: usize, t: usize, b: usize) -> bool
+    requires {
+        (rows ≤ 192) × (t ≤ 512) × (j < rows) ×
+        ((t + 1) * rows ≤ length history.now) × (b + rows ≤ length history.now)
+    }
+    ensures { result ≡ true → Distinct history.now rows b t }
+{
+    let mut i = 0usize;
+    while i < t {
+        let a = offset(i,rows,t);
+        if !different(history,a,b,j,rows) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn move_ok(history: &[u32], events: &[u32], rows: usize, width: usize,
+           start: usize, steps: usize, t: usize) -> bool
+    requires {
+        (rows ≤ 192) × (width ≤ 512) × (t < steps) ×
+        (steps ≤ 512) × (length history.now ≡ (steps + 1) * rows)
+    }
+    ensures { result ≡ true → Move history.now events.now rows width start t }
+{
+    let a = offset(t,rows,steps);
+    let b = offset(t+1,rows,steps);
+    let j = first(history,a,b,rows);
+    if j == rows { return false; }
+    let entered = history[b+j] as usize;
+    if entered >= width { return false; }
+    if !single(history,a,b,j,rows) { return false; }
+    if !unseen(history,rows,j,t+1,b) { return false; }
+    if events.len() == 0 || t < start { return true; }
+    if t >= events.len() { return false; }
+    events[t] as usize == j * 512 + entered
+}
+
+fn seed(history: &[u32], rows: usize, width: usize) -> bool
+    requires { (rows < width) × (width ≤ 512) }
+    ensures { result ≡ true → Seed history.now (width - rows) rows }
+{
+    if history.len() < rows { return false; }
+    let n = width - rows;
+    let mut i = 0usize;
+    while i < rows {
+        if history[i] as usize != n+i { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn history_ok(history: &[u32], events: &[u32], rows: usize, width: usize,
+                  start: usize, steps: usize) -> bool
+    ensures initial {
+        result ≡ true → (rows < width) × Seed history.now (width - rows) rows ×
+                         (length history.now ≡ (steps + 1) * rows)
+    }
+    ensures path { result ≡ true → Walk history.now events.now rows width start steps }
+{
+    if rows == 0 || rows > 192 || width <= rows || width > 512 { return false; }
+    if steps > 512 || start > steps || history.len() != (steps + 1) * rows { return false; }
+    if !seed(history,rows,width) { return false; }
+    let mut t = 0usize;
+    while t < steps {
+        if !move_ok(history,events,rows,width,start,steps,t) { return false; }
+        t += 1;
+    }
+    true
+}
+
+fn leading(lead: &[u64]) -> usize
+    ensures { (result ≤ length lead.now) × Zeros lead.now result }
+{
+    let mut j = 0usize;
+    while j < lead.len() {
+        if lead[j] != 0 { break; }
+        j += 1;
+    }
+    j
+}
+
+// Read the sign bit as well as the value. A negative zero in the extra
+// equation must not make an exchange eligible for reuse.
+pub fn reuse_prefix(lead: &[u64], history: &[u32], rows: usize, steps: usize, slack: Scalar) -> u32
+    ensures length { result ≤ steps }
+    ensures usable {
+        0 < result → (4 ≤ result) × (lt zero64 slack ≡ true) × Safe history.now lead.now rows result
+    }
+{
+    if rows < 32 || rows >= 192 || steps > 512 || !(slack > 0.0) { return 0; }
+    if history.len() != (steps+1)*rows { return 0; }
+    let stop = leading(lead);
+    let mut k = 0usize;
+    while k < steps {
+        let a = offset(k,rows,steps);
+        let b = offset(k+1,rows,steps);
+        let j = first(history,a,b,rows);
+        if j == rows || history[b+j] as usize >= stop { break; }
+        k += 1;
+    }
+    if k < 4 { return 0; }
+    k as u32
+}
+
+pub fn review_prefix(lead: &[u64], history: &[u32], rows: usize, steps: usize, slack: Scalar) -> u32
+    ensures length { result ≤ steps }
+    ensures usable {
+        0 < result → (4 ≤ result) × (lt zero64 slack ≡ true) × Safe history.now lead.now rows result
+    }
+{
+    reuse_prefix(lead,history,rows,steps,slack)
+}
+
+fn absent(before: &[u32], id: u32) -> bool
+    ensures { result ≡ true ↔ Absent before.now id (length before.now) }
+{
+    let mut j = 0usize;
+    while j < before.len() {
+        if before[j] == id { return false; }
+        j += 1;
+    }
+    true
+}
+
+pub fn prepare_code(before: &[u32], after: &[u32], initial: &[Scalar], solution: &[Scalar], n: usize) -> u32
+    ensures status { result ≤ 193 }
+    ensures shape {
+        0 < result → (length before.now ≡ length after.now) ×
+        (length initial.now ≡ length after.now) × (length solution.now ≡ length after.now)
+    }
+    ensures gate {
+        0 < result → Physical initial.now (length initial.now) × Physical solution.now (length solution.now) ×
+        Replaced before.now after.now n (length after.now) × (result ≡ count before.now after.now (length after.now) + 1)
+    }
+{
+    let m = before.len();
+    if m == 0 || m > 192 || after.len() != m || initial.len() != m || solution.len() != m { return 0; }
+    if !polish::physical(initial) || !polish::physical(solution) { return 0; }
+    let mut changed = 0usize;
+    let mut i = 0usize;
+    while i < m {
+        let a = before[i];
+        let b = after[i];
+        if a != b {
+            if (a as usize) < n || b as usize >= n || !absent(before,b) { return 0; }
+            changed += 1;
+        }
+        i += 1;
+    }
+    (changed+1) as u32
+}

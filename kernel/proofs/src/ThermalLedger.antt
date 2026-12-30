@@ -1,0 +1,417 @@
+-- Steady flow of one material in one phase, with a constant positive
+-- specific heat c. A port is (actual mass rate in g/s, signed degrees C).
+-- All balances below are exact rational identities before UI thresholds.
+-- A positive power in kDTU/s leaves the material. There is no accumulation,
+-- latent heat, material conversion or implicit source at a mixer or fork.
+from native.Rat use ℚ, ℚ_set, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌, neg, nat,
+    computes, sound, add-zero, add-neg, add_comm, add_assoc, add_mono,
+    zero-mul, mul-zero, mul_comm, mul_assoc, mul-add, ≤_dec, ≤_antisymm, ≤_of_≡,
+    total, zero-lt-one
+from std.List use List, Perm, foldr, map, map-append, [], ◌∷◌, ◌++◌
+use std.List.Perm
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+from Flow.ThermalMix use Inlet, weight, heat, mixture, Relation, Nonnegative, Within,
+    conservation, unique, bounds, with-capacity, capacity-scale, same-phase,
+    zero-weight, append, net as material_gain
+from Flow.ThermalTransfer use capacity, release, scale-flow, swap-ends, split,
+    positive-capacity, Step, temperature, total-release, concatenate, rate, input,
+    output, direction, one-side, port-balance
+
+zero-add : (x : ℚ) → 𝟘 + x ≡ x
+zero-add x = add_comm 𝟘 x ∙ add-zero x
+
+exchange : (x y z : ℚ) → x + (y + z) ≡ y + (x + z)
+exchange x y z = sym (add_assoc x y z) ∙ ap (λ t. t + z) (add_comm x y)
+    ∙ add_assoc y x z
+
+recover : (x y : ℚ) → x + y + neg y ≡ x
+recover x y = add_assoc x y (neg y) ∙ ap (λ t. x + t) (add-neg y) ∙ add-zero x
+
+cancel : (x y z : ℚ) → x + z ≡ y + z → x ≡ y
+cancel x y z h = sym (recover x z) ∙ ap (λ t. t + neg z) h ∙ recover y z
+
+-- The same mass coefficients used in streamRelations determine the
+-- mixed temperature. Multiplying the summed mass-temperature products
+-- by capacity 1 c restores the physical units used by heatModel.ts.
+abbrev pub energy : ℚ → List Inlet → ℚ
+energy c xs = capacity 𝟙 c * heat xs
+
+pub physical_units : (c : ℚ) (xs : List Inlet) →
+    energy c xs ≡ heat (with-capacity (capacity 𝟙 c) xs)
+physical_units c xs = sym (capacity-scale (capacity 𝟙 c) xs).1
+
+abbrev pub Balance : ℚ → List Inlet → List Inlet → ℚ → Type 0
+Balance c xs ys q = (weight xs ≡ weight ys) × (energy c xs ≡ energy c ys + q)
+
+-- ThermalMix.net measures the material's gain. The explicit heat port
+-- measures release to the surroundings. Scale each port before invoking
+-- the material ledger and reconcile the two sign conventions.
+pub gain_sign : (c : ℚ) (xs ys : List Inlet) (q : ℚ) → Balance c xs ys q →
+    material_gain (with-capacity (capacity 𝟙 c) xs) (with-capacity (capacity 𝟙 c) ys) + q ≡ 𝟘
+gain_sign c xs ys q h =
+    let x = energy c xs in
+    let y = energy c ys in
+    ap (λ z. z + q) (ap₂ ◌+◌ (sym (physical_units c ys)) (ap neg (sym (physical_units c xs))))
+      ∙ add_assoc y (neg x) q ∙ ap (λ z. y + z) (add_comm (neg x) q)
+      ∙ sym (add_assoc y q (neg x)) ∙ ap (λ z. z + neg x) (sym h.1) ∙ add-neg x
+
+pub energy_append : (c : ℚ) (xs ys : List Inlet) →
+    energy c (xs ++ ys) ≡ energy c xs + energy c ys
+energy_append c xs ys = ap (λ t. capacity 𝟙 c * t) (append xs ys).1
+    ∙ mul-add (capacity 𝟙 c) (heat xs) (heat ys)
+
+pub mix_at : (c : ℚ) (xs : List Inlet) (t : ℚ) → Relation xs t →
+    Balance c xs [ (weight xs , t) ] 𝟘
+mix_at c xs t rel =
+    let same = sym rel.1 ∙ sym (add-zero (weight xs * t)) in
+    (sym (add-zero (weight xs)), ap (λ z. capacity 𝟙 c * z) same
+        ∙ sym (add-zero (energy c [ (weight xs , t) ])))
+
+-- A measurable positive flow gives a unique temperature. The inequality
+-- hypotheses only constrain positive-flow inlets, even below zero Celsius.
+pub mixing : (c lo hi : ℚ) (xs : List Inlet) →
+    𝟘 < c → Nonnegative xs → Within lo hi xs → 𝟘 < weight xs →
+    Relation (with-capacity (capacity 𝟙 c) xs) (mixture xs) ×
+    ((t : ℚ) → Relation (with-capacity (capacity 𝟙 c) xs) t → mixture xs ≡ t) ×
+    (lo ≤ mixture xs) × (mixture xs ≤ hi) ×
+    Balance c xs [ (weight xs , mixture xs) ] 𝟘
+mixing c lo hi xs hc n range active =
+    let d = capacity 𝟙 c in
+    let phase = same-phase d xs (positive-capacity 𝟙 c zero-lt-one hc) active in
+    let limits = bounds xs lo hi n range active in
+    (phase.0, (λ u rel. sym phase.1 ∙ unique (with-capacity d xs) u rel),
+      limits.0, limits.1, mix_at c xs (mixture xs) (conservation xs active))
+
+-- At zero total throughput an arbitrary label can balance, so no inlet
+-- reading or output temperature can be inferred from conservation alone.
+pub idle : (c : ℚ) (xs : List Inlet) → Nonnegative xs → weight xs ≡ 𝟘 →
+    (energy c xs ≡ 𝟘) × ((t : ℚ) → ¬ Relation xs t) ×
+    ((t : ℚ) → Balance c xs [ (𝟘 , t) ] 𝟘)
+idle c xs nonneg zero =
+    let facts = zero-weight xs nonneg zero in
+    let d = capacity 𝟙 c in
+    let empty = ap (λ z. d * z) facts.0 ∙ mul-zero d in
+    (empty, facts.2, λ t. (zero ∙ sym (add-zero 𝟘), empty ∙ sym
+        (add-zero (energy c [ (𝟘 , t) ]) ∙ ap (λ z. d * z) (add-zero (𝟘 * t) ∙ zero-mul t)
+           ∙ mul-zero d)))
+
+-- Explicit temperature change on a single stream. The flow and specific
+-- heat are unchanged. Q = (f / 1000) c (a - b), with no absolute value.
+port_energy : (c f t : ℚ) →
+    energy c [ (f , t) ] ≡ f * (capacity 𝟙 c * t)
+port_energy c f t = ap (λ z. capacity 𝟙 c * z) (add-zero (f * t))
+    ∙ mul_comm (capacity 𝟙 c) (f * t) ∙ mul_assoc f t (capacity 𝟙 c)
+    ∙ ap (λ z. f * z) (mul_comm t (capacity 𝟙 c))
+
+pub driver : (c f a b : ℚ) → Balance c [ (f , a) ] [ (f , b) ] (release f c a b)
+driver c f a b =
+    let d = capacity 𝟙 c in
+    let end = exchange b a (neg b) ∙ ap (λ z. a + z) (add-neg b) ∙ add-zero a in
+    (refl, port_energy c f a ∙ ap (λ z. f * (d * z)) (sym end)
+      ∙ ap (λ z. f * z) (mul-add d b (a - b)) ∙ mul-add f (d * b) (d * (a - b))
+      ∙ ap₂ ◌+◌ (sym (port_energy c f b)) (sym (scale-flow f c a b)))
+
+pub single_power : (c : ℚ) (xs ys : List Inlet) (p q : ℚ) →
+    Balance c xs ys p → Balance c xs ys q → p ≡ q
+single_power c xs ys p q a b =
+    let w = energy c ys in
+    cancel p q w (add_comm p w ∙ sym a.1 ∙ b.1 ∙ add_comm w q)
+
+pub driver_iff : (c f a b q : ℚ) →
+    Balance c [ (f , a) ] [ (f , b) ] q ↔ q ≡ release f c a b
+driver_iff c f a b q =
+    (λ h. single_power c [ (f , a) ] [ (f , b) ] q (release f c a b) h (driver c f a b),
+     λ e. rw e (driver c f a b))
+
+pub signed_power : (c f a b : ℚ) → 𝟘 < c → 𝟘 < f →
+    (b < a → 𝟘 < release f c a b) × (a < b → release f c a b < 𝟘) ×
+    (a ≡ b → release f c a b ≡ 𝟘)
+signed_power c f a b hc hf =
+    let q = release f c a b in
+    let pos = positive-capacity f c hf hc in
+    ((λ cold.
+       let cool = direction output f c a b pos cold in
+       let n : neg 𝟘 ≡ 𝟘 = sym (zero-add (neg 𝟘)) ∙ add-neg 𝟘 in
+       let e = ap (λ z. rate output q + z) (ap neg cool.1 ∙ n) ∙ add-zero (rate output q) in
+       subst (λ z. 𝟘 < z) (sym e ∙ (port-balance q).0) cool.0),
+     (λ hot le. (direction input f c a b pos hot).0
+         (≤_of_≡ _ _ (one-side output q le).1)),
+     λ same. ap (λ z. capacity f c * z) (ap (λ z. z - b) same ∙ add-neg b)
+          ∙ mul-zero (capacity f c))
+
+-- An extra term can appear without changing the ledger exactly when
+-- that term vanishes. This covers accidental duplication of a single
+-- branch even if the net power over all branches happens to be zero.
+pub extra_term : (c : ℚ) (xs ys : List Inlet) (q extra : ℚ) → Balance c xs ys q →
+    Balance c xs ys (q + extra) ↔ extra ≡ 𝟘
+extra_term c xs ys q extra ok =
+    (λ duplicate. cancel extra 𝟘 q
+      (add_comm extra q ∙ single_power c xs ys (q + extra) q duplicate ok ∙ sym (zero-add q)),
+     λ idle. rw (idle, add-zero q) ok)
+
+self_negative : (q : ℚ) → q ≡ neg q → q ≡ 𝟘
+self_negative q e =
+    let twice = ap (λ t. q + t) e ∙ add-neg q in
+    elim (≤_dec q 𝟘) [
+      inl h ↦ ≤_antisymm q 𝟘 h
+        (subst (λ z. 𝟘 ≤ z) (zero-add q)
+          (subst (λ z. z ≤ 𝟘 + q) twice (add_mono q 𝟘 q h)))
+    | inr h ↦
+        let nonneg = total q 𝟘 h in
+        ≤_antisymm q 𝟘
+          (subst (λ z. z ≤ 𝟘) (zero-add q)
+            (subst (λ z. 𝟘 + q ≤ z) twice (add_mono 𝟘 q q nonneg))) nonneg ]
+
+pub invalid_edits : (c : ℚ) (xs ys : List Inlet) (q : ℚ) →
+    Balance c xs ys q → q ≢ 𝟘 →
+    (¬ Balance c xs ys (neg q)) × (¬ Balance c xs ys (q + q))
+invalid_edits c xs ys q ok active =
+    ((λ wrong. active (self_negative q (single_power c xs ys q (neg q) ok wrong))),
+     λ duplicate. active ((extra_term c xs ys q q ok).0 duplicate))
+
+pub reversed_driver : (c f a b : ℚ) → 𝟘 < c → 𝟘 < f → b < a →
+    ¬ Balance c [ (f , a) ] [ (f , b) ] (release f c b a)
+reversed_driver c f a b hc hf cold =
+    let active = (signed_power c f a b hc hf).0 cold in
+    let wrong = (invalid_edits c [ (f , a) ] [ (f , b) ] (release f c a b)
+        (driver c f a b) (λ e. active (≤_of_≡ _ _ e))).0 in
+    rw (← swap-ends f c a b) wrong
+
+-- Serial composition requires every stream leaving the first block to
+-- enter the second block with the same actual mass rate and temperature.
+pub series : (c : ℚ) (xs mid ys : List Inlet) (p q : ℚ) →
+    Balance c xs mid p → Balance c mid ys q → Balance c xs ys (p + q)
+series c xs mid ys p q first second =
+    (first.0 ∙ second.0, first.1 ∙ ap (λ z. z + p) second.1
+        ∙ add_assoc (energy c ys) q p ∙ ap (λ z. energy c ys + z) (add_comm q p))
+
+-- Parallel composition retains each portion exactly once.
+pub parallel : (c : ℚ) (xs ys us vs : List Inlet) (p q : ℚ) →
+    Balance c xs ys p → Balance c us vs q →
+    Balance c (xs ++ us) (ys ++ vs) (p + q)
+parallel c xs ys us vs p q left right =
+    let a = energy c ys in
+    let b = energy c vs in
+    ((append xs us).0 ∙ ap₂ ◌+◌ left.0 right.0 ∙ sym (append ys vs).0,
+     energy_append c xs us ∙ ap₂ ◌+◌ left.1 right.1 ∙ add_assoc a p (b + q)
+       ∙ ap (λ t. a + t) (exchange p b q) ∙ sym (add_assoc a b (p + q))
+       ∙ ap (λ t. t + (p + q)) (sym (energy_append c ys vs)))
+
+-- The target list ys specifies each outlet's own mass flow and final
+-- temperature. Immediately after the fork every branch is still at t.
+abbrev pub fork : ℚ → List Inlet → List Inlet
+fork t [] = []
+fork t (y ∷ ys) = (y.0 , t) ∷ fork t ys
+
+fork_totals : (t : ℚ) (ys : List Inlet) →
+    weight (fork t ys) ≡ weight ys × heat (fork t ys) ≡ weight ys * t
+fork_totals t [] = (refl, sym (zero-mul t))
+fork_totals t (y ∷ ys) =
+    let ih = fork_totals t ys in
+    (ap (λ z. y.0 + z) ih.0, ap (λ z. y.0 * t + z) ih.1
+      ∙ ap₂ ◌+◌ (mul_comm y.0 t) (mul_comm (weight ys) t)
+      ∙ sym (mul-add t y.0 (weight ys)) ∙ mul_comm t (weight (y ∷ ys)))
+
+pub split_flow : (c f t : ℚ) (ys : List Inlet) → f ≡ weight ys →
+    Balance c [ (f , t) ] (fork t ys) 𝟘
+split_flow c f t ys full =
+    let sums = fork_totals t ys in
+    (add-zero f ∙ full ∙ sym sums.0,
+     ap (λ z. capacity 𝟙 c * z)
+       (add-zero (f * t) ∙ ap (λ z. z * t) full ∙ sym sums.1)
+       ∙ sym (add-zero (energy c (fork t ys))))
+
+abbrev pub branch_power : ℚ → ℚ → List Inlet → ℚ
+branch_power c t [] = 𝟘
+branch_power c t (y ∷ ys) = release y.0 c t y.1 + branch_power c t ys
+
+pub branch_balance : (c t : ℚ) (ys : List Inlet) →
+    Balance c (fork t ys) ys (branch_power c t ys)
+branch_balance c t [] = (refl, sym (add-zero (energy c [])))
+branch_balance c t (y ∷ ys) =
+    parallel c [ (y.0 , t) ] [ (y.0 , y.1) ] (fork t ys) ys
+      (release y.0 c t y.1) (branch_power c t ys)
+      (driver c y.0 t y.1) (branch_balance c t ys)
+
+-- Zero-power junctions disappear when their incident ledgers are joined.
+-- y.0 is the actual amount on branch y. Every branch may have a different
+-- target, including one above and one below the mixed inlet.
+pub mix_fork_drive : (c : ℚ) (xs ys : List Inlet) → 𝟘 < weight xs →
+    weight xs ≡ weight ys → Balance c xs ys (branch_power c (mixture xs) ys)
+mix_fork_drive c xs ys active full =
+    let f = weight xs in
+    let t = mixture xs in
+    let q = branch_power c t ys in
+    let mix = mix_at c xs t (conservation xs active) in
+    let branches = series c [ (f , t) ] (fork t ys) ys 𝟘 q
+          (split_flow c f t ys full) (branch_balance c t ys) in
+    let both = series c xs [ (f , t) ] ys 𝟘 (𝟘 + q) mix branches in
+    subst (Balance c xs ys) (zero-add (𝟘 + q) ∙ zero-add q) both
+
+-- Recombination after the branch drivers leaves a single equivalent
+-- endpoint change. This identity concerns net heat, not the two gross ports.
+pub recombine : (c : ℚ) (xs ys : List Inlet) → 𝟘 < weight xs →
+    weight xs ≡ weight ys →
+    branch_power c (mixture xs) ys ≡ release (weight xs) c (mixture xs) (mixture ys)
+recombine c xs ys active full =
+    let a = mixture xs in
+    let b = mixture ys in
+    let f = weight xs in
+    let q = release f c a b in
+    let endpoints = driver c f a b in
+    let start = ap (λ z. capacity 𝟙 c * z) (sym (conservation xs active).1 ∙ sym (add-zero (f * a))) in
+    let stop = ap (λ z. capacity 𝟙 c * z) (add-zero (f * b) ∙ ap (λ z. z * b) full
+          ∙ (conservation ys (subst (λ z. 𝟘 < z) full active)).1) in
+    single_power c xs ys (branch_power c a ys) q (mix_fork_drive c xs ys active full)
+      (full, start ∙ endpoints.1 ∙ ap (λ z. z + q) stop)
+
+-- Construct an actual ThermalTransfer plan from any number of waypoints,
+-- including changes of direction. No phase marker is crossed.
+abbrev pub stages : ℚ → ℚ → ℚ → List ℚ → ℚ → List Step
+stages c f a [] b = [ temperature f c a b ]
+stages c f a (p ∷ ps) b = temperature f c a p ∷ stages c f p ps b
+
+pub telescopes : (c f a : ℚ) (ps : List ℚ) (b : ℚ) →
+    total-release (stages c f a ps b) ≡ release f c a b
+telescopes c f a [] b = zero-add (release f c a b)
+telescopes c f a (p ∷ ps) b =
+    concatenate [ temperature f c a p ] (stages c f p ps b) 𝟘
+      ∙ ap₂ ◌+◌ (zero-add (release f c a p)) (telescopes c f p ps b)
+      ∙ split f c a p b
+
+-- Internal channels can be permuted, including in cyclic graphs. Compare
+-- multisets of edge IDs before looking up their (mass, temperature) data.
+-- A matching of numeric totals would not establish matched incidences.
+fold_totals : (xs : List Inlet) →
+    weight xs ≡ foldr (λ p w. p.0 + w) 𝟘 xs ×
+    heat xs ≡ foldr (λ p e. p.0 * p.1 + e) 𝟘 xs
+fold_totals [] = (refl, refl)
+fold_totals (x ∷ xs) =
+    let tail = fold_totals xs in
+    (ap (λ w. x.0 + w) tail.0, ap (λ e. x.0 * x.1 + e) tail.1)
+
+permuted : (c : ℚ) (xs ys : List Inlet) → Perm xs ys →
+    weight xs ≡ weight ys × energy c xs ≡ energy c ys
+permuted c xs ys p =
+    let mass = Perm.foldr-eq ℚ_set (λ a w. a.0 + w)
+          (λ a b w. exchange a.0 b.0 w) p 𝟘 in
+    let power = Perm.foldr-eq ℚ_set (λ a e. a.0 * a.1 + e)
+          (λ a b e. exchange (a.0 * a.1) (b.0 * b.1) e) p 𝟘 in
+    ((fold_totals xs).0 ∙ mass ∙ sym (fold_totals ys).0,
+      ap (λ e. capacity 𝟙 c * e) ((fold_totals xs).1 ∙ power ∙ sym (fold_totals ys).1))
+
+pub record Node (E : Type 0) : Type 0 where
+  pub incoming : List E
+  pub outgoing : List E
+  pub power : ℚ
+
+mod _ {E : Type 0} where
+  abbrev pub inputs : List (Node E) → List E
+  inputs [] = []
+  inputs (n ∷ ns) = n.incoming ++ inputs ns
+
+  abbrev pub outputs : List (Node E) → List E
+  outputs [] = []
+  outputs (n ∷ ns) = n.outgoing ++ outputs ns
+
+  abbrev pub net : List (Node E) → ℚ
+  net [] = 𝟘
+  net (n ∷ ns) = n.power + net ns
+
+  mod _ (c : ℚ) (edge : E → Inlet) where
+    abbrev pub Local : List (Node E) → Type 0
+    Local [] = Unit
+    Local (n ∷ ns) =
+        Balance c (map edge n.incoming) (map edge n.outgoing) n.power × Local ns
+
+    pub sum_nodes : (ns : List (Node E)) → Local ns →
+        Balance c (map edge (inputs ns)) (map edge (outputs ns)) (net ns)
+    sum_nodes [] ok = (refl, sym (add-zero (energy c [])))
+    sum_nodes (n ∷ ns) ok =
+        rw (map-append edge n.incoming (inputs ns), map-append edge n.outgoing (outputs ns))
+          (parallel c (map edge n.incoming) (map edge n.outgoing)
+            (map edge (inputs ns)) (map edge (outputs ns)) n.power (net ns)
+            ok.0 (sum_nodes ns ok.1))
+
+    grouped : (all external internal : List E) → Perm all (external ++ internal) →
+        weight (map edge all) ≡ weight (map edge external) + weight (map edge internal) ×
+        energy c (map edge all) ≡ energy c (map edge external) + energy c (map edge internal)
+    grouped all external internal wiring =
+        let pair = permuted c (map edge all) (map edge (external ++ internal))
+              (Perm.map edge wiring) in
+        let join = map-append edge external internal in
+        (pair.0 ∙ ap weight join ∙ (append (map edge external) (map edge internal)).0,
+         pair.1 ∙ ap (energy c) join ∙ energy_append c (map edge external) (map edge internal))
+
+    -- Give each physical internal connection one ID occurrence in inside.
+    -- Each permutation accounts for every occurrence on its respective
+    -- side. The same lookup is used by the source and the destination.
+    pub internal_edges : (ns : List (Node E)) (before after inside : List E) →
+        Local ns → Perm (inputs ns) (before ++ inside) → Perm (outputs ns) (after ++ inside) →
+        Balance c (map edge before) (map edge after) (net ns)
+    internal_edges ns before after inside ok feeds draws =
+        let all = sum_nodes ns ok in
+        let i = grouped (inputs ns) before inside feeds in
+        let o = grouped (outputs ns) after inside draws in
+        let x = map edge before in
+        let y = map edge after in
+        let z = map edge inside in
+        let q = net ns in
+        (cancel (weight x) (weight y) (weight z) (sym i.0 ∙ all.0 ∙ o.0),
+         cancel (energy c x) (energy c y + q) (energy c z)
+          (sym i.1 ∙ all.1 ∙ ap (λ a. a + q) o.1
+            ∙ add_assoc (energy c y) (energy c z) q
+            ∙ ap (λ a. energy c y + a) (add_comm (energy c z) q)
+            ∙ sym (add_assoc (energy c y) q (energy c z))))
+
+    pub closed_loop : (ns : List (Node E)) → Local ns → Perm (inputs ns) (outputs ns) →
+        net ns ≡ 𝟘
+    closed_loop ns ok closed =
+        let h = internal_edges ns [] [] (outputs ns) ok closed Perm.rfl in
+        single_power c [] [] (net ns) 𝟘 h (refl, sym (add-zero (energy c [])))
+
+-- One kg/s at -10 C and three kg/s at 50 C mix to 35 C. At c = 1,
+-- cooling 2.5 kg/s to 25 C gives +25 kDTU/s and heating 1.5 kg/s to
+-- 45 C gives -15 kDTU/s. The signed total is +10. The examples below
+-- disprove reversing the net sign, adding the two magnitudes, duplicating
+-- the net power, and charging the full inlet flow for each branch.
+mod _ where
+  unfolding computes
+  abbrev incomingPair : List Inlet
+  incomingPair = [ (nat 1000 , neg (nat 10)), (nat 3000 , nat 50) ]
+
+  abbrev outgoingPair : List Inlet
+  outgoingPair = [ (nat 2500 , nat 25), (nat 1500 , nat 45) ]
+
+  pub mixed_example :
+      mixture incomingPair ≡ nat 35 ×
+      release (nat 2500) 𝟙 (nat 35) (nat 25) ≡ nat 25 ×
+      release (nat 1500) 𝟙 (nat 35) (nat 45) ≡ neg (nat 15) ×
+      branch_power 𝟙 (mixture incomingPair) outgoingPair ≡ nat 10 ×
+      Balance 𝟙 incomingPair outgoingPair (nat 10)
+  mixed_example =
+      let ok = mix_fork_drive 𝟙 incomingPair outgoingPair (λ h. h) (sound refl) in
+      let q : branch_power 𝟙 (mixture incomingPair) outgoingPair ≡ nat 10 = sound refl in
+      (sound refl, sound refl, sound refl, q, subst (Balance 𝟙 incomingPair outgoingPair) q ok)
+
+  abbrev overcount : ℚ
+  overcount = release (weight incomingPair) 𝟙 (nat 35) (nat 25)
+            + release (weight incomingPair) 𝟙 (nat 35) (nat 45)
+
+  pub counterexamples :
+      (¬ Balance 𝟙 incomingPair outgoingPair (neg (nat 10))) ×
+      (¬ Balance 𝟙 incomingPair outgoingPair (nat 10 + nat 10)) ×
+      (¬ Balance 𝟙 incomingPair outgoingPair (nat 25 + nat 15)) ×
+      overcount ≡ 𝟘 × (¬ Balance 𝟙 incomingPair outgoingPair overcount)
+  counterexamples =
+      let ok = mixed_example.4 in
+      let nonzero : 𝟘 < nat 10 = λ h. h in
+      let wrong = invalid_edits 𝟙 incomingPair outgoingPair (nat 10) ok
+            (λ e. nonzero (≤_of_≡ _ _ e)) in
+      let strict : nat 10 < nat 25 + nat 15 = λ h. h in
+      let zero : overcount ≡ 𝟘 = sound refl in
+      (wrong.0, wrong.1, (λ h. strict (≤_of_≡ _ _
+        (single_power 𝟙 incomingPair outgoingPair (nat 25 + nat 15) (nat 10) h ok))),
+       zero, λ h. nonzero (≤_of_≡ _ _
+         (single_power 𝟙 incomingPair outgoingPair (nat 10) overcount ok h ∙ zero)))

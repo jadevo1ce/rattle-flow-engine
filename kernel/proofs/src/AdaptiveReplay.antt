@@ -1,0 +1,331 @@
+-- Component reuse when a proposal reads the remaining node allowance.
+-- The base task identifies the solver, mode and all non-budget inputs as in
+-- BudgetReplay. A disabled lookup (including a previous refusal) is a miss.
+use Flow.BudgetReplay as B
+from Flow.BudgetReplay use Budget, Job, Entry, Answer, pending, solved,
+    Publication, release, retry, Fits, Valid, debit, Origin, Repeatable
+from Prim.Native.Nat use ℕ
+from native.Decide use ℕ_discrete, dec_le
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌≢◌
+from std.Logic.Dec use and
+from std.Path use refl, ap, ap₂, fun_ext, sym, subst, ◌≡◌, ◌∙◌
+
+pub data Policy : Type 0 where
+  stable : Policy
+  nodes : Policy
+  both : Policy
+
+-- A constant suffix models an absent budget field. Other cases use the
+-- balance immediately BEFORE this component, never the frame's limit.
+abbrev pub stamp : Policy → Budget → Budget
+stamp stable b = (0,0)
+stamp nodes b = (b.0,0)
+stamp both b = b
+
+-- Give the implementation's one-argument function, including the choice
+-- of proposals, their actual charge and their visible representative.
+-- No agreement between different integer allowances is required.
+abbrev pub ByNodes : {A : Type 0} → (Budget → Answer A) → Type 0
+ByNodes {A} cold = (f : ℕ → Answer A) × ((b : Budget) → cold b ≡ f b.0)
+
+abbrev pub Supports : {A : Type 0} → Policy → (Budget → Answer A) → Type 0
+Supports stable cold = Repeatable cold
+Supports nodes cold = ByNodes cold
+Supports both cold = Unit
+
+-- The stored tag belongs to the SAME invocation that produced the entry.
+-- An existential Origin without this link would allow stale costs to be
+-- relabelled with the current allowance.
+abbrev pub Written : {K A : Type 0} → Policy → Budget → (j : Job K A)
+    (candidate : Option (Entry K A)) → Origin j candidate → Type 0
+Written p saved j none origin = Unit
+Written p saved j (some e) origin =
+    (same : e.task ≡ j.task) → stamp p (origin same).0 ≡ saved
+
+pub record Component (K A : Type 0) : Type 0 where
+  pub job : Job K A
+  pub policy : Policy
+  pub saved : Budget
+  pub allowed : Bool
+
+abbrev pub Ready : {K A : Type 0} → Component K A → Type 0
+Ready c = Supports c.policy c.job.cold ×
+    (fromCache : Origin c.job c.job.cached) × Written c.policy c.saved c.job c.job.cached fromCache
+
+-- A valid job whose cold code is independent of the probe balance can
+-- never charge a probe. Evaluate the same node-only function at zero.
+pub noProbes : {K A : Type 0} (j : Job K A) → ByNodes j.cold →
+    (old cost : Budget) (a : A) → j.cold old ≡ solved cost a → cost.1 ≡ 0
+noProbes j law old cost a solvedAt =
+    let z : Budget = (old.0,0) in
+    let eq = law.1 z ∙ sym (law.1 old) ∙ solvedAt in
+    let valid : Fits cost z = subst (Valid z) eq (j.valid z) in
+    omega only valid.1
+
+-- A fixed job may cross budgets. For the other two policies equality is
+-- derived by evaluation at equal inputs, rather than by Repeatable.
+pub transfer : {A : Type 0} (p : Policy) (cold : Budget → Answer A) → Supports p cold →
+    (old now cost : Budget) (a : A) → stamp p old ≡ stamp p now →
+    cold old ≡ solved cost a → Fits cost now → cold now ≡ solved cost a
+transfer stable cold law old now cost a _ observed fit = law old now cost a observed fit
+transfer nodes cold law old now cost a same observed fit =
+    law.1 now ∙ ap law.0 (ap (λ t. t.0) (sym same)) ∙ sym (law.1 old) ∙ observed
+transfer both cold law old now cost a same observed fit = ap cold (sym same) ∙ observed
+
+unfoldable pub equalStamp : (s t : Budget) → Dec (s ≡ t)
+equalStamp s t = elim (and (ℕ_discrete s.0 t.0) (ℕ_discrete s.1 t.1)) [
+    yes h ↦ yes (λ i. (h.0 i,h.1 i))
+  | no bad ↦ no (λ e. bad (ap (λ a. a.0) e,ap (λ a. a.1) e)) ]
+
+abbrev pub filter : {K A : Type 0} → Bool → Budget → Budget → Option (Entry K A) → Option (Entry K A)
+filter allow saved wanted entry = elim allow [
+    false ↦ none
+  | true ↦ elim (equalStamp saved wanted) [ yes h ↦ entry | no bad ↦ none ] ]
+
+abbrev pub candidate : {K A : Type 0} → Component K A → Budget → Option (Entry K A)
+candidate c left = filter c.allowed c.saved (stamp c.policy left) c.job.cached
+
+pub refused : {K A : Type 0} (c : Component K A) (left : Budget) →
+    c.saved ≢ stamp c.policy left → candidate c left ≡ none
+refused c left h = discard c.allowed (equalStamp c.saved (stamp c.policy left))
+  where
+    discard : (allow : Bool) (d : Dec (c.saved ≡ stamp c.policy left)) →
+        (elim allow [ false ↦ none | true ↦ elim d [ yes _ ↦ c.job.cached | no _ ↦ none ] ]) ≡ none
+    discard false _ = refl
+    discard true (yes ok) = absurd (h ok)
+    discard true (no _) = refl
+
+mod _ {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y)) where
+  -- The suffix gate precedes the original key and two affordability tests.
+  -- A stale task or an excessive charge always causes a fresh computation.
+  matching : (p : Policy) (j : Job K A) (left saved : Budget) (e : Option (Entry K A)) →
+      Supports p j.cold → (source : Origin j e) → Written p saved j e source →
+      saved ≡ stamp p left → B.probe equal j left e ≡ j.cold left
+  unfolding B.probe
+  matching p j left saved none law source written same = refl
+  matching p j left saved (some e) law source written same =
+      elim (and (equal e.task j.task) (B.fits e.cost left)) [
+        no bad ↦ B.miss equal j left e bad
+      | yes ok ↦ let before = source ok.0 in
+          B.hit equal j left e ok ∙ sym (transfer p j.cold law before.0 left e.cost e.payload
+            (written ok.0 ∙ same) before.1 ok.1) ]
+
+  abbrev pub choose : Bool → Component K A → Budget → Answer A
+  choose false c left = c.job.cold left
+  choose true c left = B.probe equal c.job left (candidate c left)
+
+  pub once : (c : Component K A) → Ready c → (left : Budget) →
+      choose true c left ≡ c.job.cold left
+  unfolding B.probe
+  once c valid left = test c.allowed (equalStamp c.saved (stamp c.policy left))
+    where
+      test : (allow : Bool) (d : Dec (c.saved ≡ stamp c.policy left)) →
+          B.probe equal c.job left (elim allow [
+            false ↦ none | true ↦ elim d [ yes _ ↦ c.job.cached | no _ ↦ none ] ]) ≡ c.job.cold left
+      test false _ = refl
+      test true (no _) = refl
+      test true (yes ok) = matching c.policy c.job left c.saved c.job.cached valid.0 valid.1 valid.2 ok
+
+  pub valid : (warm : Bool) (c : Component K A) (left : Budget) → Valid left (choose warm c left)
+  valid false c left = c.job.valid left
+  valid true c left = B.probeValid equal c.job left (candidate c left)
+
+  pub refresh : (c : Component K A) (left : Budget) → c.saved ≢ stamp c.policy left →
+      choose true c left ≡ c.job.cold left
+  unfolding B.probe
+  refresh c left bad = rw (refused c left bad) refl
+
+-- The trace is for the proof. It retains all inputs and answers before
+-- BudgetReplay.proceed hides a solved prefix on the first pending job.
+abbrev pub Steps : Type 0 → Type 0
+Steps A = List (Budget × Answer A)
+
+abbrev pub Batch : Type 0 → Type 0
+Batch A = Steps A × Publication A
+
+abbrev pub jobs : {K A : Type 0} → List (Component K A) → List (Job K A)
+jobs [] = []
+jobs (c ∷ cs) = c.job ∷ jobs cs
+
+abbrev pub Prepared : {K A : Type 0} → List (Component K A) → Type 0
+Prepared [] = Unit
+Prepared (c ∷ cs) = Ready c × Prepared cs
+
+abbrev suffix : {A : Type 0} → Budget → Answer A → (Budget → Batch A) → Steps A
+suffix left (pending _) next = []
+suffix left (solved cost _) next = (next (debit left cost)).0
+
+abbrev advance : {A : Type 0} → Budget → Answer A → (Budget → Batch A) → Batch A
+advance left answer next =
+    ((left,answer) ∷ suffix left answer next, B.proceed left answer (λ b. (next b).1))
+
+mod _ {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y)) where
+  unfoldable pub run : Bool → List (Component K A) → Budget → Batch A
+  run warm [] left = ([],release [] left)
+  run warm (c ∷ cs) left = advance left (choose equal warm c left) (run warm cs)
+
+  -- The equality retains intermediate balances even if a later component
+  -- is pending. In particular a saved answer cannot grant extra nodes.
+  pub identical : (cs : List (Component K A)) → Prepared cs → (left : Budget) →
+      run true cs left ≡ run false cs left
+  unfolding run
+  identical [] prep left = refl
+  identical (c ∷ cs) prep left =
+      ap₂ (advance left) (once equal c prep.0 left) (fun_ext (identical cs prep.1))
+
+  pub cold : (cs : List (Component K A)) (left : Budget) →
+      (run false cs left).1 ≡ B.publish equal false (jobs cs) left
+  unfolding run B.publish
+  cold [] left = refl
+  cold (c ∷ cs) left = ap (B.proceed left (c.job.cold left)) (fun_ext (cold cs))
+
+  pub samePublication : (cs : List (Component K A)) → Prepared cs → (left : Budget) →
+      (run true cs left).1 ≡ B.publish equal false (jobs cs) left
+  samePublication cs prep left = ap (λ b. b.1) (identical cs prep left) ∙ cold cs left
+
+  pub accounted : (cs : List (Component K A)) → Prepared cs → (left : Budget) →
+      B.Accounted left (run true cs left).1
+  accounted cs prep left = subst (B.Accounted left) (sym (samePublication cs prep left))
+      (B.sharedBudget equal false (jobs cs) left)
+
+-- A write records the pre-debit balance of the invocation that actually
+-- returned the solved answer. Pending outcomes have no write constructor.
+abbrev pub save : {K A : Type 0} → Job K A → Policy → Budget → Budget → A → Component K A
+save j p before cost a = record {
+    job = record j { cached = some (record { task = j.task; cost = cost; payload = a; }); };
+    policy = p;
+    saved = stamp p before;
+    allowed = true;
+  }
+
+pub stored : {K A : Type 0} (j : Job K A) (p : Policy) (before cost : Budget) (a : A) →
+    Supports p j.cold → j.cold before ≡ solved cost a → Ready (save j p before cost a)
+stored j p before cost a law eq = (law,(λ _. (before,eq)),λ _. refl)
+
+pub renewed : {K A : Type 0} (equal : (x y : K) → Dec (x ≡ y))
+    (c : Component K A) (left cost : Budget) (a : A) → Ready c →
+    choose equal true c left ≡ solved cost a → Ready (save c.job c.policy left cost a)
+renewed equal c left cost a ready solvedAt =
+    stored c.job c.policy left cost a ready.0 (sym (once equal c ready left) ∙ solvedAt)
+
+-- Example family: at a cutover the proposal is allowed to use a longer
+-- path even when the public value is unchanged. The generic fixed solver
+-- implements each chosen workload with the original refusal semantics.
+abbrev pub price : ℕ → ℕ → ℕ → ℕ → ℕ
+price threshold small large n = elim (dec_le threshold n) [ yes _ ↦ large | no _ ↦ small ]
+
+abbrev pub work : ℕ → ℕ → ℕ → ℕ → Answer ℕ
+work threshold small large n =
+    B.fixed (price threshold small large n,0) 17 (n,0)
+
+pub validLift : (n k : ℕ) (a : Answer ℕ) → Valid (n,0) a → Valid (n,k) a
+validLift n k (pending used) ok = ok
+validLift n k (solved cost a) ok = (ok.0,omega only ok.1)
+
+abbrev pub changing : ℕ → ℕ → ℕ → Job ℕ ℕ
+changing threshold small large = record {
+    task = 1;
+    cached = none;
+    cold = λ b. work threshold small large b.0;
+    valid = λ b. validLift b.0 b.1 (work threshold small large b.0)
+      (B.fixedValid (price threshold small large b.0,0) 17 (b.0,0));
+  }
+
+abbrev pub last : Component ℕ ℕ
+last = record {
+    job = record { task = 2; cached = none;
+      cold = B.fixed (2,0) 23; valid = B.fixedValid (2,0) 23; };
+    policy = stable; saved = (0,0); allowed = true;
+  }
+
+pub lastReady : Ready last
+lastReady = (B.repeatFixed (2,0) 23,tt,tt)
+
+-- BudgetReplay's two-job example. The old answer used one node at
+-- balance one. At three nodes the fresh charge is two, leaving only
+-- one for the second component. A cost-only hit would wrongly finish.
+abbrev pub adaptive : Component ℕ ℕ
+adaptive = save (changing 3 1 2) nodes (1,0) (1,0) 17
+
+abbrev pub water : Component ℕ ℕ
+water = save (changing 12 3 12) nodes (11,11) (3,0) 17
+
+abbrev pub spent : Answer ℕ → ℕ
+spent (pending n) = n
+spent (solved c a) = c.0
+
+mod _ where
+  unfolding B.fixed B.fits dec_le and ℕ_discrete equalStamp B.publish B.probe B.proceed B.prepend run
+
+  pub source : Ready adaptive
+  source = stored (changing 3 1 2) nodes (1,0) (1,0) 17 (work 3 1 2,λ _. refl) refl
+
+  pub notRepeatable : ¬ Repeatable adaptive.job.cold
+  notRepeatable repeatable =
+      let e : 2 ≡ 1 = ap spent (repeatable (1,0) (3,0) (1,0) 17 refl (omega,omega)) in
+      omega only e
+
+  pub oldRelease : B.publish ℕ_discrete true [ adaptive.job,last.job ] (3,0)
+      ≡ release [ (17,(1,0),3),(23,(2,0),2) ] (0,0)
+  oldRelease = refl
+
+  pub corrected : (run ℕ_discrete true [ adaptive,last ] (3,0)).1 ≡ retry 3 3
+  corrected = samePublication ℕ_discrete [ adaptive,last ] (source,(lastReady,tt)) (3,0) ∙ refl
+
+  pub correctionTrace : (run ℕ_discrete true [ adaptive,last ] (3,0)).0 ≡
+      [ ((3,0),solved (2,0) 17), ((1,0),pending 1) ]
+  correctionTrace = refl
+
+  -- Reproduce only the observed charges at 11 and 12. The rest of this
+  -- example's family is not a claim about the implementation's search.
+  pub waterReady : Ready water
+  waterReady = stored (changing 12 3 12) nodes (11,11) (3,0) 17 (work 12 3 12,λ _. refl) refl
+
+  pub oldWater : B.publish ℕ_discrete true [ water.job ] (12,12)
+      ≡ release [ (17,(3,0),12) ] (9,12)
+  oldWater = refl
+
+  pub waterMiss : candidate water (12,12) ≡ none
+  waterMiss = refl
+
+  pub waterCorrected : (run ℕ_discrete true [ water ] (12,12)).1
+      ≡ release [ (17,(12,0),12) ] (0,12)
+  waterCorrected = samePublication ℕ_discrete [ water ] (waterReady,tt) (12,12) ∙ refl
+
+  -- A different frame limit can nevertheless leave exactly 11 nodes.
+  -- The first component spends two. Its debit, not the original 13,
+  -- supplies the next key. Probe capacity differs, at no probe cost.
+  pub waterHit : candidate water (debit (13,13) (2,0)) ≡ water.job.cached
+  waterHit = refl
+
+  pub shifted : (run ℕ_discrete true [ last,water ] (13,13)).1
+      ≡ release [ (23,(2,0),13),(17,(3,0),11) ] (8,13)
+  shifted = samePublication ℕ_discrete [ last,water ] (lastReady,(waterReady,tt)) (13,13) ∙ refl
+
+  -- Probe cost zero alone is insufficient if inspecting the allowance
+  -- changes the search. Include both balances in that case.
+  abbrev readsProbes : Job ℕ ℕ
+  readsProbes = record {
+      task = 3; cached = none;
+      cold = λ b. B.fixed (price 1 1 2 b.1,0) 17 (b.0,0);
+      valid = λ b. validLift b.0 b.1 (B.fixed (price 1 1 2 b.1,0) 17 (b.0,0))
+          (B.fixedValid (price 1 1 2 b.1,0) 17 (b.0,0));
+    }
+
+  abbrev full : Component ℕ ℕ
+  full = save readsProbes both (2,0) (1,0) 17
+
+  pub bothNeeded : ¬ ByNodes readsProbes.cold
+  bothNeeded factor =
+      let e : 1 ≡ 2 = ap spent (factor.1 (2,0) ∙ sym (factor.1 (2,1))) in omega only e
+
+  pub fullReplay : (run ℕ_discrete true [ full ] (2,1)).1 ≡ release [ (17,(2,0),2) ] (0,1)
+  fullReplay = samePublication ℕ_discrete [ full ] (stored readsProbes both (2,0) (1,0) 17 tt refl,tt)
+      (2,1) ∙ refl
+
+  pub fixedHit : candidate (save last.job stable (13,13) (2,0) 23) (2,0)
+      ≡ some (record { task = 2; cost = (2,0); payload = 23; })
+  fixedHit = refl

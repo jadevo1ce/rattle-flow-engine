@@ -1,0 +1,635 @@
+-- Bounds for back substitution when only the original system and
+-- a verified solution are available. There is no assumption here
+-- about the basis order or cost counters supplied by a device.
+use Flow.StepGapChecked as X
+use Flow.SparseBack as K
+use Flow.SparseWords as W
+use Flow.SparseSchedule as S
+use Flow.SparsePlan as P
+use Flow.SparseDivision as D
+use Flow.SparseForward as F
+use Flow.SparseReceipt as R
+use Flow.SparseScaling as A
+use Flow.BasisEntries as H
+use SparseWideSpec.Forward as U
+use SparseWideSpec.Cell as C
+from native.List use length
+use Flow.EuclidBlockMeter as M
+use Flow.EuclidPlanChecked as E
+use Flow.RationalGcd as G
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌+◌, ◌*◌, ◌∣◌, ◌%◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+use native.Nat as N
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right, gcd-dvd_left, dvd-gcd
+from native.Decide use ℕ_discrete, dec_lt
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff
+use native.Int as Z
+from native.Int use ℤ, 𝟘, 𝟙, of_nat, nat_abs, linear,
+    ◌*◌ as ◌*ᶻ◌, ◌+◌ as ◌+ᶻ◌, ◌<◌ as ◌<ᶻ◌
+from std.Bool use decide, true, false, cond
+from std.Option use none, some, bind-eq-some_iff
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ap, ap₂, refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- Reusing the exact Euclidean trace after multiplying BOTH operands
+-- by a common positive integer charges exactly the same divisions.
+pub scaled : (checks a b d q f : ℕ) → 0 < d → a ≡ d * q → b ≡ d * f →
+    G.Reached checks q f (gcd q f) → G.Reached checks a b (gcd a b)
+scaled checks a b d q f pos left right h =
+    let run = M.scale d pos h.2 in
+    let done : E.Steps a b h.0 (d * gcd q f) 0 =
+         subst (E.Steps a b h.0 (d * gcd q f)) (N.mul-zero d)
+           (rw (left,right) run) in
+    let x = d * gcd q f in
+    let end = N.dvd_antisymm (dvd-gcd x x 0 (N.dvd_refl x) (N.dvd-zero x))
+                              (gcd-dvd_left x 0) ∙ E.invariant done in
+    (h.0,h.1,subst (λ x. E.Steps a b h.0 x 0) end done)
+
+pub measured : (a b d q f : ℕ) → 0 < d → a ≡ d * q → b ≡ d * f →
+    f < K.base → G.Reached 2561 a b (gcd a b)
+measured a b d q f pos left right bound =
+    scaled 2561 a b d q f pos left right (W.steps q f bound)
+
+-- For a nonzero residual, use both signed quotient identities.
+-- The raw diagonal may be very large. Only the multiplier of the
+-- current denominator, after removing the common factor, must fit.
+pub charge : (p z f q : ℤ) → z ≢ 𝟘 → S.Quotients p z f q → S.Fits K.base f →
+    G.Reached 2561 (nat_abs z) (nat_abs p) (gcd (nat_abs z) (nat_abs p))
+charge p z f q ne receipt size = elim receipt [
+    inl skipped ↦ absurd (ne skipped.0)
+  | inr h ↦
+       let d = h.0 in
+       let nz : d ≢ 𝟘 = elim h.2 [
+           inl pos ↦ S.positive-nz _ pos.1
+         | inr neg ↦ λ e. omega only (linear,neg.1,e) ] in
+       let left = ap nat_abs (sym h.4) ∙ Z.nat_abs-mul _ _ ∙ N.mul_comm _ _ in
+       let right = ap nat_abs (sym h.3) ∙ Z.nat_abs-mul _ _ ∙ N.mul_comm _ _ in
+       measured _ _ _ _ _ (Z.nat_abs-pos nz) left right size ]
+
+pub payable : (c : D.Call) → D.Valid c → (u v : D.Mode) (p z f q : ℤ) →
+    p ≢ 𝟘 → K.pair p z ≡ (f,q) → S.Fits K.base f →
+    D.backward c u v p z ≡ some (f,q)
+payable c valid u v p z f q nz eq size =
+    let r = subst (λ x. K.Reduced p z x.0 x.1) eq (K.reduced p z nz) in
+    elim (Z.ℤ_discrete z 𝟘) [
+       yes zero-z ↦
+         let hit = ap (D.backward c u v p) zero-z ∙ D.idle c u v p in
+         hit ∙ ap some (sym (K.replay c valid u v p z _ _ nz hit) ∙ eq)
+     | no active ↦
+         let g = gcd (nat_abs z) (nat_abs p) in
+         let pos = N.pos_of_dvd_of_pos (gcd-dvd_right (nat_abs z) _) (Z.nat_abs-pos nz) in
+         let ok = charge p z f q active r.0 size in
+         let ack = (D.permitted c valid z p g).1 (pos,(ok.0,omega only ok.1,ok.2)) in
+         let run = (D.scale c valid u v p z g active nz ack).0 in
+         run ∙ ap some (sym (K.replay c valid u v p z _ _ nz run) ∙ eq) ]
+
+-- A solved suffix agrees with the verified answer by cross-products.
+-- The as yet unsolved coordinates of s are logically zero.
+abbrev pub Agrees : ℕ → ℕ → S.State → S.State → Type 0
+Agrees n i s y = (j : ℕ) → i ≤ j → j < n → s.x j *ᶻ y.d ≡ y.x j *ᶻ s.d
+
+pub dot : (k : ℕ) (r x y : S.Vec) (d : ℤ) →
+    ((j : ℕ) → j < k → r j *ᶻ x j ≡ r j *ᶻ (y j *ᶻ d)) →
+    S.int-dot k r x ≡ S.int-dot k r y *ᶻ d
+dot zero r x y d h = sym (Z.zero-mul _)
+dot (suc k) r x y d h =
+    ap₂ ◌+ᶻ◌ (h k omega ∙ sym (Z.mul_assoc _ _ _))
+       (dot k r x y d (λ j hj. h j (omega only hj))) ∙ sym (Z.add-mul _ _ _)
+
+-- At row i, residual * D = diagonal * (Y[i] * d).
+pub balance : (n i : ℕ) (a : P.Matrix) (s y : S.State) →
+    i < n → S.Triangle n a → S.Partial n (suc i) a s →
+    S.IntegerRows n a y → Agrees n (suc i) s y →
+    S.remainder n i a s *ᶻ y.d ≡ a i i *ᶻ (y.x i *ᶻ s.d)
+balance n i a s y hi triangle before checked same =
+    let z = S.remainder n i a s in let r = a i in let b = r n in
+    let u = S.int-dot n r s.x in let q = y.x i *ᶻ s.d in
+    let v = S.push i s y.d q in
+    let columns : (j : ℕ) → j < n → r j *ᶻ v.x j ≡ r j *ᶻ (y.x j *ᶻ s.d) =
+          λ j hj. elim (dec_lt j i) [
+             yes lt ↦ rw ((triangle i hi).1 j lt,Z.zero-mul _,Z.zero-mul _) refl
+           | no ge ↦ elim (ℕ_discrete j i) [
+               yes e ↦ rw ((eqb-eq-true_iff j i).1 e,e) refl
+             | no ne ↦ rw ((eqb-eq-false_iff j i).1 ne)
+                  (ap (r j *ᶻ◌) (S.rescaled n s y.d j before.1 hj
+                              ∙ same j (omega only (ge,ne)) hj)) ] ] in
+    let changed = S.pushed-dot n i s y.d q r before.1 (before.2 i omega) hi in
+    let lhs : u *ᶻ y.d +ᶻ r i *ᶻ q ≡ (b *ᶻ s.d) *ᶻ y.d =
+        sym changed ∙ dot n r v.x y.x s.d columns ∙ ap (◌*ᶻ s.d) (checked i hi)
+               ∙ Z.mul_right_comm _ _ _ in
+    let scan = S.residual n n r s (b *ᶻ s.d) before.1 omega in
+    let rhs = sym (Z.add-mul z u y.d) ∙ ap (◌*ᶻ y.d) scan in
+    omega only (linear,lhs,rhs)
+
+pub agree-step : (n i : ℕ) (a : P.Matrix) (s y : S.State) (f q : ℤ) →
+    i < n → S.Triangle n a → S.Partial n (suc i) a s →
+    S.IntegerRows n a y → Agrees n (suc i) s y →
+    S.Quotients (a i i) (S.remainder n i a s) f q →
+    Agrees n i (S.push i s f q) y
+agree-step n i a s y f q hi triangle before checked same quot =
+    let p = a i i in let z = S.remainder n i a s in
+    let qr = S.quotients p z f q quot in
+    let link = balance n i a s y hi triangle before checked same in
+    let current : q *ᶻ y.d ≡ y.x i *ᶻ (s.d *ᶻ f) = Z.eq_of_mul-eq-mul_left (triangle i hi).0
+          (sym (Z.mul_assoc p q y.d) ∙ ap (◌*ᶻ y.d) qr.1 ∙ Z.mul_right_comm z f y.d
+            ∙ ap (◌*ᶻ f) link ∙ Z.mul_assoc p _ _ ∙ ap (p *ᶻ◌) (Z.mul_assoc _ _ _)) in
+    λ j ge hj. elim (ℕ_discrete j i) [
+       yes e ↦ rw ((eqb-eq-true_iff j i).1 e,e) current
+     | no ne ↦ rw ((eqb-eq-false_iff j i).1 ne)
+         (ap (◌*ᶻ y.d) (S.rescaled n s f j before.1 hj) ∙ Z.mul_right_comm _ _ _
+          ∙ ap (◌*ᶻ f) (same j (omega only (ge,ne)) hj) ∙ Z.mul_assoc _ _ _) ]
+
+abbrev pub Clear : ℕ → S.State → Type 0
+Clear i s = (j : ℕ) → j < i → s.x j ≡ 𝟘
+
+pub clear-step : (n i : ℕ) (a : P.Matrix) (s : S.State) (f q : ℤ) →
+    i < n → S.Partial n (suc i) a s → Clear i (S.push i s f q)
+clear-step n i a s f q hi before j lt =
+    rw ((eqb-eq-false_iff j i).1 (λ e. omega only (lt,e)))
+       (S.rescaled n s f j before.1 (omega only (lt,hi))
+         ∙ ap (◌*ᶻ f) (before.2 j (omega only lt)) ∙ Z.zero-mul _)
+
+pub sizes : (n i : ℕ) (s y : S.State) → Agrees n i s y →
+    (j : ℕ) → i ≤ j → j < n →
+    nat_abs (s.x j) * nat_abs y.d ≡ nat_abs (y.x j) * nat_abs s.d
+sizes n i s y same j ge lt =
+    sym (Z.nat_abs-mul _ _) ∙ ap nat_abs (same j ge lt) ∙ Z.nat_abs-mul _ _
+
+-- This divisibility argument does not require the input witness to be
+-- primitive. That condition is used later only to compare raw outputs.
+pub divides : (n i : ℕ) (s y : S.State) → 𝟘 <ᶻ y.d → K.Primitive n s →
+    Clear i s → Agrees n i s y → nat_abs s.d ∣ nat_abs y.d
+divides n i s y pos prim zeroes same =
+    prim (nat_abs s.d) (nat_abs y.d) (Z.nat_abs-pos (S.positive-nz _ pos))
+            (N.dvd-mul_right _ _) λ j hj. elim (dec_lt j i) [
+       yes lt ↦ rw (zeroes j lt,Z.nat_abs-of_nat 0,N.zero-mul _) (N.dvd-zero _)
+     | no ge ↦ subst (nat_abs s.d ∣◌) (sym (sizes n i s y same j (omega only ge) hj))
+                       (N.dvd-mul_left _ _) ]
+
+pub narrow : (n i : ℕ) (s y : S.State) → 𝟘 <ᶻ y.d → K.Narrow n y →
+    K.Primitive n s → Clear i s → Agrees n i s y → K.Narrow n s
+narrow n i s y pos small prim zeroes same =
+    let dp = Z.nat_abs-pos (S.positive-nz _ pos) in
+    let le = N.le_of_dvd dp (divides n i s y pos prim zeroes same) in
+    let cap : (j : ℕ) → j < n → S.Fits K.base (s.x j) =
+        λ j hj. elim (dec_lt j i) [
+          yes lt ↦ rw (zeroes j lt) (S.fits-zero K.base omega)
+        | no ge ↦
+          let mul = N.mul-le-mul_left (nat_abs (y.x j)) le in
+          let eq = sizes n i s y same j (omega only ge) hj in
+          let bound : nat_abs (s.x j) * nat_abs y.d ≤ nat_abs (y.x j) * nat_abs y.d =
+                omega only (eq,mul) in
+          omega only (N.le_of_mul-le-mul_right bound dp,small.1 j hj) ] in
+    (omega only (le,small.0),cap)
+
+abbrev pub Witness : ℕ → P.Matrix → S.State → Type 0
+Witness n a y = (𝟘 <ᶻ y.d) × K.Narrow n y × S.IntegerRows n a y
+
+pub after : (n i : ℕ) (a : P.Matrix) (s y : S.State) (f q : ℤ) →
+    i < n → S.Triangle n a → S.Partial n (suc i) a s → K.Primitive n s →
+    Witness n a y → Agrees n (suc i) s y →
+    K.pair (a i i) (S.remainder n i a s) ≡ (f,q) →
+    let next = S.push i s f q in
+    Agrees n i next y × K.Narrow n next × S.Fits K.base f
+after n i a s y f q hi triangle before prim witness same eq =
+    let p = a i i in let z = S.remainder n i a s in
+    let r = subst (λ x. K.Reduced p z x.0 x.1) eq (K.reduced p z (triangle i hi).0) in
+    let pos = (S.quotients p z f q r.0).0 in
+    let next = S.push i s f q in
+    let solved = agree-step n i a s y f q hi triangle before witness.2 same r.0 in
+    let reduced = K.primitive-step n i s f q before.1 hi (before.2 i omega) prim pos r.1 in
+    let zeroes = clear-step n i a s f q hi before in
+    let width = narrow n i next y witness.0 witness.1 reduced zeroes solved in
+    let scale = N.le-mul_of_pos_right (nat_abs f) (Z.nat_abs-pos (S.positive-nz _ before.0)) in
+    (solved,width,omega only (scale,width.0,Z.nat_abs-mul s.d f,N.mul_comm (nat_abs s.d) (nat_abs f)))
+
+-- A sufficient arithmetic condition in terms of the augmented row's
+-- actual one-norm. It permits sparse rows with individual coefficients
+-- larger than the dimension-only bound below.
+abbrev pub mass : ℕ → S.Vec → ℕ → ℕ
+mass n r zero = nat_abs (r n)
+mass n r (suc k) = mass n r k + nat_abs (r k)
+
+abbrev pub Covered : ℕ → ℕ → P.Matrix → Type 0
+Covered limit n a = (K.base ≤ limit) ×
+    ((i : ℕ) → i < n → mass n (a i) n * K.base < limit)
+
+pub scan : (limit n k : ℕ) (r : S.Vec) (s : S.State) →
+    k ≤ n → K.Narrow n s → mass n r k * K.base < limit →
+    let z = r n *ᶻ s.d in
+    S.BackGuard limit k r s z ×
+    (nat_abs (S.value k r s z) ≤ mass n r k * K.base)
+scan limit n zero r s le small cap =
+    let mul = N.mul-le-mul_left {m = nat_abs s.d} {n = K.base}
+                                (nat_abs (r n)) (omega only small.0) in
+    let eq = Z.nat_abs-mul (r n) s.d in
+    (omega only (eq,mul,cap),omega only (eq,mul))
+scan limit n (suc k) r s le small cap =
+    let mul = N.mul-le-mul_left {m = nat_abs (s.x k)} {n = K.base}
+                    (nat_abs (r k)) (omega only (small.1 k (omega only le))) in
+    let sum = N.add-mul (mass n r k) (nat_abs (r k)) K.base in
+    let ih = scan limit n k r s (omega only le) small (omega only (sum,cap)) in
+    let z = r n *ᶻ s.d in let old = S.value k r s z in
+    let term = r k *ᶻ s.x k in
+    let eq = Z.nat_abs-mul (r k) (s.x k) in
+    let bound : nat_abs (S.value (suc k) r s z) ≤ mass n r (suc k) * K.base =
+       let cases : (S.intersect r s k ≡ true) ⊎ (S.intersect r s k ≡ false) = grind_qf in
+       elim cases [
+         inl on ↦ rw on (omega only (ih.1,sum,mul,eq,
+                           Z.nat_abs-add-le old (Z.neg term),Z.nat_abs-neg term))
+       | inr off ↦ rw off (omega only (ih.1,sum)) ] in
+    ((ih.0,λ _. (omega only (eq,mul,sum,cap),omega only (bound,cap))),bound)
+
+pub size : (cap n k : ℕ) (r : S.Vec) → k ≤ n →
+    ((j : ℕ) → j ≤ n → S.Fits cap (r j)) → mass n r k < (k + 1) * cap
+size cap n zero r le width = rw (N.one-mul cap) (width n omega)
+size cap n (suc k) r le width =
+    let cast : suc k + 1 ≡ k + 1 + 1 = omega in
+    let add = ap (◌* cap) cast ∙ N.add-mul _ _ _ ∙ ap ((k + 1) * cap +◌) (N.one-mul cap) in
+    let ih = size cap n k r (omega only le) width in
+    omega only (add,ih,width k (omega only le))
+
+abbrev pub Width : ℕ → ℕ → P.Matrix → Type 0
+Width cap n a = (i k : ℕ) → i < n → k ≤ n → S.Fits cap (a i k)
+
+pub covered : (cap limit n : ℕ) (a : P.Matrix) →
+    K.base ≤ limit → (n + 1) * cap * K.base ≤ limit →
+    Width cap n a → Covered limit n a
+covered cap limit n a le safe width =
+    (le,λ i hi.
+       let h = size cap n n (a i) omega (λ j hj. width i j hi hj) in
+       omega only (N.mul-lt-mul_of_pos_right {k = K.base} h omega,safe))
+
+pub concrete : (n : ℕ) (a : P.Matrix) → n ≤ 96 →
+    Width (2 ^ 15097) n a → Covered (2 ^ 16384) n a
+concrete n a le width =
+    let h = N.mul-le-mul_right {m = n + 1} {n = 97} (2 ^ 15097) (omega only le) in
+    covered (2 ^ 15097) (2 ^ 16384) n a omega
+          (omega only (N.mul-le-mul_right K.base h)) width
+
+-- A sharper dimension bound uses both ends of the scan. The initial
+-- product is b*d. The last residual obeys z*f = p*q with f positive,
+-- hence |z| ≤ |p*q|. Every intermediate sum is bounded by counting
+-- products either forwards from the start or backwards from the end.
+pub product : (cap : ℕ) (p q : ℤ) → S.Fits cap p → S.Fits K.base q →
+    S.Fits (cap * K.base) (p *ᶻ q)
+product cap p q short small =
+    let lo = N.mul-le-mul_right {m = nat_abs p} {n = cap} (nat_abs q) (omega only short) in
+    let hi = N.mul-lt-mul_of_pos_left {k = cap} small (omega only short) in
+    rw (Z.nat_abs-mul p q) (omega only (lo,hi))
+
+pub endpoint : (cap : ℕ) (p z f q : ℤ) → S.Fits cap p → S.Fits K.base q →
+    S.Quotients p z f q → S.Fits (cap * K.base) z
+endpoint cap p z f q short small receipt =
+    let link = S.quotients p z f q receipt in
+    let left = N.le-mul_of_pos_right (nat_abs z) (Z.nat_abs-pos (S.positive-nz _ link.0)) in
+    let right = ap nat_abs link.1 ∙ Z.nat_abs-mul z f in
+    omega only (left,right,product cap p q short small)
+
+pub right : (cap n k m : ℕ) (r : S.Vec) (s : S.State) (z : ℤ) →
+    k + m ≡ n → S.Bits n s → K.Narrow n s →
+    ((j : ℕ) → j ≤ n → S.Fits cap (r j)) →
+    S.Fits (cap * K.base) (S.value n r s z) →
+    S.Fits ((m + 1) * (cap * K.base)) (S.value k r s z)
+right cap n k zero r s z eq bits small short end =
+    let same : k ≡ n = omega only eq in
+    rw (same,N.one-mul _) end
+right cap n k (suc m) r s z eq bits small short end =
+    let P0 = cap * K.base in
+    let cast : suc m + 1 ≡ m + 1 + 1 = omega in
+    let sum = ap (◌* P0) cast ∙ N.add-mul _ _ _ ∙ ap ((m + 1) * P0 +◌) (N.one-mul _) in
+    let ih = right cap n (suc k) m r s z (omega only eq) bits small short end in
+    let term = product cap (r k) (s.x k) (short k (omega only eq)) (small.1 k (omega only eq)) in
+    let old = S.value k r s z in let next = S.value (suc k) r s z in let t = r k *ᶻ s.x k in
+    let restore = ap (◌+ᶻ t) (S.back-step n k r s z bits (omega only eq))
+                       ∙ Z.sub-add_cancel old t in
+    omega only (sum,ih,term,Z.nat_abs-add-le next t,ap nat_abs restore)
+
+pub two-ended : (cap limit n k : ℕ) (r : S.Vec) (s : S.State) →
+    let z = r n *ᶻ s.d in
+    k ≤ n → (n + 2) * (cap * K.base) ≤ 2 * limit → S.Bits n s → K.Narrow n s →
+    ((j : ℕ) → j ≤ n → S.Fits cap (r j)) →
+    S.Fits (cap * K.base) (S.value n r s z) → S.BackGuard limit k r s z
+two-ended cap limit n zero r s le budget bits small short end =
+    let P0 = cap * K.base in
+    let bound = N.mul-le-mul_right {m = 2} {n = n + 2} P0 omega in
+    omega only (budget,bound,product cap _ _ (short n omega) small.0)
+two-ended cap limit n (suc k) r s le budget bits small short end =
+    let ih = two-ended cap limit n k r s (omega only le) budget bits small short end in
+    let P0 = cap * K.base in let z = r n *ᶻ s.d in
+    let bound = N.mul-le-mul_right {m = 2} {n = n + 2} P0 omega in
+    let term = product cap (r k) (s.x k) (short k (omega only le)) (small.1 k (omega only le)) in
+    let left-size = N.mul-lt-mul_of_pos_right {k = K.base} (size cap n (suc k) r le short) omega in
+    let left = (scan (suc (mass n r (suc k) * K.base)) n (suc k) r s le small omega).1 in
+    let last = right cap n (suc k) (n - suc k) r s z (omega only le) bits small short end in
+    let plus : suc k + 1 + (n - suc k + 1) ≡ n + 2 = omega only le in
+    let total = sym (N.add-mul (suc k + 1) (n - suc k + 1) P0) ∙ ap (◌* P0) plus in
+    (ih,λ _. (omega only (term,budget,bound),
+        omega only (budget,total,last,left,left-size,N.mul_assoc (suc k + 1) cap K.base)))
+
+abbrev pub Budget : ℕ → ℕ → P.Matrix → Type 0
+Budget limit n a = (K.base ≤ limit) ×
+    ((i : ℕ) → i < n → (mass n (a i) n * K.base < limit) ⊎
+       ((cap : ℕ) × ((n + 2) * (cap * K.base) ≤ 2 * limit) ×
+         ((j : ℕ) → j ≤ n → S.Fits cap (a i j))))
+
+pub direct : (limit n : ℕ) (a : P.Matrix) → Covered limit n a → Budget limit n a
+direct limit n a safe = (safe.0,λ i hi. inl (safe.1 i hi))
+
+pub sharp : (n : ℕ) (a : P.Matrix) → n ≤ 96 →
+    Width (2 ^ 15098) n a → Budget (2 ^ 16384) n a
+sharp n a le width =
+    let h = N.mul-le-mul_right {m = n + 2} {n = 98} (2 ^ 15098 * K.base) (omega only le) in
+    (omega,λ i hi. inr (2 ^ 15098,omega only h,λ j hj. width i j hi hj))
+
+pub guarded : (limit n i : ℕ) (a : P.Matrix) (s : S.State) (f q : ℤ) →
+    i < n → S.Triangle n a → Budget limit n a → S.Bits n s →
+    K.Narrow n s → K.Narrow n (S.push i s f q) →
+    K.pair (a i i) (S.remainder n i a s) ≡ (f,q) →
+    S.BackGuard limit n (a i) s (a i n *ᶻ s.d)
+guarded limit n i a s f q hi triangle safe bits small next eq =
+    elim (safe.1 i hi) [
+       inl cost ↦ (scan limit n n (a i) s omega small cost).0
+     | inr bound ↦
+        let p = a i i in let z = S.remainder n i a s in
+        let r = subst (λ x. K.Reduced p z x.0 x.1) eq (K.reduced p z (triangle i hi).0) in
+        let num : S.Fits K.base q = rw ((eqb-eq-true_iff i i).1 refl) at (next.1 i hi) in
+        let end = endpoint bound.0 p z f q (bound.2 i (omega only hi)) num r.0 in
+        two-ended bound.0 limit n n (a i) s omega bound.1 bits small bound.2 end ]
+
+-- Return to the executable old row. Growth is checked on the
+-- logical vector first, then transferred to the cached maximum.
+pub growth : (limit n i : ℕ) (a : P.Matrix) (s : S.State) (f q : ℤ) →
+    i < n → K.base ≤ limit → S.Partial n (suc i) a s →
+    K.Narrow n (S.push i s f q) → S.Growth limit n s f
+growth limit n i a s f q hi le before small changed =
+    (omega only (le,small.0),λ j hj on.
+       let nz = (before.1.0 j hj).0 on in
+       let ne : j ≢ i = λ e. nz (before.2 j (omega only e)) in
+       let eq : (S.push i s f q).x j ≡ s.x j *ᶻ f =
+           rw ((eqb-eq-false_iff j i).1 ne) (S.rescaled n s f j before.1 hj) in
+       omega only (le,small.1 j hj,ap nat_abs eq))
+
+pub ready : (c : D.Call) (m : K.Modes) (limit n i : ℕ) (a : P.Matrix)
+    (s y : S.State) (d : S.Storage) (f q : ℤ) →
+    D.Valid c → i < n → S.Triangle n a → Budget limit n a → Witness n a y →
+    K.Invariant limit n (suc i) a s d → Agrees n (suc i) s y →
+    K.pair (a i i) (S.remainder n i a s) ≡ (f,q) →
+    Agrees n i (S.push i s f q) y × (K.row c m limit n a i s d ≡ some (f,q))
+ready c m limit n i a s y d f q valid hi triangle safe witness prior same eq =
+    let p = a i i in let z = S.remainder n i a s in
+    let t = a i n *ᶻ s.d in let r = S.accessed (a i) s d in
+    let step = after n i a s y f q hi triangle prior.0 prior.2 witness same eq in
+    let payment = payable c valid (m i).0 (m i).1 p z f q (triangle i hi).0 eq step.2 in
+    let read = S.read-prefix limit n n (a i) s d t prior.1 omega in
+    let small = narrow n (suc i) s y witness.0 witness.1 prior.2 prior.0.2 same in
+    let budget = guarded limit n i a s f q hi triangle safe prior.0.1 small step.1 eq in
+    let checked = (K.all-steps limit n (a i) r t).1 (read.1.1 budget) in
+    let ack = ap (D.backward c (m i).0 (m i).1 p)
+              (K.arithmetic limit n (a i) r t ∙ read.0) ∙ payment in
+    let expand = growth limit n i a s f q hi safe.0 prior.0 step.1 in
+    let ok = (K.growth limit s f d.peak).1
+           ((S.peak-test limit n s f d.peak prior.0.1 prior.1.2).1 expand) in
+    (step.0,rw checked
+        ((bind-eq-some_iff _ (λ u. cond (K.guard limit s u.0 d.peak) (some u) none)).1
+                     ((f,q),ack,rw ok refl)))
+
+abbrev pub Finishes : D.Call → K.Modes → ℕ → ℕ → P.Matrix → ℕ → S.State → S.Storage → S.State → Type 0
+Finishes c m limit n a k s d y =
+    (out : S.State) × (paid : S.Storage) × (K.back c m limit n a k s d ≡ some (out,paid)) ×
+    Agrees n 0 out y
+
+pub induction : (c : D.Call) (m : K.Modes) (limit n k : ℕ) (a : P.Matrix)
+    (s y : S.State) (d : S.Storage) →
+    D.Valid c → k ≤ n → S.Triangle n a → Budget limit n a → Witness n a y →
+    K.Invariant limit n k a s d → Agrees n k s y → Finishes c m limit n a k s d y
+induction c m limit n zero a s y d valid le triangle safe witness prior same = (s,d,refl,same)
+induction c m limit n (suc i) a s y d valid le triangle safe witness prior same =
+    let pair = K.pair (a i i) (S.remainder n i a s) in
+    let f = pair.0 in let q = pair.1 in
+    let hi : i < n = omega only le in
+    let hit = ready c m limit n i a s y d f q valid hi triangle safe witness prior same refl in
+    let step = K.checked-row c m limit n a i s d f q valid hi triangle prior hit.1 in
+    let ih = induction c m limit n i a (S.push i s f q) y (S.postpone i a s d f q)
+                    valid (omega only le) triangle safe witness step.2 hit.0 in
+    (ih.0,ih.1,(bind-eq-some_iff (K.row c m limit n a i s d)
+         (λ u. K.back c m limit n a i (S.push i s u.0 u.1) (S.postpone i a s d u.0 u.1))).1
+         (pair,hit.1,ih.2),ih.3)
+
+pub finish : (c : D.Call) (m : K.Modes) (limit n : ℕ) (a : P.Matrix) (y : S.State) →
+    D.Valid c → S.Triangle n a → Budget limit n a → Witness n a y →
+    Finishes c m limit n a n S.empty S.blank y
+finish c m limit n a y valid triangle safe witness =
+    let one : S.Fits limit 𝟙 = rw (Z.nat_abs-of_nat 1) (omega only safe.0) in
+    let init : K.Invariant limit n n a S.empty S.blank =
+          (S.initial n a,S.start limit n (omega only safe.0),K.primitive-one n,one) in
+    induction c m limit n n a S.empty y S.blank valid omega triangle safe witness init
+               (λ j ge lt. absurd (omega only (ge,lt)))
+
+-- A primitive checked answer pins down the exact integers, including
+-- the materialized denominator and every deferred numerator.
+pub bounded : (c : D.Call) (m : K.Modes) (limit n : ℕ) (a : P.Matrix) (y : S.State) →
+    D.Valid c → S.Triangle n a → Budget limit n a → Witness n a y →
+    K.Primitive n y → K.Success c m limit n a y
+bounded c m limit n a y valid triangle safe witness prim =
+    let r = finish c m limit n a y valid triangle safe witness in
+    let full = K.full c m limit n a r.0 r.1 valid (omega only safe.0) triangle r.2 in
+    let cross : K.Cross n r.0 y = λ j hj.
+           Z.mul_comm _ _ ∙ r.3 j omega hj ∙ Z.mul_comm _ _ in
+    let eq = K.scaled n r.0 y full.0.0.0 witness.0 full.0.2 prim cross in
+    let paid : K.Same n (S.published r.1) y =
+         (sym full.3.0 ∙ eq.0,λ j hj. sym (full.3.1 j hj) ∙ eq.1 j hj) in
+    (r.0,r.1,r.2,eq,paid)
+
+pub exact : (c : D.Call) (m : K.Modes) (limit n : ℕ) (a : P.Matrix) (y : S.State) →
+    D.Valid c → S.Triangle n a → Covered limit n a → Witness n a y →
+    K.Primitive n y → K.Success c m limit n a y
+exact c m limit n a y valid triangle safe =
+    bounded c m limit n a y valid triangle (direct limit n a safe)
+
+-- A verified forward elimination, not a reported permutation, is the
+-- bridge between the original equations and the triangular equations.
+pub complete : (c : D.Call) (m : K.Modes) (n : ℕ) (a final : P.Matrix) (y : S.State) →
+    D.Valid c → n ≤ 96 → F.Elimination n a final → Width (2 ^ 15097) n final →
+    Witness n a y → K.Primitive n y → K.Success c m (2 ^ 16384) n final y
+complete c m n a final y valid le elimination width witness prim =
+    let triangle = (F.forward n a final elimination).0 in
+    let checked = (F.equations n a final y witness.0 elimination).0 witness.2 in
+    exact c m (2 ^ 16384) n final y valid triangle (concrete n final le width)
+               (witness.0,witness.1,checked) prim
+
+-- The proposed triangular table, widths and order are used only to
+-- decode the proposal. The coefficient bound applies to the real
+-- deterministic forward elimination of the original input. Auditing
+-- the forward limits remains a separate obligation.
+pub approved : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (final : P.Matrix) →
+    let n = length o in let y = K.output n out in
+    D.Valid c → H.Pack n a b t → U.Words out → R.Decode u o w out →
+    R.Pass n a b y → F.Elimination n (R.source n a b) final →
+    Budget (2 ^ 16384) n final → K.Success c m (2 ^ 16384) n final y
+approved c m a b t u o w out final valid packed words decoded pass elim-ok safe =
+    let n = length o in let y = K.output n out in
+    let width = R.width a b t u o w out packed words decoded in
+    let checked = (R.independent a b u o w out packed.0 packed.1 decoded pass).0 in
+    let raw = (R.input n a b t packed y).1 checked.2 in
+    let source = subst (λ x. S.IntegerRows n x y) (R.identity n a b t packed) raw in
+    let eq = (F.equations n (R.source n a b) final y checked.0 elim-ok).0 source in
+    let triangle = (F.forward n (R.source n a b) final elim-ok).0 in
+    bounded c m (2 ^ 16384) n final y valid triangle safe
+           (checked.0,(width.3,width.2),eq) checked.1
+
+pub accepted : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (final : P.Matrix) →
+    let n = length o in let y = K.output n out in
+    D.Valid c → H.Pack n a b t → U.Words out → R.Decode u o w out →
+    R.Pass n a b y → F.Elimination n (R.source n a b) final →
+    Covered (2 ^ 16384) n final → K.Success c m (2 ^ 16384) n final y
+accepted c m a b t u o w out final valid packed words decoded pass elim-ok safe =
+    approved c m a b t u o w out final valid packed words decoded pass elim-ok
+       (direct (2 ^ 16384) (length o) final safe)
+
+-- Discharge the back-success premise of SparseReceipt.protected.
+-- Equality covers the original integers, the charged operations and
+-- the failure flag even when the caller's fee check would fail.
+pub charged : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (final : P.Matrix) (used cap : ℕ) →
+    let n = length o in let y = K.output n out in
+    let offer = R.unpack n out in let old = R.host c m n (R.source n a b) in
+    D.Valid c → H.Pack n a b t → U.Words out → R.Decode u o w out →
+    R.Pass n a b y → F.Elimination n (R.source n a b) final →
+    Budget (2 ^ 16384) n final →
+    K.Success c m (2 ^ 16384) n final y × (old ≡ some offer) ×
+    (R.charge n used cap (some offer) old ≡ R.charge n used cap none old)
+charged c m a b t u o w out final used cap valid packed words decoded pass elim-ok width =
+    let n = length o in let y = K.output n out in
+    let run = approved c m a b t u o w out final valid packed words decoded pass elim-ok
+                     width in
+    let source = R.source n a b in
+    let expected = R.finished c m n source final y (F.deterministic n source final elim-ok).0 run in
+    let old = expected ∙ ap some (R.same n y (S.published run.1)
+             (sym run.4.0,λ j hj. sym (run.4.1 j hj))) in
+    let prior = R.protected c m a b t u o w out final run.0 run.1 used cap valid
+                         packed decoded pass elim-ok run.2 in
+    (run,old ∙ ap some (sym prior.0),rw old prior.1)
+
+pub protected : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (final : P.Matrix) (used cap : ℕ) →
+    let n = length o in let y = K.output n out in
+    let offer = R.unpack n out in let old = R.host c m n (R.source n a b) in
+    D.Valid c → H.Pack n a b t → U.Words out → R.Decode u o w out →
+    R.Pass n a b y → F.Elimination n (R.source n a b) final →
+    Width (2 ^ 15097) n final →
+    K.Success c m (2 ^ 16384) n final y × (old ≡ some offer) ×
+    (R.charge n used cap (some offer) old ≡ R.charge n used cap none old)
+protected c m a b t u o w out final used cap valid packed words decoded pass elim-ok width =
+    charged c m a b t u o w out final used cap valid packed words decoded pass elim-ok
+       (direct (2 ^ 16384) (length o) final (concrete (length o) final packed.1 width))
+
+pub sharp-protected : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (final : P.Matrix) (used cap : ℕ) →
+    let n = length o in let y = K.output n out in
+    let offer = R.unpack n out in let old = R.host c m n (R.source n a b) in
+    D.Valid c → H.Pack n a b t → U.Words out → R.Decode u o w out →
+    R.Pass n a b y → F.Elimination n (R.source n a b) final →
+    Width (2 ^ 15098) n final →
+    K.Success c m (2 ^ 16384) n final y × (old ≡ some offer) ×
+    (R.charge n used cap (some offer) old ≡ R.charge n used cap none old)
+sharp-protected c m a b t u o w out final used cap valid packed words decoded pass elim-ok width =
+    charged c m a b t u o w out final used cap valid packed words decoded pass elim-ok
+       (sharp (length o) final packed.1 width)
+
+-- Forward calls need no denominator witness. If the smaller input
+-- comes first, one division makes the second operand no larger than
+-- that input. The remaining 4095 checks include the terminal read.
+abbrev pub Small : ℕ → ℕ → Type 0
+Small p f = (p < 2 ^ 2047) ⊎ (f < 2 ^ 2047)
+
+pub checks : (p f : ℕ) → Small p f → X.enough 4096 p f ≡ true
+checks p zero small = refl
+checks p (suc f) small = elim small [
+   inl first ↦ X.sufficient 2047 4095 (suc f) (p % suc f) (omega only (N.mod-le p (suc f),first)) omega
+ | inr second ↦ X.sufficient 2047 4096 p (suc f) second omega ]
+
+pub available : (p f : ℕ) → Small p f → G.Reached 4096 p f (gcd p f)
+available p f small = G.reached 4096 p f (gcd p f)
+                      (X.computed 4096 p f ∙ rw (checks p f small) refl)
+
+pub reduced : (p f : ℕ) → 0 < p →
+    let d = gcd p f in
+    Small (p / d) (f / d) → G.Reached 4096 p f d
+reduced p f pos small =
+    let d = gcd p f in
+    let pd = gcd-dvd_left p f in let fd = gcd-dvd_right p f in
+    let size = N.pos_of_dvd_of_pos pd pos in
+    scaled 4096 p f d (p / d) (f / d) size
+           (sym (N.div-mul_cancel d pd) ∙ N.mul_comm _ _)
+           (sym (N.div-mul_cancel d fd) ∙ N.mul_comm _ _) (available _ _ small)
+
+-- Unreduced shadow rows may have different multipliers. Only a
+-- bound on a raw shadow entry is used here. Cancelling their gcd
+-- before this check could hide a large actual coprime pair.
+pub shadow : (p f h k : ℤ) → h ≢ 𝟘 → k ≢ 𝟘 →
+    Small (nat_abs (h *ᶻ p)) (nat_abs (k *ᶻ f)) →
+    G.Reached 4096 (nat_abs p) (nat_abs f) (gcd (nat_abs p) (nat_abs f))
+shadow p f h k hp fp small =
+    let one : (u z : ℤ) → u ≢ 𝟘 → nat_abs (u *ᶻ z) < 2 ^ 2047 → nat_abs z < 2 ^ 2047 =
+         λ u z ne lt. omega only (N.le-mul_of_pos_right (nat_abs z) (Z.nat_abs-pos ne),
+                                    Z.nat_abs-mul u z,N.mul_comm (nat_abs z) (nat_abs u),lt) in
+    available _ _ (elim small [
+       inl first ↦ inl (one h p hp first)
+     | inr second ↦ inr (one k f fp second) ])
+
+pub forward : (c : D.Call) (u v : D.Mode) (p f : ℤ) →
+    let d = gcd (nat_abs p) (nat_abs f) in
+    D.Valid c → p ≢ 𝟘 →
+    G.Reached 4096 (nat_abs p) (nat_abs f) d →
+    (D.forward c u v p f ≡ some (D.eliminate u v p f d)) ×
+    D.Products p f (D.eliminate u v p f d)
+forward c u v p f valid nz trace =
+    let d = gcd (nat_abs p) (nat_abs f) in
+    let pos = N.pos_of_dvd_of_pos (gcd-dvd_left (nat_abs p) (nat_abs f)) (Z.nat_abs-pos nz) in
+    let ack = (D.permitted c valid p f d).1 (pos,trace) in
+    let ok : D.forward c u v p f ≡ some (D.eliminate u v p f d) = rw ack refl in
+    (ok,D.active c valid u v p f _ ok)
+
+-- A 96-coordinate triangular example at the next bit width.
+-- Rows 1 through 95 are D*x[j]=Q, with Q=D-1. Row 0 has zero
+-- RHS and coefficients +p, then 48 copies of -p and 47 copies
+-- of +p. Its exact solution has X[j]=Q for every j. The final
+-- residual fits but the first block of accumulated terms does not.
+abbrev pub diagonal : ℤ
+diagonal = of_nat (2 ^ 15099 - 1)
+
+abbrev pub numerator : ℤ
+numerator = of_nat (2 ^ 1280 - 2)
+
+abbrev pub row : S.Vec
+row j = cond (eqb j 0) diagonal
+          (cond (ltb j 49) (Z.neg diagonal) (cond (ltb j 96) diagonal 𝟘))
+
+abbrev pub state : S.State
+state = record {
+    d = of_nat (2 ^ 1280 - 1);
+    x = λ j. cond (eqb j 0) 𝟘 numerator;
+    bit = λ j. cond (eqb j 0) false (ltb j 96);
+  }
+
+pub boundary :
+    (S.int-dot 96 row (λ _. numerator) ≡ 𝟘) ×
+    (S.value 96 row state 𝟘 ≡ diagonal *ᶻ numerator) ×
+    (S.value 49 row state 𝟘 ≡ of_nat 48 *ᶻ (diagonal *ᶻ numerator)) ×
+    S.Fits (2 ^ 16384) (diagonal *ᶻ numerator) ×
+    (2 ^ 16384 ≤ nat_abs (of_nat 48 *ᶻ (diagonal *ᶻ numerator)))
+unfolding Z.computes decide
+boundary = (refl,refl,refl,omega,omega)
+
+pub example-divisions :
+    (K.pair state.d numerator ≡ (state.d,numerator)) ×
+    (K.pair state.d (numerator *ᶻ state.d) ≡ (𝟙,numerator)) ×
+    (K.pair diagonal (diagonal *ᶻ numerator) ≡ (𝟙,numerator))
+unfolding Z.computes gcd
+example-divisions = (refl,refl,refl)
+
+pub example-reject : (K.scan (2 ^ 16384) 96 row state 𝟘).0 ≡ false
+unfolding Z.computes decide
+example-reject = refl

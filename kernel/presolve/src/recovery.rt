@@ -1,0 +1,201 @@
+use std::num::MaybeNan;
+ghost { from Rattle.presolve.specs.Recovery use observe, extremes, climb, one64, factor, times, written, center, balance, nextPeak, peak, rise, condition, conditioned };
+type Scalar = MaybeNan<f64>;
+type Bounds = (Scalar, Scalar);
+
+fn update(state: Bounds, value: Scalar) -> Bounds
+    ensures { result ≡ observe state value }
+{
+    let x = value.abs();
+    let low = if (x > 0.0) & (x < state.0) { x } else { state.0 };
+    let high = if x > state.1 { x } else { state.1 };
+    (low, high)
+}
+
+fn bounds(row: &[Scalar], rhs: Scalar) -> Bounds
+    ensures { result ≡ extremes row.now rhs }
+{
+    let mut state: Bounds = (1.0, rhs.abs());
+    for &x in row {
+        state = update(state, x);
+    }
+    state
+}
+
+fn power(mut x: Scalar, mut left: u32) -> Scalar
+    ensures { result ≡ climb left x one64 }
+{
+    let mut scale: Scalar = 1.0;
+    while left > 0 {
+        if x >= 1.0 { return scale; }
+        x = x * 2.0;
+        scale = scale * 2.0;
+        left -= 1;
+    }
+    scale
+}
+
+// The caller supplies only finite rows and a cap of 1023. Never lower the
+// factor to force a fit: an overflowing equation stays completely untouched.
+pub fn row_factor(row: &[Scalar], rhs: Scalar, cap: u32) -> Scalar
+    requires { cap ≤ 1023 }
+    ensures { result ≡ factor (extremes row.now rhs) cap }
+{
+    let span = bounds(row, rhs);
+    if !(span.0 <= 1e-9) { return 1.0; }
+    let scale = power(span.0, cap);
+    if span.1 * scale < MaybeNan::new(f64::INFINITY) { scale } else { 1.0 }
+}
+
+// Step across exact binary exponent boundaries. A rounded log2 can
+// misclassify the immediate predecessor of a power of two.
+fn centered(mut x: Scalar, mut left: u32) -> Scalar
+    ensures { result ≡ center left x one64 }
+{
+    let mut scale: Scalar = 1.0;
+    while left > 0 {
+        if x < 16.0 {
+            x = x * 2.0;
+            scale = scale * 2.0;
+        } else if x >= 32.0 {
+            x = x * 0.5;
+            scale = scale * 0.5;
+        } else {
+            return scale;
+        }
+        left -= 1;
+    }
+    scale
+}
+
+// The slice ends before the RHS. Apply the proposed factor to the entire
+// augmented row in scratch and publish it only if every entry round-trips.
+pub fn equilibrate_factor(row: &[Scalar], cap: u32) -> Scalar
+    requires { cap ≤ 1023 }
+    ensures { result ≡ balance row.now cap }
+{
+    let maximum = bounds(row, 0.0).1;
+    if maximum > 0.0 { centered(maximum, cap) } else { 1.0 }
+}
+
+fn product(x: Scalar, scale: Scalar) -> Scalar
+    ensures { result ≡ times x scale }
+{
+    x * scale
+}
+
+// The RHS occupies the last entry of the same private augmented row.
+pub fn apply_factor(row: &mut [Scalar], scale: Scalar)
+    ensures size { length row.new ≡ length row.old }
+    ensures exact { row.new ≡ written row.old scale (length row.old) }
+{
+    let mut j = 0;
+    while j < row.len() {
+        let next = product(row[j], scale);
+        row[j] = next;
+        j += 1;
+    }
+}
+
+fn extend(m: Scalar, x: Scalar) -> Scalar
+    ensures { result ≡ nextPeak m x }
+{
+    let y = x.abs();
+    if !(y < MaybeNan::new(f64::INFINITY)) { return MaybeNan::new(f64::INFINITY); }
+    if y > m { y } else { m }
+}
+
+fn magnitude(xs: &[Scalar], initial: Scalar) -> Scalar
+    ensures { result ≡ peak xs.now initial }
+{
+    let mut m = initial;
+    for &x in xs {
+        m = extend(m, x);
+    }
+    m
+}
+
+// Exact power comparison distinguishes even the immediate successor of
+// a power of two. The last finite candidate is 2^1023.
+fn cover(target: Scalar, mut left: u32) -> Scalar
+    ensures { result ≡ rise left target one64 }
+{
+    let mut scale: Scalar = 1.0;
+    while left > 0 {
+        if target <= scale { return scale; }
+        scale = scale * 2.0;
+        left -= 1;
+    }
+    scale
+}
+
+// Only the original rates set the target. Test the original count and
+// every coefficient and RHS of the compiled equation before any write.
+pub fn condition_count(rates: &[Scalar], row: &mut [Scalar], fixed: Scalar, disabled: bool) -> Scalar
+    ensures { result ≡ condition rates.now row.old fixed disabled }
+    ensures exact { row.new ≡ conditioned row.old result }
+    ensures size { length row.new ≡ length row.old }
+{
+    if disabled { return 1.0; }
+    let m = magnitude(rates, 1.0);
+    let s = cover(m, 1023);
+    if !(m <= s) { return 1.0; }
+    let bound = magnitude(row, extend(1.0, fixed));
+    if !(bound * s < MaybeNan::new(f64::INFINITY)) { return 1.0; }
+    if s > 1.0 { apply_factor(row, s); }
+    s
+}
+
+ghost { from Rattle.presolve.specs.Recovery use Reversible };
+
+// Scaling may turn a subnormal into a different nonzero. Require
+// finiteness and the inverse equality for every augmented coefficient.
+pub fn reversible(row: &[Scalar], scale: Scalar) -> bool
+    ensures { result ≡ true → Reversible row.now scale (length row.now) }
+{
+    let mut j = 0usize;
+    while j < row.len() {
+        let x = row[j];
+        let y = product(x,scale);
+        if !(y.abs() < MaybeNan::new(f64::INFINITY)) || y/scale != x { return false; }
+        j += 1;
+    }
+    true
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_condition_count(rates: &[Scalar], row: &mut [Scalar], fixed: Scalar, disabled: bool) -> Scalar
+    ensures { result ≡ condition rates.now row.old fixed disabled }
+    ensures exact { row.new ≡ conditioned row.old result }
+    ensures size { length row.new ≡ length row.old }
+{
+    condition_count(rates,row,fixed,disabled)
+}
+
+pub fn review_row_factor(row: &[Scalar], rhs: Scalar, cap: u32) -> Scalar
+    requires { cap ≤ 1023 }
+    ensures { result ≡ factor (extremes row.now rhs) cap }
+{
+    row_factor(row,rhs,cap)
+}
+
+pub fn review_equilibrate_factor(row: &[Scalar], cap: u32) -> Scalar
+    requires { cap ≤ 1023 }
+    ensures { result ≡ balance row.now cap }
+{
+    equilibrate_factor(row,cap)
+}
+
+pub fn review_apply_factor(row: &mut [Scalar], scale: Scalar)
+    ensures size { length row.new ≡ length row.old }
+    ensures exact { row.new ≡ written row.old scale (length row.old) }
+{
+    apply_factor(row,scale)
+}
+
+pub fn review_reversible(row: &[Scalar], scale: Scalar) -> bool
+    ensures { result ≡ true → Reversible row.now scale (length row.now) }
+{
+    reversible(row,scale)
+}

@@ -1,0 +1,811 @@
+-- Unsigned primitive extraction is checked independently against
+-- the original signed row, before any coefficient is published.
+use Flow.SturmChain as J
+use PrimWideSpec as P
+use Flow.PrimWideValue as V
+use Flow.ModWideValue as M
+use Flow.FieldOps as F
+use Flow.CadBase as K
+from reals.Dedekind use ℝ
+use Flow.RealDyadic as D
+use native.Bits as B
+from Prim.Native.Nat use bit_or, max
+use native.Gcd as G
+from Prim.Native.Nat use ℕ, zero, suc, min, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌, ◌∣◌
+use native.Nat as N
+use native.List as L
+from native.List use length, get_or
+from native.Decide use dec_lt, ℕ_discrete
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff
+use native.Int as Z
+from native.Int use ℤ, nat_abs, of_nat, ◌*◌ as ◌*ᶻ◌
+from std.Bool use Bool, true, false, cond, ◌&&◌, Bool-discrete
+from std.Option use Option, some, none, some_inj, none-ne-some
+from std.List use [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Path use ◌≡◌, refl, ap, ap₂, subst, sym, ◌∙◌
+
+-- One high-to-low step of ordinary division. The carry is the
+-- remainder, never a fragment of the full unbounded quotient.
+pub step : (b g q r x : ℕ) →
+    let v = r * b + x in
+    (q * b + v / g) * g + v % g ≡ (q * g + r) * b + x
+step b g q r x =
+    let v = r * b + x in
+    ap (◌+ (v % g)) (N.add-mul (q * b) (v / g) g) ∙
+      N.add_assoc _ _ _ ∙ ap₂ ◌+◌ (N.mul_right_comm q b g) (N.div-add-mod' v g) ∙
+      sym (N.add_assoc _ _ _) ∙ ap (◌+ x) (sym (N.add-mul (q * g) r b))
+
+pub word : (g r x : ℕ) → r < g → g < 4294967296 → x < 4294967296 →
+    let v = r * 4294967296 + x in
+    (v < 18446744073709551616) × (v / g < 4294967296) × (v % g < g)
+word g r x rem small digit =
+    let v = r * 4294967296 + x in
+    let pos : 0 < g = omega only rem in
+    (omega only (rem,small,digit),(N.div-lt_iff_lt-mul pos).1 (omega only (rem,digit)),
+     N.mod-lt v pos)
+
+abbrev pub at : J.Poly → ℕ → ℤ
+at xs i = get_or xs i Z.𝟘
+
+abbrev pub signed : ℤ → ℕ → ℤ
+signed x a = cond (Z.ltb x Z.𝟘) (Z.neg (of_nat a)) (of_nat a)
+
+pub absolute : (x : ℤ) (a : ℕ) → nat_abs (signed x a) ≡ a
+absolute x a = elim (Z.ltb x Z.𝟘) as
+    (λ b. nat_abs (cond b (Z.neg (of_nat a)) (of_nat a)) ≡ a) [
+      true ↦ Z.nat_abs-neg (of_nat a) ∙ Z.nat_abs-of_nat a
+    | false ↦ Z.nat_abs-of_nat a ]
+
+pub restore : (x : ℤ) (a d : ℕ) → a * d ≡ nat_abs x → signed x a *ᶻ of_nat d ≡ x
+restore x a d h =
+    let e = sym (Z.of_nat-mul a d) ∙ ap of_nat h in
+    elim (Bool-discrete (Z.ltb x Z.𝟘) true) [
+      yes neg ↦ let le = Z.≤_of_< ((Z.ltb-eq-true_iff _ _).0 neg) in
+        rw neg (Z.neg-mul _ _ ∙ ap Z.neg (e ∙ Z.abs_of_nonpos le) ∙ Z.neg-neg x)
+    | no pos ↦ let f : Z.ltb x Z.𝟘 ≡ false = grind only pos in
+        rw f (e ∙ Z.abs_of_nonneg ((Z.ltb-eq-false_iff _ _).0 f)) ]
+
+abbrev pub decode : J.Poly → (ℕ → ℕ) → ℕ → J.Poly
+decode [] f start = []
+decode (x ∷ xs) f start = signed x (f start) ∷ decode xs f (suc start)
+
+pub size : (xs : J.Poly) (f : ℕ → ℕ) (start : ℕ) → length (decode xs f start) ≡ length xs
+size [] f start = refl
+size (x ∷ xs) f start = ap suc (size xs f (suc start))
+
+pub read : (xs : J.Poly) (f : ℕ → ℕ) (start i : ℕ) → i < length xs →
+    at (decode xs f start) i ≡ signed (at xs i) (f (start + i))
+read [] f start i lt = absurd (omega only lt)
+read (x ∷ xs) f start zero lt = rw (N.add-zero start) refl
+read (x ∷ xs) f start (suc i) lt =
+    read xs f (suc start) i (omega only lt) ∙
+      ap (λ n. signed (at xs i) (f n)) (omega)
+
+-- The stored order is little endian. Division consumes high words
+-- first. At a cut i the high partial value still has weight B^i.
+abbrev pub low : (ℕ → ℕ) → ℕ → ℕ
+low f zero = 0
+low f (suc i) = low f i + P.power i * f i
+
+abbrev pub high : (ℕ → ℕ) → ℕ → ℕ → ℕ
+high f w zero = 0
+high f w (suc k) = high f w k * P.radix + f (w - suc k)
+
+pub balance : (f : ℕ → ℕ) (w i k : ℕ) → i + k ≡ w →
+    low f i + P.power i * high f w k ≡ low f w
+balance f w i zero h =
+    let e : i ≡ w = omega only h in rw (N.mul-zero (P.power i),N.add-zero (low f i),e) refl
+balance f w i (suc k) h =
+    let e : w - suc k ≡ i = omega only h in
+    let a = P.power i in let b = P.radix in let v = high f w k in
+    let shift : a * (v * b) ≡ P.power (suc i) * v =
+          ap (a *◌) (N.mul_comm v b) ∙ sym (N.mul_assoc a b v) in
+    let rest = balance f w (suc i) k (omega only h) in
+    rw e (ap (low f i +◌)
+       (N.mul-add a (v * b) (f i) ∙ ap (◌+ a * f i) shift ∙ N.add_comm _ _) ∙
+       sym (N.add_assoc _ _ _) ∙ rest)
+
+pub reverse : (f : ℕ → ℕ) (w : ℕ) → high f w w ≡ low f w
+reverse f w = sym (N.one-mul _) ∙ sym (N.zero-add _) ∙ balance f w 0 w (N.zero-add w)
+
+pub input : (xs : P.Vec) (off w l p i : ℕ) →
+    low (P.DigitValue xs off w l p) i ≡ P.Normalized xs off w l p i
+input xs off w l p zero = refl
+input xs off w l p (suc i) =
+    ap (◌+ P.power i * P.DigitValue xs off w l p i) (input xs off w l p i)
+
+pub output : (ys : P.Vec) (dst u i : ℕ) →
+    low (P.digit ys dst u) i ≡ P.low ys dst (min i u)
+output ys dst u zero = ap (P.low ys dst) (sym (N.zero-min u))
+output ys dst u (suc i) = elim (dec_lt i u) [
+    yes lt ↦
+      let active : ltb i u ≡ true = grind only lt in
+      rw (output ys dst u i,N.min-eq_left (omega only lt),N.min-eq_left lt,active) refl
+  | no past ↦
+      let inactive : ltb i u ≡ false = grind only past in
+      rw (output ys dst u i,N.min-eq_right (omega only past),N.min-eq_right (omega only past),
+          inactive,N.mul-zero (P.power i),N.add-zero (P.low ys dst u)) refl ]
+
+abbrev pub quotient : P.Vec → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+quotient xs off w l p g j = (P.turn xs off w l p g (w - j)).0
+
+pub expansion : (xs : P.Vec) (off w l p g k : ℕ) → k ≤ w →
+    high (quotient xs off w l p g) w k * g + (P.turn xs off w l p g k).1 ≡
+        high (P.DigitValue xs off w l p) w k
+expansion xs off w l p g zero h = omega only (N.zero-mul g)
+expansion xs off w l p g (suc k) h =
+    let q = high (quotient xs off w l p g) w k in
+    let r = (P.turn xs off w l p g k).1 in
+    let x = P.DigitValue xs off w l p (w - suc k) in
+    let a : quotient xs off w l p g (w - suc k) ≡ (r * P.radix + x) / g =
+          ap (λ j. (P.turn xs off w l p g j).0) {y = suc k} (omega only h) in
+    let ih = expansion xs off w l p g k (omega only h) in
+    rw a (step P.radix g q r x ∙ ap (λ z. z * P.radix + x) ih)
+
+pub turn : (xs : P.Vec) (off w l p g : ℕ) →
+    high (quotient xs off w l p g) w w * g + (P.turn xs off w l p g w).1 ≡
+        P.Normalized xs off w l p w
+turn xs off w l p g =
+    expansion xs off w l p g w omega ∙ reverse _ w ∙ input xs off w l p w
+
+pub agree : (f h : ℕ → ℕ) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ h i) →
+    low f n ≡ low h n
+agree f h zero ok = refl
+agree f h (suc n) ok = ap₂ ◌+◌ (agree f h n (λ i lt. ok i (omega only lt)))
+    (ap (P.power n *◌) (ok n omega))
+
+pub narrow : (w : ℕ) → P.width w ≡ min w 128
+narrow w = grind
+
+pub divided : (xs : P.Vec) (off w l p g : ℕ) (ys : P.Vec) (dst : ℕ) →
+    P.Written xs off w l p g ys dst w → (P.turn xs off w l p g w).1 ≡ 0 →
+    P.low ys dst (P.width w) * g ≡ P.Normalized xs off w l p w
+divided xs off w l p g ys dst writes exact =
+    let u = P.width w in
+    let shape : min w u ≡ u = omega only (narrow w) in
+    let digits = agree (P.digit ys dst u) (quotient xs off w l p g) w
+                 (λ i lt. writes i (omega only lt) lt) in
+    let eq = sym (output ys dst u w ∙ ap (P.low ys dst) shape) ∙ digits ∙
+          sym (reverse (quotient xs off w l p g) w) in
+    let q = high (quotient xs off w l p g) w w in
+    ap (◌* g) eq ∙ sym (N.add-zero (q * g)) ∙
+      ap ((q * g) +◌) (sym exact) ∙ turn xs off w l p g
+
+-- Computing gcd against the carried residue gives exactly the same
+-- common divisors as using the whole normalized coefficient.
+pub local-gcd : (xs : P.Vec) (off w l p g d : ℕ) →
+    let r = (P.turn xs off w l p g w).1 in
+    (d ∣ G.gcd g r) ↔ ((d ∣ g) × (d ∣ P.Normalized xs off w l p w))
+local-gcd xs off w l p g d =
+    let r = (P.turn xs off w l p g w).1 in
+    let q = high (quotient xs off w l p g) w w in
+    let eq = turn xs off w l p g in
+    let law = V.gcd-law d g r in
+    let shift = λ (h : d ∣ g). N.dvd-add_iff_right d {n = r} (N.dvd-mul_left_of_dvd d h q) in
+    ((λ h. let terms = law.0 h in
+       (terms.0,subst (d ∣◌) eq ((shift terms.0).0 terms.1))),
+     λ h. law.1 (h.0,(shift h.0).1 (subst (d ∣◌) (sym eq) h.1)))
+
+abbrev pub Every : P.Vec → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Every xs w l p n d = (i : ℕ) → i < n → d ∣ P.Normalized xs (i * w) w l p w
+
+pub divisors : (xs : P.Vec) (w l p seed n d : ℕ) →
+    (d ∣ P.fold xs w l p seed n) ↔ ((d ∣ seed) × Every xs w l p n d)
+divisors xs w l p seed zero d = ((λ h. (h,λ i lt. absurd (omega only lt))),λ h. h.0)
+divisors xs w l p seed (suc n) d =
+    let g = P.fold xs w l p seed n in
+    let ih = divisors xs w l p seed n d in
+    let last = local-gcd xs (n * w) w l p g d in
+    ((λ h. let current = last.0 h in let earlier = ih.0 current.0 in
+       (earlier.0,λ i lt. elim (ℕ_discrete i n) [
+          yes eq ↦ rw eq current.1
+        | no ne ↦ earlier.1 i (omega only (lt,ne)) ])),
+     λ h. last.1 (ih.1 (h.0,λ i lt. h.1 i (omega only lt)),h.1 n omega))
+
+pub single : (xs : P.Vec) (off w l p seed : ℕ) → P.Single xs off w l p seed →
+    (i : ℕ) → 0 < i → i ≤ w → P.Normalized xs off w l p i ≡ seed
+single xs off w l p seed seed-ok zero pos le = absurd (omega only pos)
+single xs off w l p seed seed-ok (suc zero) pos le =
+    rw (seed-ok.1,N.one-mul seed,N.zero-add seed) refl
+single xs off w l p seed seed-ok (suc (suc j)) pos le =
+    rw (seed-ok.2 (suc j) omega le,N.mul-zero (P.power (suc j)),N.add-zero _)
+      (single xs off w l p seed seed-ok (suc j) omega (omega only le))
+
+pub fold : (xs : P.Vec) (w l p seed j n d : ℕ) → 0 < w → j < n →
+    P.Single xs (j * w) w l p seed →
+    (d ∣ P.fold xs w l p seed n) ↔ Every xs w l p n d
+fold xs w l p seed j n d pos lt h =
+    let law = divisors xs w l p seed n d in
+    ((λ ok. (law.0 ok).1),
+      λ all. law.1 (subst (d ∣◌) (single xs _ w l p seed h w pos omega) (all j lt),all))
+
+abbrev pub factor : ℕ → ℕ → ℕ
+factor g t = g * (2 ^ t)
+
+pub positive : (g t : ℕ) → 0 < g → 0 < factor g t
+positive g t pos = N.mul-pos pos (N.one-le-pow t 2 omega)
+
+abbrev pub cells : P.Vec → ℕ → ℕ → ℕ
+cells ys w = P.Magnitude ys (P.width w)
+
+pub exact : (xs : P.Vec) (w n : ℕ) (ys : P.Vec) (g t : ℕ) →
+    P.Batch xs w n ys g t → (i : ℕ) → i < n →
+    cells ys w i * factor g t ≡ P.Magnitude xs w i
+exact xs w n ys g t h i lt =
+    let l = h.0 in let r = h.1 in let off = i * w in
+    let entry = h.10 i lt in
+    let pad = entry.0 in
+    let back = V.unshift xs off w l r h.4 h.5 pad.0 pad.1 in
+    let d = divided xs off w l (2 ^ r) g ys (i * P.width w) entry.2 entry.1 in
+    sym (N.mul_assoc (cells ys w i) g (2 ^ t)) ∙
+      ap₂ ◌*◌ d (ap (λ z. 2 ^ z) h.6) ∙ sym back
+
+-- A common divisor of the output also divides every input after
+-- multiplying by g. Since the normalized inputs have content g
+-- (the seed itself is one of them), this forces the divisor to be 1.
+pub coprime : (xs : P.Vec) (w n : ℕ) (ys : P.Vec) (g t : ℕ) →
+    P.Accepted xs w n ys g t →
+    (d : ℕ) → ((i : ℕ) → i < n → d ∣ cells ys w i) → d ≡ 1
+coprime xs w n ys g t ok d common =
+    let h = ok.3 in let l = h.0 in let p = 2 ^ h.1 in
+    let law = fold xs w l p h.3 h.2 n (d * g) ok.0.0 h.7 h.8 in
+    let all : Every xs w l p n (d * g) = λ i lt.
+          let entry = h.10 i lt in
+          let back = divided xs (i * w) w l p g ys (i * P.width w) entry.2 entry.1 in
+          subst ((d * g) ∣◌) back (N.mul-dvd-mul_right d (common i lt) g) in
+    let unit = subst ((d * g) ∣◌) (sym h.9 ∙ sym (N.one-mul g)) (law.1 all) in
+    N.eq-one_of_dvd-one (N.dvd_of_mul-dvd-mul_right d ok.1 unit)
+
+abbrev pub Packed : J.Poly → P.Vec → ℕ → Type 0
+Packed src xs w = (i : ℕ) → i < length src → P.Magnitude xs w i ≡ nat_abs (at src i)
+
+abbrev pub result : J.Poly → P.Vec → ℕ → J.Poly
+result src ys w = decode src (cells ys w) 0
+
+pub magnitude : (src : J.Poly) (ys : P.Vec) (w i : ℕ) → i < length src →
+    nat_abs (at (result src ys w) i) ≡ cells ys w i
+magnitude src ys w i lt = ap nat_abs (read src (cells ys w) 0 i lt)
+    ∙ absolute _ _ ∙ ap (cells ys w) (N.zero-add i)
+
+pub content-at : (src : J.Poly) (i : ℕ) → i < length src →
+    V.content src ∣ nat_abs (at src i)
+content-at [] i lt = absurd (omega only lt)
+content-at (x ∷ xs) zero lt = G.gcd-dvd_left _ _
+content-at (x ∷ xs) (suc i) lt =
+    N.dvd_trans _ (G.gcd-dvd_right _ _) (content-at xs i (omega only lt))
+
+pub replay : (src : J.Poly) (xs : P.Vec) (w : ℕ) (ys : P.Vec) (g t : ℕ) →
+    Packed src xs w → P.Accepted xs w (length src) ys g t →
+    V.Replay src (result src ys w) (factor g t)
+replay src xs w ys g t pack ok i lt =
+    let eq = exact xs w (length src) ys g t ok.3 i lt ∙ pack i lt in
+    ap (◌*ᶻ of_nat (factor g t)) (read src (cells ys w) 0 i lt ∙
+      ap (λ j. signed (at src i) (cells ys w j)) (N.zero-add i)) ∙
+      restore (at src i) (cells ys w i) (factor g t) eq
+
+pub unit : (src : J.Poly) (xs : P.Vec) (w : ℕ) (ys : P.Vec) (g t : ℕ) →
+    P.Accepted xs w (length src) ys g t → V.content (result src ys w) ≡ 1
+unit src xs w ys g t ok =
+    let out = result src ys w in let len = size src (cells ys w) 0 in
+    coprime xs w (length src) ys g t ok (V.content out) λ i lt.
+        subst (V.content out ∣◌) (magnitude src ys w i lt)
+          (content-at out i (omega only (lt,len)))
+
+pub accepted : (src : J.Poly) (xs : P.Vec) (w : ℕ) (ys : P.Vec) (g t : ℕ) →
+    Packed src xs w → P.Accepted xs w (length src) ys g t →
+    let out = result src ys w in
+    (factor g t ≡ V.content src) × (out ≡ V.primitive src) × J.Primitive src out
+accepted src xs w ys g t pack ok =
+    V.checked src (result src ys w) (factor g t) (positive g t ok.1)
+      (size src (cells ys w) 0) (replay src xs w ys g t pack ok) (unit src xs w ys g t ok)
+
+-- The TS verifier starts from the smallest nonzero input divided by
+-- the proposed factor. Reaching one saves gcd calls only: multiplication
+-- is checked even on every remaining coefficient, including zeroes.
+abbrev pub common : J.Poly → ℕ → ℕ
+common [] d = d
+common (x ∷ xs) d = common xs (cond (ltb 1 d) (G.gcd d (nat_abs x)) d)
+
+pub common-law : (xs : J.Poly) (d : ℕ) → 0 < d → common xs d ≡ V.fold xs d
+common-law [] d pos = refl
+common-law (x ∷ xs) d pos =
+    let g = G.gcd d (nat_abs x) in
+    let gt = N.pos_of_dvd_of_pos (G.gcd-dvd_left d (nat_abs x)) pos in
+    let eq : cond (ltb 1 d) g d ≡ g = elim (dec_lt 1 d) [
+        yes lt ↦ let h : ltb 1 d ≡ true = grind only lt in rw h refl
+      | no le ↦ let h : ltb 1 d ≡ false = grind only le in
+          rw h (omega only (pos,le,gt,N.le_of_dvd pos (G.gcd-dvd_left d (nat_abs x)))) ] in
+    ap (common xs) eq ∙ common-law xs g gt
+
+abbrev pub multiply : J.Poly → J.Poly → ℕ → Bool
+multiply [] [] d = true
+multiply [] (y ∷ ys) d = false
+multiply (x ∷ xs) [] d = false
+multiply (x ∷ xs) (y ∷ ys) d = Z.eqb (y *ᶻ of_nat d) x && multiply xs ys d
+
+pub matches : (src out : J.Poly) (d : ℕ) →
+    (multiply src out d ≡ true) ↔ ((length out ≡ length src) × V.Replay src out d)
+matches [] [] d = ((λ _. (refl,λ i h. absurd (omega only h))),λ _. refl)
+matches [] (y ∷ ys) d = ((λ h. grind only h),λ h. absurd (omega only h.0))
+matches (x ∷ xs) [] d = ((λ h. grind only h),λ h. absurd (omega only h.0))
+matches (x ∷ xs) (y ∷ ys) d =
+    let tail = matches xs ys d in let eq = Z.eqb-eq-true_iff (y *ᶻ of_nat d) x in
+    ((λ h. let r = tail.0 (grind only h) in
+       (ap suc r.0,λ i. elim i as (λ j. j < length (x ∷ xs) →
+           at (y ∷ ys) j *ᶻ of_nat d ≡ at (x ∷ xs) j) [
+          zero ↦ λ _. eq.0 (grind only h)
+        | suc j ↦ λ lt. r.1 j (omega only lt) ])),
+     λ h. let head = eq.1 (h.1 0 omega) in
+        let rest = tail.1 (omega only h.0,λ i lt. h.1 (suc i) (omega only lt)) in
+        rw (head,rest) refl)
+
+pub seeded : (src out : J.Poly) (d : ℕ) → 0 < d → 0 < V.seed src →
+    (multiply src out d ≡ true) →
+    (V.seed src % d ≡ 0) × (common out (V.seed src / d) ≡ V.content out)
+seeded src out d pos nonzero ok =
+    let h = (matches src out d).0 ok in
+    let scale = (V.replay src out d pos h.0 h.1).0 in
+    let e = ap V.content (sym scale) ∙ M.content (of_nat d) out (Z.of_nat-<.1 pos) ∙
+        ap (V.content out *◌) (Z.nat_abs-of_nat d) in
+    let term = subst (◌∣ V.seed src) e (V.divides-seed src) in
+    let divides = N.dvd_trans d (N.dvd-mul_left d (V.content out)) term in
+    let back = N.div-mul_cancel d divides in
+    let gt : 0 < V.seed src / d = N.lt_of_mul-lt-mul_right d
+          (omega only (back,nonzero,N.zero-mul d)) in
+    let small = N.dvd_of_mul-dvd-mul_right (V.content out) pos
+          (subst ((V.content out * d) ∣◌) (sym back) term) in
+    (N.mod-eq-zero_of_dvd d divides,common-law out _ gt ∙ V.generated out _ small)
+
+abbrev pub verify : J.Poly → J.Poly → ℕ → Bool
+verify src out d =
+    eqb (V.seed src % d) 0 && multiply src out d && eqb (common out (V.seed src / d)) 1
+
+pub receipt : (src out : J.Poly) (d : ℕ) → 0 < d → 0 < V.seed src →
+    (verify src out d ≡ true) ↔
+    ((length out ≡ length src) × V.Replay src out d × (V.content out ≡ 1))
+receipt src out d pos nz =
+    let law = matches src out d in
+    ((λ h. let back : multiply src out d ≡ true = grind only h in
+       let match = law.0 back in
+       let g = seeded src out d pos nz back in
+       (match.0,match.1,sym g.1 ∙ (eqb-eq-true_iff _ _).0 (grind only h))),
+     λ h. let back = law.1 (h.0,h.1) in
+        let g = seeded src out d pos nz back in
+        rw (g.0,back,g.1,h.2) refl)
+
+-- The check is also sound on a dishonest reply. In this direction
+-- no equation, invariant or success condition from prim_wide is used.
+pub verified : (src out : J.Poly) (d : ℕ) → 0 < d → 0 < V.seed src →
+    verify src out d ≡ true →
+    (d ≡ V.content src) × (out ≡ V.primitive src) × J.Primitive src out
+verified src out d pos nz ok =
+    let h = (receipt src out d pos nz).0 ok in V.checked src out d pos h.0 h.1 h.2
+
+pub honest : (src : J.Poly) (xs : P.Vec) (w : ℕ) (ys : P.Vec) (g t : ℕ) →
+    Packed src xs w → P.Accepted xs w (length src) ys g t → 0 < V.seed src →
+    verify src (result src ys w) (factor g t) ≡ true
+honest src xs w ys g t pack ok nz =
+    (receipt src _ _ (positive g t ok.1) nz).1
+      (size src (cells ys w) 0,replay src xs w ys g t pack ok,unit src xs w ys g t ok)
+
+-- Fixed-width little-endian slots. Zero-pad each coefficient up to
+-- the width chosen from the largest magnitude. This construction
+-- allows empty high words even when the next slot starts nonzero.
+abbrev pub pad : ℕ → ℕ → P.Vec
+pad zero x = []
+pad (suc w) x = x % P.radix ∷ pad w (x / P.radix)
+
+abbrev pub encode : J.Poly → ℕ → P.Vec
+encode [] w = []
+encode (x ∷ xs) w = pad w (nat_abs x) ++ encode xs w
+
+abbrev pub Fits : J.Poly → ℕ → Type 0
+Fits xs bound = (i : ℕ) → i < length xs → nat_abs (at xs i) < bound
+
+abbrev pub Words : P.Vec → Type 0
+Words xs = (i : ℕ) → i < length xs → P.at xs i < P.radix
+
+pub padded : (w x : ℕ) → length (pad w x) ≡ w
+padded zero x = refl
+padded (suc w) x = ap suc (padded w (x / P.radix))
+
+pub storage : (src : J.Poly) (w : ℕ) → length (encode src w) ≡ length src * w
+storage [] w = sym (N.zero-mul w)
+storage (x ∷ xs) w =
+    L.length-append (pad w (nat_abs x)) (encode xs w) ∙
+    ap₂ ◌+◌ (padded w (nat_abs x)) (storage xs w) ∙
+    N.add_comm _ _ ∙ sym (N.suc-mul (length xs) w)
+
+pub peel : (a : ℕ) (xs : P.Vec) (w : ℕ) →
+    P.low (a ∷ xs) 0 (suc w) ≡ a + P.radix * P.low xs 0 w
+peel a xs zero = omega only (N.one-mul a)
+peel a xs (suc w) =
+    let u = P.at xs (0 + w) in let k = P.power w in
+    let digit : P.at (a ∷ xs) (0 + suc w) ≡ u =
+          ap (P.at (a ∷ xs)) {y = suc (0 + w)} omega in
+    let prod = ap₂ ◌*◌ (N.mul_comm k P.radix) digit ∙ N.mul_assoc P.radix k u in
+    ap₂ ◌+◌ (peel a xs w) prod ∙ N.add_assoc _ _ _ ∙
+      ap (a +◌) (sym (N.mul-add _ _ _))
+
+pub unpack : (w x : ℕ) (tail : P.Vec) → x < P.power w →
+    P.low (pad w x ++ tail) 0 w ≡ x
+unpack zero x tail fits = omega only fits
+unpack (suc w) x tail fits =
+    let cut = unpack w (x / P.radix) tail ((N.div-lt_iff_lt-mul omega).1 fits) in
+    peel (x % P.radix) (pad w (x / P.radix) ++ tail) w ∙
+       ap (λ y. x % P.radix + P.radix * y) cut ∙ N.mod-add-div x P.radix
+
+pub skip : (front xs : P.Vec) (off w : ℕ) →
+    P.low (front ++ xs) (length front + off) w ≡ P.low xs off w
+skip front xs off zero = refl
+skip front xs off (suc w) =
+    let idx = length front + off + w in
+    let at = L.get_or-append_right front xs 0 idx (omega) ∙
+        ap (P.at xs) {y = off + w} omega in
+    ap₂ ◌+◌ (skip front xs off w) (ap (P.power w *◌) at)
+
+pub packed : (src : J.Poly) (w : ℕ) → Fits src (P.power w) → Packed src (encode src w) w
+packed [] w h i lt = absurd (omega only lt)
+packed (x ∷ xs) w h zero lt =
+    rw (N.zero-mul w) (unpack w (nat_abs x) (encode xs w) (h 0 omega))
+packed (x ∷ xs) w h (suc i) lt =
+    let first = pad w (nat_abs x) in let rest = encode xs w in
+    let eq : suc i * w ≡ length first + i * w = omega only (N.suc-mul i w,padded w (nat_abs x)) in
+    rw eq (skip first rest (i * w) w ∙
+         packed xs w (λ j ok. h (suc j) (omega only ok)) i (omega only lt))
+
+pub words : (src : J.Poly) (w : ℕ) → Words (encode src w)
+words [] w = λ i lt. absurd (omega only lt)
+words (x ∷ xs) w = block w (nat_abs x) (encode xs w) (words xs w)
+  where
+    block : (k a : ℕ) (tail : P.Vec) → Words tail → Words (pad k a ++ tail)
+    block zero a tail h i lt = h i lt
+    block (suc k) a tail h zero lt = N.mod-lt a omega
+    block (suc k) a tail h (suc i) lt = block k (a / P.radix) tail h i (omega only lt)
+
+-- Output words come from a Uint32Array. Even an arbitrary filled
+-- buffer uses at most 128 words per coefficient. A failed reply can
+-- leave this buffer dirty, but its contents never affect the fallback.
+pub room : (xs : P.Vec) (off w : ℕ) → Words xs → off + w ≤ length xs →
+    P.low xs off w < P.power w
+room xs off zero words fit = omega
+room xs off (suc w) words fit =
+    let prev = room xs off w words (omega only fit) in
+    let x = P.at xs (off + w) in let pw = P.power w in
+    let bound = N.mul-le-mul_left pw (words (off + w) (omega only fit)) in
+    omega only (prev,bound,N.mul-suc pw x)
+
+pub index : (w n i : ℕ) → i < n → i * w + w ≤ n * w
+index w n i lt = omega only (N.mul-le-mul_right w lt,N.suc-mul i w)
+
+pub source : (src : J.Poly) (w : ℕ) (ys : P.Vec) →
+    Words ys → length ys ≡ length src * P.width w →
+    Fits (result src ys w) (2 ^ 4096)
+source src w ys words len i lt =
+    let u = P.width w in let size = size src (cells ys w) 0 in
+    let bound : i < length src = omega only (size,lt) in
+    let cell = room ys (i * u) u words (omega only (len,index u (length src) i bound)) in
+    let max = N.pow-le-pow_right {n = 2} omega {i = 32 * u} {j = 4096}
+            (omega only (narrow w)) in
+    omega only (cell,max,V.power u,magnitude src ys w i bound)
+
+pub workspace : (xs : P.Vec) (w n : ℕ) (ys : P.Vec) → P.Shape xs w n ys →
+    let u = P.width w in let start = 4 * length xs in
+    (0 < u) × (u ≤ w) × (u ≤ 128) × (4 * (length xs + length ys) ≤ 1184256) ×
+    ((i : ℕ) → i < n →
+        (4 * (i * w) + 4 * w ≤ start) ×
+        (start + 4 * (i * u) + 4 * u ≤ 4 * (length xs + length ys)))
+workspace xs w n ys h =
+    let u = P.width w in let a = narrow w in
+    let top : u ≤ 128 = omega only a in
+    let m = N.mul-le-mul h.3 h.1 in let z = N.mul-le-mul h.3 top in
+    (omega only (a,h.0),omega only a,top,
+       omega only (m,z,h.4,h.5),
+       λ i lt. (omega only (h.4,index w n i lt),omega only (h.5,index u n i lt)))
+
+abbrev pub Header : J.Poly → ℕ → ℕ → Type 0
+Header src w bit =
+    (0 < length src) × (length src ≤ 257) × (0 < V.seed src) ×
+    (0 < bit) × (V.seed src < bit * P.radix) × Fits src (bit * (2 ^ 4128)) ×
+    Fits src (2 ^ 32768) × (0 < w) × Fits src (P.power w) ×
+    ((i : ℕ) × (i < length src) × (P.power (w - 1) ≤ nat_abs (at src i)))
+
+pub width : (src : J.Poly) (w bit : ℕ) → Header src w bit → w ≤ 1024
+width src w bit h = elim (dec_lt 1024 w) [
+    no le ↦ omega only le
+  | yes big ↦
+      let k = 32 * (w - 1) in
+      let larger = N.pow-le-pow_right {n = 2} omega {i = 32768} {j = k} (omega only big) in
+      absurd (omega only (larger,h.6 h.9.0 h.9.1,V.power (w - 1),h.9.2)) ]
+
+pub layout : (src : J.Poly) (w bit : ℕ) → Header src w bit → (ys : P.Vec) →
+    length ys ≡ length src * P.width w →
+    P.Shape (encode src w) w (length src) ys × Words (encode src w) × Packed src (encode src w) w
+layout src w bit h ys len =
+    ((h.7,width src w bit h,h.0,h.1,storage src w,len),words src w,packed src w h.8)
+
+pub complete : (src : J.Poly) (w bit : ℕ) (ys : P.Vec) (g t : ℕ) →
+    Header src w bit → Words ys → P.Accepted (encode src w) w (length src) ys g t →
+    let out = result src ys w in
+    (factor g t ≡ V.content src) × (out ≡ V.primitive src) × J.Primitive src out ×
+    Fits out (2 ^ 4096) × (verify src out (factor g t) ≡ true) × (t < 32768)
+complete src w bit ys g t h words ok =
+    let pack = packed src w h.8 in
+    let r = accepted src _ w ys g t pack ok in
+    (r.0,r.1,r.2,source src w ys words ok.0.5,honest src _ w ys g t pack ok h.2,
+        omega only (ok.3.6,ok.3.4,ok.3.5,ok.0.1))
+
+-- The common power of two is computed in TS from the first set bit
+-- of the OR of all magnitudes. Derive that check from the accepted
+-- odd factor and the greatest common divisor, including zero entries.
+abbrev pub bits : J.Poly → ℕ → ℕ
+bits [] mask = mask
+bits (x ∷ xs) mask = bits xs (bit_or mask (nat_abs x))
+
+pub or-div : (r a b : ℕ) →
+    (2 ^ r ∣ bit_or a b) ↔ ((2 ^ r ∣ a) × (2 ^ r ∣ b))
+or-div r a b =
+    let k = 2 ^ r in let law = B.bit_or-eq-zero_iff (a % k) (b % k) in
+    let low = B.bit_or-mod-two-pow r a b in
+    ((λ h. let z = law.0 (sym low ∙ N.mod-eq-zero_of_dvd k h) in
+        (N.dvd_of_mod-eq-zero k z.0,N.dvd_of_mod-eq-zero k z.1)),
+     λ h. N.dvd_of_mod-eq-zero k (low ∙ law.1
+         (N.mod-eq-zero_of_dvd k h.0,N.mod-eq-zero_of_dvd k h.1)))
+
+pub mask : (src : J.Poly) (a r : ℕ) →
+    (2 ^ r ∣ bits src a) ↔ ((2 ^ r ∣ a) × (2 ^ r ∣ V.content src))
+mask [] a r = ((λ h. (h,N.dvd-zero _)),λ h. h.0)
+mask (x ∷ xs) a r =
+    let ih = mask xs (bit_or a (nat_abs x)) r in
+    let entry = or-div r a (nat_abs x) in let join = V.gcd-law (2 ^ r) (nat_abs x) (V.content xs) in
+    ((λ h. let p = ih.0 h in let q = entry.0 p.0 in (q.0,join.1 (q.1,p.1))),
+     λ h. let p = join.0 h.1 in ih.1 (entry.1 (h.0,p.0),p.1))
+
+pub trailing : (a r : ℕ) → 2 ^ r ∣ a → (2 ^ (suc r) ∣ a → ⊥) → B.lowest_bit a ≡ 2 ^ r
+trailing a zero div ne =
+    D.odd a (omega only (λ (e : a % 2 ≡ 0). ne (N.dvd_of_mod-eq-zero 2 e)))
+trailing a (suc r) div ne =
+    let v = subst (◌∣ a) (N.pow-suc 2 r) div in
+    let even = N.dvd_trans 2 (N.dvd-mul_left 2 (2 ^ r)) v in
+    let restore = N.div-mul_cancel 2 even in
+    let half = N.dvd_of_mul-dvd-mul_right (2 ^ r) {n = a / 2} omega
+          (subst ((2 ^ r * 2) ∣◌) (sym restore) v) in
+    let odd : 2 ^ (suc r) ∣ a / 2 → ⊥ = λ h.
+          ne (subst (◌∣ a) (sym (N.pow-suc 2 (suc r)))
+            (subst (((2 ^ (suc r)) * 2) ∣◌) restore (N.mul-dvd-mul_right _ h 2))) in
+    D.even a (N.mod-eq-zero_of_dvd 2 even) ∙
+        ap (◌* 2) (trailing (a / 2) r half odd) ∙ sym (N.pow-suc 2 r)
+
+abbrev pub bit : J.Poly → ℕ
+bit src = B.lowest_bit (bits src 0)
+
+pub low-bit : (src : J.Poly) (g t : ℕ) → g % 2 ≡ 1 →
+    factor g t ≡ V.content src → bit src ≡ 2 ^ t
+low-bit src g t odd eq =
+    let div = (mask src 0 t).1 (N.dvd-zero _,subst (2 ^ t ∣◌) eq (N.dvd-mul_left _ g)) in
+    let ne : 2 ^ (suc t) ∣ bits src 0 → ⊥ = λ h.
+          let m = subst (2 ^ (suc t) ∣◌) (sym eq) ((mask src 0 (suc t)).0 h).1 in
+          let z = subst (◌∣ factor g t) (N.pow-succ' 2 t) m in
+          let even = N.dvd_of_mul-dvd-mul_right 2 (N.one-le-pow t 2 omega) z in
+          omega only (odd,N.mod-eq-zero_of_dvd 2 even) in
+    trailing _ t div ne
+
+-- Both speed thresholds and early rejection are advisory. The first
+-- test only controls when normalize tries the batch. The second is
+-- the wider public primWide guard. Neither replaces the final 4096-bit
+-- source check or narrows the original fallback's arithmetic domain.
+abbrev pub peak : J.Poly → ℕ
+peak [] = 0
+peak (x ∷ xs) = max (nat_abs x) (peak xs)
+
+abbrev pub gate : J.Poly → Bool
+gate src =
+    let a = V.seed src in let b = peak src in
+    leb (2 ^ 1024) a && ltb b (2 ^ 16384) && leb (a * (2 ^ 256)) b &&
+       ltb a (B.lowest_bit a * P.radix)
+
+abbrev pub allowed : J.Poly → Bool
+allowed src =
+    let a = V.seed src in let b = peak src in let k = bit src in
+    ltb 0 (length src) && leb (length src) 257 &&
+    ltb b (2 ^ 32768) && ltb 0 k && ltb a (k * P.radix) && ltb b (k * (2 ^ 4128))
+
+pub peak-law : (xs : J.Poly) (bound : ℕ) → 0 < bound →
+    ((peak xs < bound) ↔ Fits xs bound)
+peak-law [] bound pos = ((λ h i lt. absurd (omega only lt)),λ h. pos)
+peak-law (x ∷ xs) bound pos =
+    let ih = peak-law xs bound pos in
+    ((λ h i. elim i as (λ j. j < length (x ∷ xs) → nat_abs (at (x ∷ xs) j) < bound) [
+        zero ↦ λ lt. omega only h
+      | suc j ↦ λ lt. ih.0 (omega only h) j (omega only lt) ]),
+     λ h. let rest = ih.1 (λ i lt. h (suc i) (omega only lt)) in omega only (h 0 omega,rest))
+
+pub width-guard : (src : J.Poly) (w : ℕ) → Header src w (bit src) → allowed src ≡ true
+width-guard src w h =
+    let k = bit src in
+    let a = (peak-law src (2 ^ 32768) (N.one-le-pow 32768 2 omega)).1 h.6 in
+    let b = (peak-law src (k * (2 ^ 4128)) (N.mul-pos h.3 (N.one-le-pow 4128 2 omega))).1 h.5 in
+    grind only (a,b,h.0,h.1,h.3,h.4)
+
+abbrev pub equal : P.Vec → P.Vec → Bool
+equal [] [] = true
+equal [] (y ∷ ys) = false
+equal (x ∷ xs) [] = false
+equal (x ∷ xs) (y ∷ ys) = eqb x y && equal xs ys
+
+pub equal-law : (xs ys : P.Vec) → (equal xs ys ≡ true) ↔ (xs ≡ ys)
+equal-law [] [] = ((λ _. refl),λ _. refl)
+equal-law [] (y ∷ ys) = ((λ h. grind only h),λ h. absurd (omega only (ap length h)))
+equal-law (x ∷ xs) [] = ((λ h. grind only h),λ h. absurd (omega only (ap length h)))
+equal-law (x ∷ xs) (y ∷ ys) =
+    let tail = equal-law xs ys in
+    ((λ h. ap₂ ◌∷◌ ((eqb-eq-true_iff _ _).0 (grind only h)) (tail.0 (grind only h))),
+     λ h. let a = ap (λ z. P.at z 0) h in
+        let b = ap (L.drop 1) h in rw (a,tail.1 b,(eqb-eq-true_iff y y).1 refl) refl)
+
+-- A reply contains the post-call input, the quotient buffer and
+-- (unsigned factor, shift). Invalid ABI shape or a trap is none.
+abbrev pub Reply : Type 0
+Reply = P.Vec × P.Vec × ℕ × ℕ
+
+abbrev pub check : J.Poly → ℕ → Reply → Bool
+check src w r =
+    let g = r.2 in let t = r.3 in
+    equal r.0 (encode src w) && eqb (length r.1) (length src * P.width w) &&
+    ltb g P.radix && eqb (g % 2) 1 && ltb t 32768 &&
+    eqb (2 ^ t) (bit src) && verify src (result src r.1 w) (g * bit src)
+
+pub safe : (src : J.Poly) (w : ℕ) (r : Reply) → 0 < V.seed src →
+    check src w r ≡ true →
+    (r.0 ≡ encode src w) × (factor r.2 r.3 ≡ V.content src) ×
+    (result src r.1 w ≡ V.primitive src) × J.Primitive src (result src r.1 w)
+safe src w r nz ok =
+    let e : 2 ^ r.3 ≡ bit src = (eqb-eq-true_iff _ _).0 (grind only ok) in
+    let g : 0 < r.2 = grind only ok in
+    let pass : verify src (result src r.1 w) (r.2 * bit src) ≡ true = grind only ok in
+    let h = verified src (result src r.1 w) (factor r.2 r.3)
+                (positive _ _ g) nz (rw e pass) in
+    ((equal-law r.0 (encode src w)).0 (grind only ok),h.0,h.1,h.2)
+
+pub passes : (src : J.Poly) (w : ℕ) (ys : P.Vec) (g t : ℕ) →
+    Header src w (bit src) → Words ys →
+    P.Accepted (encode src w) w (length src) ys g t →
+    check src w (encode src w,ys,g,t) ≡ true
+passes src w ys g t h words ok =
+    let r = complete src w _ ys g t h words ok in
+    let e = low-bit src g t ok.2 r.0 in
+    let multiple = N.le_of_dvd h.2 (V.divides-seed src) in
+    let raw : g < P.radix = N.lt_of_mul-lt-mul_right (2 ^ t)
+        (omega only (multiple,r.0,h.4,ap (◌* P.radix) (sym e),N.mul_comm P.radix (2 ^ t))) in
+    let back : verify src (result src ys w) (g * bit src) ≡ true = rw e r.4 in
+    let same = (equal-law (encode src w) _).1 refl in
+    grind only (back,same,ok.0.5,raw,ok.2,r.5,e)
+
+-- The selected fast branch is optional. The theorem below quantifies
+-- over *every* decoded response, including a poisoned buffer, not just
+-- responses satisfying the kernel postcondition.
+abbrev pub try-wide : J.Poly → ℕ → Option Reply → J.Poly → J.Poly
+try-wide src w none fallback = fallback
+try-wide src w (some r) fallback =
+    cond (gate src && allowed src && check src w r) (result src r.1 w) fallback
+
+pub either : (src : J.Poly) (w : ℕ) (attempt : Option Reply) (fallback : J.Poly) →
+    fallback ≡ V.primitive src → try-wide src w attempt fallback ≡ fallback
+either src w none fallback eq = refl
+either src w (some r) fallback eq =
+    let flag = gate src && allowed src && check src w r in
+    elim (Bool-discrete flag true) [
+      no miss ↦ let skip : flag ≡ false = grind only miss in rw skip refl
+    | yes use-wide ↦
+        let bound : 2 ^ 1024 ≤ V.seed src = grind only use-wide in
+        let pos : 0 < V.seed src = omega only (bound,N.one-le-pow 1024 2 omega) in
+        let pass : check src w r ≡ true = grind only use-wide in
+        rw use-wide ((safe src w r pos pass).2 ∙ sym eq) ]
+
+abbrev pub guard : J.Poly → Option J.Poly
+guard p = cond (ltb (peak p) (2 ^ 4096)) (some p) none
+
+abbrev pub primitive : J.Poly → ℕ → Option Reply → Option J.Poly
+primitive src w attempt =
+    let p = M.trim src in guard (try-wide p w attempt (V.normalize p Z.𝟘).0)
+
+pub fallback : (src : J.Poly) (w : ℕ) (attempt : Option Reply) →
+    primitive src w attempt ≡ guard (V.divide (V.fold (M.trim src) 0) (M.trim src))
+fallback src w attempt =
+    let p = M.trim src in
+    ap guard (either p w attempt _ (V.plain-cut p) ∙ V.plain-cut p ∙
+               ap (λ g. V.divide g p) (sym (V.ordinary p)))
+
+pub returned : (src : J.Poly) (w : ℕ) (attempt : Option Reply) (ys : J.Poly) →
+    primitive src w attempt ≡ some ys →
+    (ys ≡ (V.normalize (M.trim src) Z.𝟘).0) × Fits ys (2 ^ 4096) × J.Primitive src ys ×
+      ((t : ℝ) → K.Same (J.eval src t) (J.eval ys t))
+returned src w attempt ys ok =
+    let p = M.trim src in let out = (V.normalize p Z.𝟘).0 in
+    let pass = sym (ap guard (either p w attempt out (V.plain-cut p))) ∙ ok in
+    elim (dec_lt (peak out) (2 ^ 4096)) [
+      no denied ↦
+        let test : ltb (peak out) (2 ^ 4096) ≡ false = grind only denied in
+        absurd (none-ne-some _ (rw test at pass))
+    | yes fit ↦
+        let test : ltb (peak out) (2 ^ 4096) ≡ true = grind only fit in
+        let eq : out ≡ ys = some_inj.0 (rw test at pass) in
+        let bounded = (peak-law out (2 ^ 4096) (N.one-le-pow 4096 2 omega)).0 fit in
+        rw (← eq) (refl,bounded,V.polynomial src,V.sign src) ]
+
+-- Only a nonempty numerator with a real denominator is concatenated.
+-- An empty numerator keeps the original Array.reduce exception, even
+-- if the denominator is negative.
+abbrev pub flatten : F.Form → J.Poly
+flatten f = f.0 ++ [ f.1 ]
+
+abbrev pub normalize : J.Poly → ℤ → ℕ → Option Reply → J.Poly
+normalize [] d w attempt = flatten (V.empty-row d)
+normalize (x ∷ xs) d w attempt =
+    let p = x ∷ xs in try-wide (p ++ [ d ]) w attempt (flatten (V.normalize p d))
+
+pub denominator : (src : J.Poly) (d : ℤ) (w : ℕ) (attempt : Option Reply) → d ≢ Z.𝟘 →
+    normalize src d w attempt ≡ flatten (V.original src d)
+denominator [] d w attempt nz = refl
+denominator (x ∷ xs) d w attempt nz =
+    let p = x ∷ xs in
+    either (p ++ [ d ]) w attempt _ (sym (V.full-cut x xs d nz)) ∙
+       ap flatten (V.identical p d)
+
+-- A hexadecimal width rounded up to whole 8-digit words is the
+-- smallest positive slot width that contains the peak.
+abbrev pub Minimal : J.Poly → ℕ → Type 0
+Minimal xs w = (0 < w) × (P.power (w - 1) ≤ peak xs) × (peak xs < P.power w)
+
+pub at-peak : (xs : J.Poly) → 0 < peak xs →
+    (i : ℕ) × (i < length xs) × (nat_abs (at xs i) ≡ peak xs)
+at-peak [] pos = absurd (omega only pos)
+at-peak (x ∷ xs) pos = elim (dec_lt (nat_abs x) (peak xs)) [
+    no le ↦ (0,omega,omega only le)
+  | yes lt ↦ let h = at-peak xs (omega only lt) in
+      (suc h.0,omega only h.1,omega only (h.2,lt)) ]
+
+pub header : (src : J.Poly) (w : ℕ) → Minimal src w → allowed src ≡ true →
+    Header src w (bit src)
+header src w slot ok =
+    let i = w - 1 in
+    let pos : 0 < P.power i = omega only (V.power i,N.one-le-pow (32 * i) 2 omega) in
+    let hit = at-peak src (omega only (pos,slot.1)) in
+    let min = (V.minimum src 0).1 hit.0 hit.1 (omega only (hit.2,slot.1,pos)) in
+    let seed : 0 < V.seed src = omega only (min.0,V.initial src) in
+    let nz : 0 < bit src = grind only ok in
+    let e : peak src < bit src * (2 ^ 4128) = grind only ok in
+    let bound : peak src < 2 ^ 32768 = grind only ok in
+    (grind only ok,grind only ok,seed,nz,grind only ok,
+     (peak-law src _ (omega only e)).0 e,
+     (peak-law src _ (omega only bound)).0 bound,slot.0,
+     (peak-law src _ (omega only slot.2)).0 slot.2,
+     (hit.0,hit.1,omega only (hit.2,slot.1)))
+
+pub committed : (src : J.Poly) (w : ℕ) (ys : P.Vec) (g t : ℕ) →
+    gate src ≡ true → allowed src ≡ true → Minimal src w → Words ys →
+    P.Accepted (encode src w) w (length src) ys g t →
+    let out = result src ys w in let hit = some (encode src w,ys,g,t) in
+    ((fallback : J.Poly) → try-wide src w hit fallback ≡ out) ×
+    (guard out ≡ some out) × (out ≡ V.primitive src) × J.Primitive src out
+committed src w ys g t fast ok slot words accepted =
+    let h = header src w slot ok in
+    let pass = passes src w ys g t h words accepted in
+    let law = complete src w _ ys g t h words accepted in
+    let out = result src ys w in
+    let top = (peak-law out _ (N.one-le-pow 4096 2 omega)).1 law.3 in
+    let fit : ltb (peak out) (2 ^ 4096) ≡ true = grind only top in
+    ((λ fallback. rw (fast,ok,pass) refl),rw fit refl,law.1,law.2)
+
+pub at-limit : (src : J.Poly) (w : ℕ) (attempt : Option Reply) (i : ℕ) →
+    let p = M.trim src in
+    0 < V.content p → i < length p → (2 ^ 4096) * V.content p ≤ nat_abs (at p i) →
+    primitive src w attempt ≡ none
+at-limit src w attempt i pos ix high =
+    let p = M.trim src in let out = (V.normalize p Z.𝟘).0 in
+    let safe = either p w attempt out (V.plain-cut p) in
+    let large : peak out < 2 ^ 4096 → ⊥ = λ lt.
+        V.at-limit p _ i pos ix high ((peak-law out _ (N.one-le-pow 4096 2 omega)).0 lt) in
+    let failed : ltb (peak out) (2 ^ 4096) ≡ false = grind only large in
+    ap guard safe ∙ rw failed refl

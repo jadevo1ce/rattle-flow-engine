@@ -1,0 +1,303 @@
+#![total]
+#![targets("x86_64-linux")]
+ghost { from native.List use get_or };
+
+// Sign flag, then 24 little-endian base-2^32 digits. The full product
+// is retained until the endpoints of the range have been selected.
+type Word = (u32,[u32;24]);
+type Wide = (u32,[u32;48]);
+
+// The checked digit operations below specialize limbmul, limbadd and
+// limbgcd to a fixed-width accumulator and a reusable double-width product.
+// Only the first row needs initialization. Every subsequent row replaces
+// the next previously uninitialized word with its outgoing carry.
+fn clear(out: &mut [u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { specs.low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Multiply by the suffix starting at j=start. An all-zero row still
+// initializes its last word, which may be dirty from a previous call.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], start: usize)
+    requires { i + length ys.now < length out.old × start ≤ length ys.now }
+    ensures {
+        specs.low out.new (i + length ys.now + 1) + specs.power i * a * specs.low ys.now start ≡
+        specs.low out.old (i + length ys.now) + specs.power i * a * specs.value ys.now
+    }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { ys.len() } else { start };
+    while j < ys.len() {
+        // Inline mac in this hot loop so the compiled Wasm does not
+        // rely on the engine inlining a multi-result call per product.
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[i + j] = carry;
+}
+
+fn multiply(xs: &[u32], ys: &[u32], out: &mut [u32]) -> bool
+    ensures shape { result ≡ true ↔ specs.fits xs.now ys.now out.old }
+    ensures exact { result ≡ true → specs.value out.new ≡ specs.value xs.now * specs.value ys.now }
+{
+    if xs.len() == 0 || ys.len() == 0 || xs.len() > 512 || ys.len() > 512 { return false; }
+    if out.len() != xs.len() + ys.len() { return false; }
+    clear(out, ys.len());
+    let mut i = 0usize;
+    while i < xs.len() {
+        add_row(out, i, xs[i], ys, 0);
+        i += 1;
+    }
+    true
+}
+
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { specs.low a.now n < specs.power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ specs.low b.now n ≤ specs.low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+fn digit(x: u32, y: u32, c: u32, sub: bool) -> (u32, u32)
+    requires { c ≤ 1 }
+    ensures bound { result.1 ≤ 1 }
+    ensures plus { sub ≡ false → x + y + c ≡ result.0 + specs.radix * result.1 }
+    ensures minus { sub ≡ true → x + specs.radix * result.1 ≡ y + c + result.0 }
+{
+    if sub {
+        let z = (x as u64) + 4294967296 - (y as u64) - (c as u64);
+        if z < 4294967296 { return (z as u32, 1); }
+        return ((z - 4294967296) as u32, 0);
+    }
+    let z = (x as u64) + (y as u64) + (c as u64);
+    if z < 4294967296 { return (z as u32, 0); }
+    ((z - 4294967296) as u32, 1)
+}
+
+fn combine(a: &[u32], b: &[u32], sub: bool, out: &mut [u32]) -> bool
+    requires { length a.now ≡ length b.now × length out.old ≡ length a.now }
+    ensures plus { result ≡ true → sub ≡ false → specs.value out.new ≡ specs.value a.now + specs.value b.now }
+    ensures minus { result ≡ true → sub ≡ true → specs.value a.now ≡ specs.value b.now + specs.value out.new }
+{
+    let mut c = 0u32;
+    let mut i = 0usize;
+    while i < a.len() {
+        let (x,next) = digit(a[i],b[i],c,sub);
+        out[i] = x;
+        c = next;
+        i += 1;
+    }
+    c == 0
+}
+
+// True if all digits in [start,end) vanish.
+fn empty(a: &[u32], start: usize, end: usize) -> bool
+    requires { start ≤ end × end ≤ length a.now }
+    ensures { result ≡ true ↔ specs.low a.now start ≡ specs.low a.now end }
+{
+    let mut i = end;
+    while i > start {
+        i -= 1;
+        if a[i] != 0 {
+            bounded(a,i);
+            return false;
+        }
+    }
+    true
+}
+
+// Drop k whole words. Any rounding increment travels through the same
+// carry chain. A nonzero high word or a final carry declines the result.
+fn cut(a: &[u32], k: usize, bump: u32, out: &mut [u32]) -> bool
+    requires { k + length out.old ≤ length a.now × bump ≤ 1 }
+    ensures equation {
+        result ≡ true → specs.low a.now k + specs.power k * specs.value out.new
+            ≡ specs.value a.now + specs.power k * bump
+    }
+{
+    if !empty(a,k+out.len(),a.len()) { return false; }
+    let mut c = bump;
+    let mut i = 0usize;
+    while i < out.len() {
+        let (x,next) = digit(a[k+i],0,c,false);
+        out[i] = x;
+        c = next;
+        i += 1;
+    }
+    c == 0
+}
+
+fn raw(a: &Word, b: &Word) -> Wide
+    ensures { specs.decode result ≡ specs.times (specs.decode a.now) (specs.decode b.now) }
+{
+    let mut z = [0u32;48];
+    multiply(&a.1,&b.1,&mut z);
+    (if (a.0 == 1) != (b.0 == 1) { 1 } else { 0 },z)
+}
+
+fn less(a: &Wide, b: &Wide) -> bool
+    ensures { result ≡ specs.less (specs.decode a.now) (specs.decode b.now) }
+{
+    if (a.0 == 1) != (b.0 == 1) { return a.0 == 1; }
+    if a.0 == 1 { return !ge(&b.1,&a.1,48); }
+    !ge(&a.1,&b.1,48)
+}
+
+fn add(a: &Word, b: &Word) -> Option<Word>
+    ensures { (z : specs.Word) → result ≡ Some z → specs.decode z ≡ specs.plus (specs.decode a.now) (specs.decode b.now) }
+{
+    let mut z = [0u32;24];
+    let sub = (a.0 == 1) != (b.0 == 1);
+    if sub && !ge(&a.1,&b.1,24) {
+        if !combine(&b.1,&a.1,true,&mut z) { return None; }
+        return Some((b.0,z));
+    }
+    if !combine(&a.1,&b.1,sub,&mut z) { return None; }
+    Some((a.0,z))
+}
+
+fn pick(a: Wide, b: Wide, up: bool) -> Wide
+    ensures { specs.decode result ≡ specs.pick (specs.decode a) (specs.decode b) up }
+{
+    if less(&a,&b) != up { a } else { b }
+}
+
+fn edge(a: Wide, b: Wide, c: Wide, d: Wide, up: bool) -> Wide
+    ensures {
+        specs.decode result ≡ specs.edge (specs.decode a) (specs.decode b)
+            (specs.decode c) (specs.decode d) up
+    }
+{
+    pick(pick(a,b,up),pick(c,d,up),up)
+}
+
+// When both ordered intervals stay on one side of zero, the extremal
+// products are known from their signs. Other cases still use all corners.
+fn corners(lo: &Word, hi: &Word, a: &Word, b: &Word) -> (Wide,Wide)
+    ensures {
+        (specs.decode result.0,specs.decode result.1) ≡
+        specs.corners (specs.decode lo.now) (specs.decode hi.now)
+            (specs.decode a.now) (specs.decode b.now)
+    }
+{
+    if lo.0 == 0 && hi.0 == 0 && ge(&hi.1,&lo.1,24) {
+        if a.0 == 0 && b.0 == 0 && ge(&b.1,&a.1,24) {
+            return (raw(lo,a),raw(hi,b));
+        }
+        if a.0 == 1 && b.0 == 1 && ge(&a.1,&b.1,24) {
+            return (raw(hi,a),raw(lo,b));
+        }
+    }
+    if lo.0 == 1 && hi.0 == 1 && ge(&lo.1,&hi.1,24) {
+        if a.0 == 0 && b.0 == 0 && ge(&b.1,&a.1,24) {
+            return (raw(lo,b),raw(hi,a));
+        }
+        if a.0 == 1 && b.0 == 1 && ge(&a.1,&b.1,24) {
+            return (raw(hi,b),raw(lo,a));
+        }
+    }
+    let x = raw(lo,a);
+    let y = raw(lo,b);
+    let z = raw(hi,a);
+    let w = raw(hi,b);
+    (edge(x,y,z,w,false),edge(x,y,z,w,true))
+}
+
+fn advance(lo: &Word, hi: &Word, a: &Word, b: &Word, coeff: &Word, k: usize) -> Option<(Word,Word)>
+    requires { k ≤ 8 }
+    ensures {
+        (l h : specs.Word) → result ≡ Some (l,h) →
+        (specs.decode l,specs.decode h) ≡ specs.advance (specs.decode lo.now) (specs.decode hi.now)
+            (specs.decode a.now) (specs.decode b.now) (specs.decode coeff.now) k
+    }
+{
+    let ends = corners(lo,hi,a,b);
+    let Some(low) = rounded(&ends.0,k,false) else { return None; };
+    let Some(high) = rounded(&ends.1,k,true) else { return None; };
+    let Some(l) = add(&low,coeff) else { return None; };
+    let Some(h) = add(&high,coeff) else { return None; };
+    Some((l,h))
+}
+
+pub fn enclose(inputs: &[Word], k: usize, out: &mut [Word]) -> bool
+    ensures size { result ≡ true → length out.new ≡ 2 × 3 ≤ length inputs.now × length inputs.now ≤ 99 × k ≤ 8 }
+    ensures exact {
+        result ≡ true → (specs.cell out.new 0,specs.cell out.new 1)
+            ≡ specs.run inputs.now k (length inputs.now - 3)
+    }
+    ensures rejected { result ≡ false → out.new ≡ out.old }
+{
+    if inputs.len() < 3 || inputs.len() > 99 || out.len() != 2 || k > 8 { return false; }
+    let mut a = inputs[2];
+    let mut b = a;
+    let mut i = 0usize;
+    while i < inputs.len()-3 {
+        let Some(next) = advance(&inputs[0],&inputs[1],&a,&b,&inputs[i+3],k) else { return false; };
+        a = next.0;
+        b = next.1;
+        i += 1;
+    }
+    out[0] = a;
+    out[1] = b;
+    true
+}
+
+fn main() -> u8 {
+    let mut lo = [0u32;24];
+    let mut hi = [0u32;24];
+    let mut lead = [0u32;24];
+    let mut linear = [0u32;24];
+    let mut constant = [0u32;24];
+    lo[0] = 1073741824;
+    lo[1] = 1;
+    hi[0] = 3221225472;
+    hi[1] = 1;
+    lead[0] = 12;
+    linear[0] = 8;
+    constant[0] = 4;
+    let inputs = [(1u32,lo),(0,hi),(0,lead),(0,linear),(0,constant)];
+    let mut out = [(0u32,[0u32;24]);2];
+    if !enclose(&inputs,1,&mut out) { return 1; }
+    if out[0].0 != 1 || out[0].1[0] != 33 || out[0].1[1] != 0 { return 2; }
+    if out[1].0 != 0 || out[1].1[0] != 55 || out[1].1[1] != 0 { return 3; }
+    if enclose(&inputs,9,&mut out) { return 4; }
+    0
+}
+
+fn rounded(a: &Wide, k: usize, up: bool) -> Option<Word>
+    requires { k ≤ 8 }
+    ensures { (v : specs.Word) → result ≡ Some v → specs.decode v ≡ specs.rounded (specs.decode a.now) k up }
+{
+    let mut z = [0u32;24];
+    let more = !empty(&a.1,0,k);
+    let bump = if more && ((a.0 == 1) != up) { 1u32 } else { 0u32 };
+    bounded(&a.1,k);
+    if !cut(&a.1,k,bump,&mut z) { return None; }
+    Some((a.0,z))
+}

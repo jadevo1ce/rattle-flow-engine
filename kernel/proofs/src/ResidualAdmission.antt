@@ -1,0 +1,285 @@
+-- Integer-surplus admission uses the residual module's own binary64
+-- tolerance. The separate ambiguity test for imports has a different job.
+use ResidualSpec as S
+use Flow.ResidualSupply as R
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length, get_or, length-set, get_or-set-ne, get_or-set_same, ext_get_or
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+from std.Option use none
+from RattleIeee.Float use Float, binary64, fin, inf, nan, with_sign, neg
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use lt
+
+size : {A : Type 0} (xs : List A) (f : ℕ → A) (n : ℕ) →
+    length (S.writeRows xs f n) ≡ length xs
+size xs f zero = refl
+size xs f (suc n) = length-set _ n (f n) ∙ size xs f n
+
+-- Simultaneously covers arbitrary preexisting masks and rate scratch.
+pub written : {A : Type 0} (xs : List A) (f : ℕ → A) (initial : A) (n i : ℕ) →
+    n ≤ length xs → i < n → get_or (S.writeRows xs f n) i initial ≡ f i
+written xs f initial zero i bound hi = absurd (omega only hi)
+written xs f initial (suc n) i bound hi =
+    let prior = S.writeRows xs f n in
+    let room : n < length prior = omega only (bound,size xs f n) in
+    elim (ℕ_discrete n i) [
+      yes same ↦ rw (← same) (get_or-set_same prior n (f n) initial room)
+    | no ne ↦ get_or-set-ne prior n i (f n) initial ne ∙
+        written xs f initial n i (omega only bound) (omega only (hi,ne)) ]
+
+abbrev Exact : List ℕ → (ℕ → ℕ) → ℕ → Type 0
+Exact xs f n = (i : ℕ) → i < n → S.at xs i ≡ f i
+
+checked : (xs : List ℕ) (f : ℕ → ℕ) (n : ℕ) → S.reviewRows xs f n ≡ true ↔ Exact xs f n
+checked xs f zero = (λ _ i hi. absurd (omega only hi),λ _. refl)
+checked xs f (suc n) =
+    let prior = checked xs f n in
+    ((λ h i hi. elim (ℕ_discrete n i) [
+        yes same ↦ rw (← same) (grind_qf only h)
+      | no ne ↦ prior.0 (grind_qf only h) i (omega only (hi,ne)) ]),
+     λ eq. let prev = prior.1 (λ i hi. eq i (omega only hi)) in
+           grind_qf only (prev,eq n (omega)))
+
+-- A complete review pins the entire proposed vector, including zero
+-- entries. A forged exclusion is as detectable as a forged inclusion.
+pub replay : (scratch xs : List ℕ) (f : ℕ → ℕ) → length scratch ≡ length xs →
+    S.reviewRows xs f (length xs) ≡ true ↔ xs ≡ S.writeRows scratch f (length xs)
+replay scratch xs f shape =
+    let all = checked xs f (length xs) in
+    let produced = written scratch f 0 (length xs) in
+    ((λ accepted. ext_get_or 0 xs _ (sym shape ∙ sym (size scratch f (length xs)))
+      (λ i hi. all.0 accepted i hi ∙ sym (produced i (omega only shape) hi))),
+     λ eq. all.1 (λ i hi. ap (λ ys. S.at ys i) eq ∙ produced i (omega only shape) hi))
+
+pub terminal : (rows out : List ℕ) (unique verified : Bool) (i : ℕ) → i < length out →
+    S.reviewRows out (S.terminalAt rows unique verified) (length out) ≡ true →
+    let p = 4 * i in
+    (S.at out i ≡ 1 ↔ ((unique ≡ true) × (verified ≡ true) × (S.at rows p ≡ 0) ×
+       (S.at rows (p + 1) ≡ 1) × ((S.at rows (p + 2) ≡ 1) ⊎ (S.at rows (p + 3) ≡ 1))))
+terminal rows out unique verified i hi accepted =
+    let eq = (checked out (S.terminalAt rows unique verified) (length out)).0 accepted i hi in
+    ((λ h. grind_qf only (eq,h)),λ h. grind_qf only (eq,h))
+
+-- Gross rows never borrow a direction from the signed net. Conversely
+-- the two tests on a single signed net cannot both select that row.
+exclusive : (x : Float) → lt S.tolerance x ≡ true → lt x (with_sign true S.tolerance) ≡ false
+exclusive (nan _ _ _) h = refl
+exclusive (inf true) h = grind_qf
+exclusive (inf false) h = refl
+exclusive (fin true _ _) h = grind_qf
+exclusive (fin false _ _) h = refl
+
+abbrev pub Consumes : Float → ℕ → Type 0
+Consumes x kind =
+    ((kind ≡ 0) × (lt x (with_sign true S.tolerance) ≡ true)) ⊎
+    ((kind ≡ 1) × (lt S.tolerance x ≡ true))
+
+abbrev pub Produces : Float → ℕ → Type 0
+Produces x kind = ((kind ≡ 0) ⊎ (kind ≡ 2)) × (lt S.tolerance x ≡ true)
+
+abbrev pub Bit : ℕ → ℕ → Type 0
+Bit code unit = code / unit % 2 ≡ 1
+
+abbrev pub Meaning : Float → ℕ → ℕ → ℕ → ℕ → Type 0
+Meaning x kind recipes pool code =
+    (Bit code 1 ↔ Consumes x kind) × (Bit code 2 ↔ Produces x kind) ×
+    (Bit code 4 ↔ (Consumes x kind × (recipes ≡ 1) × (pool ≡ 0))) ×
+    (Bit code 8 ↔ (Produces x kind × (recipes ≡ 1) × (pool ≡ 0)))
+
+pub incidence : (raw : List Float) (rows out : List ℕ) (i : ℕ) → i < length raw →
+    S.reviewRows out (S.portAt raw rows) (length raw) ≡ true →
+    let p = 3 * i in
+    Meaning (get_or raw i S.zero64) (S.at rows p) (S.at rows (p + 1)) (S.at rows (p + 2)) (S.at out i)
+incidence raw rows out i hi accepted =
+    let eq = (checked out (S.portAt raw rows) (length raw)).0 accepted i hi in
+    let apart = exclusive (get_or raw i S.zero64) in
+    rw eq (grind_qf only apart,grind_qf only apart,grind_qf only apart,grind_qf only apart)
+
+-- A frozen rate must equal the selected gross value, or the magnitude of
+-- the signed net. This uses no finite-value assumption on unrelated rows.
+positive : (x : Float) → lt S.tolerance x ≡ true → with_sign false x ≡ x
+positive (inf false) h = refl
+positive (inf true) h = grind_qf
+positive (fin false _ _) h = refl
+positive (fin true _ _) h = grind_qf
+positive (nan _ _ _) h = grind_qf
+
+negative : (x : Float) → lt x (with_sign true S.tolerance) ≡ true → with_sign false x ≡ neg x
+negative (inf false) h = grind_qf
+negative (inf true) h = refl
+negative (fin false _ _) h = grind_qf
+negative (fin true _ _) h = refl
+negative (nan _ _ _) h = grind_qf
+
+pub rate : (raw scratch : List Float) (rows out : List ℕ) (i : ℕ) →
+    length scratch ≡ length raw → i < length raw →
+    S.reviewRows out (S.portAt raw rows) (length raw) ≡ true →
+    let x = get_or raw i S.zero64 in
+    let amount = get_or (S.writeRows scratch (S.magnitudeAt raw) (length raw)) i S.zero64 in
+    (Bit (S.at out i) 1 → amount ≡ cond (eqb (S.at rows (3 * i)) 0) (neg x) x) ×
+    (Bit (S.at out i) 2 → amount ≡ x)
+rate raw scratch rows out i shape hi accepted =
+    let x = get_or raw i S.zero64 in
+    let exact = written scratch (S.magnitudeAt raw) S.zero64 (length raw) i (omega only shape) hi in
+    let flags = incidence raw rows out i hi accepted in
+    ((λ h. elim (flags.0.0 h) [
+      inl net ↦ rw net.0 (exact ∙ negative x net.1)
+    | inr gross ↦ rw gross.0 (exact ∙ positive x gross.1) ]),
+     λ h. exact ∙ positive x (flags.1.0 h).1)
+
+pub thresholds :
+    let t = S.tolerance in
+    let lo = of_bits binary64 4502148214488346439 in
+    let hi = of_bits binary64 4502148214488346441 in
+    (S.port lo 0 1 0 ≡ 0) × (S.port t 0 1 0 ≡ 0) × (S.port hi 0 1 0 ≡ 10) ×
+    (S.port (neg t) 0 1 0 ≡ 0) × (S.port (neg hi) 0 1 0 ≡ 5) ×
+    (S.port t 1 1 0 ≡ 0) × (S.port hi 1 1 1 ≡ 1) × (S.port hi 2 2 0 ≡ 2)
+thresholds = (refl,refl,refl,refl,refl,refl,refl,refl)
+
+-- A key identifies one (driver, material), over all its recipe rows.
+-- Existence permits two different recipes to contribute opposite roles.
+abbrev pub Occurs : ℕ → (ℕ → ℕ) → ℕ → (ℕ → Type 0) → Type 0
+Occurs n key target predicate = (i : ℕ) × (i < n) × (key i ≡ target) × predicate i
+
+lift : (n : ℕ) (keys : ℕ → ℕ) (a : ℕ) (P Q : ℕ → Type 0) →
+    ((i : ℕ) → i < n → (P i ↔ Q i)) → (Occurs n keys a P ↔ Occurs n keys a Q)
+lift n keys a P Q row =
+    ((λ w. (w.0,w.1,w.2,(row w.0 w.1).0 w.3)),λ w. (w.0,w.1,w.2,(row w.0 w.1).1 w.3))
+
+pub participants : (raw : List Float) (rows out : List ℕ) (keys : ℕ → ℕ) (a : ℕ) →
+    S.reviewRows out (S.portAt raw rows) (length raw) ≡ true →
+    let has = Occurs (length raw) keys a in
+    let marked = λ (b i : ℕ). Bit (S.at out i) b in
+    let input = λ (i : ℕ). Consumes (get_or raw i S.zero64) (S.at rows (3 * i)) in
+    let output = λ (i : ℕ). Produces (get_or raw i S.zero64) (S.at rows (3 * i)) in
+    let arc = λ (P : ℕ → Type 0) (i : ℕ). P i × (S.at rows (3 * i + 1) ≡ 1) ×
+         (S.at rows (3 * i + 2) ≡ 0) in
+    (has (marked 1) ↔ has input) × (has (marked 2) ↔ has output) ×
+    (has (marked 4) ↔ has (arc input)) × (has (marked 8) ↔ has (arc output))
+participants raw rows out keys a ok =
+    let claim = lift (length raw) keys a in
+    (claim _ _ (λ i hi. (incidence raw rows out i hi ok).0),
+     claim _ _ (λ i hi. (incidence raw rows out i hi ok).1),
+     claim _ _ (λ i hi. (incidence raw rows out i hi ok).2),
+     claim _ _ (λ i hi. (incidence raw rows out i hi ok).3))
+
+abbrev bit : Bool → ℕ
+bit b = cond b 1 0
+
+abbrev known : List R.Reading → Bool
+known [] = false
+known (s ∷ _) = s.0
+
+-- The host now sends the count and the first observation, even for a
+-- duplicate. The earlier reference invalidated the value at the second row.
+pub scale : (rs : List R.Reading) →
+    (eqb (length rs) 1 && known rs && R.finite (R.first rs)) ≡ R.certified (R.input none rs)
+scale [] = refl
+scale ((true,x) ∷ []) = refl
+scale ((false,x) ∷ []) = refl
+scale (s ∷ t ∷ rs) =
+    let blocked : R.certified (R.input none (s ∷ t ∷ rs)) ≡ true → ⊥ = λ admitted.
+        let same = ((R.frozen (s ∷ t ∷ rs)).0 admitted).1 in
+        omega only (ap length same) in
+    grind_qf only blocked
+
+abbrev decoded : ℕ → ℕ → Bool
+decoded word unit = eqb (word / unit % 2) 1
+
+abbrev packed : Bool → Bool → Bool → Bool → Bool → ℕ
+packed single pinned verified ready provisional =
+    cond single 1 0 + cond pinned 2 0 + cond verified 4 0 + cond ready 8 0 + cond provisional 16 0
+
+decode : (s p v e u : Bool) →
+    let w = packed s p v e u in
+    (decoded (w % 16) 1 ≡ s) × (decoded (w % 16) 2 ≡ p) ×
+    (decoded (w % 16) 4 ≡ v) × (decoded (w % 16) 8 ≡ e) × (decoded w 16 ≡ u)
+decode s p v e u = (grind_qf,grind_qf,grind_qf,grind_qf,grind_qf)
+
+abbrev pub evidence : R.Driver → Bool → Bool → Bool → Bool → ℕ
+evidence d edge gross input incoming =
+    S.evidence d.recipes (bit d.discrete) (bit d.fixed) (bit d.bySolver) (length d.scales)
+       (bit (known d.scales)) (R.first d.scales) (bit edge) (bit gross) (bit input) (bit incoming)
+
+abbrev pub classified : Bool → Bool → Bool → ℕ → ℕ
+classified produces consumes reached word =
+    let w = word % 16 in
+    S.role produces consumes reached (decoded w 1) (decoded w 2) (decoded w 4) (decoded w 8)
+
+encoded : (b : Bool) → (eqb (bit b) 1 ≡ b) × (eqb (bit b) 0 ≡ not b)
+encoded true = (refl,refl)
+encoded false = (refl,refl)
+
+-- Connect reviewed metadata to the original role contract, including
+-- the asymmetric fallback for gross-less edges in the provisional sum.
+pub admission : (d : R.Driver) (edge gross input incoming reached : Bool) →
+    d.edge ≡ (edge && (not gross || input)) →
+    let word = evidence d edge gross input incoming in
+    let code = classified d.produces d.consumes reached word in
+    (code ≡ R.activity d reached) × (code ≢ 8 ↔ R.Valid d reached) ×
+    (decoded word 16 ≡ (gross || incoming))
+admission d edge gross input incoming reached ready =
+    let valid = R.certified (R.input none d.scales) in
+    let expose = gross || incoming in
+    let eq : evidence d edge gross input incoming ≡ packed (eqb d.recipes 1) (R.pinned d) valid d.edge expose =
+        rw ((encoded d.discrete).0,(encoded d.fixed).0,(encoded d.bySolver).1,(encoded (known d.scales)).0,
+            (encoded edge).0,(encoded gross).1,(encoded input).0,(encoded gross).0,(encoded incoming).0,
+            scale d.scales,ready) refl in
+    let flags = decode (eqb d.recipes 1) (R.pinned d) valid d.edge expose in
+    rw (eq,flags.0,flags.1,flags.2,flags.3) (refl,R.admit d reached,flags.4)
+
+-- Reuse inside a single plan keys on precisely the seven Boolean role
+-- arguments. The provisional amount flag is not an argument to role().
+abbrev pub key : ℕ → Bool → ℕ → ℕ
+key ports reached word = ports + 4 * bit reached + 8 * (word % 16)
+
+abbrev pub role : ℕ → Bool → ℕ → ℕ
+role ports reached word = classified (decoded ports 2) (decoded ports 1) reached word
+
+pub reuse : (a b : ℕ) (p q : Bool) (w v : ℕ) → a < 4 → b < 4 →
+    key a p w ≡ key b q v → role a p w ≡ role b q v
+reuse a b p q w v ha hb same =
+    let ports : a ≡ b = grind_qf only (ha,hb,same) in
+    let path : p ≡ q = grind_qf only (ha,hb,same) in
+    let facts : w % 16 ≡ v % 16 = grind_qf only (ha,hb,same) in
+    rw (ports,path,facts) refl
+
+-- Y consumes the source on both runs. Its only possible path to a
+-- second terminal is its signed output, so the threshold changes its
+-- final role after combining the two targets.
+pub shared :
+    let y = λ (x : Float). S.role false true (eqb (S.port x 0 1 0) 10) true true true true in
+    (y S.tolerance ≡ 2) × (y (of_bits binary64 4502148214488346441) ≡ 4)
+shared = (refl,refl)
+
+-- Bind the observed first scale and ten transport fields to one reviewed
+-- row. The accepted code can be consumed directly by the path proof.
+pub reviewed : (scales : List Float) (rows out : List ℕ) (i : ℕ) (d : R.Driver)
+    (edge gross input incoming reached : Bool) →
+    i < length scales →
+    S.reviewRows out (S.evidenceAt scales rows) (length scales) ≡ true →
+    d.edge ≡ (edge && (not gross || input)) →
+    let p = 10 * i in
+    (S.at rows p ≡ d.recipes) → (S.at rows (p + 1) ≡ bit d.discrete) →
+    (S.at rows (p + 2) ≡ bit d.fixed) → (S.at rows (p + 3) ≡ bit d.bySolver) →
+    (S.at rows (p + 4) ≡ length d.scales) → (S.at rows (p + 5) ≡ bit (known d.scales)) →
+    (get_or scales i S.zero64 ≡ R.first d.scales) →
+    (S.at rows (p + 6) ≡ bit edge) → (S.at rows (p + 7) ≡ bit gross) →
+    (S.at rows (p + 8) ≡ bit input) → (S.at rows (p + 9) ≡ bit incoming) →
+    let code = classified d.produces d.consumes reached (S.at out i) in
+    (code ≢ 8 ↔ R.Valid d reached) × (code ≢ 8 →
+        (Bit code 1 ↔ d.produces ≡ true) ×
+        (Bit code 2 ↔ R.Protected d reached) × (Bit code 4 ↔ R.Assigned d reached)) ×
+    (decoded (S.at out i) 16 ≡ (gross || incoming))
+reviewed scales rows out i d edge gross input incoming reached hi ok valid a b c e f g x h j k l =
+    let word = (checked out (S.evidenceAt scales rows) (length scales)).0 ok i hi in
+    let eq : S.at out i ≡ evidence d edge gross input incoming = rw (word,a,b,c,e,f,g,x,h,j,k,l) refl in
+    let claim = admission d edge gross input incoming reached valid in
+    rw (eq,claim.0) (R.admit d reached,λ good.
+        let flags = R.roles d reached good in
+        (grind_qf only flags.0,flags.1,flags.2),claim.2)

@@ -1,0 +1,507 @@
+-- Exact rational objective locks for the enabled minimization stages.
+-- A lock stores the actual equality row separately from the score and
+-- multiplier. Its right-hand side may be a decoded floating-point value.
+from Flow.Certificates use On, dot
+from Flow.MixedSearch use Best, Integral, Mixed
+from Flow.Simplex use Equalities, Reduced, phase-two-cert
+from Prim.Native.Nat use zero, suc, ℕ
+from native.Rat use
+    ℚ, 𝟘, 𝟙, inv, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌//◌, mul-inv, mul_assoc, mul_comm,
+    mul-one, mul-zero, mul-add, add-zero, ≤_of_≡, ≤_refl, ≤_antisymm, ≤_trans,
+    total, sound, ℚ_discrete, computes, nat, nat_mono, unit_fraction-pos
+from std.Bool use Bool, true, false, decide, decide_iff, and-eq-true_iff, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+unscale : (s a : ℚ) → s ≢ 𝟘 → inv s * (s * a) ≡ a
+unscale s a nz = sym (mul_assoc (inv s) s a)
+    ∙ ap (λ z. z * a) (mul_comm (inv s) s ∙ mul-inv s nz)
+    ∙ mul_comm 𝟙 a ∙ mul-one a
+
+cancel : (s a b : ℚ) → s ≢ 𝟘 → s * a ≡ s * b → a ≡ b
+cancel s a b nz eq = sym (unscale s a nz) ∙ ap (λ z. inv s * z) eq ∙ unscale s b nz
+
+pub record Lock (A : Type 0) : Type 0 where
+  pub score : A → ℚ
+  pub row : A → ℚ
+  pub scale : ℚ
+  pub rhs : ℚ
+
+mod _ {A : Type 0} where
+  abbrev pub Held : (A → Type 0) → Lock A → A → Type 0
+  Held P k x = P x × (k.row x ≡ k.rhs)
+
+  -- Exact rescaling need only hold on the current domain. Negative nonzero
+  -- scale is legal since it scales an equality, not the minimization order.
+  abbrev pub Proportional : (A → Type 0) → Lock A → Type 0
+  Proportional P k = (k.scale ≢ 𝟘) × ((x : A) → P x → k.row x ≡ k.scale * k.score x)
+
+  abbrev pub Evidence : (A → Type 0) → Lock A → Type 0
+  Evidence P k =
+      (w : A) × Best k.score P w × Proportional P k × (k.rhs ≡ k.scale * k.score w)
+
+  pub same-value : (P : A → Type 0) (f : A → ℚ) (w x : A)
+      → Best f P w → Best f P x → f x ≡ f w
+  same-value P f w x hw hx = ≤_antisymm _ _ (hx.1 w hw.0) (hw.1 x hx.0)
+
+  -- Recover the whole exposed face, with no uniqueness or finiteness
+  -- requirement on the variables, optimal plans, or bases.
+  pub one-lock : (P : A → Type 0) (k : Lock A) → Evidence P k → (x : A)
+      → Held P k x ↔ Best k.score P x
+  one-lock P k ev x =
+      ((λ h.
+        let eq = cancel k.scale (k.score x) (k.score ev.0) ev.2.0
+              (sym (ev.2.1 x h.0) ∙ h.1 ∙ ev.3) in
+        (h.0, λ y py. subst (λ z. z ≤ k.score y) (sym eq) (ev.1.1 y py))),
+       λ opt.
+        let eq = same-value P k.score ev.0 x ev.1 opt in
+        (opt.0, ev.2.1 x opt.0 ∙ ap (λ v. k.scale * v) eq ∙ sym ev.3))
+
+  -- With a proportional row and an attained optimum, equality of the
+  -- stored RHS with the exact scaled optimum is necessary AND sufficient.
+  pub rhs-criterion : (P : A → Type 0) (k : Lock A) (w : A)
+      → Best k.score P w → Proportional P k
+      → (k.rhs ≡ k.scale * k.score w)
+        ↔ ((x : A) → Held P k x ↔ Best k.score P x)
+  rhs-criterion P k w opt row =
+      (λ eq. one-lock P k (w, opt, row, eq),
+       λ all. sym ((all w).1 opt).1 ∙ row.1 w opt.0)
+
+  -- A different RHS discards every original tie, not merely a particular
+  -- solution selected by a numerical optimizer.
+  pub wrong-rhs : (P : A → Type 0) (k : Lock A) (w : A)
+      → Best k.score P w → Proportional P k → k.rhs ≢ k.scale * k.score w
+      → (x : A) → Best k.score P x → ¬ (Held P k x)
+  wrong-rhs P k w opt row ne x ox held =
+      ne (sym held.1 ∙ row.1 x ox.0 ∙ ap (λ v. k.scale * v) (same-value P k.score w x opt ox))
+
+  abbrev pub rhs-check : Lock A → A → Bool
+  rhs-check k w = decide (ℚ_discrete k.rhs (k.scale * k.score w))
+
+  pub check-exact : (P : A → Type 0) (k : Lock A) (w : A)
+      → Best k.score P w → Proportional P k
+      → (rhs-check k w ≡ true) ↔ ((x : A) → Held P k x ↔ Best k.score P x)
+  check-exact P k w opt row =
+      let cmp = decide_iff (ℚ_discrete k.rhs (k.scale * k.score w)) in
+      let exact = rhs-criterion P k w opt row in
+      (λ ok. exact.0 (cmp.0 ok), λ same. cmp.1 (exact.1 same))
+
+  -- Independent specification of lexicographic minimization. Only scores
+  -- enter this definition. Actual equality rows and values do not.
+  abbrev pub Lex : List (Lock A) → A → A → Type 0
+  Lex [] x y = Unit
+  Lex (k ∷ ks) x y = (k.score x ≤ k.score y) × (k.score x ≡ k.score y → Lex ks x y)
+
+  abbrev pub Optimal : List (Lock A) → (A → Type 0) → A → Type 0
+  Optimal ks P x = P x × ((y : A) → P y → Lex ks x y)
+
+  abbrev pub Rows : List (Lock A) → A → Type 0
+  Rows [] x = Unit
+  Rows (k ∷ ks) x = (k.row x ≡ k.rhs) × Rows ks x
+
+  -- Each proof uses all earlier equalities, and may supply a new witness.
+  abbrev pub Checked : List (Lock A) → (A → Type 0) → Type 0
+  Checked [] P = Unit
+  Checked (k ∷ ks) P = Evidence P k × Checked ks (Held P k)
+
+  pub first : (k : Lock A) (ks : List (Lock A)) (P : A → Type 0) → Evidence P k
+      → (x : A) → Optimal (k ∷ ks) P x ↔ Optimal ks (Held P k) x
+  first k ks P ev x =
+      let face = one-lock P k ev in
+      ((λ opt.
+          let head : Best k.score P x = (opt.0, λ y py. (opt.1 y py).0) in
+          ((face x).1 head, λ y hy. (opt.1 y hy.0).1
+            (same-value P k.score y x ((face y).0 hy) head))),
+       λ rest.
+          let head = (face x).0 rest.0 in
+          (head.0, λ y py. (head.1 y py, λ eq. rest.1 y ((face y).1
+            (py, λ z pz. subst (λ a. a ≤ k.score z) eq (head.1 z pz))))))
+
+  -- Every certified prefix can be replaced by its actual rows before
+  -- optimizing arbitrary later objectives. This is a pointwise equivalence.
+  pub prefix : (ks tail : List (Lock A)) (P : A → Type 0) → Checked ks P → (x : A)
+      → Optimal (ks ++ tail) P x ↔ Optimal tail (λ y. P y × Rows ks y) x
+  prefix [] tail P ok x =
+      ((λ h. ((h.0, tt), λ y py. h.1 y py.0)), λ h. (h.0.0, λ y py. h.1 y (py, tt)))
+  prefix (k ∷ ks) tail P ok x =
+      let step = first k (ks ++ tail) P ok.0 x in
+      let more = prefix ks tail (Held P k) ok.1 x in
+      ((λ h.
+        let r = more.0 (step.0 h) in
+        ((r.0.0.0, (r.0.0.1, r.0.1)), λ y py. r.1 y ((py.0, py.1.0), py.1.1))),
+       λ r. step.1 (more.1 (((r.0.0, r.0.1.0), r.0.1.1),
+         λ y py. r.1 y (py.0.0, (py.0.1, py.1)))))
+
+  pub all-ties : (ks : List (Lock A)) (P : A → Type 0) → Checked ks P → (x : A)
+      → Optimal ks P x ↔ (P x × Rows ks x)
+  all-ties [] P ok x = (λ h. (h.0, tt), λ h. (h.0, λ y py. tt))
+  all-ties (k ∷ ks) P ok x =
+      let step = first k ks P ok.0 x in
+      let more = all-ties ks (Held P k) ok.1 x in
+      ((λ h. let v = more.0 (step.0 h) in (v.0.0, (v.0.1, v.1))),
+       λ v. step.1 (more.1 ((v.0, v.1.0), v.1.1)))
+
+  pub remains : (ks : List (Lock A)) (P : A → Type 0) → Checked ks P
+      → ((x : A) × P x) → (x : A) × Optimal ks P x
+  remains [] P ok w = (w.0, (w.1, λ y py. tt))
+  remains (k ∷ ks) P ok w =
+      let v = ok.0 in
+      let next = remains ks (Held P k) ok.1 (v.0, (one-lock P k v v.0).1 v.1) in
+      (next.0, (first k ks P v next.0).1 next.1)
+
+  rebase : (ks : List (Lock A)) (P Q : A → Type 0)
+      → ((x : A) → P x ↔ Q x) → Checked ks P → Checked ks Q
+  rebase [] P Q eq ok = tt
+  rebase (k ∷ ks) P Q eq ok =
+      let w = ok.0.0 in
+      let opt = ok.0.1 in
+      let step : Evidence Q k =
+        (w, ((eq w).0 opt.0, λ y q. opt.1 y ((eq y).1 q)),
+         (ok.0.2.0, λ y q. ok.0.2.1 y ((eq y).1 q)), ok.0.3) in
+      (step, rebase ks (Held P k) (Held Q k)
+        (λ x. ((λ p. ((eq x).0 p.0, p.1)), λ q. ((eq x).1 q.0, q.1))) ok.1)
+
+  -- Joint observables, including a complete vector of machine counts, have
+  -- the same range. No product of separately attainable ranges is used.
+  pub range : {V : Type 0} (ks : List (Lock A)) (P : A → Type 0) → Checked ks P
+      → (read : A → V) (v : V)
+      → ((x : A) × Optimal ks P x × (read x ≡ v))
+        ↔ ((x : A) × P x × Rows ks x × (read x ≡ v))
+  range ks P ok read v =
+      ((λ p. let kept = (all-ties ks P ok p.0).0 p.1 in (p.0, kept.0, kept.1, p.2)),
+       λ p. (p.0, (all-ties ks P ok p.0).1 (p.1, p.2), p.3))
+
+  -- Restricting a relaxation to integer plans, or entering a branch,
+  -- requires a point of the more restrictive domain on the old face.
+  -- The original witness itself need not satisfy the extra constraints.
+  pub reuse : (P Q : A → Type 0) (k : Lock A) → Evidence P k
+      → ((x : A) → Q x → P x)
+      → ((x : A) × Q x × Best k.score P x) ↔ Evidence Q k
+  reuse P Q k ev sub =
+      ((λ hit.
+        let held = (one-lock P k ev hit.0).1 hit.2 in
+        (hit.0, (hit.1, λ y q. hit.2.1 y (sub y q)),
+         (ev.2.0, λ y q. ev.2.1 y (sub y q)), sym held.1 ∙ ev.2.1 hit.0 held.0)),
+       λ tight.
+        let x = tight.0 in
+        let px = sub x tight.1.0 in
+        (x, tight.1.0, (one-lock P k ev x).0 (px, ev.2.1 x px ∙ sym tight.3)))
+
+  pub missed-face : (P Q : A → Type 0) (k : Lock A) → Evidence P k
+      → ((x : A) → Q x → P x)
+      → (¬ ((x : A) × Q x × Best k.score P x)) → (x : A) → ¬ (Held Q k x)
+  missed-face P Q k ev sub miss x h =
+      miss (x, h.0, (one-lock P k ev x).0 (sub x h.0, h.1))
+
+-- A rational linear lock from the *actual* coefficient vector, multiplier
+-- and RHS. Check coefficient rescaling on every represented column.
+mod _ {C : Type 0} where
+  abbrev pub linear : List C → (C → ℚ) → (C → ℚ) → ℚ → ℚ → Lock (C → ℚ)
+  linear cols cost actual s rhs = record {
+    score = λ x. dot cols x cost;
+    row = λ x. dot cols x actual;
+    scale = s;
+    rhs = rhs;
+  }
+
+  abbrev pub row-check : List C → (C → ℚ) → (C → ℚ) → ℚ → Bool
+  row-check [] c r s = true
+  row-check (i ∷ is) c r s = decide (ℚ_discrete (r i) (s * c i)) && row-check is c r s
+
+  pub row-check-exact : (cols : List C) (c r : C → ℚ) (s : ℚ)
+      → (row-check cols c r s ≡ true) ↔ On cols (λ j. r j ≡ s * c j)
+  row-check-exact [] c r s = (λ _. tt, λ _. refl)
+  row-check-exact (i ∷ is) c r s =
+      let d = ℚ_discrete (r i) (s * c i) in
+      let split = and-eq-true_iff (decide d) (row-check is c r s) in
+      let next = row-check-exact is c r s in
+      ((λ h. let p = split.0 h in ((decide_iff d).0 p.0, next.0 p.1)),
+       λ p. split.1 ((decide_iff d).1 p.0, next.1 p.1))
+
+  pub row-evaluation : (cols : List C) (c r x : C → ℚ) (s : ℚ)
+      → On cols (λ j. r j ≡ s * c j) → dot cols x r ≡ s * dot cols x c
+  unfolding dot
+  row-evaluation [] c r x s h = sym (mul-zero s)
+  row-evaluation (i ∷ is) c r x s h =
+      let head = ap (λ v. x i * v) h.0 ∙ sym (mul_assoc (x i) s (c i))
+               ∙ ap (λ v. v * c i) (mul_comm (x i) s) ∙ mul_assoc s (x i) (c i) in
+      ap₂ ◌+◌ head (row-evaluation is c r x s h.1)
+        ∙ sym (mul-add s (x i * c i) (dot is x c))
+
+  pub checked-linear : (cols : List C) (c r w : C → ℚ) (s rhs : ℚ)
+      (P : (C → ℚ) → Type 0)
+      → Best (λ x. dot cols x c) P w → s ≢ 𝟘 → row-check cols c r s ≡ true
+      → rhs-check (linear cols c r s rhs) w ≡ true → Evidence P (linear cols c r s rhs)
+  checked-linear cols c r w s rhs P opt nz row check =
+      (w, opt, (nz, λ y _. row-evaluation cols c r y s ((row-check-exact cols c r s).0 row)),
+       (decide_iff (ℚ_discrete rhs (s * dot cols w c))).0 check)
+
+  -- Produce an exact row directly, without rounding the products or RHS.
+  abbrev pub scaled : List C → (C → ℚ) → ℚ → ℚ → Lock (C → ℚ)
+  scaled cols c s best = linear cols c (λ j. s * c j) s (s * best)
+
+  self-scale : (cols : List C) (c : C → ℚ) (s : ℚ)
+      → On cols (λ j. s * c j ≡ s * c j)
+  self-scale [] c s = tt
+  self-scale (i ∷ is) c s = (refl, self-scale is c s)
+
+  pub scale-lock : (cols : List C) (c w : C → ℚ) (s : ℚ)
+      (P : (C → ℚ) → Type 0) → Best (λ x. dot cols x c) P w → s ≢ 𝟘
+      → Evidence P (scaled cols c s (dot cols w c))
+  scale-lock cols c w s P opt nz =
+      (w, opt, (nz, λ y _. row-evaluation cols c (λ j. s * c j) y s (self-scale cols c s)), refl)
+
+-- An attained LP bound certifies a mixed stage when the witness also has
+-- integral sums of recipe activities for every selected driver. Earlier
+-- locks and branch constraints can be included in the current matrix.
+pub mixed-stage : {R C D : Type 0} (rows : List R) (cols : List C)
+    (matrix : R → C → ℚ) (b : R → ℚ) (recipes : D → List C)
+    (cost x : C → ℚ) (counts : D → ℕ) (y : R → ℚ) (s : ℚ)
+    → Equalities rows cols matrix b x → Integral recipes x counts
+    → Reduced rows cols matrix b cost y → dot cols x cost ≡ dot rows y b → s ≢ 𝟘
+    → Evidence (Mixed recipes (Equalities rows cols matrix b)) (scaled cols cost s (dot cols x cost))
+mixed-stage rows cols matrix b recipes cost x counts y s feasible integer reduced gap nz =
+    let domain = Mixed recipes (Equalities rows cols matrix b) in
+    let opt = phase-two-cert rows cols matrix b cost x y feasible reduced gap in
+    scale-lock cols cost x s domain ((feasible, (counts, integer)), λ z hz. opt.1 z hz.0) nz
+
+-- Numerical boundary. The decimal rational 1/10 and the dyadic rational
+-- represented by binary64 0.1 are supplied as exact fractions. No
+-- floating-point arithmetic or conversion routine is assumed verified.
+abbrev pub tenth : ℚ
+tenth = 1 // 10
+
+abbrev pub dyadic : ℚ
+dyadic = 3602879701896397 // 36028797018963968
+
+pub drift : tenth < dyadic
+unfolding computes
+drift h = h
+
+one-ne-zero : 𝟙 ≢ 𝟘
+one-ne-zero e = unit_fraction-pos 0 (≤_of_≡ _ _ e)
+
+unit-left : (r : ℚ) → 𝟙 * r ≡ r
+unit-left r = mul_comm 𝟙 r ∙ mul-one r
+
+abbrev pub scalar : ℚ → Lock ℚ
+scalar rhs = record { score = λ v. v; row = λ v. v; scale = 𝟙; rhs = rhs }
+
+abbrev pub relaxed : ℚ → Type 0
+relaxed v = tenth ≤ v
+
+relaxed-opt : Best (λ v. v) relaxed tenth
+relaxed-opt = (≤_refl tenth, λ v h. h)
+
+pub exact-tenth : Evidence relaxed (scalar tenth)
+exact-tenth =
+    (tenth, relaxed-opt, (one-ne-zero, λ v _. sym (unit-left v)), sym (unit-left tenth))
+
+pub rounded-fails-check : rhs-check (scalar dyadic) tenth ≡ false
+unfolding computes decide
+rounded-fails-check = refl
+
+-- Even with an unchanged coefficient and a finite RHS, the rounded row
+-- admits a strictly worse feasible plan and excludes every exact optimum.
+pub rounded-shift : Held relaxed (scalar dyadic) dyadic ×
+    (¬ (Best (λ v. v) relaxed dyadic)) ×
+    ((v : ℚ) → Best (λ z. z) relaxed v → ¬ (Held relaxed (scalar dyadic) v))
+rounded-shift =
+    ((total dyadic tenth drift, refl), (λ h. drift (h.1 tenth relaxed-opt.0)),
+     wrong-rhs relaxed (scalar dyadic) tenth relaxed-opt (one-ne-zero, λ v _. sym (unit-left v))
+       (λ e. drift (≤_of_≡ _ _ (e ∙ unit-left tenth))))
+
+-- One integer count with 1/10 ≤ x. Locking the relaxation before imposing
+-- integrality would destroy feasibility. Re-solving gives x = 1.
+abbrev pub counted : ℚ → Type 0
+counted v = relaxed v × ((k : ℕ) × (v ≡ nat k))
+
+tenth-lt-one : tenth < 𝟙
+unfolding computes
+tenth-lt-one h = h
+
+count-lower : (k : ℕ) → tenth ≤ nat k → 𝟙 ≤ nat k
+count-lower zero h = absurd (unit_fraction-pos 9 h)
+count-lower (suc k) h = nat_mono 1 (suc k) omega
+
+pub integer-optimum : Best (λ v. v) counted 𝟙
+integer-optimum =
+    ((total 𝟙 tenth tenth-lt-one, (1, refl)), λ v h.
+      subst (λ q. 𝟙 ≤ q) (sym h.1.1)
+        (count-lower h.1.0 (subst relaxed h.1.1 h.0)))
+
+pub no-integer-on-face : (x : ℚ) → ¬ (Held counted (scalar tenth) x)
+no-integer-on-face =
+    missed-face relaxed counted (scalar tenth) exact-tenth (λ x h. h.0)
+      (λ hit. tenth-lt-one (≤_trans _ hit.0 _ (integer-optimum.1 hit.0 hit.1)
+        (hit.2.1 tenth relaxed-opt.0)))
+
+-- Link the logical lock sequence to literal matrix row appends. An
+-- equality row acts on the original columns without a new variable.
+pub record Equation (C : Type 0) : Type 0 where
+  pub coefficients : C → ℚ
+  pub value : ℚ
+
+pub record Stage (C : Type 0) : Type 0 where
+  pub cost : C → ℚ
+  pub appended : Equation C
+  pub multiplier : ℚ
+
+mod _ {C : Type 0} where
+  abbrev pub stages : List C → List (Stage C) → List (Lock (C → ℚ))
+  stages cols [] = []
+  stages cols (s ∷ ss) =
+      linear cols s.cost s.appended.coefficients s.multiplier s.appended.value ∷ stages cols ss
+
+  abbrev pub equations : List (Stage C) → List (Equation C)
+  equations [] = []
+  equations (s ∷ ss) = s.appended ∷ equations ss
+
+  abbrev pub LP : List C → List (Equation C) → (C → ℚ) → Type 0
+  LP cols rows = Equalities rows cols (λ r. r.coefficients) (λ r. r.value)
+
+  abbrev satisfies : List C → (C → ℚ) → Equation C → Type 0
+  satisfies cols x r = dot cols x r.coefficients ≡ r.value
+
+  lock-rows : (cols : List C) (ss : List (Stage C)) (x : C → ℚ)
+      → On (equations ss) (satisfies cols x) ↔ Rows (stages cols ss) x
+  lock-rows cols [] x = (λ _. tt, λ _. tt)
+  lock-rows cols (s ∷ ss) x =
+      let rest = lock-rows cols ss x in
+      ((λ p. (p.0, rest.0 p.1)), λ p. (p.0, rest.1 p.1))
+
+  append : (cols : List C) (rows : List (Equation C)) (ss : List (Stage C)) (x : C → ℚ)
+      → On (rows ++ equations ss) (satisfies cols x)
+        ↔ (On rows (satisfies cols x) × Rows (stages cols ss) x)
+  append cols [] ss x =
+      let front = lock-rows cols ss x in
+      ((λ p. (tt, front.0 p)), λ p. front.1 p.1)
+  append cols (r ∷ rows) ss x =
+      let tail = append cols rows ss x in
+      ((λ p. let split = tail.0 p.1 in ((p.0, split.0), split.1)),
+       λ p. (p.0.0, tail.1 (p.0.1, p.1)))
+
+  pub appended-system : (cols : List C) (rows : List (Equation C)) (ss : List (Stage C)) (x : C → ℚ)
+      → LP cols (rows ++ equations ss) x ↔ (LP cols rows x × Rows (stages cols ss) x)
+  appended-system cols rows ss x =
+      let split = append cols rows ss x in
+      ((λ p. let parts = split.0 p.1 in ((p.0, parts.0), parts.1)),
+       λ p. (p.0.0, split.1 (p.0.1, p.1)))
+
+  pub continuous-ties : (cols : List C) (rows : List (Equation C)) (ss : List (Stage C))
+      → Checked (stages cols ss) (LP cols rows)
+      → (x : C → ℚ) → LP cols (rows ++ equations ss) x ↔ Optimal (stages cols ss) (LP cols rows) x
+  continuous-ties cols rows ss ok x =
+      let eq = appended-system cols rows ss x in
+      let ties = all-ties (stages cols ss) (LP cols rows) ok x in
+      (λ p. ties.1 (eq.0 p), λ p. eq.1 (ties.0 p))
+
+  pub mixed-ties : {D : Type 0} (recipes : D → List C)
+      (cols : List C) (rows : List (Equation C)) (ss : List (Stage C))
+      → Checked (stages cols ss) (Mixed recipes (LP cols rows))
+      → (x : C → ℚ) → Mixed recipes (LP cols (rows ++ equations ss)) x
+        ↔ Optimal (stages cols ss) (Mixed recipes (LP cols rows)) x
+  mixed-ties recipes cols rows ss ok x =
+      let eq = appended-system cols rows ss x in
+      let ties = all-ties (stages cols ss) (Mixed recipes (LP cols rows)) ok x in
+      ((λ p. let split = eq.0 p.0 in ties.1 ((split.0, p.1), split.1)),
+       λ opt. let v = ties.0 opt in (eq.1 (v.0.0, v.1), v.0.1))
+
+  -- Recheck each stage against exactly the matrix obtained by appending
+  -- its predecessors in order. Its optimum may differ from every earlier
+  -- witness. Both the actual coefficients and the RHS are checked.
+  abbrev pub lock : List C → Stage C → Lock (C → ℚ)
+  lock cols s = linear cols s.cost s.appended.coefficients s.multiplier s.appended.value
+
+  abbrev pub Audited : List C → (List (Equation C) → (C → ℚ) → Type 0)
+      → List (Equation C) → List (Stage C) → Type 0
+  Audited cols domain rows [] = Unit
+  Audited cols domain rows (s ∷ ss) =
+      ((w : C → ℚ) × Best (lock cols s).score (domain rows) w
+       × (s.multiplier ≢ 𝟘)
+       × (row-check cols s.cost s.appended.coefficients s.multiplier ≡ true)
+       × (rhs-check (lock cols s) w ≡ true))
+      × Audited cols domain (rows ++ [ s.appended ]) ss
+
+  audit : (cols : List C) (domain : List (Equation C) → (C → ℚ) → Type 0)
+      → ((rows : List (Equation C)) (s : Stage C) (x : C → ℚ)
+          → domain (rows ++ [ s.appended ]) x ↔ Held (domain rows) (lock cols s) x)
+      → (rows : List (Equation C)) (ss : List (Stage C)) → Audited cols domain rows ss
+      → Checked (stages cols ss) (domain rows)
+  audit cols domain step rows [] cert = tt
+  audit cols domain step rows (s ∷ ss) cert =
+      let a = cert.0 in
+      (checked-linear cols s.cost s.appended.coefficients a.0 s.multiplier s.appended.value
+        (domain rows) a.1 a.2 a.3 a.4,
+       rebase (stages cols ss) (domain (rows ++ [ s.appended ])) (Held (domain rows) (lock cols s))
+         (step rows s) (audit cols domain step (rows ++ [ s.appended ]) ss cert.1))
+
+  pub audit-continuous : (cols : List C) (rows : List (Equation C)) (ss : List (Stage C))
+      → Audited cols (LP cols) rows ss → Checked (stages cols ss) (LP cols rows)
+  audit-continuous cols =
+      audit cols (LP cols) (λ rows s x.
+        let eq = appended-system cols rows [ s ] x in
+        ((λ p. let v = eq.0 p in (v.0, v.1.0)), λ h. eq.1 (h.0, (h.1, tt))))
+
+  pub audit-mixed : {D : Type 0} (recipes : D → List C)
+      (cols : List C) (rows : List (Equation C)) (ss : List (Stage C))
+      → Audited cols (λ rs. Mixed recipes (LP cols rs)) rows ss
+      → Checked (stages cols ss) (Mixed recipes (LP cols rows))
+  audit-mixed recipes cols =
+      audit cols (λ rs. Mixed recipes (LP cols rs)) (λ rows s x.
+        let eq = appended-system cols rows [ s ] x in
+        ((λ p. let v = eq.0 p.0 in ((v.0, p.1), v.1.0)),
+         λ h. (eq.1 (h.0.0, (h.1, tt)), h.0.1)))
+
+-- Coefficient rounding can retain the very point used to generate an RHS
+-- and still discard another tied point. Here u+v=1, u,v≥0, with identical
+-- costs of 1/10. Only the coefficient of v changes in the submitted row.
+abbrev pub biased : Bool → ℚ
+biased false = tenth
+biased true = dyadic
+
+abbrev pub ends : Bool → Bool → ℚ
+ends false false = 𝟙
+ends false true = 𝟘
+ends true false = 𝟘
+ends true true = 𝟙
+
+abbrev pub unit-segment : (Bool → ℚ) → Type 0
+unit-segment x = (𝟘 ≤ x false) × (𝟘 ≤ x true) × (x false + x true ≡ 𝟙)
+
+abbrev pub tilted : Lock (Bool → ℚ)
+tilted = linear [ false, true ] (λ i. tenth) biased 𝟙 tenth
+
+segment-value : (x : Bool → ℚ) → unit-segment x → tilted.score x ≡ tenth
+unfolding dot
+segment-value x px =
+    let reduced = ap₂ ◌+◌ (mul_comm (x false) tenth)
+          (add-zero (x true * tenth) ∙ mul_comm (x true) tenth) in
+    reduced ∙ sym (mul-add tenth (x false) (x true)) ∙ ap (λ q. tenth * q) px.2 ∙ mul-one tenth
+
+pub segment-tied : (x : Bool → ℚ) → unit-segment x → Best tilted.score unit-segment x
+segment-tied x px =
+    (px, λ y py. ≤_of_≡ _ _ (segment-value x px ∙ sym (segment-value y py)))
+
+left-end : unit-segment (ends false)
+unfolding computes
+left-end = (tt, tt, add-zero 𝟙)
+
+right-end : unit-segment (ends true)
+unfolding computes
+right-end = (tt, tt, sound refl)
+
+pub coefficient-drift :
+    (row-check [ false, true ] (λ i. tenth) biased 𝟙 ≡ false)
+    × (rhs-check tilted (ends false) ≡ true)
+    × Held unit-segment tilted (ends false)
+    × Best tilted.score unit-segment (ends true)
+    × (¬ (Held unit-segment tilted (ends true)))
+unfolding computes dot decide
+coefficient-drift =
+    (refl, refl, (left-end, sound refl), segment-tied (ends true) right-end,
+     λ h. drift (≤_of_≡ _ _ (sym right-value ∙ h.1)))
+  where
+    right-value : tilted.row (ends true) ≡ dyadic
+    right-value = sound refl

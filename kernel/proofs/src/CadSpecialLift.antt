@@ -1,0 +1,514 @@
+-- A section is specialized after its debit and the ticket lookup.
+-- Its result includes the full vector of coefficients, including any
+-- zero high terms. In particular a capacity failure is not a zero
+-- polynomial, and a nonzero polynomial may have an empty root list.
+use Flow.CadTicket as T
+use Flow.CadSectionAnswer as A
+use Flow.CadSectionChecked as G
+use Flow.CadSectionSources as W
+use Flow.CadEmitAnswer as E
+use Flow.CadEmitPlan as M
+use Flow.CadCompiled as C
+use Flow.FixedCoordinates as F
+use Flow.CadBox as B
+use Flow.CadPivot as P
+use Flow.CadObjectiveBounds as O
+use Flow.CadReplay as R
+use Flow.CadSpecialization as S
+use Flow.CadSpecialValue as V
+use Flow.CadSpecialChecked as X
+use CadSpecialSpec as K
+from Flow.GlobalAttainment use Listed
+from Flow.CompactBase use ExcludedMiddle
+from Flow.CadSections use Ascending
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from RattleIntegers.Integer use pos
+from native.List use replicate, length, get_or, get_or-append, get_or-append_right, length-append
+from native.Decide use ℕ_discrete, dec_lt
+from native.Bool use ltb, eqb, eqb-eq-true_iff
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.Option use Option, some, none
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, subst, fun_ext, ◌∙◌
+
+-- The coefficient interface before root isolation. No assumptions are
+-- made about the number of terms, their order or the prefix width.
+abbrev pub Values : Type 1
+Values = T.State → S.Sparse → S.Poly
+
+abbrev pub original : Values
+original s p = T.section (length s.2) p s.2
+
+abbrev pub Evaluator : Type 1
+Evaluator = (s : T.State) → (p : S.Sparse) → (cs : S.Poly) × (cs ≡ original s p)
+
+abbrev pub read : Evaluator → Values
+read eval s p = (eval s p).0
+
+pub same : (eval : Evaluator) → read eval ≡ original
+same eval = fun_ext λ s. fun_ext λ p. (eval s p).1
+
+pub fresh : (eval : Evaluator) (s : T.State) (p : S.Sparse) (ans : Option (List ℝ)) →
+    W.Answer (read eval s p) ans → A.Read s p ans
+fresh eval s p ans ok = A.fresh (subst (λ cs. W.Answer cs ans) (eval s p).1 ok)
+
+pub permit : (eval : Evaluator) (s : T.State) (p : S.Sparse) (ans : Option (List ℝ)) →
+    W.Answer (read eval s p) ans →
+    W.Answer (W.specialize (O.rev s.2) (T.orient (length s.2) p)) ans
+permit eval s p ans ok = A.reuse s p ans (fresh eval s p ans ok)
+
+-- The cache can have been populated by a different execution of the
+-- specializer (including fallback). Trace follows actual scheduler
+-- actions. A hit compares the saved key, not the current query's plan.
+mod _ (old now : T.State) (path : List ℕ) (trace : M.Trace old now path)
+    (safe : T.Safe old) (before : List S.Sparse) (p : S.Sparse) (after : List S.Sparse)
+    (tags : List ℕ) (base : G.Plan) (plan : A.Plan old (before ++ (p ∷ after)) tags base)
+    (reply : Option (M.Reply old (before ++ (p ∷ after)) tags)) where
+  abbrev hit : Bool
+  hit = T.lookup old now (get_or (M.choose reply base) (length before) (0,0)).1
+
+  pub cached : (save load : Evaluator) → hit ≡ true →
+      (read save old p ≡ read load now p)
+      × ((ans : Option (List ℝ)) → W.Answer (read save old p) ans → A.Read now p ans)
+  cached save load ok =
+      let h = M.cached old now path trace safe before p after tags base plan reply ok in
+      ((save old p).1 ∙ h.0 ∙ sym (load now p).1,
+       λ ans proof. h.1 ans (subst (λ cs. W.Answer cs ans) (save old p).1 proof))
+
+  -- Keep the very same list, not an arbitrary equivalent covering.
+  -- This congruence applies to any deterministic isolator, even one
+  -- allowed to return failure as well as null and a (possibly empty) list.
+  pub lookup : (save load : Evaluator) (enabled : Bool)
+      (isolate : S.Poly → Option (Option (List ℝ))) →
+      cond (enabled && hit) (isolate (read save old p)) (isolate (read load now p))
+          ≡ isolate (original now p)
+  lookup save load false isolate = ap isolate (load now p).1
+  lookup save load true isolate = decide hit refl
+    where
+      decide : (b : Bool) → hit ≡ b →
+          cond b (isolate (read save old p)) (isolate (read load now p))
+            ≡ isolate (original now p)
+      decide false e = ap isolate (load now p).1
+      decide true e = ap isolate ((cached save load e).0 ∙ (load now p).1)
+
+-- For a completed section use the existing canonical ordered real root
+-- table. No enumeration or sorting choices are changed here.
+abbrev pub roots : ExcludedMiddle → Values → T.State → S.Sparse → Option (List ℝ)
+roots em f s p = (W.isolate em (f s p)).0
+
+abbrev pub table : ExcludedMiddle → Values → T.State → List S.Sparse → E.Answers
+table em f s rows i = roots em f s (get_or rows i [])
+
+pub ordered : (em : ExcludedMiddle) (eval : Evaluator) (s : T.State) (p : S.Sparse) →
+    let ans = roots em (read eval) s p in
+    (ans ≡ roots em original s p) × A.Read s p ans × Ascending (W.returned ans)
+ordered em eval s p =
+    let h = W.isolate em (read eval s p) in
+    (ap (λ cs. (W.isolate em cs).0) (eval s p).1,fresh eval s p h.0 h.1,h.2)
+
+abbrev pub closed : (em : ExcludedMiddle) (eval : Evaluator) (s : T.State)
+    (rows : List S.Sparse) (tags : List ℕ) (out : G.Plan) →
+    A.Plan s rows tags out → E.Closed s
+closed em eval s rows tags out plan = record {
+    rows = rows; tags = tags; out = out; ans = table em (read eval) s rows;
+    plan = plan; calls = λ i _. (ordered em eval s (get_or rows i [])).1 }
+
+abbrev pub layer : (em : ExcludedMiddle) (eval : Evaluator) (s : T.State)
+    (ps : List S.Sparse) (tags : List ℕ) (out : G.Plan) →
+    A.Plan s ps tags out →
+    ((i : ℕ) → i < length tags → get_or tags i 0 ≡ 3) → E.Layer s
+layer em eval s ps tags out plan labels = record {
+    polys = ps; kinds = tags; schedule = out; values = table em (read eval) s ps;
+    checked = plan; labels = labels }
+
+-- Reached does not require the projection plan to have been visited
+-- on an earlier exit through the pivot or the first non-null equation.
+pub reached : (em : ExcludedMiddle) (eval : Evaluator) (s : T.State) (c : E.Closed s)
+    (ps : List S.Sparse) (tags : List ℕ) (out : G.Plan)
+    (plan : A.Plan s ps tags out) (labels : (i : ℕ) → i < length tags → get_or tags i 0 ≡ 3) →
+    let z = layer em eval s ps tags out plan labels in
+    E.deferred s c z ≡ G.project (E.queried s c z) → E.Reached s c z
+reached em eval s c ps tags out plan labels e =
+    (e,λ i _ _. (ordered em eval s (get_or ps i [])).1)
+
+-- The first batch consults exactly the successful prefix of closed
+-- equations. A pivot bypasses it. A second batch is needed only when
+-- those equations nullify.
+abbrev pub order : ExcludedMiddle → Values → T.State → List S.Sparse → G.Plan → G.Plan →
+    G.Source × List ℕ × List ℕ
+order em f s rows co po =
+    let live = A.nz (table em f s rows) in
+    let src = G.source co po live in
+    (src,G.closed-calls co live,G.projection-calls src)
+
+abbrev pub work : ExcludedMiddle → Values → T.State → List S.Sparse → List S.Sparse →
+    G.Plan → G.Plan → List ℕ
+work em f s rows ps co po = G.debits (length s.2)
+    (λ i. length (get_or rows i [])) (λ i. length (get_or ps i [])) (order em f s rows co po)
+
+-- charge() runs before the lookup and adds the attempted cost even
+-- when it exceeds the cap. Each head is the resulting work counter.
+abbrev pub bills : ℕ → List ℕ → List ℕ
+bills used [] = []
+bills used (fee ∷ tail) =
+    let next = used + fee in
+    next ∷ cond (ltb 2000000 next) [] (bills next tail)
+
+pub charges : (em : ExcludedMiddle) (eval : Evaluator) (s : T.State)
+    (rows ps : List S.Sparse) (co po : G.Plan) (used : ℕ) →
+    (order em (read eval) s rows co po ≡ order em original s rows co po) ×
+    (work em (read eval) s rows ps co po ≡ work em original s rows ps co po) ×
+    (bills used (work em (read eval) s rows ps co po) ≡ bills used (work em original s rows ps co po))
+charges em eval s rows ps co po used =
+    let route = ap (λ v. order em v s rows co po) (same eval) in
+    let paid = ap (λ v. work em v s rows ps co po) (same eval) in
+    (route,paid,ap (bills used) paid)
+
+-- Connect the ordered lists of physical callbacks to the existing
+-- unplanned, uncached host lookup at each prefix.
+pub unplanned : (em : ExcludedMiddle) (eval : Evaluator) (s : T.State)
+    (rows : List S.Sparse) (tags : List ℕ) (co : G.Plan) (plan : A.Plan s rows tags co)
+    (z : E.Layer s) →
+    let c = closed em eval s rows tags co plan in
+    let d = length s.2 in
+    (order em original s rows co z.schedule ≡ E.plain s c z) ×
+    (work em original s rows z.polys co z.schedule ≡ G.debits d
+        (λ i. length (get_or rows i [])) (λ i. length (get_or z.polys i [])) (E.plain s c z))
+unplanned em eval s rows tags co plan z =
+    let h = charges em eval s rows z.polys co z.schedule 0 in
+    let c = closed em eval s rows tags co plan in
+    (sym h.0 ∙ E.schedule s c z,sym h.1 ∙ E.charges s c z)
+
+abbrev pub first : ExcludedMiddle → Values → Bool → B.Box → T.State → List S.Sparse →
+    G.Plan → List ℝ
+first em f mode b s rows co =
+    let ans = table em f s rows in
+    E.early-list em mode b ans (G.source co [] (A.nz ans))
+
+abbrev pub pooled : ExcludedMiddle → Values → Bool → B.Box → Bool → T.State →
+    List S.Sparse → List ℕ → List ℝ
+pooled em f mode b clip s ps js =
+    E.output em mode b (E.pool em b clip (table em f s ps) js)
+
+mod _ (em : ExcludedMiddle) (eval : Evaluator) (mode : Bool) (b : B.Box)
+    (ds : B.Boxes) (rs : P.Rows) (s : T.State) where
+  pub selected : (rows : List S.Sparse) (tags : List ℕ) (co : G.Plan)
+      (plan : A.Plan s rows tags co) →
+      let c = closed em eval s rows tags co plan in
+      let src = G.source co [] (A.nz c.ans) in
+      E.Reason b ds rs s c src →
+      (first em (read eval) mode b s rows co ≡ first em original mode b s rows co) ×
+      W.Sources em b ds rs (O.rev s.2) (first em (read eval) mode b s rows co) ×
+      W.Zeros tags (O.rev s.2) (A.Row s rows) src
+  selected rows tags co plan why =
+      let c = closed em eval s rows tags co plan in
+      let h = E.early em mode b ds rs s c why in
+      (ap (λ v. first em v mode b s rows co) (same eval),h.0,h.1)
+
+  pub projected : (c : E.Closed s) (ps : List S.Sparse) (tags : List ℕ) (po : G.Plan)
+      (plan : A.Plan s ps tags po) (labels : (i : ℕ) → i < length tags → get_or tags i 0 ≡ 3) →
+      let z = layer em eval s ps tags po plan labels in
+      let js = E.queried s c z in
+      (axis : E.Axis mode b ds rs (O.rev s.2) (E.actual s z)) →
+      E.deferred s c z ≡ G.project js →
+      E.Produced mode em b ds rs (O.rev s.2) (E.actual s z) →
+      (E.stack em mode b ds rs s c z axis ≡ pooled em original mode b (E.clip axis) s ps js) ×
+      W.Sources em b ds rs (O.rev s.2) (E.stack em mode b ds rs s c z axis) ×
+      W.Zeros c.tags (O.rev s.2) (A.Row s c.rows) (G.project js)
+  projected c ps tags po plan labels axis route made =
+      let z = layer em eval s ps tags po plan labels in
+      let h = reached em eval s c ps tags po plan labels route in
+      let ok = E.projected em mode b ds rs s c z axis h made in
+      (ap (λ v. pooled em v mode b (E.clip axis) s ps (E.queried s c z)) (same eval),ok.0,ok.1)
+
+-- prepareCadSpecial scans axes once in increasing order. The slot map
+-- can be cached. It depends on the exponent matrix alone, whereas the
+-- values at active axes are gathered from the current prefix each time.
+abbrev pub used : List ℕ → ℕ → Bool
+used [] i = false
+used (j ∷ js) i = eqb i j || used js i
+
+marked : (js : List ℕ) (i : ℕ) → Listed js i → used js i ≡ true
+marked [] i h = absurd h
+marked (j ∷ js) i (inl e) = rw ((eqb-eq-true_iff _ _).1 e) refl
+marked (j ∷ js) i (inr h) = rw (marked js i h) (right (eqb i j))
+  where
+    right : (b : Bool) → b || true ≡ true
+    right true = refl
+    right false = refl
+
+abbrev pub slot : S.Sparse → ℕ → ℕ
+slot p zero = 0
+slot p (suc i) = cond (used (T.axes p) i) (suc (slot p i)) (slot p i)
+
+-- Repeated appearances share a slot. Distinct active coordinates do
+-- not alias, and the root array has no more entries than the prefix.
+pub compact : (p : S.Sparse) (h : ℕ) → slot p h ≤ h
+compact p zero = omega
+compact p (suc h) = step (used (T.axes p) h) (compact p h)
+  where
+    step : (b : Bool) → slot p h ≤ h → cond b (suc (slot p h)) (slot p h) ≤ suc h
+    step true e = omega only e
+    step false e = omega only e
+
+pub disjoint : (p : S.Sparse) (i j : ℕ) → Listed (T.axes p) i → i < j → slot p i < slot p j
+disjoint p i zero h lt = absurd (omega only lt)
+disjoint p i (suc j) h lt = elim (ℕ_discrete i j) [
+    yes e ↦ subst (λ k. slot p k < slot p (suc j)) (sym e)
+        (rw (marked (T.axes p) j (subst (Listed (T.axes p)) e h)) omega)
+  | no ne ↦ step (used (T.axes p) j) (disjoint p i j h (omega only (ne,lt))) ]
+  where
+    step : (b : Bool) → slot p i < slot p j → slot p i < cond b (suc (slot p j)) (slot p j)
+    step true e = omega only e
+    step false e = e
+
+abbrev pub gather : S.Sparse → List ℝ → ℕ → List ℝ
+gather p xs zero = []
+gather p xs (suc i) =
+    let ys = gather p xs i in
+    cond (used (T.axes p) i) (ys ++ [ get_or xs i 𝟘 ]) ys
+
+pub size : (p : S.Sparse) (xs : List ℝ) (h : ℕ) → length (gather p xs h) ≡ slot p h
+size p xs zero = refl
+size p xs (suc i) = add (used (T.axes p) i) (size p xs i)
+  where
+    add : (active : Bool) → length (gather p xs i) ≡ slot p i →
+        let ys = gather p xs i in
+        length (cond active (ys ++ [ get_or xs i 𝟘 ]) ys) ≡ cond active (suc (slot p i)) (slot p i)
+    add false eq = eq
+    add true eq = length-append (gather p xs i) [ get_or xs i 𝟘 ] ∙ (omega only eq)
+
+pub packed : (p : S.Sparse) (xs : List ℝ) (h i : ℕ) →
+    Listed (T.axes p) i → i < h →
+    let ys = gather p xs h in
+    (slot p i < length ys) × (get_or ys (slot p i) 𝟘 ≡ get_or xs i 𝟘)
+packed p xs zero i useAxis lt = absurd (omega only lt)
+packed p xs (suc j) i useAxis lt = elim (ℕ_discrete i j) [
+    yes e ↦ subst (λ k. (slot p k < length (gather p xs (suc j))) ×
+                      (get_or (gather p xs (suc j)) (slot p k) 𝟘 ≡ get_or xs k 𝟘))
+                (sym e) (new (subst (Listed (T.axes p)) e useAxis))
+  | no ne ↦ keep (used (T.axes p) j) (packed p xs j i useAxis (omega only (ne,lt))) ]
+  where
+    ys : List ℝ
+    ys = gather p xs j
+    end : List ℝ
+    end = [ get_or xs j 𝟘 ]
+    new : Listed (T.axes p) j →
+        (slot p j < length (gather p xs (suc j))) ×
+        (get_or (gather p xs (suc j)) (slot p j) 𝟘 ≡ get_or xs j 𝟘)
+    new h =
+        let e = size p xs j in
+        let z : slot p j - length ys ≡ 0 = omega only e in
+        rw (marked (T.axes p) j h)
+          (omega only (e,length-append ys end),
+           get_or-append_right ys end 𝟘 (slot p j) (omega only e) ∙ rw z refl)
+    keep : (present : Bool) →
+        (slot p i < length ys) × (get_or ys (slot p i) 𝟘 ≡ get_or xs i 𝟘) →
+        let next = cond present (ys ++ end) ys in
+        (slot p i < length next) × (get_or next (slot p i) 𝟘 ≡ get_or xs i 𝟘)
+    keep false h = h
+    keep true h =
+        (omega only (h.0,length-append ys end),get_or-append ys end 𝟘 (slot p i) h.0 ∙ h.1)
+
+pub matching : (p : S.Sparse) (xs : List ℝ) (rs : List X.Pair) →
+    X.decode rs ≡ gather p xs (length xs) → V.Matches p xs (X.decode rs) (slot p)
+matching p xs rs eq =
+    subst (λ ys. V.Matches p xs ys (slot p)) (sym eq) (packed p xs (length xs))
+
+-- Reusing the same static encoding at another prefix does not
+-- authorize reusing the old roots. If an active coordinate changed,
+-- the two compressed arrays provably differ.
+pub refresh : (p : S.Sparse) (xs ys : List ℝ) (i : ℕ) →
+    Listed (T.axes p) i → i < length xs → i < length ys →
+    ¬ (get_or xs i 𝟘 ≡ get_or ys i 𝟘) →
+    ¬ (gather p xs (length xs) ≡ gather p ys (length ys))
+refresh p xs ys i h a b changed eq =
+    changed (sym (packed p xs (length xs) i h a).1 ∙ ap (λ v. get_or v (slot p i) 𝟘) eq
+      ∙ (packed p ys (length ys) i h b).1)
+
+-- Absence of a packet covers a disabled or ineligible shortcut. A
+-- packet with no reply, or a refused reply, keeps the original path.
+-- Only active slots need rational values, even after backtracking.
+abbrev pub Packet : S.Sparse → List ℝ → ℕ → Type 1
+Packet p xs d =
+    (rs : List X.Pair) × (X.decode rs ≡ gather p xs (length xs)) ×
+        Option (X.Reply (V.terms p (length xs) d) (V.factors p (length xs) (slot p)) rs (V.width p d))
+
+abbrev pub pick : (p : S.Sparse) (xs : List ℝ) (d : ℕ) →
+    Option (Packet p xs d) → S.Poly → S.Poly
+pick p xs d none old = old
+pick p xs d (some r) old = X.route (V.terms p (length xs) d)
+    (V.factors p (length xs) (slot p)) r.0 (V.width p d) r.2 old
+
+pub section : (s : T.State) (p : S.Sparse) (r : Option (Packet p s.2 (length s.2))) →
+    pick p s.2 (length s.2) r (original s p) ≡ original s p
+section s p none = refl
+section s p (some r) =
+    V.selected p s.2 r.0 (slot p) (matching p s.2 r.0 r.1) r.2
+
+pub specialize : (p : S.Sparse) (xs : List ℝ) (d : ℕ) (r : Option (Packet p xs d)) →
+    pick p xs d r (V.dense p xs d) ≡ V.dense p xs d
+specialize p xs d none = refl
+specialize p xs d (some r) =
+    V.fallback p xs r.0 (slot p) d (matching p xs r.0 r.1) r.2
+
+-- exactPass reads the constant coefficient and defaults it to zero.
+-- This is separate from section(), whose target is the next axis.
+pub exact : (p : S.Sparse) (xs : List ℝ) (d : ℕ) (r : Option (Packet p xs d)) →
+    V.Bounded p d →
+    get_or (pick p xs d r (V.dense p xs d)) 0 𝟘 ≡
+        S.value (V.reverse (length xs) p) (O.rev xs)
+exact p xs d r h = ap (λ cs. get_or cs 0 𝟘) (specialize p xs d r) ∙ V.scalar p xs d h
+
+abbrev pub Program : Type 1
+Program = (s : T.State) → (p : S.Sparse) → (d : ℕ) → Option (Packet p s.2 d)
+
+abbrev pub engine : Program → Evaluator
+engine program s p =
+    let reply = program s p (length s.2) in
+    (pick p s.2 (length s.2) reply (original s p),section s p reply)
+
+pub replace : (program : Program) → read (engine program) ≡ original
+replace program = same (engine program)
+
+abbrev pub Dense : Type 1
+Dense = T.State → S.Sparse → ℕ → S.Poly
+
+abbrev pub baseline : Dense
+baseline s p d = V.dense p s.2 d
+
+abbrev pub apply : Program → Dense
+apply program s p d = pick p s.2 d (program s p d) (baseline s p d)
+
+pub constant-route : (program : Program) → apply program ≡ baseline
+constant-route program = fun_ext λ s. fun_ext λ p. fun_ext λ d.
+    specialize p s.2 d (program s p d)
+
+-- The surrounding search may make later requests depend on earlier
+-- answers. Replacing only the coefficient callback in the same consumer
+-- preserves every candidate list, including unsuccessful prefixes.
+mod _ (em : ExcludedMiddle) (build : Values → Dense → E.Tape em) (program : Program) where
+  abbrev new : E.Tape em
+  new = build (read (engine program)) (apply program)
+
+  abbrev old : E.Tape em
+  old = build original baseline
+
+  pub tape : new ≡ old
+  tape = ap₂ build (replace program) (constant-route program)
+
+  pub search-order : E.graph em new ≡ E.graph em old
+  search-order = ap (E.graph em) tape
+
+  mod _ (mode : Bool) (vs : F.Vars) (bound : length vs ≤ 64) (rs : F.Constraints)
+      (ps : F.Goals) (plan : C.Classification em vs bound rs ps) where
+    pub replacement : (fuel : ℕ) →
+        E.solve em new mode vs bound rs ps plan fuel ≡ E.solve em old mode vs bound rs ps plan fuel
+    replacement fuel = ap (λ t. E.solve em t mode vs bound rs ps plan fuel) tape
+
+    pub accounting : (fuel : ℕ) →
+        let a = E.solve em new mode vs bound rs ps plan fuel in
+        let b = E.solve em old mode vs bound rs ps plan fuel in
+        (R.status a ≡ R.status b) × (R.used a ≡ R.used b) × (R.remaining a ≡ R.remaining b)
+    accounting fuel =
+        let h = replacement fuel in
+        (ap R.status h,ap R.used h,ap R.remaining h)
+
+    pub supported : E.Supported em old mode vs bound rs ps plan →
+        E.Supported em new mode vs bound rs ps plan ×
+        (E.limit em new mode vs bound rs ps plan ≡ E.limit em old mode vs bound rs ps plan)
+    supported ok =
+        (subst (λ t. E.Supported em t mode vs bound rs ps plan) (sym tape) ok,
+         ap (λ t. E.limit em t mode vs bound rs ps plan) tape)
+
+-- Every nonzero prefix exponent, even after a zero coefficient or a
+-- zero factor, occurs within the packed stream. Check the bound at
+-- the original input occurrence rather than just at a chosen slot.
+front : (a b : List X.Factor) (x : X.Factor) → Listed a x → Listed (a ++ b) x
+front [] b x h = absurd h
+front (t ∷ a) b x (inl e) = inl e
+front (t ∷ a) b x (inr h) = inr (front a b x h)
+
+back : (a b : List X.Factor) (x : X.Factor) → Listed b x → Listed (a ++ b) x
+back [] b x h = h
+back (t ∷ a) b x h = inr (back a b x h)
+
+chunk : (es : List ℕ) (b h i e : ℕ) (index : ℕ → ℕ) → i < h → get_or es i 0 ≡ suc e →
+    Listed (V.chunk es b h index) (index (b + i),suc e)
+chunk es b zero i e index lt yesAxis = absurd (omega only lt)
+chunk [] b (suc h) i e index lt yesAxis = absurd (omega only yesAxis)
+chunk (zero ∷ es) b (suc h) zero e index lt yesAxis = absurd (omega only yesAxis)
+chunk (zero ∷ es) b (suc h) (suc i) e index lt yesAxis =
+    let eq : b + suc i ≡ suc b + i = omega in
+    rw eq (chunk es (suc b) h i e index (omega only lt) yesAxis)
+chunk (suc n ∷ es) b (suc h) zero e index lt yesAxis =
+    let eq : b + 0 ≡ b = omega in
+    inl (rw eq (ap (λ v. (index b,v)) (sym yesAxis)))
+chunk (suc n ∷ es) b (suc h) (suc i) e index lt yesAxis =
+    let eq : b + suc i ≡ suc b + i = omega in
+    inr (rw eq (chunk es (suc b) h i e index (omega only lt) yesAxis))
+
+represented : (p : S.Sparse) (m : S.Term) (h i e : ℕ) (index : ℕ → ℕ) →
+    Listed p m → i < h → get_or m.1 i 0 ≡ suc e →
+    Listed (V.factors p h index) (index i,suc e)
+represented [] m h i e index j lt yesAxis = absurd j
+represented (t ∷ p) m h i e index (inl k) lt yesAxis =
+    let eq : 0 + i ≡ i = omega in
+    let v = chunk t.1 0 h i e index lt (ap (λ s. get_or s.1 i 0) (sym k) ∙ yesAxis) in
+    front (V.chunk t.1 0 h index) (V.factors p h index) _ (rw eq at v)
+represented (t ∷ p) m h i e index (inr j) lt yesAxis =
+    back (V.chunk t.1 0 h index) (V.factors p h index) _ (represented p m h i e index j lt yesAxis)
+
+locate : (fs : List X.Factor) (f : X.Factor) → Listed fs f →
+    (k : ℕ) × (k < length fs) × (K.factor fs k ≡ f)
+locate [] f h = absurd h
+locate (t ∷ fs) f (inl e) = (0,omega,sym e)
+locate (t ∷ fs) f (inr h) =
+    let k = locate fs f h in (suc k.0,omega only k.1,k.2)
+
+segment : (ts : List X.Term) (n k : ℕ) → k < K.offset ts n →
+    (i : ℕ) × (i < n) × (j : ℕ) × (j < (K.term ts i).2) × (K.offset ts i + j ≡ k)
+segment ts zero k h = absurd (omega only h)
+segment ts (suc n) k h = elim (dec_lt k (K.offset ts n)) [
+    yes lt ↦ let z = segment ts n k lt in (z.0,omega only z.1,z.2,z.3,z.4)
+  | no ge ↦ (n,omega,k - K.offset ts n,omega only (h,ge),omega only ge) ]
+
+pub power : (p : S.Sparse) (h d : ℕ) (rs buf : List X.Pair) (code : ℕ) (out : List X.Pair) →
+    X.Success (V.terms p h d) (V.factors p h (slot p)) rs buf code out →
+    (m : S.Term) → Listed p m → (i e : ℕ) → i < h → get_or m.1 i 0 ≡ suc e →
+    X.Safe rs (slot p i,suc e)
+power p h d rs buf code out ok m member i e lt yesAxis =
+    let ts = V.terms p h d in
+    let fs = V.factors p h (slot p) in
+    let hit = locate fs _ (represented p m h i e (slot p) member lt yesAxis) in
+    let z = segment ts (length ts) hit.0 (omega only (ok.2,hit.1)) in
+    let guarded = X.guarded ts fs rs buf code out ok z.0 z.1 z.2 z.3 in
+    subst (X.Safe rs) (ap (K.factor fs) z.4 ∙ hit.2) guarded
+
+
+-- The independent host replay suffices even without assuming a
+-- successful kernel postcondition for the copied output buffer.
+pub audited : (p : S.Sparse) (xs : List ℝ) (d : ℕ) (rs out ref : List X.Pair) →
+    X.decode rs ≡ gather p xs (length xs) → X.Good rs →
+    X.Replay (V.terms p (length xs) d) (V.factors p (length xs) (slot p))
+        rs (replicate (V.width p d) (pos 0,1)) ref →
+    X.Audit out ref → X.decode out ≡ V.dense p xs d
+audited p xs d rs out ref eq good replay audit =
+    X.checked (V.terms p (length xs) d) (V.factors p (length xs) (slot p))
+        rs (V.width p d) out ref good replay audit
+    ∙ V.values p xs (X.decode rs) (slot p) d (matching p xs rs eq)
+
+pub audited-read : (s : T.State) (p : S.Sparse) (rs out ref : List X.Pair) →
+    let d = length s.2 in
+    X.decode rs ≡ gather p s.2 d → X.Good rs →
+    X.Replay (V.terms p d d) (V.factors p d (slot p)) rs (replicate (V.width p d) (pos 0,1)) ref →
+    X.Audit out ref → (ans : Option (List ℝ)) → W.Answer (X.decode out) ans → A.Read s p ans
+audited-read s p rs out ref eq good replay audit ans proof =
+    let d = length s.2 in
+    let e = audited p s.2 d rs out ref eq good replay audit
+        ∙ ap (λ cs. S.specialize cs s.2) (V.diagonal p d) in
+    A.fresh (subst (λ cs. W.Answer cs ans) e proof)

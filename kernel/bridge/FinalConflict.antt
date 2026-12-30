@@ -1,0 +1,456 @@
+-- The node rows are immutable before solveMinMaxCore appends optional
+-- locks. Both A and b are indexed by the same list, so taking the old
+-- prefix also preserves all exact source coefficients and mixed RHSs.
+use Rattle.FinalPlan as G
+use Rattle.locks.specs.Final as F
+use Flow.Certificates as C
+use Flow.FaceElimination as E
+from std.Option use some
+use Flow.LockedEquations as L
+use Flow.PhaseSeparation as P
+use Flow.ProbeRetry as B
+use Flow.ExactRetry as D
+use Flow.Simplex as S
+use Flow.BranchPolicy as A
+use Flow.SeparationReceipt as W
+use Flow.SpillOptimalFace as O
+from Flow.ConvexCertificate use dot
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+use native.Int as Z
+use native.Rat as Q
+from native.Rat use ℚ
+from native.List use length, take, take_left, length-append
+from reals.Field.CompleteField use OrderedField, rat, 𝟘, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, and-eq-true_iff
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌, ◌↔◌
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+abbrev pub Rows : Type 0
+Rows = ℕ → P.Row
+
+abbrev pub Vec : Type 0
+Vec = ℕ → ℚ
+
+abbrev pub matrix : Rows → ℕ → Vec
+matrix rows i = P.entry (rows i)
+
+abbrev pub rhs : Rows → Vec
+rhs rows i = P.rhs (rows i)
+
+abbrev pub Domain : List ℕ → List ℕ → Rows → Vec → Type 0
+Domain rs js rows = B.Domain rs js (matrix rows) (rhs rows)
+
+abbrev pub Evidence : List ℕ → List ℕ → Rows → Type 0
+Evidence rs js rows = (v : Vec) × B.Refutes rs js (matrix rows) (rhs rows) v
+
+-- A bound-checked packed receipt, or a scalar scan with the same
+-- all-column test, witnesses the infeasibleCertificateComplete flag.
+pub packed : (rs js : List ℕ) (rows : Rows) (y : P.Vec) (spent code : ℕ) (ok : Bool) →
+    (W.commit (W.staged rs js rows y) spent ok code).0 ≡ some true →
+    Evidence rs js rows
+packed rs js rows y spent code ok h =
+    let pass = W.committed (W.staged rs js rows y) spent ok code h in
+    W.locks rs js rows y code pass.0 pass.1
+
+-- Trial signs and forced-zero elimination are undone *before* taking
+-- the evidence as a statement about these rows.
+pub recovered : (rs js : List ℕ) (rows : Rows) (flip keep : ℕ → Bool)
+    (ps : List P.Pin) (y : P.Vec) (a : ℕ → Vec) (b : Vec) (spent code : ℕ) (ok : Bool) →
+    S.Distinct rs → P.Support rs (matrix rows) (rhs rows) a b → P.Propagated rs a b js ps →
+    (W.commit (W.phase rs js rows flip keep ps y) spent ok code).0 ≡ some true →
+    Evidence rs js rows
+recovered rs js rows flip keep ps y a b spent code ok dist support log h =
+    let pass = W.committed (W.phase rs js rows flip keep ps y) spent ok code h in
+    W.sourced rs js rows flip keep ps y a b dist support log code pass.0 pass.1
+
+-- The equationConflict channel carries a dependence of the original
+-- rows. Its nonzero target can have either sign. A dependence valid on
+-- a rounded surrogate alone does not meet this condition.
+abbrev pub Dependency : List ℕ → List ℕ → Rows → Type 0
+Dependency rs js rows =
+    (v : Vec) × C.On js (λ j. C.transpose_rows rs (matrix rows) v j ≡ Q.𝟘) ×
+      (C.dot rs v (rhs rows) ≢ Q.𝟘)
+
+swap : (is : List ℕ) (a b : Vec) → C.dot is a b ≡ C.dot is b a
+unfolding C.dot
+swap [] a b = refl
+swap (i ∷ is) a b = ap₂ Q.◌+◌ (Q.mul_comm _ _) (swap is a b)
+
+negate : (is : List ℕ) (v a : Vec) →
+    C.dot is (λ i. Q.neg (v i)) a ≡ Q.neg (C.dot is v a)
+negate is v a = swap is _ a ∙ E.negate-dot is a v ∙ ap Q.neg (swap is a v)
+
+neg-pos : (z : ℚ) → z Q.≤ Q.𝟘 → z ≢ Q.𝟘 → Q.𝟘 Q.< Q.neg z
+neg-pos z le nz opp =
+    let sum = Q.add_mono (Q.neg z) Q.𝟘 z opp in
+    let a = Q.add_comm (Q.neg z) z ∙ Q.add-neg z in
+    let b = Q.add_comm Q.𝟘 z ∙ Q.add-zero z in
+    nz (Q.≤_antisymm z Q.𝟘 le (subst (λ t. Q.𝟘 Q.≤ t) b
+      (subst (λ t. t Q.≤ Q.𝟘 Q.+ z) a sum)))
+
+pub orient : (rs js : List ℕ) (rows : Rows) → Dependency rs js rows → Evidence rs js rows
+orient rs js rows (v,cols,nz) =
+    let z = C.dot rs v (rhs rows) in
+    elim (Q.≤_dec z Q.𝟘) [
+      inl le ↦ ((λ i. Q.neg (v i)),(negative js cols,
+        subst (λ t. Q.𝟘 Q.< t) (sym (negate rs v (rhs rows))) (neg-pos z le nz)))
+    | inr gt ↦ (v,(positive js cols,gt)) ]
+  where
+    positive : (ks : List ℕ) →
+        C.On ks (λ j. C.transpose_rows rs (matrix rows) v j ≡ Q.𝟘) →
+        C.On ks (λ j. C.transpose_rows rs (matrix rows) v j Q.≤ Q.𝟘)
+    positive [] h = tt
+    positive (j ∷ ks) h = (Q.≤_of_≡ _ _ h.0,positive ks h.1)
+
+    negative : (ks : List ℕ) →
+        C.On ks (λ j. C.transpose_rows rs (matrix rows) v j ≡ Q.𝟘) →
+        C.On ks (λ j. C.transpose_rows rs (matrix rows) (λ i. Q.neg (v i)) j Q.≤ Q.𝟘)
+    negative [] h = tt
+    negative (j ∷ ks) h =
+        let nz0 : Q.neg Q.𝟘 ≡ Q.𝟘 = sym (Q.add-zero _) ∙ Q.add_comm _ _ ∙ Q.add-neg _ in
+        (Q.≤_of_≡ _ _ (negate rs v (λ i. matrix rows i j) ∙ ap Q.neg h.0 ∙ nz0),negative ks h.1)
+
+abbrev pub Flags : Type 0
+Flags = Bool × Bool
+
+abbrev pub positive : Flags → Bool
+positive flags = flags.0 || flags.1
+
+-- A flag needs its own evidence, on exactly the active system from
+-- that call. An ordinary numerical failure contributes neither flag.
+abbrev pub Backed : List ℕ → List ℕ → Rows → Flags → Type 0
+Backed rs js rows flags = ((flags.0 ≡ true) → Evidence rs js rows) ×
+                          ((flags.1 ≡ true) → Dependency rs js rows)
+
+pub extract : (rs js : List ℕ) (rows : Rows) (flags : Flags) →
+    Backed rs js rows flags → positive flags ≡ true → Evidence rs js rows
+extract rs js rows (true,b) h ok = h.0 refl
+extract rs js rows (false,b) h ok = orient rs js rows (h.1 ok)
+
+-- The second LP uses the prefix of A and b and the all-zero objective.
+-- It neither enlarges the column set nor changes any mixed RHS.
+abbrev pub strip : List ℕ → List ℕ → List ℕ
+strip rs locks = take (length rs) (rs ++ locks)
+
+pub objective : (rs js locks : List ℕ) (rows : Rows) (x : Vec) →
+    S.Best (strip rs locks) js (matrix rows) (rhs rows) (λ _. Q.𝟘) x ↔ Domain rs js rows x
+objective rs js locks rows x =
+    rw (take_left rs locks) ((λ h. h.0),λ h.
+       (h,λ y _. Q.≤_of_≡ _ _ (C.dot_zero js x ∙ sym (C.dot_zero js y))))
+
+abbrev pub direct : List ℕ → List ℕ → Flags → Bool
+direct rs locks main =
+    G.direct-proof (eqb (length (rs ++ locks)) (length rs)) main.0 main.1
+
+no-locks : (rs locks : List ℕ) →
+    length (rs ++ locks) ≡ length rs → rs ++ locks ≡ rs
+no-locks rs [] _ = append-nil rs
+no-locks rs (l ∷ ls) same = absurd (omega only (length-append rs (l ∷ ls),same))
+
+pub unmodified : (rs js locks : List ℕ) (rows : Rows) (main : Flags) →
+    Backed (rs ++ locks) js rows main → direct rs locks main ≡ true →
+    ((rs ++ locks) ≡ rs) × Evidence rs js rows
+unmodified rs js locks rows main old e =
+    let m = length (rs ++ locks) in let n = length rs in
+    let both = (and-eq-true_iff (eqb m n) (positive main)).0 e in
+    let same = no-locks rs locks ((eqb-eq-true_iff m n).0 both.0) in
+    (same,subst (λ ids. Evidence ids js rows) same (extract (rs ++ locks) js rows main old both.1))
+
+-- Trace facts after recordVerification. The fields main and probe below
+-- are the two LP flags for the final and lock-free LPs respectively.
+pub record Facts : Type 0 where
+    pub exact : Bool
+    pub fast : Bool
+    pub failed : Bool
+    pub ok : Bool
+    pub verify : Bool
+    pub incomplete : Bool
+    pub unsupported : Bool
+    pub breakpoint : Bool
+    pub balance : Bool
+
+mod _ (rs js locks : List ℕ) (rows : Rows) where
+  abbrev pub Audited : G.Plan → Flags → Flags → Type 0
+  Audited p main probe =
+    ((p.0 ≡ 1) → Backed (rs ++ locks) js rows main) ×
+    ((p.0 ≡ 2) → Backed (strip rs locks) js rows probe)
+
+mod _ (rs locks : List ℕ) (t : Facts) (main : Flags) where
+  abbrev pub planned : G.Plan
+  planned = F.plan t.exact t.fast t.failed t.ok t.verify t.incomplete
+                   t.unsupported t.breakpoint (direct rs locks main) t.balance
+
+  abbrev pub received : Bool → G.Plan → G.Plan
+  received read raw = G.resolve read raw
+      (G.expected t.exact t.fast t.failed t.ok t.verify t.incomplete
+          t.unsupported t.breakpoint (direct rs locks main) t.balance)
+
+  pub valid : (read : Bool) (raw : G.Plan) → received read raw ≡ planned
+  valid = G.validated t.exact t.fast t.failed t.ok t.verify t.incomplete
+             t.unsupported t.breakpoint (direct rs locks main) t.balance
+
+-- Only the flag inspected by this dispatch needs a witness. In
+-- particular, no witness is asked of a main result with appended locks.
+pub original : (rs js locks : List ℕ) (rows : Rows) (t : Facts)
+    (main probe : Flags) (p : G.Plan) →
+    p ≡ planned rs locks t main → Audited rs js locks rows p main probe →
+    G.pick p (positive probe) ≡ 6 → Evidence rs js rows
+original rs js locks rows t main probe p post checked hit =
+    let cause = G.conflict t.exact t.fast t.failed t.ok t.verify t.incomplete
+          t.unsupported t.breakpoint (direct rs locks main) t.balance (positive probe) p post hit in
+    elim cause.3 [
+      inl saved ↦ (unmodified rs js locks rows main (checked.0 saved.0) saved.1).1
+    | inr fresh ↦ subst (λ ids. Evidence ids js rows) (take_left rs locks)
+        (extract (strip rs locks) js rows probe (checked.1 fresh.0) fresh.2) ]
+
+left : (i : ℕ) (rs tail : List ℕ) → S.Present i rs → S.Present i (rs ++ tail)
+left i [] tail h = absurd h
+left i (r ∷ rs) tail (inl p) = inl p
+left i (r ∷ rs) tail (inr p) = inr (left i rs tail p)
+
+-- No restriction on the values a plan takes beyond nonnegativity
+-- and the original equalities. In particular the extension can add
+-- any subset of the exact objective locks and coordinate pins.
+mod _ {ℓ} {R : Type ℓ} ⦃field : OrderedField R⦄ where
+  abbrev pub Fits : List ℕ → List ℕ → Rows → (ℕ → R) → Type ℓ
+  Fits rs js rows x =
+      ((j : ℕ) → S.Present j js → 𝟘 ≤ x j) ×
+      ((i : ℕ) → S.Present i rs →
+          dot js x (λ j. rat (matrix rows i j)) ≡ rat (rhs rows i))
+
+  pub forget : (rs js extra : List ℕ) (rows : Rows) (x : ℕ → R) →
+      Fits (rs ++ extra) js rows x → Fits rs js rows x
+  forget rs js extra rows x h = (h.0,λ i p. h.1 i (left i rs extra p))
+
+  pub exclude : (rs js : List ℕ) (rows : Rows) → Evidence rs js rows →
+      (x : ℕ → R) → ¬ Fits rs js rows x
+  exclude rs js rows v x h = L.exclude rs js (matrix rows) (rhs rows) v.0 v.1 x h.0 h.1
+
+  pub checked : (rs js locks : List ℕ) (rows : Rows) (t : Facts)
+      (main probe : Flags) (read : Bool) (raw : G.Plan) →
+      let p = received rs locks t main read raw in
+      Audited rs js locks rows p main probe → G.pick p (positive probe) ≡ 6 →
+      (x : ℕ → R) → (¬ Fits rs js rows x) ×
+          ((extra : List ℕ) → ¬ Fits (rs ++ extra) js rows x)
+  checked rs js locks rows t main probe read raw audit hit x =
+      let p = received rs locks t main read raw in
+      let v = original rs js locks rows t main probe p (valid rs locks t main read raw) audit hit in
+      let bad = exclude rs js rows v x in
+      (bad,λ extra h. bad (forget rs js extra rows x h))
+
+  -- excludesSourceVector retries an exact count vector with *all*
+  -- permitted spill columns open. A smaller outlet domain is a subset
+  -- only after inserting zeros for the omitted columns.
+  pub envelope : (rs js : List ℕ) (rows : Rows) → Evidence rs js rows →
+      (enabled : ℕ → Bool) (x : ℕ → R) → ¬ Fits rs (O.pending enabled js) rows x
+  envelope rs js rows v enabled x fit =
+      exclude rs js rows v (L.fill enabled x)
+        ((λ j h. nonnegative j h (enabled j) refl),
+         λ i h. L.fill-dot js enabled x (λ j. rat (matrix rows i j)) ∙ fit.1 i h)
+    where
+      nonnegative : (j : ℕ) → S.Present j js → (b : Bool) → enabled j ≡ b → 𝟘 ≤ cond b (x j) 𝟘
+      nonnegative j h true e = fit.0 j (O.selected enabled j js h e)
+      nonnegative j h false e = reals.Field.FieldLaws.≤_refl _
+
+  pub complement : (rs js locks : List ℕ) (rows : Rows) (t : Facts)
+      (main probe : Flags) (p : G.Plan) →
+      p ≡ planned rs locks t main → Audited rs js locks rows p main probe →
+      G.pick p (positive probe) ≡ 6 →
+      (ds : List ℕ) (candidate other : ℕ → ℕ) (enabled : ℕ → Bool) (x : ℕ → R) →
+      (L.Same candidate other ds → Fits rs (O.pending enabled js) rows x) →
+      L.Child candidate other ds
+  complement rs js locks rows t main probe p post audited hit ds candidate other enabled x embed =
+      let v = original rs js locks rows t main probe p post audited hit in
+      elim (L.partition candidate other ds) [
+        inl same ↦ absurd (envelope rs js rows v enabled x (embed same))
+      | inr differs ↦ differs ]
+
+
+-- A checked lock-free solve returns its two flags or raises an error.
+-- Backed is ghost evidence, not a proposed change to the callback ABI.
+mod _ (State Error : Type 0) (rs js : List ℕ) (rows : Rows) where
+  abbrev pub Safe : G.Outcome State Error → Type 0
+  Safe (inl _) = Unit
+  Safe (inr result) = result.0.1 ≡ 6 → Evidence rs js rows
+
+  abbrev pub Review : List ℕ → Type 0
+  Review locks = Error ⊎ ((flags : Flags) × Backed (strip rs locks) js rows flags × State)
+
+  abbrev pub collapse : (locks : List ℕ) → Review locks → G.Audit State Error
+  collapse locks (inl e) = inl e
+  collapse locks (inr answer) = inr (positive answer.0,answer.2)
+
+  pub safe : (locks : List ℕ) (t : Facts) (main : Flags) (read : Bool) (raw : G.Plan)
+      (oracle : State → Review locks) (start : State) →
+      let p = received rs locks t main read raw in
+      (p.0 ≡ 1 → Backed (rs ++ locks) js rows main) →
+      Safe (G.decide State Error (λ s. collapse locks (oracle s)) start p)
+  safe locks t main read raw oracle start old =
+      let p = received rs locks t main read raw in
+      step p (valid rs locks t main read raw) old (eqb p.0 2) refl (oracle start)
+    where
+      observation : (p : G.Plan) (ask : Bool) (a : Review locks) → G.Outcome State Error
+      observation p ask a = elim (cond ask (collapse locks a) (inr (false,start))) [
+        inl err ↦ inl err | inr checked ↦ inr ((p.0,G.pick p checked.0),checked.1) ]
+
+      step : (p : G.Plan) → p ≡ planned rs locks t main →
+          (p.0 ≡ 1 → Backed (rs ++ locks) js rows main) →
+          (ask : Bool) → eqb p.0 2 ≡ ask → (a : Review locks) →
+          Safe (observation p ask a)
+      step p post main-proof false _ a =
+          original rs js locks rows t main (false,false) p post
+            (main-proof,
+             λ _. (λ bad. absurd (std.Bool.false≢true bad),λ bad. absurd (std.Bool.false≢true bad)))
+      step p post main-proof true _ (inl err) = tt
+      step p post main-proof true _ (inr a) =
+          original rs js locks rows t main a.0 p post
+            (main-proof,λ _. a.1)
+
+
+-- An infeasible locked system may have a feasible prefix. Even a
+-- truthful main proof cannot close that original node. A failed required
+-- stage also takes precedence over a later successful numerical solve.
+pub pending : (rs js locks : List ℕ) (rows : Rows) (t : Facts)
+    (main probe : Flags) (p : G.Plan) (x : Vec) →
+    p ≡ planned rs locks t main → Audited rs js locks rows p main probe →
+    p.0 ≡ 2 → Domain rs js rows x →
+    (positive probe ≡ false) × (G.pick p (positive probe) ≡ 3)
+pending rs js locks rows t main probe p x post checked asks fit =
+    let reject : positive probe ≡ true → ⊥ = λ h.
+        let witness = extract (strip rs locks) js rows probe (checked.1 asks) h in
+        let e = subst (λ ids. Evidence ids js rows) (take_left rs locks) witness in
+        B.contradiction rs js (matrix rows) (rhs rows) e.0 e.1 x fit in
+    let miss : positive probe ≡ false = grind_qf only reject in
+    (miss,G.missing t.exact t.fast t.failed t.ok t.verify t.incomplete t.unsupported
+          t.breakpoint (direct rs locks main) t.balance (positive probe) p post asks miss)
+
+-- A candidate with verification.complete=false goes to Audit. Its
+-- material check is independent. If that check did not exclude it,
+-- only a proved source-vector contradiction can justify Exclude (9).
+abbrev pub candidate : ℕ → Bool → Bool → A.Leaf
+candidate action material better = record {
+    found = true; checked = false;
+    violates = material || eqb action 6; improves = better }
+
+pub unfinished : (rs js : List ℕ) (rows : Rows) (ts : List (B.Attempt ℕ ℕ)) →
+    B.Failed rs js (matrix rows) (rhs rows) ts →
+    (action : ℕ) → (action ≡ 3) ⊎ (action ≡ 4) ⊎ (action ≡ 5) →
+    (budget : ℕ) (vs : List Bool) (later earlier : List A.Leaf) (cuts : List A.Split)
+    (work uncertain better : Bool) →
+    let leaf = candidate action false better in
+    let next = A.poll budget vs (later ++ (leaf ∷ earlier)) cuts work uncertain in
+    (A.leaf-action (A.elect earlier).0 leaf ≡ 7) × (next ≢ 18) × (next ≢ 20)
+unfinished rs js rows ts failed action h budget vs later earlier cuts work uncertain better =
+    let nc : eqb action 6 ≡ false = grind_qf only h in
+    let b = B.withheld rs js (matrix rows) (rhs rows) ts failed
+               budget vs later earlier cuts work uncertain better in
+    let law : B.retry rs js (matrix rows) (rhs rows) ts ≡ D.unresolved =
+          B.pending rs js (matrix rows) (rhs rows) ts failed in
+    let leaf : candidate action false better ≡ B.leaf (B.retry rs js (matrix rows) (rhs rows) ts) better =
+          rw (law,nc) refl in
+    subst (λ changed.
+      let q = A.poll budget vs (later ++ (changed ∷ earlier)) cuts work uncertain in
+      (A.leaf-action (A.elect earlier).0 changed ≡ 7) × (q ≢ 18) × (q ≢ 20)) (sym leaf) b
+
+abbrev pub attempts : Facts → Bool → Vec → List (B.Attempt ℕ ℕ)
+attempts t complete x = cond (t.failed && t.ok) [ B.main true complete x ] [ B.miss ]
+
+pub incomplete : (rs js locks : List ℕ) (rows : Rows) (t : Facts) (x : Vec) (complete : Bool)
+    (main probe : Flags) (p : G.Plan) →
+    p ≡ planned rs locks t main →
+    ((p.0 ≡ 2) × (positive probe ≡ false)) ⊎
+    ((t.failed ≡ true) × (t.ok ≡ true) × (t.fast ≡ false) × (t.exact ≡ true)) →
+    (budget : ℕ) (vs : List Bool) (later earlier : List A.Leaf) (cuts : List A.Split)
+    (work uncertain better : Bool) →
+    let action = G.pick p (positive probe) in
+    let leaf = candidate action false better in
+    let next = A.poll budget vs (later ++ (leaf ∷ earlier)) cuts work uncertain in
+    (action ≡ 3) × (A.leaf-action (A.elect earlier).0 leaf ≡ 7) × (next ≢ 18) × (next ≢ 20)
+incomplete rs js locks rows t x complete main probe p post cause budget vs later earlier cuts work uncertain better =
+    let action = G.pick p (positive probe) in
+    let blocked : action ≡ 3 = elim cause [
+       inl empty ↦ G.missing t.exact t.fast t.failed t.ok t.verify t.incomplete t.unsupported
+          t.breakpoint (direct rs locks main) t.balance (positive probe) p post empty.0 empty.1
+     | inr lost ↦ G.locked t.exact t.fast t.failed t.ok t.verify t.incomplete t.unsupported
+          t.breakpoint (direct rs locks main) t.balance (positive probe) p post lost.0 lost.1 lost.2 lost.3 ] in
+    let ts = attempts t complete x in
+    let dropped : B.Failed rs js (matrix rows) (rhs rows) ts = trial (t.failed && t.ok) in
+    let kept = unfinished rs js rows ts dropped action (inl blocked) budget vs later earlier cuts work uncertain better in
+    (blocked,kept.0,kept.1,kept.2)
+
+  where
+    trial : (lost : Bool) → B.Failed rs js (matrix rows) (rhs rows)
+        (cond lost [ B.main true complete x ] [ B.miss ])
+    trial false = tt
+    trial true = (inl refl,tt)
+
+-- The unrestricted LP x = 1/3 has a nonnegative solution. Adding the
+-- coordinate pin x = 0 gives the integer dependency (1,-3) after
+-- clearing the first denominator. A valid proof for that larger matrix
+-- must lead to a fresh probe. A missing prefix proof yields action 3.
+mod _ where
+  abbrev example : Rows
+  example i = cond (eqb i 0)
+      (P.mixed (λ _. Z.𝟙) (λ _. 0) Z.𝟙 3 omega)
+      (P.wide (λ _. Z.𝟙))
+
+  abbrev weights : P.Vec
+  weights i = cond (eqb i 0) Z.𝟙 (Z.neg (Z.of_nat 3))
+
+  abbrev test : Bool → Facts
+  test verify = record { exact = true; fast = false; failed = false; ok = false;
+        verify = verify; incomplete = true; unsupported = false; breakpoint = false; balance = false }
+
+  pub lock-only :
+      Evidence [ 0,1 ] [ 0 ] example ×
+      Domain [ 0 ] [ 0 ] example (λ _. Q.fraction Z.𝟙 3) ×
+      ¬ Evidence [ 0 ] [ 0 ] example
+  unfolding Q.computes C.dot
+  lock-only =
+      let x = λ (_ : ℕ). Q.fraction Z.𝟙 3 in
+      let fit : Domain [ 0 ] [ 0 ] example x = ((tt,tt),(Q.sound refl,tt)) in
+      (L.replay [ 0,1 ] [ 0 ] example weights refl,fit,
+       λ e. B.contradiction [ 0 ] [ 0 ] (matrix example) (rhs example) e.0 e.1 x fit)
+
+  -- The full IIS route may run on the same failed input when verify is
+  -- off. Its dispatch tag alone has no original-system exclusion power.
+  pub boundary :
+      let main : Flags = (true,false) in
+      let a = planned [ 0 ] [ 1 ] (test true) main in
+      let b = planned [ 0 ] [ 1 ] (test false) main in
+      let c = planned [ 0,1 ] [] (test true) main in
+      (a.0 ≡ 2) × (G.pick a false ≡ 3) × (G.pick b false ≡ 7) ×
+      (c.0 ≡ 1) × (G.pick c false ≡ 6) ×
+      (¬ Evidence [ 0 ] [ 0 ] example) × Evidence [ 0,1 ] [ 0 ] example
+  boundary = (refl,refl,refl,refl,refl,lock-only.2,lock-only.0)
+
+-- A nonempty suffix rules out the direct route even if the final LP
+-- claims infeasibility. For a live verification request and a feasible
+-- prefix, a safe adapter must call once and report incomplete.
+pub rechecked : (rs js locks : List ℕ) (rows : Rows) (t : Facts)
+    (main probe : Flags) (read : Bool) (raw : G.Plan) (x : Vec) →
+    locks ≢ [] → G.demand t.exact t.fast t.failed t.ok t.verify t.incomplete
+                       t.unsupported t.breakpoint ≡ true →
+    Domain rs js rows x → Backed (strip rs locks) js rows probe →
+    let p = received rs locks t main read raw in
+    (p.0 ≡ 2) × (G.calls p ≡ 1) × (positive probe ≡ false) × (G.pick p (positive probe) ≡ 3)
+rechecked rs js locks rows t main probe read raw x has active fit audited =
+    let p = received rs locks t main read raw in
+    let post = valid rs locks t main read raw in
+    let diff = more locks has in
+    let q = G.query t.exact t.fast t.failed t.ok t.verify t.incomplete t.unsupported t.breakpoint
+               (direct rs locks main) t.balance p post in
+    let ask : p.0 ≡ 2 = q.0 ∙ rw (active,diff) refl in
+    let unused : p.0 ≡ 1 → Backed (rs ++ locks) js rows main = λ one. absurd (omega only (ask,one)) in
+    let h = pending rs js locks rows t main probe p x post (unused,λ _. audited) ask fit in
+    (ask,rw ask refl,h.0,h.1)
+  where
+    more : (extra : List ℕ) → extra ≢ [] → direct rs extra main ≡ false
+    more [] has = absurd (has refl)
+    more (a ∷ tail) _ =
+        let same = length-append rs (a ∷ tail) in
+        let diff : eqb (length (rs ++ (a ∷ tail))) (length rs) ≡ false =
+              (native.Bool.eqb-eq-false_iff (length (rs ++ (a ∷ tail))) (length rs)).1 (λ h. omega only (same,h)) in
+        rw diff refl

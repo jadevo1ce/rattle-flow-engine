@@ -1,0 +1,541 @@
+-- Repeated square systems outside the adjacent-stage fast path. A
+-- resident entry is the copy made after a successful sparseWide audit.
+-- Component labels, basis order, prices and LP results are not cached.
+use Flow.BasisReuse as R
+use Flow.SparseScaling as A
+use Flow.SparseSchedule as T
+use Flow.SparseReceipt as P
+use Flow.SparseAudit as J
+use Flow.SparseBack as B
+use Flow.SparseDivision as D
+use Flow.CertificateDivide as Q
+use SparseCheckSpec as S
+use Flow.BasisEntries as I
+use native.Int as Z
+from Flow.Certificates use On
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb, leb, eqb-eq-true_iff, ltb-eq-true_iff, leb-eq-true_iff
+from native.Decide use dec_lt
+from native.List use get_or, length, length-append, drop, length-drop, drop-drop, drop-append_of_le
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.Option use Option, none, some, some_inj, none-ne-some
+from std.Path use ◌≡◌, sym, refl, ap, ap₂, subst, ◌∙◌
+
+abbrev pub Key : Type 0
+Key = ℕ × A.Mat × A.Vec
+
+abbrev pub Entry : Type 0
+Entry = Key × T.State
+
+abbrev pub Audited : Entry → Type 0
+Audited e = R.Seal e.0.0 e.0.1 e.0.2 e.1
+
+abbrev pub Queue : Type 0
+Queue = List Entry
+
+-- Oldest first. On reaching the bound remove the head before push.
+abbrev pub insert : Queue → Entry → Queue
+insert q e = cond (ltb (length q) 16) q (drop 1 q) ++ [ e ]
+
+abbrev pub suffix : Queue → Queue
+suffix log = drop (length log - 16) log
+
+pub capacity : (log : Queue) → length (suffix log) ≤ 16
+capacity log = omega only (length-drop (length log - 16) log)
+
+pub fifo : (log : Queue) (e : Entry) → insert (suffix log) e ≡ suffix (log ++ [ e ])
+fifo log e =
+    let n = length log in
+    let size = length-drop (n - 16) log in
+    let next = length-append log [ e ] in
+    let skip = n + 1 - 16 in
+    let exact : suffix (log ++ [ e ]) ≡ drop skip log ++ [ e ] =
+        rw next (drop-append_of_le skip log [ e ] (omega)) in
+    let shift : cond (ltb (length (suffix log)) 16) (suffix log) (drop 1 (suffix log))
+                   ≡ drop skip log = elim (dec_lt (length (suffix log)) 16) [
+       yes room ↦ rw ((ltb-eq-true_iff _ _).1 room)
+          (ap (λ k. drop k log) (omega only (size,room)))
+     | no full ↦ let eq : ltb (length (suffix log)) 16 ≡ false = grind_qf only full in
+          rw eq (drop-drop 1 (n - 16) log ∙ ap (λ k. drop k log) (omega only (size,full))) ] in
+    ap (λ xs. xs ++ [ e ]) shift ∙ sym exact
+
+valid-tail : (k : ℕ) (log : Queue) → On log Audited → On (drop k log) Audited
+valid-tail zero log valid = valid
+valid-tail (suc k) [] valid = tt
+valid-tail (suc k) (x ∷ xs) valid = valid-tail k xs valid.1
+
+valid-push : (log : Queue) (e : Entry) → On log Audited → Audited e → On (log ++ [ e ]) Audited
+valid-push [] e prior good = (good,tt)
+valid-push (x ∷ xs) e prior good = (prior.0,valid-push xs e prior.1 good)
+
+-- log is a proof-only list of successful insertions in this incarnation.
+-- Cache hits and cold declines never append to it.
+abbrev pub History : Queue → Type 0
+History q = (log : Queue) × On log Audited × (q ≡ suffix log)
+
+pub empty : History []
+empty = ([],tt,refl)
+
+pub resident : (q : Queue) → History q → (length q ≤ 16) × On q Audited
+resident q h = rw h.2 (capacity h.0,valid-tail (length h.0 - 16) h.0 h.1)
+
+pub issued : (q : Queue) (e : Entry) → History q → Audited e → History (insert q e)
+issued q e h solved =
+    (h.0 ++ [ e ],valid-push h.0 e h.1 solved,
+     ap (λ xs. insert xs e) h.2 ∙ fifo h.0 e)
+
+-- Tokens and history object references are modelled by identity labels.
+-- A zero token means "no scope". The second component of Stamp is
+-- the kernel failure epoch. Neither label is a digest of the equations.
+abbrev same : R.Stamp → R.Stamp → Bool
+same x y = eqb x.0 y.0 && eqb x.1 y.1
+
+equal : (x y : R.Stamp) → same x y ≡ true → x ≡ y
+equal x y ok = ap₂ (λ i j. (i,j))
+    ((eqb-eq-true_iff _ _).0 (grind_qf only ok))
+    ((eqb-eq-true_iff _ _).0 (grind_qf only ok))
+
+abbrev nnz : Key → ℕ
+nnz k = length (A.index k.0 k.1)
+
+-- The preparation has passed checkedBasis and declined its exact
+-- shortcut. It will call sparse() after the caller's elimination debit.
+-- start and operations denote safe nonnegative integer counters.
+pub record Request : Type 0 where
+    pub key : Key
+    pub strict : Bool
+    pub stage : Bool
+    pub receipt : Bool
+    pub active : Bool
+    pub maximum : ℕ
+    pub start : ℕ
+    pub limit : ℕ
+    pub owner : R.Stamp
+
+pub record Reading : Type 0 where
+    pub owner : R.Stamp
+    pub serial : ℕ
+    pub operations : ℕ
+    pub exhausted : Bool
+
+abbrev pub paid : Request → Reading → Bool
+paid r a = not a.exhausted && eqb a.operations (r.start + Q.fee r.key.0) &&
+    leb (a.operations + r.key.0 * r.key.0) r.limit
+
+abbrev pub eligible : Request → Reading → Bool
+eligible r a =
+    r.strict && not r.stage && r.receipt && not r.active &&
+    eqb r.maximum (2 ^ 16384) && leb 12 r.key.0 && leb r.key.0 24 &&
+    leb (nnz r.key) 96 && ltb 0 r.owner.0 && same r.owner a.owner && paid r a
+
+abbrev pub Ready : Request → Reading → Type 0
+Ready r a =
+    (r.strict ≡ true) × (r.stage ≡ false) × (r.receipt ≡ true) × (r.active ≡ false) ×
+    (r.maximum ≡ 2 ^ 16384) × (12 ≤ r.key.0) × (r.key.0 ≤ 24) × (nnz r.key ≤ 96) ×
+    (0 < r.owner.0) × (r.owner ≡ a.owner) × (a.exhausted ≡ false) ×
+    (a.operations ≡ r.start + Q.fee r.key.0) × (R.billed r.key.0 r.start ≤ r.limit)
+
+pub ready : (r : Request) (a : Reading) → eligible r a ≡ true → Ready r a
+ready r a ok =
+    let charge = (eqb-eq-true_iff a.operations (r.start + Q.fee r.key.0)).0 (grind_qf only ok) in
+    let room = (leb-eq-true_iff (a.operations + r.key.0 * r.key.0) r.limit).0 (grind_qf only ok) in
+    (grind_qf only ok,grind_qf only ok,grind_qf only ok,grind_qf only ok,
+     (eqb-eq-true_iff r.maximum (2 ^ 16384)).0 (grind_qf only ok),
+     (leb-eq-true_iff 12 r.key.0).0 (grind_qf only ok),
+     (leb-eq-true_iff r.key.0 24).0 (grind_qf only ok),
+     (leb-eq-true_iff (nnz r.key) 96).0 (grind_qf only ok),
+     (ltb-eq-true_iff 0 r.owner.0).0 (grind_qf only ok),
+     equal r.owner a.owner (grind_qf only ok),grind_qf only ok,charge,
+     omega only (room,charge))
+
+-- 12..24 equations and at most 96 nonzeros: the entire replay
+-- packet fits even when each original value occupies two u64 words.
+pub packet : (r : Request) (a : Reading) → Ready r a →
+    (38 ≤ R.count r.key.0 r.key.1) × (R.count r.key.0 r.key.1 ≤ 362)
+packet r a h = (omega only h.5,omega only (h.6,h.7))
+
+-- Deliberate reset on owner or epoch mismatch.
+abbrev pub previous : R.Stamp → R.Stamp → Queue → Queue
+previous old now q = cond (same old now) q []
+
+pub reset : (old now : R.Stamp) (q : Queue) → old ≢ now → previous old now q ≡ []
+reset old now q ne =
+    let off : same old now ≡ false = grind_qf (equal old now,ne) in rw off refl
+
+-- Each probe is arbitrary, even for two equal entries. It contains
+-- the private snapshot, the optional return and the post-call reading.
+-- before.serial denotes the selected (possibly newly reset) history.
+abbrev pub Probe : Type 0
+Probe = R.Words × R.Reply × Reading
+abbrev pub Feed : Type 0
+Feed = ℕ → Probe
+
+abbrev pub intact : Request → Reading → Reading → Bool
+intact r before after =
+    eqb before.serial after.serial && same r.owner after.owner &&
+    not after.exhausted && eqb after.operations (r.start + Q.fee r.key.0)
+
+abbrev shape : Key → Key → Bool
+shape k l = eqb k.0 l.0 && eqb (nnz k) (nnz l)
+
+abbrev pub accepted : Key → Key → Probe → Bool
+accepted k l p =
+    R.original k.0 k.1 k.2 l.0 l.1 l.2 && R.receipt (R.count l.0 l.1) p.0 p.1
+
+-- The size prefilter alone never suffices. Stale state terminates
+-- the search even if a later candidate and its receipt would match.
+abbrev pub walk : Request → Reading → Feed → ℕ → Queue → Option T.State
+walk r a f i [] = none
+walk r a f i (e ∷ q) =
+    let rest = walk r a f (suc i) q in
+    cond (shape e.0 r.key)
+        (cond (intact r a (f i).2) (cond (accepted e.0 r.key (f i)) (some e.1) rest) none)
+        rest
+
+abbrev pub find : Request → Reading → R.Stamp → Queue → Feed → Option T.State
+find r a old q f = cond (eligible r a) (walk r a f 0 (previous old r.owner q)) none
+
+pub interrupted : (r : Request) (a : Reading) (f : Feed) (i : ℕ) (e : Entry) (q : Queue) →
+    shape e.0 r.key ≡ true →
+    (a.serial ≢ (f i).2.serial) ⊎ (r.owner ≢ (f i).2.owner) ⊎
+    ((f i).2.exhausted ≡ true) ⊎ ((f i).2.operations ≢ r.start + Q.fee r.key.0) →
+    walk r a f i (e ∷ q) ≡ none
+interrupted r a f i e q compare changed =
+    let post = (f i).2 in
+    let veto : intact r a post ≢ true = λ ok. elim changed [
+          inl rebuilt ↦ rebuilt ((eqb-eq-true_iff a.serial post.serial).0 (grind_qf only ok))
+        | inr other ↦ elim other [
+            inl expired ↦ expired (equal r.owner post.owner (grind_qf only ok))
+          | inr tail ↦ elim tail [
+              inl over ↦ false≢true (grind_qf only (ok,over))
+            | inr ledger ↦ ledger ((eqb-eq-true_iff post.operations (r.start + Q.fee r.key.0)).0
+                    (grind_qf only ok)) ] ] ] in
+    let off : intact r a post ≡ false = grind_qf only veto in rw (compare,off) refl
+
+abbrev pub Witness : Request → Reading → Feed → ℕ → Queue → T.State → Type 0
+Witness r a f i q y = (j : ℕ) × (j < length q) ×
+    (x : Entry) × (get_or q j x ≡ x) × (x.1 ≡ y) ×
+    (intact r a (f (i + j)).2 ≡ true) × (accepted x.0 r.key (f (i + j)) ≡ true)
+
+pub selected : (r : Request) (a : Reading) (f : Feed) (i : ℕ) (q : Queue) (y : T.State) →
+    walk r a f i q ≡ some y → Witness r a f i q y
+selected r a f i [] y h = absurd (none-ne-some _ h)
+selected r a f i (e ∷ q) y h =
+    let more : walk r a f (suc i) q ≡ some y → Witness r a f i (e ∷ q) y = λ tail.
+        let k = selected r a f (suc i) q y tail in
+        let eq : i + suc k.0 ≡ suc i + k.0 = omega in
+        (suc k.0,omega only k.1,k.2,k.3,k.4,rw eq k.5,rw eq k.6) in
+    let prefilter : (shape e.0 r.key ≡ true) ⊎ (shape e.0 r.key ≡ false) = grind_qf in
+    let safe : (intact r a (f i).2 ≡ true) ⊎ (intact r a (f i).2 ≡ false) = grind_qf in
+    let done : (accepted e.0 r.key (f i) ≡ true) ⊎ (accepted e.0 r.key (f i) ≡ false) = grind_qf in
+    elim prefilter [
+      inr skip ↦ more (rw skip at h)
+    | inl pre ↦ elim safe [
+        inr stale ↦ absurd (none-ne-some _ (rw (pre,stale) at h))
+      | inl live ↦ elim done [
+          inr missed ↦ more (rw (pre,live,missed) at h)
+        | inl received ↦ let right : i + 0 ≡ i = omega in (0,omega,e,refl,some_inj.0 (rw (pre,live,received) at h),rw right live,rw right received) ] ] ]
+
+at-slot : (q : Queue) → On q Audited → (i : ℕ) (x : Entry) → i < length q →
+    get_or q i x ≡ x → Audited x
+at-slot [] h i x bound eq = absurd (omega only bound)
+at-slot (e ∷ q) h zero x bound eq = subst Audited eq h.0
+at-slot (e ∷ q) h (suc i) x bound eq = at-slot q h.1 i x (omega only bound) eq
+
+pub found : (r : Request) (a : Reading) (old : R.Stamp) (q : Queue) (f : Feed) (y : T.State) →
+    find r a old q f ≡ some y → Ready r a × (old ≡ r.owner) × Witness r a f 0 q y
+found r a old q f y h =
+    let test : (eligible r a ≡ true) ⊎ (eligible r a ≡ false) = grind_qf in
+    let owner : (same old r.owner ≡ true) ⊎ (same old r.owner ≡ false) = grind_qf in
+    elim test [
+      inr off ↦ absurd (none-ne-some _ (rw off at h))
+    | inl on ↦ elim owner [
+        inr changed ↦ absurd (none-ne-some _ (rw (on,changed) at h))
+      | inl kept ↦ (ready r a on,equal old r.owner kept,selected r a f 0 q y (rw (on,kept) at h)) ] ]
+
+pub origin : (r : Request) (a : Reading) (old : R.Stamp) (q : Queue) (f : Feed) (y : T.State) →
+    History q → find r a old q f ≡ some y →
+    (i : ℕ) × (i < 16) × (e : Entry) × Audited e × (e.1 ≡ y) ×
+    (intact r a (f i).2 ≡ true) × (accepted e.0 r.key (f i) ≡ true)
+origin r a old q f y h hit =
+    let seen = (found r a old q f y hit).2 in
+    let ok = resident q h in
+    let offset : 0 + seen.0 ≡ seen.0 = omega in
+    (seen.0,omega only (ok.0,seen.1),seen.2,
+     at-slot q ok.1 seen.0 seen.2 seen.1 seen.3,seen.4,rw offset at seen.5,rw offset at seen.6)
+
+-- The old seal is recovered from the queue invariant, never supplied
+-- by a reply. This transfer includes rank and the current RHS.
+pub audit : (r : Request) (a : Reading) (old : R.Stamp) (q : Queue) (f : Feed) (y : T.State) →
+    History q → find r a old q f ≡ some y → R.Seal r.key.0 r.key.1 r.key.2 y
+audit r a old q f y h hit =
+    let source = origin r a old q f y h hit in
+    let k = source.2.0 in let l = r.key in
+    let key = R.direct k.0 l.0 k.1 l.1 k.2 l.2 (grind_qf only source.6) in
+    let seal : R.Seal k.0 k.1 k.2 y = subst (R.Seal k.0 k.1 k.2) source.4 source.3 in
+    subst (λ n. R.Seal n l.1 l.2 y) key.0
+       (R.transfer k.0 k.1 l.1 k.2 l.2 y key.1 seal)
+
+-- Absence of an in-scope receipt is a local miss. "fallback" here is
+-- the entire old solve (including any unavailable result).
+abbrev pub choose : ℕ → Option T.State → Option P.Tuple → Option P.Tuple
+choose n none fallback = fallback
+choose n (some y) fallback = some (P.tuple n y)
+
+abbrev pub resolve : Request → Reading → R.Stamp → Queue → Feed → Option P.Tuple → Option P.Tuple
+resolve r a old q f = choose r.key.0 (find r a old q f)
+
+pub miss : (r : Request) (a : Reading) (old : R.Stamp) (q : Queue) (f : Feed) →
+    ((y : T.State) → find r a old q f ≢ some y) → find r a old q f ≡ none
+miss r a old q f h = stop (find r a old q f) h
+  where
+    stop : (t : Option T.State) → ((y : T.State) → t ≢ some y) → t ≡ none
+    stop none no-hit = refl
+    stop (some y) no-hit = absurd (no-hit y refl)
+
+pub bypass : (r : Request) (a : Reading) (old : R.Stamp) (q : Queue) (f : Feed)
+    (fallback : Option P.Tuple) →
+    (¬ Ready r a) ⊎ (old ≢ r.owner) ⊎
+      ((i : ℕ) → i < length q → (f i).1 ≡ none) →
+    resolve r a old q f fallback ≡ fallback
+bypass r a old q f fallback cause =
+    let veto : (y : T.State) → find r a old q f ≢ some y = λ y hit.
+        let pair = found r a old q f y hit in
+        let w = pair.2 in
+        elim cause [
+          inl bad ↦ bad pair.0
+        | inr more ↦ elim more [
+            inl stale ↦ stale pair.1
+          | inr absent ↦
+              let missing = absent (0 + w.0) (omega only w.1) in
+              let pc : R.receipt (R.count r.key.0 r.key.1) (f (0 + w.0)).0 (f (0 + w.0)).1 ≡ true =
+                    grind_qf only w.6 in
+              false≢true (rw missing at pc) ] ] in
+    rw (miss r a old q f veto) refl
+
+-- A partial verification budget, even with all elimination work paid,
+-- never selects a cached tuple or changes a cold failure to success.
+pub short : (r : Request) (a : Reading) (old : R.Stamp) (q : Queue) (f : Feed)
+    (fallback : Option P.Tuple) → r.limit < R.billed r.key.0 r.start →
+    resolve r a old q f fallback ≡ fallback
+short r a old q f fallback low =
+    bypass r a old q f fallback (inl (λ h. omega only (low,h.12)))
+
+-- With valid division the cold reference is recovered even if every
+-- probe is adversarial. There is no completeness assumption about the
+-- optional replay export or the cache contents.
+pub verified : (c : D.Call) (m : B.Modes) (r : Request) (a : Reading)
+    (old : R.Stamp) (q : Queue) (f : Feed) →
+    let k = r.key in let cold = P.host c m k.0 (P.source k.0 k.1 k.2) in
+    D.Valid c → History q → resolve r a old q f cold ≡ cold
+verified c m r a old q f valid h = compare (find r a old q f) refl
+  where
+    cold : Option P.Tuple
+    cold = P.host c m r.key.0 (P.source r.key.0 r.key.1 r.key.2)
+    compare : (t : Option T.State) → find r a old q f ≡ t → choose r.key.0 t cold ≡ cold
+    compare none skipped = refl
+    compare (some y) hit = sym (R.cold c m r.key.0 r.key.1 r.key.2 y valid (audit r a old q f y h hit))
+
+pub charged : (c : D.Call) (m : B.Modes) (r : Request) (a : Reading)
+    (old : R.Stamp) (q : Queue) (f : Feed) (y : T.State) →
+    let k = r.key in let n = k.0 in let cold = P.host c m n (P.source n k.1 k.2) in
+    let proposed = some (P.tuple n y) in
+    D.Valid c → History q → find r a old q f ≡ some y →
+    (P.charge n r.start r.limit proposed cold ≡ P.charge n r.start r.limit none cold) ×
+    (P.charge n r.start r.limit proposed cold ≡ (a.operations,false,proposed)) ×
+    (J.audit n k.1 k.2 y.x y.d r.limit a.operations ≡ (a.operations + n * n,some true))
+charged c m r a old q f y valid h hit =
+    let ok = (found r a old q f y hit).0 in
+    let run = R.charged c m r.key.0 r.key.1 r.key.2 y r.start r.limit valid
+                      (audit r a old q f y h hit) ok.12 in
+    (run.0,rw ok.11 run.1,rw ok.11 run.2)
+
+-- The source here is the saved copy of the left view. Even a common
+-- mutation of both shared arrays cannot pass the comparison. The length
+-- premise follows from the host allocating exactly 'count' u64s.
+pub buffers : (k l : Key) (src : R.Words) (code : ℕ) (live : Bool) (xs ys : R.Words)
+    (after : Reading) → length src ≡ R.count l.0 l.1 →
+    accepted k l (src,some (code,live,xs,ys),after) ≡ true →
+    (live ≡ true) × (xs ≡ src) × (ys ≡ src) × S.Replay xs ys code
+buffers k l src code live xs ys after len ok =
+    R.complete l.0 l.1 code live src xs ys len (grind_qf only ok)
+
+-- The mathematical validity and uniqueness of a hit require neither
+-- a fresh division oracle nor knowledge of the later LP objectives.
+pub unique : (r : Request) (a : Reading) (old : R.Stamp) (q : Queue) (f : Feed) (y : T.State) →
+    let k = r.key in
+    History q → find r a old q f ≡ some y → P.Answer k.0 k.1 k.2 y ×
+    ((z : T.State) → P.Answer k.0 k.1 k.2 z → P.tuple k.0 y ≡ P.tuple k.0 z)
+unique r a old q f y h hit =
+    let ok = R.checked r.key.0 r.key.1 r.key.2 y (audit r a old q f y h hit) in (ok.3,ok.5)
+
+-- Only sparseWide successes can be recorded. A failed sparseWide
+-- followed by a successful generic elimination is still 'none' here.
+abbrev pub narrow : List Z.ℤ → Bool
+narrow [] = true
+narrow (x ∷ xs) =
+    Z.leb (Z.neg (Z.of_nat (2 ^ 127))) x && Z.ltb x (Z.of_nat (2 ^ 127)) && narrow xs
+
+signed : (xs : List Z.ℤ) → narrow xs ≡ true → On xs R.Signed
+signed [] h = tt
+signed (x ∷ xs) h =
+    (((Z.leb-eq-true_iff _ _).0 (grind_qf only h),(Z.ltb-eq-true_iff _ _).0 (grind_qf only h)),
+     signed xs (grind_qf only h))
+
+abbrev pub store : Request → Reading → Reading → Bool
+store r a b = intact r a b && narrow (I.target r.key.0 r.key.2) && narrow (A.values r.key.0 r.key.1)
+
+pub permitted : (r : Request) (a b : Reading) → Ready r a → store r a b ≡ true →
+    (a.serial ≡ b.serial) × (r.owner ≡ b.owner) × (b.exhausted ≡ false) ×
+    (b.operations ≡ a.operations) × (b.operations + r.key.0 * r.key.0 ≤ r.limit) ×
+    On (I.target r.key.0 r.key.2) R.Signed × On (A.values r.key.0 r.key.1) R.Signed
+permitted r a b h ok =
+    let pay = (eqb-eq-true_iff b.operations (r.start + Q.fee r.key.0)).0 (grind_qf only ok) in
+    ((eqb-eq-true_iff a.serial b.serial).0 (grind_qf only ok),
+     equal r.owner b.owner (grind_qf only ok),grind_qf only ok,pay ∙ sym h.11,
+     omega only (pay,h.12),signed _ (grind_qf only ok),signed _ (grind_qf only ok))
+
+-- Next logical contents of a selected history. After a reentry its
+-- identity is revoked even if control returns to the original owner.
+abbrev pub record-answer : Request → Reading → Reading → Queue → Option T.State → Queue
+record-answer r a b q none = q
+record-answer r a b q (some y) = cond (store r a b) (insert q (r.key,y)) q
+
+abbrev pub remembered : Request → Reading → Reading → Queue → Option T.State → Option T.State → Queue
+remembered r a b q (some y) result = q
+remembered r a b q none result = cond (eqb a.serial b.serial) (record-answer r a b q result) []
+
+abbrev pub finish : Request → Reading → Reading → R.Stamp → Queue → Feed → Option T.State → Queue
+finish r a b old q f result =
+    cond r.active [] (cond (eligible r a)
+       (remembered r a b (previous old r.owner q) (find r a old q f) result) q)
+
+abbrev pub Cold : Key → Option T.State → Type 0
+Cold k none = Unit
+Cold k (some y) = R.Seal k.0 k.1 k.2 y
+
+closed : (test : Bool) (q t : Queue) → History q → History t → History (cond test q t)
+closed true q t h g = h
+closed false q t h g = g
+
+-- Inductive over arbitrarily many calls, including misses, clears
+-- and refusals. The only new evidence needed is an actual sparseWide
+-- success for the current equations when inserting a new entry.
+pub preserves : (r : Request) (a b : Reading) (old : R.Stamp) (q : Queue)
+    (f : Feed) (result : Option T.State) →
+    History q → Cold r.key result → History (finish r a b old q f result)
+preserves r a b old q f result h ok =
+    let kept = previous old r.owner q in
+    let prior : History kept = closed (same old r.owner) q [] h empty in
+    closed r.active _ _ empty
+       (closed (eligible r a) _ _ (step kept prior (find r a old q f) result ok) h)
+  where
+    push : (t : Queue) → History t → (x : Option T.State) → Cold r.key x → History (record-answer r a b t x)
+    push t past none passed = past
+    push t past (some y) passed =
+        closed (store r a b) _ _ (issued t (r.key,y) past passed) past
+    step : (t : Queue) → History t → (hit x : Option T.State) →
+        Cold r.key x → History (remembered r a b t hit x)
+    step t past none x passed =
+        closed (eqb a.serial b.serial) _ _ (push t past x passed) empty
+    step t past (some y) x passed = past
+
+pub unchanged : (r : Request) (a b : Reading) (old : R.Stamp) (q : Queue) (f : Feed)
+    (y : T.State) (result : Option T.State) → find r a old q f ≡ some y →
+    finish r a b old q f result ≡ q
+unchanged r a b old q f y result hit =
+    let test : (eligible r a ≡ true) ⊎ (eligible r a ≡ false) = grind_qf in
+    let cmp : (same old r.owner ≡ true) ⊎ (same old r.owner ≡ false) = grind_qf in
+    elim test [
+        inr bad ↦ absurd (none-ne-some _ (rw bad at hit))
+      | inl good ↦ elim cmp [
+          inr bad ↦ absurd (none-ne-some _ (rw (good,bad) at hit))
+        | inl ok ↦ rw (hit,good,ok,(ready r a good).3) refl ] ]
+
+-- The adjacent LP path uses the same Stage handle repeatedly. Give each
+-- fresh Symbol an allocation number for this handle, starting at one.
+-- Zero stands for undefined. True in the trace is begin with an owner.
+-- False is clear, end (including success), or begin without an owner.
+-- Only equality of these numbers is observed by a suspended callback.
+abbrev pub lifecycle : ℕ → ℕ → List Bool → ℕ
+lifecycle serial current [] = current
+lifecycle serial current (false ∷ es) = lifecycle serial 0 es
+lifecycle serial current (true ∷ es) = lifecycle (suc serial) (suc serial) es
+
+revoked : (old serial current : ℕ) (es : List Bool) → 0 < old → old ≤ serial →
+    old ≢ current → old ≢ lifecycle serial current es
+revoked old serial current [] positive fresh ne = ne
+revoked old serial current (false ∷ es) positive fresh ne =
+    revoked old serial 0 es positive fresh (omega only positive)
+revoked old serial current (true ∷ es) positive fresh ne =
+    revoked old (suc serial) (suc serial) es positive (omega only fresh) (omega only fresh)
+
+-- The closure retains the generation captured by the preparation, not
+-- the one that happens to be active on eventual use. A different
+-- generation protects both assignment and the failure arm's reset.
+abbrev pub owns : ℕ → ℕ → Bool
+owns g current = ltb 0 g && eqb g current
+
+pub stale : (g : ℕ) (e : Bool) (es : List Bool) →
+    owns g (lifecycle g g (e ∷ es)) ≡ false
+stale g e es =
+    let off : owns g (lifecycle g g (e ∷ es)) ≢ true = λ ok.
+        let pos = (ltb-eq-true_iff 0 g).0 (grind_qf only ok) in
+        let eq = (eqb-eq-true_iff g (lifecycle g g (e ∷ es))).0 (grind_qf only ok) in
+        check e pos eq in
+    grind_qf only off
+  where
+    check : (b : Bool) → 0 < g → g ≢ lifecycle g g (b ∷ es)
+    check false pos = revoked g g 0 es pos omega (omega only pos)
+    check true pos = revoked g (suc g) (suc g) es pos omega omega
+
+-- Each observation gives the live generation, the next >= 0 test and
+-- the current scope/epoch. A prepared slot has a positive captured id.
+abbrev pub View : Type 0
+View = ℕ × Bool × R.Stamp
+
+abbrev pub current : R.Stamp → ℕ → View → Bool
+current owner g now = owns g now.0 && now.1 && same owner now.2
+
+abbrev pub deferred : R.Stamp → ℕ → View → View → Bool → Bool
+deferred owner g prepared consumed grant =
+    grant && current owner g prepared && current owner g consumed
+
+-- Model the whole mutation arm at an already assigned index. If
+-- ownership is lost, neither the candidate slot nor the reset can be
+-- committed into a newly opened window.
+abbrev pub update : R.Stamp → ℕ → View → Bool → Queue → Queue → Queue
+update owner g now verified slots with-slot =
+    cond (owns g now.0) (cond (current owner g now && verified) with-slot []) slots
+
+pub isolated : (owner : R.Stamp) (g : ℕ) (event : Bool) (events : List Bool)
+    (live : Bool) (stamp : R.Stamp) (other : View) (grant verified : Bool)
+    (slots with-slot : Queue) →
+    let stale-view : View = (lifecycle g g (event ∷ events),live,stamp) in
+    (deferred owner g stale-view other grant ≡ false) ×
+    (deferred owner g other stale-view grant ≡ false) ×
+    (update owner g stale-view verified slots with-slot ≡ slots)
+isolated owner g event events live stamp other grant verified slots with-slot =
+    let off = stale g event events in
+    (grind_qf only off,grind_qf only off,rw off refl)
+
+pub resumed : (w : R.Window) (g : ℕ) (prepared consumed : View) (broken : Bool)
+    (maximum used limit : ℕ) (k l : Key) (src : R.Words) (reply : R.Reply) (y : T.State) →
+    let grant = R.grant w broken maximum used limit k.0 k.1 k.2 l.0 l.1 l.2 src reply in
+    R.Seal k.0 k.1 k.2 y → deferred w.begin g prepared consumed grant ≡ true →
+    R.Admitted w × (0 < g) × (g ≡ prepared.0) × (g ≡ consumed.0) ×
+    (w.begin ≡ prepared.2) × (w.begin ≡ consumed.2) ×
+    P.Answer l.0 l.1 l.2 y ×
+    (J.audit l.0 l.1 l.2 y.x y.d limit (used + Q.fee l.0) ≡ (R.billed l.0 used,some true))
+resumed w g prepared consumed broken maximum used limit k l src reply y old ok =
+    let receipt : R.grant w broken maximum used limit k.0 k.1 k.2 l.0 l.1 l.2 src reply ≡ true =
+         grind_qf only ok in
+    let h = R.hit w broken maximum used limit k.0 k.1 k.2 l.0 l.1 l.2 src reply y old receipt in
+    ((R.guards w broken maximum used limit k.0 k.1 k.2 l.0 l.1 l.2 src reply receipt).0,
+     (ltb-eq-true_iff 0 g).0 (grind_qf only ok),
+     (eqb-eq-true_iff g prepared.0).0 (grind_qf only ok),
+     (eqb-eq-true_iff g consumed.0).0 (grind_qf only ok),
+     equal w.begin prepared.2 (grind_qf only ok),equal w.begin consumed.2 (grind_qf only ok),
+     h.1,h.3)

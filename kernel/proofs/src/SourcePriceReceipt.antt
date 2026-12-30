@@ -1,0 +1,516 @@
+-- Only the sixth key on a plain material graph is eligible. The cost
+-- coefficients here are the actual cSourcePriority words, including any
+-- rounding in weight assembly. They are neither idealized priority gaps
+-- nor a different cost vector which happened to select the same point.
+use BoxDistanceSpec as S
+use Flow.BoxWideReceipt as W
+use Flow.BoxDistanceReceipt as V
+use Flow.DyadicUnits as D
+use Flow.PruneGuard as G
+use Flow.QueueSearch as Q
+use Flow.LexStages as L
+use Flow.QRoundNearest as R
+use native.Nat as N
+use native.Int as Z
+use native.Rat as A
+from Flow.BoxDistanceReceipt use unit
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌<◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from native.List use length
+from native.Decide use dec_lt, dec_le
+from native.Rat use ℚ, 𝟘, ◌//◌, ◌<◌ as ◌<ᵣ◌
+from std.Logic use ◌↔◌, inl, inr
+from std.Option use Option, some
+from std.Bool use Bool, true, false
+from std.Path use ◌≡◌, sym, ap, refl, ◌∙◌
+from std.List use List, [], ◌∷◌
+
+-- One price tick is 1/16384, measured in units of 2^-1074.
+abbrev pub tick : ℕ
+tick = 2 ^ 1060
+
+-- A ledger entry is (quantity, D+, D-, E+, E-, source fee).
+-- Rates may be raw words or non-dyadic source or projection fractions.
+-- With a positive refinement k for one recipe, the five coefficients
+-- use denominator k * 2^1074. Its activity is k*x/u. Take u divisible
+-- by k times the activity denominator for every recipe. Thus ledger
+-- quantities use denominator u, and weighted terms u * 2^1074.
+-- This does not require an exactly representable individual amount.
+abbrev pub Vector : Type 0
+Vector = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev empty : Vector
+empty = (0,0,0,0,0,0)
+
+abbrev join : Vector → Vector → Vector
+join a b = (a.0 + b.0,a.1 + b.1,a.2 + b.2,a.3 + b.3,a.4 + b.4,a.5 + b.5)
+
+abbrev pub Recipe : Type 0
+Recipe = ℕ × Vector
+
+abbrev weighted : ℕ → Vector → Vector
+weighted k x = (k * x.0,x.1 * x.0,x.2 * x.0,x.3 * x.0,x.4 * x.0,x.5 * x.0)
+
+abbrev pub mix : List Recipe → Vector
+mix [] = empty
+mix (x ∷ xs) = join (weighted x.0 x.1) (mix xs)
+
+-- D has an upper bound, E and cost have lower bounds. Every recipe,
+-- even one receiving zero flow, is covered by the same row bounds.
+abbrev pub Envelope : S.PriceRow → ℕ → Vector → Type 0
+Envelope r k a = (0 < k) × (a.1 + r.0 * (tick * k) ≤ a.2 + r.1 * (tick * k))
+    × (a.4 + r.2 * (tick * k) ≤ a.3 + r.3 * (tick * k)) × (r.4 * (tick * k) ≤ a.5)
+
+-- Separate extrema may come from different alternatives. Compare
+-- their signed ticks by cross-addition, before converting to flows.
+pub extrema : (r s : S.PriceRow) (k : ℕ) (a : Vector) → Envelope s k a →
+    r.0 + s.1 ≤ r.1 + s.0 → r.2 + s.3 ≤ r.3 + s.2 → r.4 ≤ s.4 →
+    Envelope r k a
+extrema r s k a local d e c =
+    let t = tick * k in
+    (local.0,
+     omega only (local.1,N.mul-le-mul_right t d,N.add-mul r.0 s.1 t,N.add-mul r.1 s.0 t),
+     omega only (local.2,N.mul-le-mul_right t e,N.add-mul r.2 s.3 t,N.add-mul r.3 s.2 t),
+     omega only (local.3,N.mul-le-mul_right t c))
+
+abbrev pub All : S.PriceRow → List Recipe → Type 0
+All r [] = Unit {0}
+All r (x ∷ xs) = Envelope r x.0 x.1 × All r xs
+
+abbrev Packed : S.PriceRow → Vector → Type 0
+Packed r a = (a.1 + r.0 * (tick * a.0) ≤ a.2 + r.1 * (tick * a.0))
+    × (a.4 + r.2 * (tick * a.0) ≤ a.3 + r.3 * (tick * a.0))
+    × (r.4 * (tick * a.0) ≤ a.5)
+
+move : (i k x : ℕ) → i * (tick * k) * x ≡ i * (tick * (k * x))
+move i k x = N.mul_assoc i (tick * k) x ∙ ap (i *◌) (N.mul_assoc tick k x)
+
+factor : (a b i j k x : ℕ) → a + i * (tick * k) ≤ b + j * (tick * k) →
+    a * x + i * (tick * (k * x)) ≤ b * x + j * (tick * (k * x))
+factor a b i j k x h =
+    omega only (N.mul-le-mul_right x h,N.add-mul a (i * (tick * k)) x,N.add-mul b (j * (tick * k)) x,
+        move i k x,move j k x)
+
+component : (r x y : ℕ) → r * (tick * (x + y)) ≡ r * (tick * x) + r * (tick * y)
+component r x y = ap (r *◌) (N.mul-add tick x y) ∙ N.mul-add r (tick * x) (tick * y)
+
+pub mixture : (r : S.PriceRow) (xs : List Recipe) → All r xs → Packed r (mix xs)
+mixture r [] h = (omega,omega,omega)
+mixture r (v ∷ xs) h =
+    let k = v.0 in
+    let x = v.1 in
+    let a = weighted k x in
+    let b = mix xs in
+    let next = mixture r xs h.1 in
+    let one : Packed r a =
+        (factor x.1 x.2 r.0 r.1 k x.0 h.0.1,factor x.4 x.3 r.2 r.3 k x.0 h.0.2,
+        omega only (N.mul-le-mul_right x.0 h.0.3,move r.4 k x.0)) in
+    (omega only (one.0,next.0,component r.0 a.0 b.0,component r.1 a.0 b.0),
+     omega only (one.1,next.1,component r.2 a.0 b.0,component r.3 a.0 b.0),
+     omega only (one.2,next.2,component r.4 a.0 b.0))
+
+-- Keep the two sides separate until the very end. Fixed drivers may
+-- have negative net reduced cost, so nat subtraction per row is unsound.
+weigh : (a b i j z w : ℕ) → a + i * z ≤ b + j * z →
+    a * w + i * w * z ≤ b * w + j * w * z
+weigh a b i j z w h = omega only
+    (N.mul-le-mul_right w h,N.add-mul a (i * z) w,N.add-mul b (j * z) w,
+     N.mul_right_comm i z w,N.mul_right_comm j z w)
+
+abbrev pub Bill : S.Bounds → Vector → ℕ → ℕ → ℕ → Type 0
+Bill sums a l h z =
+    sums.0 * z + a.1 * l + a.4 * h ≤ sums.1 * z + a.2 * l + a.3 * h + a.5 * 16384
+
+pub projected : (r : S.PriceRow) (a : Vector) (l h : ℕ) → Packed r a →
+    Bill (S.plus r l h,S.minus r l h) a l h (tick * a.0)
+projected r a l h box =
+    let z = tick * a.0 in
+    let d = weigh a.1 a.2 r.0 r.1 z l box.0 in
+    let e = weigh a.4 a.3 r.2 r.3 z h box.1 in
+    let p = N.mul-le-mul_right 16384 box.2 in
+    omega only (d,e,p,N.mul_right_comm r.4 z 16384,
+        N.add-mul (r.0 * l) (r.2 * h) z,N.add-mul (r.1 * l) (r.3 * h) z,
+        N.add-mul (r.0 * l + r.2 * h) (r.4 * 16384) z)
+
+exchange : (p q m n : ℕ) → q ≤ p → m ≤ n → p * m + q * n ≤ q * m + p * n
+exchange p q m n h le =
+    let e : m + (n - m) ≡ n = omega only le in
+    omega only (N.mul-le-mul_right (n - m) h,ap (p *◌) e,ap (q *◌) e,
+                N.mul-add p m (n - m),N.mul-add q m (n - m))
+
+abbrev pub Counts : S.PriceRow → ℕ → ℕ → Type 0
+Counts r x u = (r.5 * u ≤ x) × (r.6 ≡ 1 → r.5 * u ≡ x)
+
+pub reserve : (r : S.PriceRow) (a : Vector) (l h u : ℕ) →
+    S.PriceOK r l h → Packed r a → Counts r a.0 u →
+    Bill (S.plus r l h * r.5,S.minus r l h * r.5) a l h (tick * u)
+reserve r a l h u legal box count =
+    let p = S.plus r l h in
+    let q = S.minus r l h in
+    let z = tick * u in
+    let m = r.5 * z in
+    let n = tick * a.0 in
+    let paid : p * m + q * n ≤ q * m + p * n = elim legal.7 [
+        inl fixed ↦
+            let e : m ≡ n = N.mul_left_comm r.5 tick u ∙ ap (tick *◌) (count.1 fixed) in
+            omega only (ap (p *◌) e,ap (q *◌) e)
+      | inr free ↦ exchange p q m n free
+          (omega only (N.mul_left_comm r.5 tick u,N.mul-le-mul_left tick count.0)) ] in
+    omega only (paid,projected r a l h box,N.mul_assoc p r.5 z,N.mul_assoc q r.5 z)
+
+-- One group per driver. All positive and negative terms are accumulated
+-- before the dual inequality is applied; no uncharged recipe is omitted.
+abbrev pub Market : Type 0
+Market = ℕ → List Recipe
+
+abbrev pub ledger : Market → ℕ → Vector
+ledger g zero = empty
+ledger g (suc i) = join (ledger g i) (mix (g i))
+
+abbrev pub Covers : List S.PriceRow → Market → ℕ → ℕ → Type 0
+Covers rows g u k = (i : ℕ) → i < k →
+    All (S.term rows i) (g i) × Counts (S.term rows i) (mix (g i)).0 u
+
+combine : (s t : S.Bounds) (a b : Vector) (l h z : ℕ) →
+    Bill s a l h z → Bill t b l h z → Bill (s.0 + t.0,s.1 + t.1) (join a b) l h z
+combine s t a b l h z x y =
+    omega only (x,y,N.add-mul s.0 t.0 z,N.add-mul s.1 t.1 z,
+        N.add-mul a.1 b.1 l,N.add-mul a.2 b.2 l,N.add-mul a.3 b.3 h,
+        N.add-mul a.4 b.4 h,N.add-mul a.5 b.5 16384)
+
+pub aggregate : (rows : List S.PriceRow) (g : Market) (l h u k : ℕ) →
+    S.Prices rows l h k → Covers rows g u k →
+    Bill (S.charges rows l h k) (ledger g k) l h (tick * u)
+aggregate rows g l h u zero prices all = omega
+aggregate rows g l h u (suc k) prices all =
+    let row = S.term rows k in
+    let e = all k omega in
+    let a = aggregate rows g l h u k prices.0 (λ i h. all i (omega only h)) in
+    let b = reserve row (mix (g k)) l h u prices.1 (mixture row (g k) e.0) e.1 in
+    combine (S.charges rows l h k) (S.plus row l h * row.5,S.minus row l h * row.5)
+      (ledger g k) (mix (g k)) l h (tick * u) a b
+
+-- Actual material balances: D has no import, including in descendants
+-- with a newly opened outlet. E is closed. Extra nonnegative source
+-- terms are allowed. Cost numerator is on denominator 2^1074 * u.
+abbrev pub Original : List S.PriceRow → Market → ℕ → ℕ → Type 0
+Original rows g u cost =
+    let a = ledger g (length rows) in
+    (0 < u) × Covers rows g u (length rows) × (a.2 ≤ a.1) × (a.3 ≡ a.4) × (a.5 ≤ cost)
+
+abbrev pub floor : List S.PriceRow → ℕ → ℕ → ℕ
+floor rows l h =
+    let c = S.charges rows l h (length rows) in (c.0 - c.1) / 16384
+
+pub lower : (rows : List S.PriceRow) (g : Market) (l h u cost upper code : ℕ) →
+    S.SourceCut rows l h upper code → Original rows g u cost →
+    floor rows l h * tick * u ≤ cost
+lower rows g l h u cost upper code receipt model =
+    let c = S.charges rows l h (length rows) in
+    let z = tick * u in
+    let lo = floor rows l h in
+    let sum = aggregate rows g l h u (length rows) receipt.7 model.1 in
+    let net : c.0 * z ≤ c.1 * z + cost * 16384 =
+        omega only (sum,N.mul-le-mul_right l model.2,ap (◌* h) model.3,
+                    N.mul-le-mul_right 16384 model.4) in
+    let price : lo * 16384 + c.1 ≤ c.0 =
+        omega only (receipt.10,N.div-mul-le_self (c.0 - c.1) 16384) in
+    let raw : lo * z * 16384 ≤ cost * 16384 =
+        omega only (net,N.mul-le-mul_right z price,N.add-mul (lo * 16384) c.1 z,
+                    N.mul_right_comm lo 16384 z) in
+    omega only (N.le_of_mul-le-mul_right raw omega,N.mul_assoc lo tick u)
+
+-- The true separation precedes all display arithmetic. In common
+-- units the following conclusion is exactly n/d + 1/16384 < cost/(unit*u).
+-- It does not depend on a successful evaluation of a candidate leaf.
+pub mathematical : (rows : List S.PriceRow) (g : Market) (l h u cost hi code n d : ℕ) →
+    S.SourceCut rows l h hi code → Original rows g u cost → 0 < d → n * 16384 ≤ hi * d →
+    (n * unit + tick * d) * u < cost * d
+mathematical rows g l h u cost hi code n d cut model pos upper =
+    let lo = floor rows l h in
+    let a : n * unit ≤ hi * tick * d =
+        omega only (N.mul-le-mul_right tick upper,N.mul_right_comm hi tick d) in
+    let b : n * unit + tick * d ≤ (hi + 1) * tick * d =
+        omega only (a,N.add-mul (hi * tick) tick d,ap (◌* d) (N.add-mul hi 1 tick)) in
+    let step : (hi + 1) * tick < lo * tick = omega only cut.12 in
+    let gap = N.mul-lt-mul_of_pos_right (N.mul-lt-mul_of_pos_right step pos) model.0 in
+    let exact = lower rows g l h u cost hi code cut model in
+    omega only (N.mul-le-mul_right u b,gap,N.mul_right_comm (lo * tick) d u,
+                N.mul-le-mul_right d exact)
+
+-- Rounding compares *exact* price numerators. No agreement with an
+-- unverified floating dot product supplies this premise.
+abbrev pub Reading : ℕ → ℕ → ℕ → Type 0
+Reading n d y = (w : ℕ) × (w < R.inf) × R.Nearest n d w × (y ≡ R.value 1 w)
+
+pub grid : (n : ℕ) → n ≤ 67108864 → D.Exact (n * tick)
+grid n bound = D.representable n 1060 (omega only bound) (omega only bound)
+
+ordered : (w v : ℕ) → w ≤ v → R.value 1 w ≤ R.value 1 v
+ordered w v h = elim (dec_lt w v) [
+    yes lt ↦ omega only (R.increasing 1 w v omega lt)
+  | no ge ↦ let e : w ≡ v = omega only (ge,h) in rw e omega ]
+
+-- Reusing the dyadic upper and lower barriers is valid even when the
+-- exact optimum of the subtree has a non-dyadic denominator.
+pub ceiling : (upper n d y : ℕ) → upper ≤ 67108864 → 0 < d →
+    n * 16384 ≤ upper * d → Reading n d y → y ≤ upper * tick
+ceiling upper n d y small pos check read =
+    let hi = upper * tick in
+    let barrier = grid upper small in
+    let x : n * unit ≤ hi * d =
+        omega only (N.mul-le-mul_right tick check,N.mul_right_comm upper tick d) in
+    let w = R.wide hi unit in
+    let order = R.order n d hi unit read.0 w pos omega x read.2 barrier.1 in
+    let v = R.value 1 w in
+    let bound = W.down hi v hi (w,barrier.1,refl) barrier omega in
+    omega only (read.3,ordered read.0 w order,bound)
+
+pub projected-floor : (lo u cost y : ℕ) → lo ≤ 67108864 → 0 < u →
+    lo * tick * u ≤ cost → Reading cost (unit * u) y → (lo * tick ≤ y) × W.Word y
+projected-floor lo u cost y small pos lower read =
+    let x = lo * tick in
+    let w = R.wide x unit in
+    let barrier = grid lo small in
+    let exact = R.multiply x unit w u omega pos barrier.1 in
+    let valid : 0 < unit * u = omega only pos in
+    let le = R.monotone (x * u) cost (unit * u) w read.0 valid lower exact read.2 in
+    let above = W.up x (R.value 1 w) x (w,barrier.1,refl) barrier omega in
+    (omega only (above,ordered w read.0 le,read.3),(read.0,read.1,read.3))
+
+-- Both directed tests must hold: rounding the sum cannot be replaced
+-- by rounding the difference. Above 8193 use the wide relative test
+-- with coarse exact barriers at 4097 and 8192. No upper bound on the
+-- candidate's value was introduced by the packed-row caps.
+pub separated : (flag : Bool) (hi lo a b t plus minus : ℕ) →
+    hi ≤ 67108864 → hi + 1 < lo → a ≤ hi * tick → lo * tick ≤ b →
+    W.Word b → V.Tolerance flag a b t → V.Rounded (a + t) plus →
+    V.Rounded (b - t) minus → (plus < b) × (a < minus)
+separated flag hi lo a b t plus minus cap strict upper lower word tol add sub =
+    let small : a ≤ 4096 * unit = omega only (cap,upper) in
+    elim (dec_le b (8193 * unit)) [
+      yes fit ↦
+        let amount = V.guard flag a b t (omega only small) fit tol in
+        let up = V.close (a + t) plus (omega only (small,amount)) add in
+        let down = V.close (b - t) minus (omega only fit) sub in
+        (omega only (up,amount,upper,lower,strict),omega only (down,amount,upper,lower,strict))
+    | no huge ↦ W.compare flag 4195328 8388608 a b t plus minus omega omega
+                   (omega only small) (omega only huge) word tol add sub ]
+
+abbrev pub Upper : ℕ → ℕ → Type 0
+Upper hi a = (n d : ℕ) × (0 < d) × (n * 16384 ≤ hi * d) × Reading n d a
+
+abbrev pub SubtreePrice : List S.PriceRow → ℕ → Type 0
+SubtreePrice rows b =
+    (g : Market) × (u cost : ℕ) × Original rows g u cost × Reading cost (unit * u) b
+
+pub bracket : (rows : List S.PriceRow) (l h hi code a b : ℕ) →
+    S.SourceCut rows l h hi code → Upper hi a → SubtreePrice rows b →
+    (a ≤ hi * tick) × (floor rows l h * tick ≤ b) × W.Word b
+bracket rows l h hi code a b cut inc other =
+    let active = projected-floor (floor rows l h) other.1 other.2 b cut.11 other.3.0
+         (lower rows other.0 l h other.1 other.2 hi code cut other.3) other.4 in
+    (ceiling hi inc.0 inc.1 a cut.6 inc.2 inc.3 inc.4,active.0,active.1)
+
+pub machine : (rows : List S.PriceRow) (l h hi code : ℕ) (flag : Bool)
+    (a b t plus minus : ℕ) →
+    S.SourceCut rows l h hi code → Upper hi a → SubtreePrice rows b →
+    V.Tolerance flag a b t → V.Rounded (a + t) plus →
+    V.Rounded (b - t) minus → (plus < b) × (a < minus)
+machine rows l h hi code flag a b t plus minus cut inc other =
+    let bounds = bracket rows l h hi code a b cut inc other in
+    separated flag hi (floor rows l h) a b t plus minus cut.6 cut.12 bounds.0 bounds.1 bounds.2
+
+-- The first five entries vanish because the objective features are
+-- absent, not because the incumbent reports zeros. No restrictions are
+-- needed on any of the candidate's later tie breakers.
+abbrev pub head : ℕ → Q.Key → Q.Key
+head x rest = 𝟘 ∷ 𝟘 ∷ 𝟘 ∷ 𝟘 ∷ 𝟘 ∷ (x // unit) ∷ rest
+
+abbrev pub At : Q.Key → ℕ → Type 0
+At k x = (rest : Q.Key) × (k ≡ head x rest)
+
+pub plain : (g : L.Features) (f : ℕ → ℚ) (x : ℕ) →
+    W.Plain g → W.active g.sourceCost (f 5) ≡ x // unit → At (W.objective g f) x
+plain g f x flags sixth =
+    (𝟘 ∷ 𝟘 ∷ f 8 ∷ W.active g.sinkCost (f 9) ∷ f 10 ∷ [],
+     W.prefix g f flags ∙ ap (λ p. W.key p (f 8) (W.active g.sinkCost (f 9)) (f 10)) sixth)
+
+strict : (a b : ℕ) → a < b → a // unit <ᵣ b // unit
+strict a b lt =
+    let pos : 0 < unit = omega in
+    rw (sym (A.fraction-of_nat a unit),sym (A.fraction-of_nat b unit))
+      ((A.fraction-<_iff (Z.of_nat a) (Z.of_nat b) pos pos).1
+        (Z.mul-lt-mul_right (Z.of_nat-<.1 lt) (Z.of_nat-<.1 pos)))
+
+pub wins : (a b : ℕ) (x y : Q.Key) → At x a → At y b → a < b → G.Gap x y
+wins a b x y left right lt = rw (left.1,right.1)
+    (inr (refl,inr (refl,inr (refl,inr (refl,inr (refl,inl (strict a b lt)))))))
+
+-- A separating key, not a primal witness. The strict inequalities
+-- hold on both sides even though each score was rounded once.
+abbrev pub threshold : ℕ → Q.Key
+threshold hi = head ((hi + 1) * tick) []
+
+pub incumbent : (x : Q.Key) (hi a : ℕ) → hi ≤ 67108864 →
+    Upper hi a → At x a → G.Gap x (threshold hi)
+incumbent x hi a cap inc pos =
+    let bound = ceiling hi inc.0 inc.1 a cap inc.2 inc.3 inc.4 in
+    wins a ((hi + 1) * tick) x (threshold hi) pos ([],refl) (omega only bound)
+
+pub candidate : (rows : List S.PriceRow) (l h hi code b : ℕ) (y : Q.Key) →
+    S.SourceCut rows l h hi code → SubtreePrice rows b → At y b → G.Gap (threshold hi) y
+candidate rows l h hi code b y cut other pos =
+    let bound = projected-floor (floor rows l h) other.1 other.2 b cut.11 other.3.0
+        (lower rows other.0 l h other.1 other.2 hi code cut other.3) other.4 in
+    wins ((hi + 1) * tick) b (threshold hi) y ([],refl) pos (omega only (bound.0,cut.12))
+
+-- Apply only in the original stable domain, with an independently legal
+-- incumbent. In particular leaf-cost equality needs an exact witness.
+-- Neither the point returned by a fast probe nor an optimal face at one
+-- leaf can stand in for the universal coverage hypothesis below.
+mod _ {B X : Type 0} (legal : X → Type 0) (score : X → Q.Key)
+    (inside : B → X → Type 0) (hint : B → Q.Key) (box : B)
+    (rows : List S.PriceRow) where
+
+  abbrev pub Represents : Type 0
+  Represents = (x : X) → legal x → inside box x →
+      (b : ℕ) × SubtreePrice rows b × At (score x) b
+
+  pub ticket : (l h hi code : ℕ) → S.SourceCut rows l h hi code → Represents →
+      Q.Lower legal score inside hint box (threshold hi)
+  ticket l h hi code cut cover x valid here =
+      let repr = cover x valid here in
+      let gap = candidate rows l h hi code repr.0 (score x) cut repr.1 repr.2 in
+      Q.reverse (score x) (threshold hi) (G.strict (threshold hi) (score x) gap)
+
+  pub discard : (l h hi code a : ℕ) (i : X) (stable worse : Bool) (gate raw : Option ℕ)
+      (tail : List B) (p : Option Q.Key) →
+      S.SourceCut rows l h hi code → Represents → legal i → Upper hi a → At (score i) a →
+      G.run true stable true worse gate raw ≡ some 0 →
+      (stable ≡ true) × Q.Valid legal score (some i) ×
+      Q.Move legal score inside hint box tail (some i) p tail p ×
+      ((x : X) → legal x → inside box x →
+          Q.Beats legal score (some i) (score x) × (¬ Q.Le (score x) (score i))) ×
+      ((x : X) → legal x → Q.Covered legal score inside hint (box ∷ tail) (some i) p x →
+          Q.Covered legal score inside hint tail (some i) p x)
+  discard l h hi code a i stable worse gate raw tail p cut cover valid inc bound taken =
+      let low = ticket l h hi code cut cover in
+      let gap = incumbent (score i) hi a cut.6 inc bound in
+      let step = G.discard legal score inside hint box i stable worse
+            (some (threshold hi,low)) gate raw tail p valid (λ _. gap) taken in
+      (step.0,step.1,step.4,step.5,step.6)
+
+-- No positive source receipt and no other certificate: Bound cannot
+-- skip Select, even if the hint looks strictly worse than the incumbent.
+pub unavailable : (rows : List S.PriceRow) (l h hi : ℕ) (stable worse : Bool)
+    (gate raw : Option ℕ) (k : ℕ) → G.run true stable false worse gate raw ≡ some k →
+    (¬ S.SourceCut rows l h hi 0) × (gate ≡ some 0) × (raw ≡ some 3) × (k ≡ 3)
+unavailable rows l h hi stable worse gate raw k taken =
+    let next = V.uncertified stable worse gate raw k taken in
+    ((λ wrong. absurd (omega only wrong.13)),next.0,next.1,next.2)
+
+-- Integer form of the host audit after shape tests and a byte-for-byte
+-- post-call check. It brackets the numerator without carrying out a
+-- second division. A value matching the shape but not the floor fails.
+abbrev pub Audit : List S.PriceRow → ℕ → ℕ → ℕ → ℕ → Type 0
+Audit rows l h upper code =
+    let b = S.charges rows l h (length rows) in
+    let low = code - 1 in
+    (1 ≤ length rows) × (length rows ≤ 192) × (1 ≤ l) × (l ≤ 1048576) ×
+    (1 ≤ h) × (h ≤ 1048576) × (upper ≤ 67108864) × S.Prices rows l h (length rows) ×
+    (b.0 ≤ 4503599627370496) × (b.1 ≤ 4503599627370496) ×
+    (upper + 1 < low) × (low ≤ 67108864) ×
+    (b.1 + low * 16384 ≤ b.0) × (b.0 < b.1 + code * 16384)
+
+pub audit : (rows : List S.PriceRow) (l h upper code : ℕ) →
+    Audit rows l h upper code ↔ S.SourceCut rows l h upper code
+audit rows l h upper code =
+    ((λ a. (a.0,a.1,a.2,a.3,a.4,a.5,a.6,a.7,a.8,a.9,omega only a.12,
+        omega only (a.10,a.11,a.13),omega only (a.10,a.12),omega only (a.10,a.12,a.13))),
+     λ c. (c.0,c.1,c.2,c.3,c.4,c.5,c.6,c.7,c.8,c.9,omega only (c.12,c.13),omega only (c.11,c.13),
+        omega only (c.10,c.13),omega only (c.10,c.13)))
+
+-- Computing the two prices from packed coefficients is exact. But
+-- multiplying a price by a driver minimum can exceed 53 bits. The
+-- first value that would violate the cap need not be exact. Use the
+-- exactly representable barrier 2^52 + 1 to rule out a false pass.
+pub price-room : (l h : ℕ) (r : S.PriceRow) → l ≤ 1048576 → h ≤ 1048576 →
+    S.PriceOK r l h → (S.plus r l h ≤ 2 ^ 46) × (S.minus r l h ≤ 2 ^ 46)
+price-room l h r x y row =
+    (omega only (N.mul-le-mul row.0 x,N.mul-le-mul row.2 y,row.4),
+     omega only (N.mul-le-mul row.1 x,N.mul-le-mul row.3 y))
+
+abbrev cap : ℕ
+cap = 2 ^ 52
+
+small : (n : ℕ) → n ≤ cap + 1 → D.Exact (n * unit)
+small n le = D.representable n 1074 (omega only le) (omega only le)
+
+precise : (n y : ℕ) → n ≤ cap → V.Rounded (n * unit) y → y ≡ n * unit
+precise n y le r =
+    let exact = small n (omega only le) in
+    omega only (W.up _ _ _ r exact omega,W.down _ _ _ r exact omega)
+
+barrier : (n y : ℕ) → cap < n → V.Rounded (n * unit) y → (cap + 1) * unit ≤ y
+barrier n y lt r = W.up _ _ _ r (small (cap + 1) omega) (omega only lt)
+
+abbrev pub Step : ℕ → ℕ → ℕ → ℕ → Type 0
+Step prior price count total =
+    (term : ℕ) × V.Rounded (price * count * unit) term ×
+    V.Rounded (prior + term) total × (total ≤ cap * unit)
+
+pub checked-step : (p price count total : ℕ) → Step (p * unit) price count total →
+    (p + price * count ≤ cap) × (total ≡ (p + price * count) * unit)
+checked-step p price count total step =
+    let n = price * count in
+    let bound : n ≤ cap = elim (dec_le n cap) [
+        yes ok ↦ ok
+      | no bad ↦
+        let high = barrier n step.0 (omega only bad) step.1 in
+        let highTotal = W.up (p * unit + step.0) total ((cap + 1) * unit) step.2 (small (cap + 1) omega) (omega only high) in
+        absurd (omega only (step.3,highTotal)) ] in
+    let exact = precise n step.0 bound step.1 in
+    let read : V.Rounded ((p + n) * unit) total = rw (N.add-mul p n unit,sym exact) step.2 in
+    let safe : p + n ≤ cap = elim (dec_le (p + n) cap) [
+        yes ok ↦ ok
+      | no bad ↦ absurd (omega only (step.3,barrier (p + n) total (omega only bad) read)) ] in
+    (safe,precise (p + n) total safe read)
+
+-- Both checks are made on each prefix, before any cancellation.
+abbrev pub Scan : List S.PriceRow → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Scan rows l h zero x y = (x ≡ 0) × (y ≡ 0)
+Scan rows l h (suc i) x y =
+    let r = S.term rows i in
+    (a b : ℕ) × Scan rows l h i a b × Step a (S.plus r l h) r.5 x × Step b (S.minus r l h) r.5 y
+
+pub scan : (rows : List S.PriceRow) (l h k x y : ℕ) → Scan rows l h k x y →
+    let b = S.charges rows l h k in
+    (b.0 ≤ cap) × (b.1 ≤ cap) × (x ≡ b.0 * unit) × (y ≡ b.1 * unit)
+scan rows l h zero x y s = (omega,omega,s.0,s.1)
+scan rows l h (suc i) x y s =
+    let b = S.charges rows l h i in
+    let r = S.term rows i in
+    let prior = scan rows l h i s.0 s.1 s.2 in
+    let p = checked-step b.0 (S.plus r l h) r.5 x (rw (sym prior.2) s.3) in
+    let q = checked-step b.1 (S.minus r l h) r.5 y (rw (sym prior.3) s.4) in
+    (p.0,q.0,p.1,q.1)
+
+-- Four required units, one fixed free producer, and one producer
+-- costing one per unit. The negative fixed contribution must survive.
+-- Relaxing the fixed row, or omitting a zero-price alternative of the
+-- last producer, would each invalidate the argument.
+abbrev example : List S.PriceRow
+example = [(16384,0,0,0,0,4,0),(0,16384,0,0,0,1,1),(0,16384,0,0,16384,0,0)]
+
+pub examples : S.SourceCut example 16384 1 16384 49153 ×
+    (¬ S.PriceOK (0,16384,0,0,0,1,0) 16384 1) ×
+    (¬ Envelope (0,16384,0,0,16384,0,0) 1 (0,unit,0,0,0,0)) ×
+    (¬ S.SourceCut example 16384 1 49151 49153)
+examples =
+    ((omega,omega,omega,omega,omega,omega,omega,
+        (((tt,(omega,omega,omega,omega,omega,omega,omega,inr omega)),
+            (omega,omega,omega,omega,omega,omega,omega,inl refl)),
+            (omega,omega,omega,omega,omega,omega,omega,inr omega)),
+        omega,omega,omega,omega,omega,refl),
+     (λ h. elim h.7 [ inl bad ↦ absurd (omega only bad) | inr bad ↦ absurd (omega only bad) ]),
+     (λ h. absurd (omega only h.3)),λ h. absurd (omega only h.12))

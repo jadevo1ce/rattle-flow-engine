@@ -1,0 +1,764 @@
+-- A shadow pass replays the ordered support decisions on the original
+-- augmented matrix. A fast pass uses unreduced products. A slow pass
+-- starts from the input again and divides each pair by its positive gcd.
+-- The proof is one-way. A failed arena reservation or conservative
+-- height test can still send a solvable system to the old fallback.
+use Flow.ShadowRow as R
+use Flow.ShadowTerms as H
+use Flow.SparseSchedule as S
+use Flow.SparseForward as F
+use Flow.SparsePlan as P
+use Flow.SparseDivision as D
+use Flow.SparseBackLimit as L
+use Flow.SparseBack as K
+use Flow.SparseReceipt as B
+use Flow.SparseScaling as A
+use Flow.BasisEntries as I
+use Flow.SparseWords as W
+use Flow.LimbGcd as G
+use SparseWideSpec.Forward as U
+use SparseWideSpec.Cell as C
+use native.Int as Z
+use native.Nat as N
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌+◌, ◌*◌, ◌^◌
+from native.Int use ℤ, 𝟘, 𝟙, nat_abs, ◌*◌ as ◌*ᶻ◌, ◌-◌ as ◌-ᶻ◌
+from native.Bool use eqb-eq-false_iff
+from native.Decide use ℕ_discrete
+from native.List use length, take, take-length
+from std.Bool use decide, Bool, true, false, cond, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+from std.Option use some, none, none-ne-some
+
+abbrev pub cap : ℕ
+cap = 2 ^ 16384
+
+abbrev pub final-cap : ℕ
+final-cap = 2 ^ 15097
+
+-- Heights may be conservative. A measured replacement of the same
+-- integer in the slow pass is admissible, even if its old height was
+-- larger. A deleted zero needs no retained slot.
+abbrev pub Level : ℕ → ℤ → Type 0
+Level k z = (h : ℕ) × (nat_abs z < 2 ^ h) × (h ≤ k)
+
+pub bound : (k : ℕ) (z : ℤ) → Level k z → S.Fits (2 ^ k) z
+bound k z h = H.under z h.0 k h.1 h.2
+
+pub level : (t : H.Node) (k : ℕ) → H.Valid t → t.1 ≤ k → Level k t.0
+level t k h le = (t.1,h.0,le)
+
+abbrev pub Line : ℤ → ℤ → ℤ → ℤ → Type 0
+Line u v x y =
+    ((y ≡ 𝟘) ⊎ ((x ≡ 𝟘) ⊎
+       (Level 16383 (u *ᶻ x) × Level 16383 (v *ᶻ y)))) ×
+    ((S.combine u v x y ≡ 𝟘) ⊎ Level 15097 (S.combine u v x y))
+
+pub product : (u v x y : ℤ) → Line u v x y →
+    S.Check cap u v x y × S.Fits final-cap (S.combine u v x y)
+product u v x y h =
+    let z = S.combine u v x y in
+    let small : S.Fits final-cap z = elim h.1 [
+       inl e ↦ rw e (S.fits-zero final-cap omega)
+     | inr level ↦ bound _ _ level ] in
+    let safe : S.Fits cap z = omega only small in
+    let test : S.Check cap u v x y = elim h.0 [
+       inl a ↦ rw a ((S.left-only cap u v x omega).1.0
+                               (subst (S.Fits cap) (S.left-only cap u v x omega).0 (rw a at safe)))
+     | inr more ↦ elim more [
+         inl b ↦ rw b ((S.right-only cap u v y omega).1.0
+                               (subst (S.Fits cap) (S.right-only cap u v y omega).0 (rw b at safe)))
+       | inr both ↦ (inr (omega only (bound _ _ both.0),omega only (bound _ _ both.1)),safe) ] ] in
+    (test,small)
+
+abbrev pub Measured : ℕ → ℕ → S.Job → P.Matrix → Type 0
+Measured n j t b = (i k : ℕ) → S.active n j t i ≡ true → S.visit n j t i k ≡ true →
+    Line (t.u i) (t.v i) (S.swapped j t b i k) (b t.p k)
+
+pub retained : (n j : ℕ) (t : S.Job) (b : P.Matrix) → S.Ready n j t b →
+    L.Width final-cap n b → Measured n j t b → L.Width final-cap n (S.write n j t b)
+retained n j t b ok prior tape i k hi hk =
+    let before = prior (P.swap j t.p i) k (S.range n j t.p i ok.0.0 ok.0.1 hi) hk in
+    let touch : (S.active n j t i ≡ true) ⊎ (S.active n j t i ≡ false) = grind_qf in
+    elim touch [
+       inr off ↦ rw off before
+     | inl on ↦
+         let current : (S.visit n j t i k ≡ true) ⊎ (S.visit n j t i k ≡ false) = grind_qf in
+         elim current [
+            inl live ↦ rw (S.trailing n j t b ok i k on (S.visit-bounds n j t i k live).0 hk)
+                           (product _ _ _ _ (tape i k on live)).1
+          | inr miss ↦ elim (ℕ_discrete k j) [
+               yes e ↦ rw e (let l = S.active-bounds n j t i on in
+                              rw (S.cleared n j t b ok i l.0 l.1) (S.fits-zero final-cap omega))
+             | no ne ↦ rw (on,(eqb-eq-false_iff k j).1 ne,miss) before ] ] ]
+
+-- A trace records only shadow work. Its first-minimum test, support
+-- union, zeros and active rows are relative to b, never to the matrix
+-- or permutation returned by a backend. No bound on the true rows is
+-- assumed here. Only the slow mode can use the measured Euclidean run.
+abbrev pub Fee : Bool → ℤ → ℤ → Type 0
+Fee slow p f = cond slow (R.Trace p f) (Level 2045 p ⊎ Level 2045 f)
+
+pub allowed : (slow : Bool) (p f : ℤ) → Fee slow p f → R.Guard slow p f
+allowed true p f paid = paid
+allowed false p f paid = elim paid [
+    inl a ↦ inl (bound _ _ a)
+  | inr b ↦ inr (bound _ _ b) ]
+
+abbrev pub Factors : Bool → ℕ → ℕ → S.Job → P.Matrix → Type 0
+Factors slow n j t b = (i : ℕ) → S.active n j t i ≡ true →
+    R.Rule slow (b t.p j) (S.swapped j t b i j) (t.u i) (t.v i) ×
+    Fee slow (b t.p j) (S.swapped j t b i j)
+
+abbrev pub Column : Bool → ℕ → ℕ → S.Job → P.Matrix → Type 0
+Column slow n j t b = P.First n j b t.p × S.Ready n j t b ×
+    Factors slow n j t b × Measured n j t b
+
+abbrev pub Trace : Bool → ℕ → ℕ → P.Matrix → List S.Job → Type 0
+Trace slow n j b [] = j ≡ n
+Trace slow n j b (t ∷ ts) =
+    Column slow n j t b × Trace slow n (suc j) (S.write n j t b) ts
+
+abbrev pub Aligned : Bool → ℕ → P.Matrix → P.Matrix → Type 0
+Aligned slow n a b = (i : ℕ) → i < n →
+   (r : ℕ) × R.Row n r (a i) (b i) × (slow ≡ true → r ≡ 1)
+
+pub fresh : (slow : Bool) (n : ℕ) (a : P.Matrix) → Aligned slow n a a
+fresh slow n a i hi = (1,(omega,λ k hk. sym (Z.mul-one _)),λ _. refl)
+
+-- Restore the old gcd-normalized factors without changing even one
+-- support test. Inactive factors need no measurements or divisions.
+abbrev pub normalized : ℕ → S.Job → P.Matrix → S.Job
+normalized j t a =
+    let ref = F.job j t.p a in
+    record {
+       p = t.p;
+       on = t.on;
+       hit = t.hit;
+       g = ref.g;
+       u = ref.u;
+       v = ref.v;
+    }
+
+pub mask-size : (m : ℕ) (x y : ℕ → ℤ) →
+    ((k : ℕ) → k < m → P.nonzero (x k) ≡ P.nonzero (y k)) → P.size m x ≡ P.size m y
+mask-size zero x y eq = refl
+mask-size (suc k) x y eq =
+    let ih = mask-size k x y (λ i hi. eq i (omega only hi)) in
+    let a : decide (Z.ℤ_discrete (x k) 𝟘) ≡ decide (Z.ℤ_discrete (y k) 𝟘) =
+          grind_qf only (eq k omega) in
+    rw (ih,a) refl
+
+-- Multiplication by a positive integer preserves supports, including
+-- a possible nonzero in the augmented column.
+mod _ (slow : Bool) (n : ℕ) (a b : P.Matrix) (link : Aligned slow n a b) where
+
+  pub same : (i k : ℕ) → i < n → k ≤ n → (a i k ≢ 𝟘) ↔ (b i k ≢ 𝟘)
+  same i k hi hk =
+      let row = link i hi in
+      let eq = row.1.1 k hk in
+      let sign = (R.sign (a i k) row.0 row.1.0).0 in
+      ((λ nz z. nz (sign.0 (sym eq ∙ z))),λ nz z. nz (eq ∙ sign.1 z))
+
+  pub bit : (i k : ℕ) → i < n → k ≤ n → P.nonzero (a i k) ≡ P.nonzero (b i k)
+  bit i k hi hk =
+      let x = P.nonzero-iff (a i k) in let y = P.nonzero-iff (b i k) in
+      let both = same i k hi hk in
+      let l = λ (e : P.nonzero (a i k) ≡ true). y.1 (both.0 (x.0 e)) in
+      let r = λ (e : P.nonzero (b i k) ≡ true). x.1 (both.1 (y.0 e)) in
+      grind_qf only (l,r)
+
+  pub width : (i : ℕ) → i < n → P.width n (a i) ≡ P.width n (b i)
+  width i hi = mask-size (suc n) (a i) (b i) (λ k hk. bit i k hi (omega only hk))
+
+  pub first : (j p : ℕ) → P.First n j b p → P.First n j a p
+  first j p h =
+      let pick : P.Candidate n j a p =
+           (h.0.0,h.0.1,(same p j h.0.1 (omega only (h.0.0,h.0.1))).1 h.0.2) in
+      (pick,λ k candidate.
+          let nonzero = (same k j candidate.1 (omega only (h.0.0,h.0.1))).0 candidate.2 in
+          rw (width p h.0.1,width k candidate.1)
+             (h.1 k (candidate.0,candidate.1,nonzero)))
+
+  pub least : (j p : ℕ) → P.First n j b p → F.choose n j a n ≡ F.choose n j b n
+  least j p h = F.first n j a p (first j p h) ∙ sym (F.first n j b p h)
+
+  pub restore : (j : ℕ) (t : S.Job) → S.Ready n j t b →
+      S.Ready n j (normalized j t a) a × F.Reduced n j (normalized j t a) a
+  restore j t h =
+      let lo = h.0.0 in let hi = h.0.1 in
+      let inside : j ≤ n = omega only (lo,hi) in
+      let nz = (same t.p j hi inside).1 h.0.2 in
+      let scheduled : P.Schedule n j t.p a t.on t.hit =
+          (lo,hi,nz,
+           (λ i ji il.
+              let eq = same (P.swap j t.p i) j (S.range n j t.p i lo hi il) inside in
+              let hit = h.0.3 i ji il in
+              ((λ e. eq.1 (hit.0 e)),λ v. hit.1 (eq.0 v))),
+           λ i k ji il on jk kn.
+              let x = same (P.swap j t.p i) k (S.range n j t.p i lo hi il) kn in
+              let y = same t.p k hi kn in
+              let r = h.0.4 i k ji il on jk kn in
+              ((λ e. elim (r.0 e) [ inl u ↦ inl (x.1 u) | inr v ↦ inr (y.1 v) ]),
+               λ v. r.1 (elim v [ inl u ↦ inl (x.0 u) | inr z ↦ inr (y.0 z) ]))) in
+      ((scheduled,λ i on.
+          let bounds = S.active-bounds n j t i on in
+          let q = F.exact (a t.p j) _ ((scheduled.3 i bounds.0 bounds.1).0 bounds.2) in
+          (q.1,q.2)),λ i on. refl)
+
+  pub shrink : L.Width final-cap n b → L.Width final-cap n a
+  shrink safe i k hi hk =
+      let row = link i hi in
+      R.fit final-cap (a i k) row.0 row.1.0 (rw (row.1.1 k hk) at (safe i k hi hk))
+
+-- A materialized old pair must fit the division loop *before* its
+-- quotients are assigned. In the fast path the two positive row scales
+-- need not agree. Cancelling a common factor in the shadow first would
+-- not establish this cost bound.
+abbrev pub Paid : ℕ → ℕ → S.Job → P.Matrix → Type 0
+Paid n j t a = (i : ℕ) → S.active n j t i ≡ true →
+    R.Trace (a t.p j) (S.swapped j t a i j)
+
+pub division : (p f : ℤ) → p ≢ 𝟘 → R.Trace p f →
+    (c : D.Call) → D.Valid c → (l r : D.Mode) →
+    D.forward c l r p f ≡ some (F.common p f,R.U p f,R.V p f)
+division p f nz fee c valid l r =
+    let executed = L.forward c l r p f valid nz fee in
+    executed.0 ∙ ap₂ (λ u v. some (F.common p f,u,v)) executed.1.1.2 executed.1.2.2
+
+-- Fix one active row. Index i is its position after logical exchange.
+-- Its source is swap(j,p,i), so i=p gives the former j-th
+-- row. The pivot is the pre-exchange row p.
+mod _ (slow : Bool) (n j : ℕ) (t : S.Job) (a b : P.Matrix)
+      (link : Aligned slow n a b) (col : Column slow n j t b)
+      (i : ℕ) (on : S.active n j t i ≡ true) where
+
+  pub ratio :
+      let r = (link t.p col.0.0.1).0 in
+      let s = (link (P.swap j t.p i)
+          (S.range n j t.p i col.0.0.0 col.0.0.1 (S.active-bounds n j t i on).1)).0 in
+      R.Ratios slow (a t.p j) (S.swapped j t a i j) (b t.p j) (S.swapped j t b i j)
+                (t.u i) (t.v i) r s
+  ratio =
+      let p = col.0.0 in
+      let bounds = S.active-bounds n j t i on in
+      let r = link t.p p.1 in
+      let s = link _ (S.range n j t.p i p.0 p.1 bounds.1) in
+      let ready = (restore slow n a b link j t col.1).0 in
+      let nz = (S.rows n j (normalized j t a) a ready i bounds.0 bounds.1).0 on in
+      let inside : j ≤ n = omega only (p.0,p.1) in
+      R.from-rule slow _ _ _ _ _ _ r.0 s.0 ready.0.2 nz r.1.0 s.1.0
+          (r.1.1 j inside) (s.1.1 j inside) (λ e. (r.2 e,s.2 e)) (col.2 i on).0
+
+  pub gcd-ok : R.Trace (a t.p j) (S.swapped j t a i j)
+  gcd-ok = R.gcd-budget slow _ _ _ _ _ _ _ _ ratio (allowed slow _ _ (col.2 i on).1)
+
+  pub checks : (k : ℕ) → S.visit n j t i k ≡ true →
+      let z = normalized j t a in
+      S.Check cap (z.u i) (z.v i) (S.swapped j z a i k) (a t.p k)
+  checks k live =
+      let p = col.0.0 in let kn = (S.visit-bounds n j t i k live).1 in
+      let r = link t.p p.1 in
+      let s = link _ (S.range n j t.p i p.0 p.1 (S.active-bounds n j t i on).1) in
+      let cell = R.cell slow _ _ _ _ _ _ _ _ ratio _ _ _ _ (s.1.1 k kn) (r.1.1 k kn) in
+      cell.1 (product _ _ _ _ (col.3 i k on live)).0
+
+  pub changed : S.Prefix n j a → S.Prefix n j b →
+      let z = normalized j t a in
+      (r : ℕ) × R.Row n r (S.write n j z a i) (S.write n j t b i) × (slow ≡ true → r ≡ 1)
+  changed pre upper =
+      let p = col.0.0 in
+      let r = link t.p p.1 in
+      let s = link _ (S.range n j t.p i p.0 p.1 (S.active-bounds n j t i on).1) in
+      let z = normalized j t a in
+      let ok = (restore slow n a b link j t col.1).0 in
+      let d = R.factor slow (a t.p j) (S.swapped j t a i j) r.0 s.0 in
+      (d,((R.step slow _ _ _ _ _ _ _ _ ratio 𝟘 𝟘).0,
+         λ k kn.
+           let eq = R.cell slow _ _ _ _ _ _ _ _ ratio _ _ _ _ (s.1.1 k kn) (r.1.1 k kn) in
+           S.active-cell n j t b col.1 i k upper on kn ∙ eq.0 ∙
+             ap (λ x. R.mul x d) (sym (S.active-cell n j z a ok i k pre on kn))),
+         λ e. rw e refl)
+
+pub next : (slow : Bool) (n j : ℕ) (t : S.Job) (a b : P.Matrix) →
+    Aligned slow n a b → Column slow n j t b → S.Prefix n j a → S.Prefix n j b →
+    Aligned slow n (S.write n j (normalized j t a) a) (S.write n j t b)
+next slow n j t a b link col pre upper i hi =
+    let test : (S.active n j t i ≡ true) ⊎ (S.active n j t i ≡ false) = grind_qf in
+    elim test [
+       inl on ↦ changed slow n j t a b link col i on pre upper
+     | inr off ↦
+         let p = col.0.0 in
+         let row = link _ (S.range n j t.p i p.0 p.1 hi) in
+         let y = S.untouched n j t b i off in
+         let x = S.untouched n j (normalized j t a) a i off in
+         (row.0,(row.1.0,λ k kn.
+             ap (λ u. u k) y ∙ row.1.1 k kn ∙
+               ap (λ u. R.mul (u k) row.0) (sym x)),row.2) ]
+
+-- The shadow and the normalized jobs have identical pivot positions,
+-- active rows and union bits. Their exact representations of the same
+-- systems may change after every exchanged row.
+abbrev pub jobs : ℕ → ℕ → P.Matrix → List S.Job → List S.Job
+jobs n j a [] = []
+jobs n j a (t ∷ ts) =
+    let z = normalized j t a in z ∷ jobs n (suc j) (S.write n j z a) ts
+
+abbrev pub Meter : ℕ → ℕ → P.Matrix → List S.Job → Type 0
+Meter n j a [] = Unit
+Meter n j a (t ∷ ts) =
+    Paid n j t a × Meter n (suc j) (S.write n j t a) ts
+
+abbrev pub Verified : ℕ → ℕ → P.Matrix → List S.Job → Type 0
+Verified n j a ts =
+    S.Legal cap n j a ts × F.Normal n j a ts × Meter n j a ts × F.Replay n j a ts
+
+pub verify : (slow : Bool) (n j : ℕ) (a b : P.Matrix) (ts : List S.Job) →
+    Aligned slow n a b → S.Prefix n j a → S.Prefix n j b → Trace slow n j b ts →
+    Verified n j a (jobs n j a ts)
+verify slow n j a b [] link pre upper done = (done,tt,tt,tt)
+verify slow n j a b (t ∷ ts) link pre upper ok =
+    let z = normalized j t a in
+    let p = first slow n a b link j t.p ok.0.0 in
+    let valid = restore slow n a b link j t ok.0.1 in
+    let step = next slow n j t a b link ok.0 pre upper in
+    let ih = verify slow n (suc j) (S.write n j z a) (S.write n j t b) ts step
+               (S.prefix-step n j z a valid.0 pre) (S.prefix-step n j t b ok.0.1 upper) ok.1 in
+    let fees : Paid n j z a = gcd-ok slow n j t a b link ok.0 in
+    let safe : S.Guards cap n j z a =
+          λ i k on live. checks slow n j t a b link ok.0 i on k live in
+    ((p,valid.0,safe,ih.0),(valid.1,ih.1),(fees,ih.2),
+      ((λ i on. division _ _ p.0.2 (fees i on)),ih.3))
+
+pub work : (n j k : ℕ) (t : S.Job) (a : P.Matrix) →
+    S.work n j (normalized j t a) k ≡ S.work n j t k
+work n j zero t a = refl
+work n j (suc k) t a = rw (work n j k t a) refl
+
+-- Prefixes may stop after any column, even in the middle of a tie
+-- sequence. The same positions and support counts are consumed. In
+-- particular later work can never repair an over-budget prefix.
+abbrev pub Ordered : Bool → ℕ → ℕ → P.Matrix → P.Matrix → List S.Job → ℕ → Type 0
+Ordered slow n j a b ts k =
+    let xs = take k (jobs n j a ts) in let ys = take k ts in
+    let x = S.advance n j a xs in let y = S.advance n j b ys in
+    (F.positions xs ≡ F.positions ys) × (S.spent n j xs ≡ S.spent n j ys) ×
+    Aligned slow n x y × L.Width final-cap n x × L.Width final-cap n y
+
+pub prefix : (slow : Bool) (n j : ℕ) (a b : P.Matrix) (ts : List S.Job) (k : ℕ) →
+    Aligned slow n a b → S.Prefix n j a → S.Prefix n j b →
+    L.Width final-cap n b → Trace slow n j b ts → Ordered slow n j a b ts k
+prefix slow n j a b ts zero link pre upper width-b ok =
+    (refl,refl,link,shrink slow n a b link width-b,width-b)
+prefix slow n j a b [] (suc k) link pre upper width-b ok =
+    (refl,refl,link,shrink slow n a b link width-b,width-b)
+prefix slow n j a b (t ∷ ts) (suc k) link pre upper width-b ok =
+    let z = normalized j t a in
+    let valid = restore slow n a b link j t ok.0.1 in
+    let step = next slow n j t a b link ok.0 pre upper in
+    let small = retained n j t b ok.0.1 width-b ok.0.3 in
+    let ih = prefix slow n (suc j) (S.write n j z a) (S.write n j t b) ts k step
+               (S.prefix-step n j z a valid.0 pre) (S.prefix-step n j t b ok.0.1 upper)
+               small ok.1 in
+    (ap (t.p ∷◌) ih.0,ap₂ (◌+◌) (work n j n t a) ih.1,ih.2,ih.3,ih.4)
+
+pub count : (n j : ℕ) (a : P.Matrix) (ts : List S.Job) → length (jobs n j a ts) ≡ length ts
+count n j a [] = refl
+count n j a (t ∷ ts) = ap suc (count n (suc j) (S.write n j (normalized j t a) a) ts)
+
+abbrev pub Proof : ℕ → P.Matrix → Type 0
+Proof n a =
+    let final = F.run n 0 a n in
+    F.Elimination n a final × B.Trace n a final × L.Width final-cap n final
+
+pub proof : (slow : Bool) (n : ℕ) (a : P.Matrix) (ts : List S.Job) →
+    L.Width final-cap n a → Trace slow n 0 a ts → Proof n a
+proof slow n a ts width-a run =
+    let link = fresh slow n a in let pre = F.start n a in
+    let ok = verify slow n 0 a a ts link pre pre run in
+    let xs = jobs n 0 a ts in let final = S.advance n 0 a xs in
+    let e : F.Elimination n a final = (cap,xs,omega,ok.0,ok.1,refl) in
+    let eq = F.deterministic n a final e in
+    let p = prefix slow n 0 a a ts (length xs) link pre pre width-a run in
+    let safe = subst (L.Width final-cap n) (ap (S.advance n 0 a) (take-length xs) ∙ eq.0) p.3 in
+    ((cap,xs,omega,ok.0,ok.1,sym eq.0),
+     (xs,(S.limits cap n 0 a xs omega).0 ok.0,ok.3,eq.1,refl),safe)
+
+-- Entry points for a concrete scan. Canonical factors and support
+-- tests are read exclusively from the current shadow matrix. In the
+-- slow branch R.Slow includes units and the 4095-division loop, with
+-- the last inspection reserved to test a zero remainder.
+abbrev pub job : Bool → ℕ → ℕ → P.Matrix → S.Job
+job true j p b = F.job j p b
+job false j p b =
+    let ref = F.job j p b in
+    record {
+      p = p;
+      on = ref.on;
+      hit = ref.hit;
+      g = λ i. 𝟙;
+      u = λ i. b p j;
+      v = λ i. b (P.swap j p i) j;
+    }
+
+abbrev pub Operations : Bool → ℤ → ℤ → ℤ → ℤ → Type 0
+Operations true p f u v = R.Slow p f u v
+Operations false p f u v = Level 2045 p ⊎ Level 2045 f
+
+abbrev pub Inspected : Bool → ℕ → ℕ → S.Job → P.Matrix → Type 0
+Inspected slow n j t b = (i : ℕ) → S.active n j t i ≡ true →
+    Operations slow (b t.p j) (S.swapped j t b i j) (t.u i) (t.v i)
+
+pub observed : (slow : Bool) (n j p : ℕ) (b : P.Matrix) →
+    let t = job slow j p b in
+    P.First n j b p → Inspected slow n j t b → Measured n j t b → Column slow n j t b
+observed true n j p b h test cells =
+    (h,(F.ready n j p b h.0).0,λ i on. R.retry _ _ _ _ (test i on),cells)
+observed false n j p b h test cells =
+    (h,((F.ready n j p b h.0).0.0,λ i on. (Z.mul-one _,Z.mul-one _)),
+     λ i on. ((refl,refl),test i on),cells)
+
+-- The next scan starts below the previous pivot. Its test of the
+-- augmented width therefore ignores all retired physical rows, whose
+-- leading bits the host is free to clear in its scratch mask.
+abbrev pub plan : Bool → ℕ → ℕ → P.Matrix → ℕ → List S.Job
+plan slow n j b zero = []
+plan slow n j b (suc k) =
+    let t = job slow j (F.choose n j b n) b in
+    t ∷ plan slow n (suc j) (S.write n j t b) k
+
+abbrev pub Scan : Bool → ℕ → ℕ → P.Matrix → ℕ → Type 0
+Scan slow n j b zero = Unit
+Scan slow n j b (suc k) =
+    let p = F.choose n j b n in let t = job slow j p b in
+    (p < n) × Inspected slow n j t b × Measured n j t b ×
+    Scan slow n (suc j) (S.write n j t b) k
+
+pub sequence : (slow : Bool) (n j : ℕ) (b : P.Matrix) (k : ℕ) →
+    j + k ≡ n → Scan slow n j b k → Trace slow n j b (plan slow n j b k)
+sequence slow n j b zero size ok = omega only size
+sequence slow n j b (suc k) size ok =
+    let p = F.choose n j b n in let t = job slow j p b in
+    (observed slow n j p b ((F.selected n j b).0.0 ok.0) ok.1 ok.2,
+     sequence slow n (suc j) (S.write n j t b) k (omega only size) ok.3)
+
+-- The slow pass always starts from a, never from the last successful
+-- prefix of the fast pass. Both successful branches pin down the same
+-- row order, the same integer table and the same charged gcd traces.
+abbrev pub Bounded : ℕ → P.Matrix → Type 0
+Bounded n a = Scan false n 0 a n ⊎ Scan true n 0 a n
+
+pub complete : (n : ℕ) (a : P.Matrix) → L.Width final-cap n a → Bounded n a → Proof n a
+complete n a width-a result = elim result [
+    inl fast ↦ proof false n a _ width-a (sequence false n 0 a n omega fast)
+  | inr slow ↦ proof true n a _ width-a (sequence true n 0 a n omega slow) ]
+
+pub input : (n : ℕ) (a : A.Mat) (b : A.Vec) (t : C.Vec) →
+    I.Pack n a b t → L.Width final-cap n (B.source n a b)
+input n a b t packed i k hi hk =
+    let off = (i * (n + 1) + k) * 41 in
+    let valid = (I.layout n a b t packed).2 i k hi hk in
+    let words = (G.cut _ 41 (G.cut t off packed.3).1).0 in
+    let small = W.width (I.slot n t i k) (valid,words) in
+    let eq = (ap (λ z. z i k) (sym (B.identity n a b t packed))) ∙
+             F.original-cell n t i k hi hk in
+    subst (S.Fits final-cap) (sym eq) (H.under _ 1280 15097 small omega)
+
+-- No equality between the proposed triangular matrix and the genuine
+-- one is needed. Decode and the independent checks consume the proposal.
+-- Only the original packed equations can justify the forward budget.
+pub protected : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (used limit : ℕ) →
+    let n = length o in let src = B.source n a b in let final = F.run n 0 src n in
+    let y = K.output n out in let offer = B.unpack n out in let old = B.host c m n src in
+    D.Valid c → I.Pack n a b t → U.Words out → B.Decode u o w out →
+    B.Pass n a b y → Bounded n src →
+    F.Elimination n src final × B.Trace n src final × L.Width final-cap n final ×
+    K.Success c m cap n final y × (old ≡ some offer) ×
+    (B.charge n used limit (some offer) old ≡ B.charge n used limit none old)
+protected c m a b t u o w out used limit valid packed words decoded pass scan =
+    let n = length o in let src = B.source n a b in
+    let ok = complete n src (input n a b t packed) scan in
+    let paid = L.protected c m a b t u o w out (F.run n 0 src n) used limit
+                    valid packed words decoded pass ok.0 ok.2 in
+    (ok.0,ok.1,ok.2,paid.0,paid.1,paid.2)
+
+-- Connect the height inequalities to the materialized or deferred
+-- terms. A unit product can reuse an existing signed slot. Either
+-- representation must denote exactly the same integer.
+pub loaded : (q : H.State) (r : H.Ref) → H.Ready q → H.Earlier q.next r →
+    H.Denotes (H.load q r).0 (H.term q.slots r)
+loaded q r ok h = let e = H.loaded q r ok h in (e.0,sym e.1)
+
+pub reused : (q p : H.State) (r : H.Ref) → H.Ready q → H.Extends q p → H.Earlier q.next r →
+    H.Denotes (H.load p r).0 (H.term q.slots r)
+reused q p r ok ext h =
+    let at = loaded q r ok h in (at.0,at.1 ∙ sym (H.replay q p r ok ext h))
+
+pub times : (x y : H.Node) → H.Valid x → H.Valid y →
+    H.Denotes (x.0 *ᶻ y.0) (H.product x y)
+times x y h k = (H.times x y h k,refl)
+
+pub alias : (s : Bool) (x : H.Node) → H.Valid x →
+    H.Denotes ((H.orient s H.unit).0 *ᶻ x.0) (H.orient s x) ×
+    H.Denotes (x.0 *ᶻ (H.orient s H.unit).0) (H.orient s x)
+alias s x h = let k = H.alias s x h in ((k.0,k.2),(k.0,k.3))
+
+-- A slow scan can measure the exact hexadecimal length if the
+-- unrounded height is still within the old arithmetic guard.
+pub saved : (slow : Bool) (t : H.Node) → H.Valid t → H.Recorded slow t → Level 15097 t.0
+saved slow t valid tape = elim tape [
+    inl direct ↦ level t _ valid direct
+  | inr again ↦ level (H.exact t.0) _ (H.measured t.0) again.2 ]
+
+pub merge : (slow : Bool) (x y : H.Node) → H.Valid x → H.Valid y → H.Merged slow x y →
+    Level 16383 x.0 × Level 16383 y.0 ×
+    (((x.0 -ᶻ y.0) ≡ 𝟘) ⊎ Level 15097 (x.0 -ᶻ y.0))
+merge slow x y hx hy checked =
+    let z = H.difference x y in let valid = H.subtract x y hx hy in
+    let a = level x 16383 hx (omega only (checked.0,N.le-max_left x.1 y.1)) in
+    let b = level y 16383 hy (omega only (checked.0,N.le-max_right x.1 y.1)) in
+    (a,b,elim checked.1 [
+        inl drop ↦ elim (Z.ℤ_discrete z.0 𝟘) [
+            yes eq ↦ inl eq
+          | no nz ↦ absurd (true≢false (sym ((H.retained z z.0 valid refl).1 nz) ∙ drop)) ]
+      | inr stored ↦ inr (saved slow z valid stored) ])
+
+pub update : (slow : Bool) (u v x y : ℤ) → H.Cell slow u v x y → Line u v x y
+update slow u v x y h = elim h [
+    inl left ↦
+      let direct = saved slow left.1 left.2.0 left.3 in
+      let eq = left.2.1 ∙ sym (S.left-only cap u v x omega).0 ∙
+               ap (S.combine u v x) (sym left.0) in
+      (inl left.0,inr (subst (Level 15097) eq direct))
+  | inr more ↦ elim more [
+      inl right ↦
+        let neg = saved slow _ (H.inverse right.1 right.2.0) right.3 in
+        let eq = ap Z.neg right.2.1 ∙ sym (S.right-only cap u v y omega).0 ∙
+                 ap (λ a. S.combine u v a y) (sym right.0) in
+        (inr (inl right.0),inr (subst (Level 15097) eq neg))
+    | inr both ↦
+        let step = merge slow both.0 both.1 both.2.0 both.3.0 both.4 in
+        let eq = ap₂ (◌-ᶻ◌) both.2.1 both.3.1 in
+        (inr (inr (subst (Level 16383) both.2.1 step.0,
+                   subst (Level 16383) both.3.1 step.1)),
+         subst (λ z. (z ≡ 𝟘) ⊎ Level 15097 z) eq step.2) ] ]
+
+-- The host collects hits in pre-exchange order. A selected row is
+-- skipped, and the displaced j-th row, if present, is updated at p.
+-- The involution gives both inclusions, including p=j.
+abbrev pub Hit : ℕ → ℕ → S.Job → P.Matrix → ℕ → Type 0
+Hit n j t b i = (j ≤ i) × (i < n) × (i ≢ t.p) × (b i j ≢ 𝟘)
+
+pub hits : (n j : ℕ) (t : S.Job) (b : P.Matrix) → S.Ready n j t b →
+    (i : ℕ) → Hit n j t b i ↔ (S.active n j t (P.swap j t.p i) ≡ true)
+hits n j t b h i =
+    let index = P.swap j t.p i in
+    let invol = S.involution j t.p i in
+    let old : S.swapped j t b index j ≡ b i j = ap (λ k. b k j) invol in
+    ((λ hit.
+        let range = S.tail n j t.p i h.0.0 h.0.1 hit.0 hit.1 in
+        let ne : index ≢ j = λ eq. hit.2 (sym invol ∙ ap (P.swap j t.p) eq ∙ S.at-j j t.p) in
+        (S.rows n j t b h index (omega only (range.0,ne)) range.1).1
+             (λ e. hit.3 (sym old ∙ e))),
+     λ on.
+        let bl = S.active-bounds n j t index on in
+        let range = S.tail n j t.p index h.0.0 h.0.1 (omega only bl.0) bl.1 in
+        let ne : i ≢ t.p =
+            λ eq. let bad : index ≡ j = ap (P.swap j t.p) eq ∙ S.at-p j t.p in omega only (bad,bl.0) in
+        (omega only (range.0,invol),omega only (range.1,invol),ne,
+         λ z. (S.rows n j t b h index bl.0 bl.1).0 on (old ∙ z)))
+
+-- Only the smaller of the two unreduced heights is checked on the
+-- fast path. The slow path consumes the actual ordered loop response.
+abbrev pub Charges : Bool → ℤ → ℤ → ℤ → ℤ → Type 0
+Charges true p f u v = R.Slow p f u v
+Charges false p f u v =
+    (l r : H.Node) × H.Denotes p l × H.Denotes f r × ((l.1 ≤ 2045) ⊎ (r.1 ≤ 2045))
+
+pub paid : (slow : Bool) (p f u v : ℤ) → Charges slow p f u v → Operations slow p f u v
+paid true p f u v h = h
+paid false p f u v h = elim h.4 [
+    inl lt ↦ inl (subst (Level 2045) h.2.1 (level h.0 2045 h.2.0 lt))
+  | inr lt ↦ inr (subst (Level 2045) h.3.1 (level h.1 2045 h.3.0 lt)) ]
+
+-- Term execution is local to a visited cell. Other cells and earlier
+-- reads may extend the arena, but a read never changes its value.
+abbrev pub Access : Bool → ℤ → ℤ → ℤ → ℤ → Type 0
+Access slow u v x y = (q : H.State) × (w : H.Result) × H.Ready q × H.Apply slow q u v x y w
+
+pub executed : (slow : Bool) (u v x y : ℤ) (e : Access slow u v x y) →
+    Line u v x y × H.Written e.0 e.1 (S.combine u v x y)
+executed slow u v x y e =
+    let step = H.executed slow e.0 u v x y e.1 e.2 e.3 in
+    (update slow u v x y step.0,step.1)
+
+abbrev pub Events : Bool → ℕ → ℕ → S.Job → P.Matrix → Type 0
+Events slow n j t b = (i : ℕ) → Hit n j t b i →
+    let pos = P.swap j t.p i in
+    Charges slow (b t.p j) (b i j) (t.u pos) (t.v pos) ×
+    ((k : ℕ) → j < k → k ≤ n → ((b i k ≢ 𝟘) ⊎ (b t.p k ≢ 𝟘)) →
+       Access slow (t.u pos) (t.v pos) (b i k) (b t.p k))
+
+pub events : (slow : Bool) (n j : ℕ) (t : S.Job) (b : P.Matrix) →
+    S.Ready n j t b → Events slow n j t b →
+    Inspected slow n j t b × Measured n j t b
+events slow n j t b ready tape =
+    let get = λ (i : ℕ) (on : S.active n j t i ≡ true).
+        let k = P.swap j t.p i in
+        let eq = S.involution j t.p i in
+        let hit = (hits n j t b ready k).1 (rw eq on) in
+        let reading = tape k hit in
+        rw eq at reading in
+    ((λ i on. paid slow _ _ _ _ (get i on).0),
+     λ i k on live.
+       let range = S.visit-bounds n j t i k live in
+       let active = (S.columns n j t b ready i k on range.0 range.1).0 live in
+       (executed slow _ _ _ _ ((get i on).1 k range.0 range.1 active)).0)
+
+abbrev pub Pass : Bool → ℕ → ℕ → P.Matrix → ℕ → Type 0
+Pass slow n j b zero = Unit
+Pass slow n j b (suc k) =
+    let p = F.choose n j b n in let t = job slow j p b in
+    (p < n) × Events slow n j t b × Pass slow n (suc j) (S.write n j t b) k
+
+pub initialized : (slow : Bool) (n j p : ℕ) (b : P.Matrix) →
+    P.Candidate n j b p → S.Ready n j (job slow j p b) b
+initialized true n j p b h = (F.ready n j p b h).0
+initialized false n j p b h =
+    ((F.ready n j p b h).0.0,λ i on. (Z.mul-one _,Z.mul-one _))
+
+pub scanned : (slow : Bool) (n j : ℕ) (b : P.Matrix) (k : ℕ) →
+    Pass slow n j b k → Scan slow n j b k
+scanned slow n j b zero end = tt
+scanned slow n j b (suc k) tape =
+    let p = F.choose n j b n in let t = job slow j p b in
+    let ready = initialized slow n j p b ((F.selected n j b).0.0 tape.0).0 in
+    let received = events slow n j t b ready tape.1 in
+    (tape.0,received.0,received.1,scanned slow n (suc j) (S.write n j t b) k tape.2)
+
+abbrev pub Accepted : ℕ → P.Matrix → Type 0
+Accepted n a = Pass false n 0 a n ⊎ Pass true n 0 a n
+
+pub bounded : (n : ℕ) (a : P.Matrix) → Accepted n a → Bounded n a
+bounded n a ok = elim ok [
+    inl fast ↦ inl (scanned false n 0 a n fast)
+  | inr slow ↦ inr (scanned true n 0 a n slow) ]
+
+-- Return both the ordered prefixes and the old executable trace. The
+-- range k=0..n includes the untouched input and the triangular result.
+pub ordered : (slow : Bool) (n : ℕ) (a : P.Matrix) →
+    let ts = plan slow n 0 a n in
+    L.Width final-cap n a → Pass slow n 0 a n →
+    Verified n 0 a (jobs n 0 a ts) × ((k : ℕ) → Ordered slow n 0 a a ts k)
+ordered slow n a small ok =
+    let h = sequence slow n 0 a n omega (scanned slow n 0 a n ok) in
+    let start = F.start n a in let init = fresh slow n a in
+    (verify slow n 0 a a _ init start start h,λ k. prefix slow n 0 a a _ k init start start small h)
+
+pub verified : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) (used limit : ℕ) →
+    let n = length o in let src = B.source n a b in let final = F.run n 0 src n in
+    let y = K.output n out in let offer = B.unpack n out in let old = B.host c m n src in
+    D.Valid c → I.Pack n a b t → U.Words out → B.Decode u o w out →
+    B.Pass n a b y → Accepted n src →
+    F.Elimination n src final × B.Trace n src final × L.Width final-cap n final ×
+    K.Success c m cap n final y × (old ≡ some offer) ×
+    (B.charge n used limit (some offer) old ≡ B.charge n used limit none old)
+verified c m a b t u o w out used limit valid packed words decoded pass ok =
+    protected c m a b t u o w out used limit valid packed words decoded pass (bounded _ _ ok)
+
+-- The reference run can stop before the last pivot. The bound and the
+-- chosen logical order then refer to that exact intermediate state.
+pub replay : (n j : ℕ) (a : P.Matrix) (ts : List S.Job) (k : ℕ) →
+    j + k ≤ n → S.Prefix n j a → S.Triangle j a →
+    S.Legal cap n j a ts → F.Normal n j a ts →
+    (S.advance n j a (take k ts) ≡ F.run n j a k) ×
+    (F.positions (take k ts) ≡ F.pivots n j a k) ×
+    S.Prefix n (j + k) (F.run n j a k) × S.Triangle (j + k) (F.run n j a k)
+replay n j a ts zero le pre tri legal normal = rw (N.add-zero j) (refl,refl,pre,tri)
+replay n j a [] (suc k) le pre tri legal normal = absurd (omega only (le,legal))
+replay n j a (t ∷ ts) (suc k) le pre tri legal normal =
+    let p = F.first n j a t.p legal.0 in
+    let eq = F.step n j t a pre legal.1 normal.0 in
+    let size : j + suc k ≡ suc j + k = omega in
+    let ih = replay n (suc j) (S.write n j t a) ts k (omega only le)
+                (S.prefix-step n j t a legal.1 pre) (S.extend n j t a legal.1 pre tri)
+                legal.3 normal.1 in
+    (ih.0 ∙ sym (rw (p,← eq) refl),ap (t.p ∷◌) ih.1 ∙ sym (rw (p,← eq) refl),
+     rw (size,p,← eq) ih.2,rw (size,p,← eq) ih.3)
+
+pub synchronize : (slow : Bool) (n : ℕ) (a : P.Matrix) (k : ℕ) →
+    let ts = plan slow n 0 a n in let old = F.run n 0 a k in
+    let seen = S.advance n 0 a (take k ts) in
+    k ≤ n → L.Width final-cap n a → Pass slow n 0 a n →
+    (F.positions (take k ts) ≡ F.pivots n 0 a k) ×
+    S.Prefix n k old × S.Triangle k old × Aligned slow n old seen ×
+    L.Width final-cap n old × L.Width final-cap n seen ×
+    ((i : ℕ) → i < n → P.width n (old i) ≡ P.width n (seen i)) ×
+    ((i j : ℕ) → i < n → j ≤ n → P.nonzero (old i j) ≡ P.nonzero (seen i j))
+synchronize slow n a k le small ok =
+    let ts = plan slow n 0 a n in let seen = S.advance n 0 a (take k ts) in
+    let run = ordered slow n a small ok in
+    let cut = run.1 k in
+    let positions = replay n 0 a (jobs n 0 a ts) k (omega only le) (F.start n a)
+                     (F.empty a) run.0.0 run.0.1 in
+    let eq : 0 + k ≡ k = omega in
+    let link = subst (λ x. Aligned slow n x seen) positions.0 cut.2 in
+    (sym cut.0 ∙ positions.1,subst (λ i. S.Prefix n i (F.run n 0 a k)) eq positions.2,
+     subst (λ i. S.Triangle i (F.run n 0 a k)) eq positions.3,
+     link,subst (L.Width final-cap n) positions.0 cut.3,cut.4,
+     width slow n _ _ link,bit slow n _ _ link)
+
+-- Readback agrees with the entry in the logical row at its new
+-- position. A zero from a cancellation may still have an arena slot.
+pub readback : (slow : Bool) (n j : ℕ) (t : S.Job) (b : P.Matrix)
+    (i k : ℕ) (ok : S.Ready n j t b) (hit : Hit n j t b i)
+    (jk : j < k) (kn : k ≤ n) →
+    let pos = P.swap j t.p i in
+    (e : Access slow (t.u pos) (t.v pos) (b i k) (b t.p k)) →
+    let z = S.write n j t b pos k in
+    H.Written e.0 e.1 z × ((H.load e.1.0 e.1.1).0 ≡ z) ×
+    ((H.keep (H.term e.1.0.slots e.1.1) (H.load e.1.0 e.1.1).0 ≡ true) ↔ (z ≢ 𝟘))
+readback slow n j t b i k ok hit jk kn e =
+    let pos = P.swap j t.p i in
+    let on = (hits n j t b ok i).0 hit in
+    let old : S.swapped j t b pos k ≡ b i k =
+        ap (λ r. b r k) (S.involution j t.p i) in
+    let eq = S.trailing n j t b ok pos k on jk kn ∙
+             ap (λ x. S.combine (t.u pos) (t.v pos) x (b t.p k)) old in
+    let result = subst (H.Written e.0 e.1) (sym eq) (executed slow _ _ _ _ e).1 in
+    let check = H.retained _ _ result.0.2 (result.0.4 ∙ sym result.0.3) in
+    (result,result.0.4,subst (λ z.
+         (H.keep (H.term e.1.0.slots e.1.1) (H.load e.1.0 e.1.1).0 ≡ true) ↔ (z ≢ 𝟘))
+      result.0.3 check)
+
+-- In the exact retry all logical rows have unit scale. Establish this
+-- at every prefix so no unnormalized row from a rejected fast pass can
+-- supply the operands of a later gcd.
+pub retry : (n : ℕ) (a : P.Matrix) (k : ℕ) →
+    k ≤ n → L.Width final-cap n a → Pass true n 0 a n →
+    (i j : ℕ) → i < n → j ≤ n →
+    S.advance n 0 a (take k (plan true n 0 a n)) i j ≡ F.run n 0 a k i j
+retry n a k le small ok i j hi hj =
+    let r = (synchronize true n a k le small ok).3 i hi in
+    R.unit _ _ r.0 (r.1.1 j hj) (r.2 refl)
+
+-- Endpoints are strict at every checked prefix. Even a large value
+-- that would disappear in later columns prevents use of the shortcut.
+pub excess : (n : ℕ) (a : P.Matrix) (k i j : ℕ) →
+    k ≤ n → i < n → j ≤ n → L.Width final-cap n a →
+    final-cap ≤ nat_abs (F.run n 0 a k i j) → Accepted n a → ⊥
+excess n a k i j le hi hj small large ok = elim ok [
+    inl fast ↦ omega only (large,(synchronize false n a k le small fast).4 i j hi hj)
+  | inr slow ↦ omega only (large,(synchronize true n a k le small slow).4 i j hi hj) ]
+
+pub refused : (c : D.Call) (m : K.Modes) (a : A.Mat) (b : A.Vec)
+    (t u o w out : C.Vec) →
+    let n = length o in let src = B.source n a b in
+    D.Valid c → I.Pack n a b t → U.Words out → B.Decode u o w out →
+    B.Pass n a b (K.output n out) → B.host c m n src ≡ none → Accepted n src → ⊥
+refused c m a b t u o w out valid packed words decoded pass stop ok =
+    let answer = verified c m a b t u o w out 0 0 valid packed words decoded pass ok in
+    none-ne-some _ (sym stop ∙ answer.4)

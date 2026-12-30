@@ -1,0 +1,327 @@
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_or };
+
+// All moduli satisfy 2^30 < p < 2^31. Every product of two u32
+// residues fits in u64. The exponentiation proposes an inverse only;
+// multiply back before using it, even for a caller-supplied modulus.
+fn inverse(x: u32, p: u32) -> u32
+    requires { 1073741824 < p × p < 2147483648 }
+    ensures { result ≡ specs.inv x p }
+{
+    if x == 1 { return 1; }
+    if x == p-1 { return x; }
+    let mut e = p-2;
+    let mut y = x;
+    let mut v = 1u32;
+    let mut i = 0usize;
+    while i < 31 {
+        if e % 2 != 0 { v = (v as u64 * y as u64 % p as u64) as u32; }
+        y = (y as u64 * y as u64 % p as u64) as u32;
+        e /= 2;
+        i += 1;
+    }
+    v
+}
+
+fn apply(a: &mut [u32], b: &[u32], m: usize, n: usize, t: u64, p: u32)
+    requires { n ≤ m × m < length a.old × n < length b.now × t < p × 1073741824 < p × p < 2147483648 }
+    ensures { a.new ≡ specs.row a.old b.now (m - n) t p n }
+{
+    let mut j = 0usize;
+    while j < n {
+        let k = m - n + j;
+        let term = t * b[j] as u64 % p as u64;
+        let value = (a[k] as u64 + p as u64 - term) % p as u64;
+        a[k] = value as u32;
+        j += 1;
+    }
+}
+
+// A -= t X^(m-n) B. Only the n coefficients below its cancelled
+// highest slot change. The remaining leading zero is implicit.
+fn eliminate(a: &mut [u32], b: &[u32], m: usize, n: usize, p: u32) -> bool
+    requires { m < length a.old × n < length b.now × 1073741824 < p × p < 2147483648 }
+    ensures {
+        result ≡ true → a.new ≡ specs.reduced a.old b.now m n p × specs.valid a.old b.now m n p
+    }
+{
+    let x = a[m];
+    if x == 0 || n == 0 { return true; }
+    if n > m { return false; }
+    let y = b[n];
+    let u = inverse(y,p);
+    if u as u64 * y as u64 % p as u64 != 1 { return false; }
+    let t = x as u64 * u as u64 % p as u64;
+    if t * y as u64 % p as u64 != x as u64 { return false; }
+    apply(a,b,m,n,t,p);
+    true
+}
+
+fn advance(a: &mut [u32], b: &mut [u32], m: usize, n: usize, value: u32, p: u32)
+        -> Option<(usize,usize,u32)>
+    requires { m < length a.old × n < length b.old × 0 < m + n × 1073741824 < p × p < 2147483648 }
+    ensures {
+        (i j v : ℕ) → result ≡ Some (i,j,v) →
+        i ≤ m × j ≤ n × i + j + 1 ≡ m + n ×
+        (a.new,b.new,i,j,v) ≡ specs.step (a.old,b.old,m,n,value) p ×
+        specs.good (a.old,b.old,m,n,value) p
+    }
+{
+    let x = a[m];
+    let y = b[n];
+    if m > 0 && (n == 0 || x == 0 || (m >= n && y != 0)) {
+        if !eliminate(a,b,m,n,p) { return None; }
+        return Some((m-1,n,(value as u64 * y as u64 % p as u64) as u32));
+    }
+    if !eliminate(b,a,n,m,p) { return None; }
+    let z = (value as u64 * x as u64 % p as u64) as u32;
+    let sign = if m % 2 != 0 && z != 0 { p-z } else { z };
+    Some((m,n-1,sign))
+}
+
+// Ascending Sylvester rows. Dropping a formal degree on the left
+// contributes lc(B). Dropping one on the right contributes (-1)^m lc(A).
+// A vanished top coefficient is dropped before any division is attempted.
+fn determinant(a: &mut [u32], b: &mut [u32], p: u32) -> Option<u32>
+    requires {
+        0 < length a.old × length a.old ≤ 97 × 0 < length b.old × length b.old ≤ 97 ×
+        1073741824 < p × p < 2147483648
+    }
+    ensures {
+        (v : ℕ) → result ≡ Some v → (a.new,b.new,v) ≡ specs.final a.old b.old p × specs.checked a.old b.old p
+    }
+{
+    let mut m = a.len() - 1;
+    let mut n = b.len() - 1;
+    let total = m+n;
+    let mut value = 1u32;
+    let mut count = 0usize;
+    while count < total {
+        let Some((i,j,v)) = advance(a,b,m,n,value,p) else { return None; };
+        m = i;
+        n = j;
+        value = v;
+        count += 1;
+    }
+    Some(value)
+}
+
+// Little-endian base-2^32 digits, read high first for Horner reduction.
+fn residue(words: &[u32], base: usize, size: usize, p: u32) -> u32
+    requires { base ≤ 12513 × size ≤ 280 × base + size ≤ length words.now × 1073741824 < p × p < 2147483648 }
+    ensures { result ≡ specs.residue words.now base size p size }
+{
+    let mut x = 0u32;
+    let mut j = 0usize;
+    while j < size {
+        let at = base + (size - (j+1));
+        let word = words[at];
+        x = if x == 0 && word < p { word }
+            else { ((x as u64 * 4294967296 + word as u64) % p as u64) as u32 };
+        j += 1;
+    }
+    x
+}
+
+fn unpack(words: &[u32], stride: usize, p: u32, a: &mut [u32]) -> bool
+    requires { 0 < length a.old × length a.old ≤ 97 × 1073741824 < p × p < 2147483648 }
+    ensures { result ≡ true → a.new ≡ specs.loaded words.now stride p a.old }
+{
+    if stride < 2 || stride > 129 || words.len() != a.len()*stride { return false; }
+    let mut i = 0usize;
+    while i < a.len() {
+        let at = i * stride;
+        if at >= words.len() || at >= 12513 || at + stride > words.len() { return false; }
+        let neg = words[at];
+        if neg > 1 { return false; }
+        let x = residue(words,at+1,stride-1,p);
+        if x >= p { return false; }
+        a[i] = if neg == 1 && x != 0 { p-x } else { x };
+        i += 1;
+    }
+    true
+}
+
+// Exact Garner update X += t*N, N *= p. The product of two limbs plus
+// the old limb and carry is at most 2^64-1. Reject either escaped carry.
+fn lift(x: &mut [u32], period: &mut [u32], t: u32, p: u32) -> bool
+    requires { length x.old ≡ length period.old }
+    ensures {
+        result ≡ true → (x.new,period.new,0,0) ≡ specs.lift x.old period.old t p (length x.old)
+    }
+{
+    let mut c = 0u32;
+    let mut d = 0u32;
+    let mut i = 0usize;
+    while i < x.len() {
+        let q = period[i] as u64;
+        let u = q * t as u64 + x[i] as u64 + c as u64;
+        let v = q * p as u64 + d as u64;
+        x[i] = (u % 4294967296) as u32;
+        period[i] = (v % 4294967296) as u32;
+        c = (u / 4294967296) as u32;
+        d = (v / 4294967296) as u32;
+        i += 1;
+    }
+    c == 0 && d == 0
+}
+
+fn combine(x: &mut [u32], period: &mut [u32], r: u32, p: u32) -> bool
+    requires { length x.old ≡ length period.old × length x.old ≤ 280 × 1073741824 < p × p < 2147483648 }
+    ensures {
+        result ≡ true → (x.new,period.new) ≡ specs.merged x.old period.old r p
+            × specs.exact x.old period.old r p
+    }
+{
+    if r >= p { return false; }
+    let u = residue(x,0,x.len(),p);
+    let v = residue(period,0,period.len(),p);
+    if u >= p || v >= p { return false; }
+    let inv = inverse(v,p);
+    if inv as u64 * v as u64 % p as u64 != 1 { return false; }
+    let t = ((r + p - u) as u64 * inv as u64 % p as u64) as u32;
+    if (t as u64 * v as u64 + u as u64) % p as u64 != r as u64 { return false; }
+    lift(x,period,t,p)
+}
+
+fn clear(a: &mut [u32], first: u32)
+    requires { 0 < length a.old }
+    ensures { a.new ≡ specs.initial a.old first }
+{
+    let mut j = 0usize;
+    while j < a.len() {
+        a[j] = 0;
+        j += 1;
+    }
+    a[0] = first;
+}
+
+fn prime_step(left: &[u32], right: &[u32], ls: usize, rs: usize, p: u32,
+              a: &mut [u32], b: &mut [u32], x: &mut [u32], period: &mut [u32]) -> bool
+    requires {
+        0 < length a.old × length a.old ≤ 97 × 0 < length b.old × length b.old ≤ 97
+        × length x.old ≡ length period.old × length x.old ≤ 280
+    }
+    ensures {
+        result ≡ true →
+        (a.new,b.new,x.new,period.new) ≡ specs.round left.now right.now ls rs p (a.old,b.old,x.old,period.old)
+        × specs.correct left.now right.now ls rs p (a.old,b.old,x.old,period.old)
+    }
+{
+    if p <= 1073741824 || p >= 2147483648 { return false; }
+    if !unpack(left,ls,p,a) || !unpack(right,rs,p,b) { return false; }
+    let Some(r) = determinant(a,b,p) else { return false; };
+    combine(x,period,r,p)
+}
+
+// Signed inputs are packed as [sign, low_word, ..., high_word] per
+// coefficient. Reuse the two polynomial workspaces for every modulus.
+pub fn resultant(left: &[u32], right: &[u32], ls: usize, rs: usize, primes: &[u32],
+                 a: &mut [u32], b: &mut [u32], x: &mut [u32], period: &mut [u32]) -> bool
+    ensures shape {
+        result ≡ true → 0 < length a.old × length a.old ≤ 97 × 0 < length b.old × length b.old ≤ 97
+         × 0 < length primes.now × length primes.now ≤ 280 × length x.new ≡ length primes.now
+         × length period.new ≡ length primes.now × length left.now ≡ ls * length a.old
+         × length right.now ≡ rs * length b.old
+    }
+    ensures exact {
+        result ≡ true → specs.Accepted left.now right.now ls rs primes.now
+            a.old b.old x.old period.old x.new period.new
+    }
+{
+    let size = primes.len();
+    if size == 0 || size > 280 || x.len() != size || period.len() != size { return false; }
+    if a.len() == 0 || b.len() == 0 || a.len() > 97 || b.len() > 97 { return false; }
+    if ls < 2 || ls > 129 || rs < 2 || rs > 129 { return false; }
+    if left.len() != ls*a.len() || right.len() != rs*b.len() { return false; }
+    clear(x,0);
+    clear(period,1);
+    let mut i = 0usize;
+    while i < size {
+        if !prime_step(left,right,ls,rs,primes[i],a,b,x,period) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn copy_words(src: &[u32], out: &mut [u32], start: usize) -> bool
+    ensures room { result ≡ true → start + length src.now ≤ length out.old }
+    ensures exact { result ≡ true → out.new ≡ specs.copied src.now out.old start (length src.now) }
+{
+    if start > out.len() || src.len() > out.len() - start { return false; }
+    let mut i = 0usize;
+    while i < src.len() {
+        out[start+i] = src[i];
+        i += 1;
+    }
+    true
+}
+
+// Pack the left row and prime list once. Every call to resultant
+// refreshes x and period and reloads both modular polynomial buffers.
+// The caller may publish results only after the complete batch succeeds.
+pub fn resultant_many(left: &[u32], right: &[u32], ls: usize, rs: usize, primes: &[u32],
+                      a: &mut [u32], b: &mut [u32], x: &mut [u32], period: &mut [u32],
+                      counts: &[u32], out: &mut [u32]) -> bool
+    ensures shape {
+        result ≡ true → 0 < length counts.now × length counts.now ≤ 97 × 0 < length a.old × length a.old ≤ 97
+          × 0 < length b.old × length b.old ≤ 97 × 0 < length primes.now × length primes.now ≤ 280
+          × 2 ≤ ls × ls ≤ 129 × 2 ≤ rs × rs ≤ 129 × length left.now ≡ ls * length a.old
+          × length right.now ≡ length counts.now * (rs * length b.old)
+          × length out.new ≡ length counts.now * (2 * length primes.now)
+    }
+    ensures exact {
+        result ≡ true → specs.BatchAccepted left.now right.now ls rs primes.now
+            (length a.old) (length b.old) counts.now out.new
+    }
+{
+    let size = primes.len();
+    let rows = counts.len();
+    if rows == 0 || rows > 97 || size == 0 || size > 280 { return false; }
+    if a.len() == 0 || b.len() == 0 || a.len() > 97 || b.len() > 97 { return false; }
+    if x.len() != size || period.len() != size { return false; }
+    if ls < 2 || ls > 129 || rs < 2 || rs > 129 { return false; }
+    let width = rs*b.len();
+    let span = 2*size;
+    let Some(input) = rows.checked_mul(width) else { return false; };
+    let Some(output) = rows.checked_mul(span) else { return false; };
+    if left.len() != ls*a.len() || right.len() != input || out.len() != output { return false; }
+    let mut i = 0usize;
+    while i < rows {
+        let Some(lo) = i.checked_mul(width) else { return false; };
+        let Some(hi) = lo.checked_add(width) else { return false; };
+        if hi > right.len() { return false; }
+        let m = counts[i] as usize;
+        if m == 0 || m > size { return false; }
+        let ans = &mut x[0..m];
+        let product = &mut period[0..m];
+        if !resultant(left,&right[lo..hi],ls,rs,&primes[0..m],a,b,ans,product) { return false; }
+        let Some(start) = i.checked_mul(span) else { return false; };
+        let Some(mid) = start.checked_add(size) else { return false; };
+        if !copy_words(ans,out,start) || !copy_words(product,out,mid) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut a = [1u32,2];
+    let mut b = [3u32,4];
+    let Some(d) = determinant(&mut a,&mut b,2147483647) else { return 1; };
+    if d != 2147483645 { return 2; }
+    let mut x = [1u32; 2];
+    let mut y = [0u32; 2];
+    let primes = [2147483647u32,2147483629];
+    if !resultant(&[0,1,0,2],&[0,3,0,4],2,2,&primes,&mut a,&mut b,&mut x,&mut y) { return 3; }
+    if x[0] as u64 + 2 != y[0] as u64 || x[1] != y[1] { return 4; }
+    if resultant(&[0,1,0,2],&[0,3,0,4],2,2,&[2147483647,2147483647],&mut a,&mut b,&mut x,&mut y) { return 5; }
+    let right = [0u32,3,0,4,0,0,0,1,0,1,0,2];
+    let mut out = [7u32;12];
+    if !resultant_many(&[0,1,0,2],&right,2,2,&primes,&mut a,&mut b,&mut x,&mut y,&[2,1,2],&mut out) { return 6; }
+    if out[0] as u64 + 2 != out[2] as u64 || out[1] != out[3] { return 7; }
+    if out[4] != 1 || out[8] != 0 || out[9] != 0 { return 8; }
+    if out[6] != primes[0] || out[10] != out[2] || out[11] != out[3] { return 9; }
+    0
+}

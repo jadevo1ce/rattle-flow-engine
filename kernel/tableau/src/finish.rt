@@ -1,0 +1,149 @@
+use crate::{Scalar, leaving, pivot, price, remember, run_distinct, seen_after};
+
+fn wanted(rc: Scalar, magnitude: Scalar, basic: bool, noise: Scalar) -> bool
+    ensures { result ≡ specs.wanted (rc, magnitude, basic) noise }
+{
+    (!basic) & (rc < -(noise * magnitude))
+}
+
+// 0 skips the column. 1 stops on the first improving price without a
+// leaving row, including a possible ray that needs the original checks.
+fn offer(table: &[Scalar], basis: &[u32], cost: &[Scalar], j: usize,
+         certified: bool, noise: Scalar) -> u32
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (j < length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures exact { result ≡ specs.offer table.now basis.now cost.now certified noise j }
+    ensures range { result ≤ length basis.now + 1 }
+{
+    let p = price(table, basis, cost, j);
+    if !wanted(p.0, p.1, p.2, noise) { return 0; }
+    let l = leaving(table, basis, cost.len() + 1, j, certified);
+    l.0 + 1
+}
+
+fn choose(table: &[Scalar], basis: &[u32], cost: &[Scalar], end: usize,
+          certified: bool, noise: Scalar) -> (usize, u32)
+    requires { (length basis.now ≤ 16384) × (length cost.now < 16384) × (end ≤ length cost.now) }
+    requires { length table.now ≡ length basis.now * (length cost.now + 1) }
+    ensures first { specs.First (specs.offer table.now basis.now cost.now certified noise) end result.0 result.1 }
+    ensures range { result.1 ≤ length basis.now + 1 }
+    ensures valid { 0 < result.1 → result.0 < end }
+    ensures done { result.1 ≡ 0 → specs.Skipped (specs.offer table.now basis.now cost.now certified noise) end }
+{
+    let mut j = crate::skip_prefix(table, basis, cost, end, certified, true, noise, true);
+    while j < end {
+        let code = offer(table, basis, cost, j, certified, noise);
+        if code != 0 { return (j, code); }
+        j += 1;
+    }
+    (j, 0)
+}
+
+// Start a new ordered history in the same allocation. The terminal basis
+// consumes a slot even if the allowance for exchanges is already exhausted.
+fn refine(table: &mut [Scalar], basis: &mut [u32], cost: &[Scalar], history: &mut [u32],
+          end: usize, budget: usize, certified: bool, noise: Scalar, limit: usize) -> u32
+    requires { specs.Room table.old basis.old history.old cost.now end budget limit }
+    ensures trace {
+        0 < result → result ≤ 18 → (used : ℕ) × (used ≤ limit) × (result ≡ used + 2) ×
+        specs.Refined table.old basis.old history.old cost.now end certified noise
+          table.new basis.new history.new used limit
+    }
+    ensures repeat {
+        20 ≤ result → result ≤ 34 → (used : ℕ) × (result ≡ used + 19) ×
+        specs.FineRepeat table.old basis.old history.old cost.now end certified noise
+          table.new basis.new history.new used limit
+    }
+    ensures resume {
+        35 ≤ result → (used : ℕ) × (result ≡ used + 35) ×
+        specs.FineResume table.old basis.old history.old cost.now end certified noise
+          table.new basis.new history.new used limit
+    }
+    ensures fallback {
+        result ≡ 0 → specs.Blocked table.old basis.old history.old cost.now end certified noise limit
+    }
+    ensures bound {
+        (result ≤ 50) × (((result ≤ 18) × (result ≤ limit + 2)) ⊎
+                         ((20 ≤ result) × (result ≤ 34) × (result < limit + 19)) ⊎
+                         ((35 ≤ result) × (result < limit + 35)))
+    }
+{
+    let rows = basis.len();
+    let width = cost.len() + 1;
+    let mut used = 0;
+    while used < budget {
+        if !remember(history, used, budget, basis) { return 0; }
+        if used == limit { return (used as u32) + 2; }
+        let pick = choose(table, basis, cost, end, certified, noise);
+        if pick.1 == 0 { return (used as u32) + 2; }
+        // Preserve the exact prefix without pivoting or deciding whether
+        // this is a ray. The host rechecks this column on the same basis.
+        if pick.1 == 1 { return (used as u32) + 35; }
+        let leave = (pick.1 - 2) as usize;
+        // A repeated proposal stops before the exchange. The newest
+        // snapshot is the current basis, not a previous destination.
+        if used > 0 && seen_after(history, used, budget, basis, leave, pick.0 as u32) {
+            return (used as u32) + 19;
+        }
+        pivot(table, rows, width, pick.0, leave, certified);
+        basis[leave] = pick.0 as u32;
+        used += 1;
+    }
+    0
+}
+
+// Status 1 is a coarse ray. A fine prefix ends with 2 + used at the
+// limit or without an offer, or 19 + used before a repeated exchange.
+// At 35 + used, give the same prefix to the host for the unresolved
+// leaving-row check. Discard every buffer on zero.
+pub fn run_phase_two(table: &mut [Scalar], basis: &mut [u32], cost: &[Scalar], history: &mut [u32],
+                     end: usize, budget: usize, certified: bool, noise: Scalar,
+                     credit: usize, limit: usize) -> u32
+    ensures bound {
+        (result ≤ 50) × (((result ≤ 18) × (result ≤ limit + 2)) ⊎
+                         ((20 ≤ result) × (result ≤ 34) × (result < limit + 19)) ⊎
+                         ((35 ≤ result) × (result < limit + 35)))
+    }
+    ensures trace {
+        0 < result → specs.Accepted table.old basis.old history.old cost.now end certified noise
+            table.new basis.new history.new result budget credit limit
+    }
+    ensures fallback {
+        result ≡ 0 → specs.Room table.old basis.old history.old cost.now end budget limit →
+            specs.Replay table.old basis.old history.old cost.now end certified noise budget credit limit
+    }
+{
+    let rows = basis.len();
+    if limit > 16 || limit >= budget || budget > 16384 { return 0; }
+    if rows == 0 || rows > 16384 || cost.len() >= 16384 || end > cost.len() { return 0; }
+    let width = cost.len() + 1;
+    if table.len() != rows * width || history.len() != budget * rows { return 0; }
+    let coarse = run_distinct(table, basis, cost, history, end, budget, certified, false, noise, credit);
+    if coarse == 0 { return 0; }
+    if coarse == 2 { return 1; }
+    refine(table, basis, cost, history, end, budget, certified, noise, limit)
+}
+
+// Recheck the earliest fine offer, not merely some improving column.
+// Only prior bases are supplied, excluding the current snapshot.
+pub fn review_fine(table: &[Scalar], basis: &[u32], cost: &[Scalar], history: &[u32],
+                   end: usize, used: usize, certified: bool, noise: Scalar) -> u32
+    ensures optimal { result ≡ 1 → specs.Skipped (specs.offer table.now basis.now cost.now certified noise) end }
+    ensures resume {
+        result ≡ 2 → (j : ℕ) × (j < end) ×
+          specs.First (specs.offer table.now basis.now cost.now certified noise) end j 1
+    }
+    ensures repeated {
+        result ≡ 3 → specs.OfferedAgain (specs.offer table.now basis.now cost.now certified noise)
+          end basis.now history.now used
+    }
+{
+    if basis.len() == 0 || basis.len() > 16384 || cost.len() >= 16384 || end > cost.len() ||
+        used > 16 || history.len() != used * basis.len() || table.len() != basis.len() * (cost.len()+1) { return 0; }
+    let pick = choose(table,basis,cost,end,certified,noise);
+    if pick.1 == 0 { return 1; }
+    if pick.1 == 1 { return 2; }
+    let leave = (pick.1 - 2) as usize;
+    if seen_after(history,used,used,basis,leave,pick.0 as u32) { return 3; }
+    0
+}

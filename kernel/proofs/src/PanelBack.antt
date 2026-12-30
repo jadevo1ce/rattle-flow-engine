@@ -1,0 +1,804 @@
+-- Back-substitution with a short square dot, a rectangular dot, and
+-- the scalar replay. The word-product throttle and the LP operation
+-- counter are distinct. Only the latter is observable by the caller.
+use Flow.BareissDot as D
+use Flow.BareissSolve as B
+use Flow.BareissSystem as U
+use Flow.BareissBatch as H
+use Flow.CertificateDivide as C
+use Flow.LimbDot as V
+use Flow.LimbPanel as T
+use Flow.LimbPowerValue as W
+from std.List use [], ◌∷◌
+from native.Bool use ltb
+use native.Int as Z
+use native.Nat as N
+from native.List use length
+from native.Int use ℤ, 𝟘, 𝟙, of_nat, nat_abs, neg, ◌<◌ as ◌<ᶻ◌, ◌*◌ as ◌*ᶻ◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt, dec_le, ℕ_discrete
+from std.Bool use Bool, true, false, Bool-discrete, ◌&&◌, ◌||◌
+from std.Logic.Dec use and
+from std.Logic use ◌≢◌, ◌↔◌, ◌⊎◌, inl, inr, ite, if_pos, if_neg
+from std.Option use Option, some, none, none-ne-some
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+-- The physical slot for the RHS product is 0. A later slot k is
+-- matrix column i+k. Each column in (i,n] has exactly one such
+-- position, including the positions at which an operand is zero.
+abbrev pub column : ℕ → ℕ → ℕ → ℕ
+column n i zero = n
+column n i (suc t) = i + suc t
+
+pub index : (n i k : ℕ) → k < n - i → (i < column n i k) × (column n i k ≤ n)
+index n i zero fresh = (omega,omega)
+index n i (suc k) fresh = (omega,omega)
+
+pub unique : (n i p q : ℕ) → p < n - i → q < n - i →
+    column n i p ≡ column n i q → p ≡ q
+unique n i zero zero a b same = refl
+unique n i zero (suc k) a b same = absurd (omega only (b,same))
+unique n i (suc k) zero a b same = absurd (omega only (a,same))
+unique n i (suc k) (suc t) a b same = omega only same
+
+pub covers : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) (j : ℕ) → i < j → j ≤ n →
+    let ps = D.input X n i y d in
+    (k : ℕ) × (k < length ps) × (column n i k ≡ j) ×
+    (V.pair ps k ≡ (X i j,ite (ℕ_discrete j n) d (y j))) ×
+    ((t : ℕ) → t < length ps → column n i t ≡ j → t ≡ k)
+covers X n i y d j lo hi =
+    let len = D.size X n i y d (omega only (lo,hi)) in
+    let order = D.order X n i y d in
+    let eq = ℕ_discrete j n in
+    elim (ℕ_discrete j n) [
+      yes rhs ↦ (0,omega only (lo,hi,len),sym rhs,
+        order.0 ∙ ap₂ (λ k b. (X i k,b)) (sym rhs) (sym (if_pos eq rhs d (y j))),
+        λ t ok h. unique n i t 0 (omega only (ok,len)) (omega only (lo,hi)) (h ∙ rhs))
+    | no interior ↦ let k = j - i in
+        let bound : k < n - i = omega only (lo,hi,interior) in
+        let col : column n i k ≡ j = pos k (omega only lo) (omega only lo) in
+        (k,omega only (bound,len),col,order.1 k (omega only lo) bound ∙
+          ap₂ (λ a b. (X i a,b)) (omega only lo)
+            (ap y (omega only lo) ∙ sym (if_neg eq interior d (y j))),
+          λ t ok h. unique n i t k (omega only (ok,len)) bound (h ∙ sym col)) ]
+  where
+    pos : (k : ℕ) → 0 < k → i + k ≡ j → column n i k ≡ j
+    pos zero bad e = absurd (omega only bad)
+    pos (suc t) h e = e
+
+-- The scalar limit is tested on b*d, then on each difference in order.
+-- There is no separate check or charge on an individual subtrahend.
+pub agreement : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) →
+    let ps = D.input X n i y d in
+    (V.Safe ps D.limit ↔ B.Safe X i y (suc i) (n - suc i) (X i n *ᶻ d)) ×
+    (V.total ps ≡ B.amount X n i y d)
+agreement X n i y d =
+    let ps = D.input X n i y d in
+    let check = V.checked ps D.limit in
+    let trace = D.trace X n i y d in
+    let pf = D.prefixes X i y (suc i) (n - suc i) (X i n *ᶻ d) in
+    (((λ h. pf.1 (trace.0 (check.1 h))),λ h. check.0 (trace.1 (pf.0 h))),D.exact X n i y d)
+
+absent : (z : Option ℤ) → ((q : ℤ) → z ≢ some q) → z ≡ none
+absent none no-hit = refl
+absent (some q) no-hit = absurd (no-hit q refl)
+
+-- The original outer guard is shared. The hint can be any function of
+-- the operands and the caller's state. It only selects a single adapter.
+-- Neither adapter gets a second try if the selected response is rejected.
+pub record Call : Type 0 where
+  pub square : D.Attempt
+  pub panel : Option V.Reply
+  pub enabled : Bool
+  pub hint : Bool
+  pub quota : ℕ
+  pub xs : V.Vec
+  pub ys : V.Vec
+
+abbrev pub Pick : Call → Type 0
+Pick call = (call.hint ≡ true) × (call.enabled ≡ true)
+
+abbrev pick : (call : Call) → Dec (Pick call)
+pick call = and (Bool-discrete call.hint true) (Bool-discrete call.enabled true)
+
+abbrev ready : (ps : D.Terms) (count start cap : ℕ) (call : Call) →
+    Dec (D.Eligible ps count start cap call.square)
+ready ps count start cap call =
+    and (and (Bool-discrete call.square.enabled true) (Bool-discrete call.square.before false))
+        (and (dec_le (start + count) cap)
+             (and (and (dec_le 2 count) (dec_le count 7))
+                  (and (D.wide ps) (dec_le (V.width ps) (D.words count)))))
+
+abbrev stable : (start now : ℕ) (call : Call) → Dec (D.Stable start now call.square)
+stable start now call = and (ℕ_discrete now start) (Bool-discrete call.square.after false)
+
+abbrev pub select : D.Terms → ℕ → ℕ → ℕ → ℕ → Call → Option ℤ → Option ℤ
+select ps count start now cap call reply =
+    ite (pick call)
+      (ite (ready ps count start cap call)
+          (ite (stable start now call) reply none) none)
+      (D.propose ps count start now cap call.square)
+
+pub priority : (ps : D.Terms) (count start now cap : ℕ) (call : Call) (r : Option ℤ) →
+    ¬ Pick call →
+    select ps count start now cap call r ≡ D.propose ps count start now cap call.square
+priority ps count start now cap call r short = if_neg (pick call) short _ _
+
+abbrev pub Second : D.Terms → ℕ → ℕ → ℕ → ℕ → Call → Type 0
+Second ps count start now cap call =
+    Pick call × D.Eligible ps count start cap call.square × D.Stable start now call.square
+
+pub selected : (ps : D.Terms) (count start now cap : ℕ) (call : Call) (r : Option ℤ) (z : ℤ) →
+    (select ps count start now cap call r ≡ some z) ↔
+    (((¬ Pick call) × (D.propose ps count start now cap call.square ≡ some z)) ⊎
+      (Second ps count start now cap call × (r ≡ some z)))
+selected ps count start now cap call r z =
+    let pre = ready ps count start cap call in
+    let post = stable start now call in
+    let rect = ite pre (ite post r none) none in
+    let old = D.propose ps count start now cap call.square in
+    ((λ hit. elim (pick call) [
+       no short ↦ inl (short,sym (if_neg (pick call) short rect old) ∙ hit)
+     | yes use₀ ↦ let a = opened pre (ite post r none) (sym (if_pos (pick call) use₀ rect old) ∙ hit) in
+                 let b = opened post r a.1 in inr ((use₀,a.0,b.0),b.1) ]),
+     λ h. elim h [
+       inl prior ↦ if_neg (pick call) prior.0 rect old ∙ prior.1
+     | inr hit ↦ if_pos (pick call) hit.0.0 rect old ∙ if_pos pre hit.0.1 _ _ ∙
+                 if_pos post hit.0.2 _ _ ∙ hit.1 ])
+  where
+    opened : {A : Type 0} (test : Dec A) (v : Option ℤ) → ite test v none ≡ some z → A × (v ≡ some z)
+    opened (yes h) v hit = (h,hit)
+    opened (no bad) v hit = absurd (none-ne-some z hit)
+
+abbrev pub response : D.Terms → Call → Option ℤ
+response ps call = T.checked ps D.limit call.quota call.xs call.ys call.panel
+
+abbrev pub propose : D.Terms → ℕ → ℕ → ℕ → ℕ → Call → Option ℤ
+propose ps count start now cap call =
+    select ps count start now cap call (response ps call)
+
+pub guarded : (ps : D.Terms) (count start now cap : ℕ) (call : Call) (z : ℤ) →
+    propose ps count start now cap call ≡ some z →
+    D.Eligible ps count start cap call.square × D.Stable start now call.square
+guarded ps count start now cap call z hit =
+    elim ((selected ps count start now cap call (response ps call) z).0 hit) [
+      inl old ↦ let h = (D.admitted ps count start now cap call.square z).0 old.1 in (h.0,h.1)
+    | inr rect ↦ (rect.0.1,rect.0.2) ]
+
+pub exclusive : (ps : D.Terms) (count start now cap : ℕ) (call : Call) →
+    Pick call → response ps call ≡ none → propose ps count start now cap call ≡ none
+exclusive ps count start now cap call pick₀ miss =
+    absent (propose ps count start now cap call) (λ z hit.
+       elim ((selected ps count start now cap call (response ps call) z).0 hit) [
+         inl old ↦ old.0 pick₀
+       | inr rect ↦ none-ne-some z (sym miss ∙ rect.1) ])
+
+pub declined : (ps : D.Terms) (count start now cap : ℕ) (call : Call) →
+    (D.Eligible ps count start cap call.square → D.Stable start now call.square → ⊥) →
+    propose ps count start now cap call ≡ none
+declined ps count start now cap call blocked =
+    absent (propose ps count start now cap call) (λ z hit.
+       let h = guarded ps count start now cap call z hit in blocked h.0 h.1)
+
+-- Room, liveness, work quota and freshness are independent. Here is
+-- the precise adapter gate in the presence of the Bareiss invariant.
+pub allowed : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) (w : ℕ) → i < n →
+    U.Bounded X n → B.Tail X n (suc i) y d → B.Fits d →
+    let ps = D.input X n i y d in
+    (T.gate ps D.limit w ≡ true) ↔
+      ((n - i ≤ 193) × (0 < w) × (w ≤ 1048576) × ((n - i) * T.wx ps * T.wy ps ≤ w))
+allowed X n i y d w lt bounded done ok =
+    let ps = D.input X n i y d in
+    let len = D.size X n i y d lt in
+    let fee = ap (λ k. k * T.wx ps * T.wy ps) len in
+    let gate = T.eligible ps D.limit w in
+    ((λ h. let g = gate.0 h in (omega only (len,g.3),g.5,g.6,omega only (fee,g.7))),
+     λ h. gate.1 (omega,omega,omega only (len,lt),omega only (len,h.0),
+        D.factors X n i y d lt bounded done ok,h.1,h.2,omega only (fee,h.3)))
+
+pub panel : (ps : D.Terms) (call : Call) (z : ℤ) → response ps call ≡ some z →
+    (call.xs ≡ T.packX ps) × (call.ys ≡ T.packY ps) ×
+    (1 ≤ T.wx ps) × (T.wx ps ≤ 512) × (1 ≤ T.wy ps) × (T.wy ps ≤ 512) ×
+    (length ps * T.wx ps * T.wy ps ≤ call.quota) × (call.quota ≤ 1048576) ×
+    V.Safe ps D.limit × (z ≡ V.total ps)
+panel ps call z found =
+    let clean = (T.clean ps D.limit call.quota call.xs call.ys call.panel z).0 found in
+    let hit = T.accepted ps D.limit call.quota call.panel z clean.2 in
+    let ok = T.budget ps D.limit call.quota z hit in
+    let exact = T.sound ps D.limit call.quota z hit in
+    (clean.0,clean.1,ok.0,ok.1,ok.2,ok.3,ok.4,ok.5,exact.0,exact.1)
+
+-- Even when the adapter is given an arbitrary, possibly unrelated
+-- response, a hit covers every scalar check and charges exactly n-i.
+pub paid : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (start now cap : ℕ) (call : Call) (z : ℤ) → i < n →
+    propose (D.input X n i y d) (n - i) start now cap call ≡ some z →
+    D.Stable start now call.square × B.Legal X n i y d now cap × (z ≡ B.amount X n i y d) ×
+    (D.old X n i y d now cap ≡ (start + (n - i),false,some z))
+paid X n i y d start now cap call z lt hit =
+    let ps = D.input X n i y d in
+    elim ((selected ps (n - i) start now cap call (response ps call) z).0 hit) [
+      inl old ↦ D.paid X n i y d start now cap call.square z lt old.1
+    | inr rect ↦
+        let live = rect.0.2 in
+        let room : now + (n - i) ≤ cap = omega only (live.0,rect.0.1.1.0) in
+        let receipt = panel ps call z rect.1 in
+        let law = agreement X n i y d in
+        let safe = law.0.0 receipt.8 in
+        let exact = receipt.9 ∙ law.1 in
+        (live,(room,safe),exact,
+         B.paid X i y (suc i) (n - suc i) (X i n *ᶻ d) now cap (omega only (lt,room)) safe ∙
+             ap₂ (λ u w. (u,false,some w)) (omega only (lt,live.0)) (sym exact)) ]
+
+-- Given the adapter gate and allocated shape, the panel contract implies
+-- a nonzero code. Acceptance still requires room and safe prefixes.
+-- The two packed input buffers and the re-read signs must be unchanged.
+-- There is no such hypothesis in paid or in the equivalence results.
+pub issued : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (used cap : ℕ) (call : Call) (q : V.Reply) (w0 a0 n0 w1 n1 : V.Vec) →
+    let ps = D.input X n i y d in
+    i < n → D.Permit ps (n - i) → Pick call →
+    call.square.enabled ≡ true → call.square.before ≡ false → call.square.after ≡ false →
+    call.panel ≡ some q → call.xs ≡ T.packX ps → call.ys ≡ T.packY ps →
+    T.gate ps D.limit call.quota ≡ true → q.now ≡ ps → q.signs ≡ V.tags ps →
+    length w0 ≡ T.span ps + 1 → length a0 ≡ T.span ps + 1 → length n0 ≡ T.span ps + 2 →
+    T.Contract (T.packX ps) (T.packY ps) (V.tags ps) w0 a0 n0 w1 q.acc n1 (T.wx ps) (T.wy ps) q.code →
+    (q.code ≢ 0) × V.Canonical q × (V.read q ≡ B.amount X n i y d) ×
+    ((propose ps (n - i) used used cap call ≡ some (B.amount X n i y d)) ↔
+        B.Legal X n i y d used cap)
+issued X n i y d used cap call q w0 a0 n0 w1 n1 lt short choice live free fresh
+       raw hx hy gate current signs hw ha hn contract =
+    let ps = D.input X n i y d in
+    let law = T.end-to-end ps D.limit call.quota q w0 a0 n0 w1 n1 gate current signs hw ha hn contract in
+    let target = B.amount X n i y d in
+    let exact = agreement X n i y d in
+    let checked = T.verified ps D.limit call.quota q w1 n1 gate current signs (contract.1 law.0) in
+    let clean = T.clean ps D.limit call.quota call.xs call.ys call.panel target in
+    let proof = selected ps (n - i) used used cap call (response ps call) target in
+    (law.0,law.1,law.2 ∙ exact.1,
+     ((λ hit. (paid X n i y d used used cap call target lt hit).1),
+     λ legal. proof.1 (inr ((choice,((live,free),(legal.0,short)),(refl,fresh)),
+       clean.1 (hx,hy,ap (T.adapter ps D.limit call.quota) raw ∙
+         checked.0.1 (exact.0.1 legal.1) ∙ ap some exact.1)))))
+
+-- A miss, exception or counter change restarts at the current ledger,
+-- never at the snapshot. No speculative arithmetic has been charged.
+abbrev pub dot : H.Matrix → ℕ → ℕ → U.Point → ℤ → ℕ → ℕ → ℕ → Call → C.Invoice
+dot X n i y d start now cap call =
+    D.commit (n - i) start (D.old X n i y d now cap)
+       (propose (D.input X n i y d) (n - i) start now cap call)
+
+pub equivalence : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (start now cap : ℕ) (call : Call) → i < n →
+    dot X n i y d start now cap call ≡ D.old X n i y d now cap
+equivalence X n i y d start now cap call lt =
+    branch (propose (D.input X n i y d) (n - i) start now cap call) refl
+  where
+    branch : (v : Option ℤ) → propose (D.input X n i y d) (n - i) start now cap call ≡ v →
+        D.commit (n - i) start (D.old X n i y d now cap) v ≡ D.old X n i y d now cap
+    branch none miss = refl
+    branch (some z) hit = sym (paid X n i y d start now cap call z lt hit).3
+
+pub unchanged : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (start now cap : ℕ) (call : Call) → i < n →
+    dot X n i y d start now cap call ≡ D.dot X n i y d start now cap call.square
+unchanged X n i y d start now cap call lt =
+    equivalence X n i y d start now cap call lt ∙ sym (D.equivalence X n i y d start now cap call.square lt)
+
+abbrev pub First : D.Terms → ℕ → ℕ → ℕ → Type 0
+First ps now cap k = (0 < k) × (k ≤ length ps) ×
+    ((j : ℕ) → 0 < j → j < k → D.Pass ps now cap j) × (¬ D.Pass ps now cap k)
+
+pub only : (ps : D.Terms) (now cap k t : ℕ) →
+    First ps now cap k → First ps now cap t → k ≡ t
+only ps now cap k t a b =
+    let lo : k ≤ t = elim (dec_le k t) [
+       yes ok ↦ ok
+     | no lt ↦ absurd (b.3 (a.2 t b.0 (omega only lt))) ] in
+    elim (dec_le t k) [
+       yes hi ↦ omega only (lo,hi)
+     | no lt ↦ absurd (a.3 (b.2 k a.0 (omega only lt))) ]
+
+pub first-failure : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (start now cap : ℕ) (call : Call) → i < n →
+    let ps = D.input X n i y d in
+    let v = dot X n i y d start now cap call in
+    v.2 ≡ none →
+    (k : ℕ) × First ps now cap k × (v ≡ (now + k,true,none)) ×
+    ((t : ℕ) → First ps now cap t → t ≡ k)
+first-failure X n i y d start now cap call lt bad =
+    let ps = D.input X n i y d in
+    let e = unchanged X n i y d start now cap call lt in
+    let old = D.first-failure X n i y d start now cap call.square lt (sym (ap (λ v. v.2) e) ∙ bad) in
+    let f : First ps now cap old.0 = (old.1,old.2,old.4,old.5) in
+    (old.0,f,e ∙ old.3,λ t other. only ps now cap t old.0 other f)
+
+-- The first overlarge or unaffordable prefix is a complete rejection
+-- criterion. In particular a later cancellation cannot rescue the row.
+pub affordable : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) (used cap : ℕ) → i < n →
+    let ps = D.input X n i y d in
+    B.Legal X n i y d used cap ↔ ((k : ℕ) → 0 < k → k ≤ length ps → D.Pass ps used cap k)
+affordable X n i y d used cap lt =
+    let ps = D.input X n i y d in
+    let len = D.size X n i y d lt in
+    let prefix = (V.replay ps D.limit omega).1 in
+    let safety = (agreement X n i y d).0 in
+    ((λ ok k pos hi. (omega only (len,ok.0,hi),prefix.0 (safety.1 ok.1) k pos hi)),
+     λ all. (omega only (len,(all (length ps) omega omega).0),
+        safety.0 (prefix.1 (λ k pos hi. (all k pos hi).1))))
+
+pub stopped : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (start now cap : ℕ) (call : Call) (k : ℕ) → i < n →
+    First (D.input X n i y d) now cap k ↔
+      (dot X n i y d start now cap call ≡ (now + k,true,none))
+stopped X n i y d start now cap call k lt =
+    let ps = D.input X n i y d in
+    let v = dot X n i y d start now cap call in
+    let eq = equivalence X n i y d start now cap call lt in
+    ((λ bad.
+       let miss : v.2 ≡ none = absent v.2 (λ z hit.
+         let ok = B.necessary X i y (suc i) (n - suc i) (X i n *ᶻ d) now cap z
+                    (sym (ap (λ e. e.2) eq) ∙ hit) in
+         bad.3 ((affordable X n i y d now cap lt).0
+           (omega only (lt,ok.0),ok.1) k bad.0 bad.1)) in
+       let f = first-failure X n i y d start now cap call lt miss in
+       f.2 ∙ ap (λ t. (now + t,true,none)) (sym (f.3 k bad))),
+     λ fail. let f = first-failure X n i y d start now cap call lt (ap (λ e. e.2) fail) in
+       let counters = ap (λ e. e.0) (sym f.2 ∙ fail) in
+       subst (First ps now cap) (omega only counters) f.1)
+
+-- There is exactly one call to the original division rule after a
+-- completed numerator. Failed checks never reach that operation.
+abbrev pub row : H.Matrix → ℕ → ℕ → U.Point → ℤ → ℕ → ℕ → Bool → B.Calls → Call → C.Invoice
+row X n i y d used cap b calls call =
+    B.divide (X i i) b (calls i) (dot X n i y d used used cap call)
+
+pub row-same : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) (used cap : ℕ)
+    (b : Bool) (calls : B.Calls) (call : Call) → i < n →
+    row X n i y d used cap b calls call ≡ D.row X n i y d used cap b calls call.square
+row-same X n i y d used cap b calls call lt =
+    ap (B.divide (X i i) b (calls i)) (unchanged X n i y d used used cap call lt)
+
+pub charged : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) (used cap : ℕ)
+    (b : Bool) (calls : B.Calls) (call : Call) → i < n →
+    B.Legal X n i y d used cap →
+    row X n i y d used cap b calls call ≡
+      (used + (n - i),false,C.bareiss (B.amount X n i y d) (X i i) b (calls i))
+charged X n i y d used cap b calls call lt ok =
+    row-same X n i y d used cap b calls call lt ∙
+    D.row-same X n i y d used cap b calls call.square lt ∙
+    B.charge X n i y d used cap b calls lt ok
+
+pub quotient : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) (used cap : ℕ)
+    (b : Bool) (calls : B.Calls) (call : Call) (q : ℤ) → i < n → B.Fits (X i i) →
+    let v = row X n i y d used cap b calls call in
+    (v.2 ≡ some q) ↔
+      (B.Legal X n i y d used cap × (X i i ≢ 𝟘) × (q *ᶻ X i i ≡ B.amount X n i y d))
+quotient X n i y d used cap b calls call q lt fit =
+    let e = ap (λ v. v.2) (row-same X n i y d used cap b calls call lt) in
+    let law = D.quotient X n i y d used cap b calls call.square q lt fit in
+    ((λ hit. law.0 (sym e ∙ hit)),λ ok. e ∙ law.1 ok)
+
+pub rejected : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) (used cap : ℕ)
+    (b : Bool) (calls : B.Calls) (call : Call) → i < n → B.Fits (X i i) →
+    let v = row X n i y d used cap b calls call in
+    v.2 ≡ none →
+      ((k : ℕ) × First (D.input X n i y d) used cap k × (v ≡ (used + k,true,none))) ⊎
+      (B.Legal X n i y d used cap × (v ≡ (used + (n - i),false,none)) ×
+        ((X i i ≡ 𝟘) ⊎ ((q : ℤ) → q *ᶻ X i i ≢ B.amount X n i y d)))
+rejected X n i y d used cap b calls call lt fit fail =
+    let e = row-same X n i y d used cap b calls call lt ∙
+          D.row-same X n i y d used cap b calls call.square lt in
+    let old = B.row-failure X n i y d used cap b calls lt fit (sym (ap (λ r. r.2) e) ∙ fail) in
+    elim old [
+      inr div ↦ inr (div.0,e ∙ div.1,div.2)
+    | inl bad ↦
+        let ps = D.input X n i y d in
+        let k = suc bad.0 in
+        let checks = D.check X n i y d used cap bad.0 bad.1 in
+        let first₀ : First ps used cap k =
+           (omega,omega only (D.size X n i y d lt,lt,bad.1),
+           (λ j pos hi.
+              let t = j - 1 in
+              let trace = D.check X n i y d used cap t (omega only (bad.1,hi,pos)) in
+              subst (D.Pass ps used cap) (omega only pos) (trace.1 (bad.3 t (omega only (pos,hi))))),
+            λ h. bad.4 (checks.0 h)) in
+        inl (k,first₀,ap (B.divide (X i i) b (calls i))
+                        ((stopped X n i y d used used cap call k lt).0 first₀)) ]
+
+-- Instantiation for backDot. The RHS comparison in the loop reads
+-- (denominator,row[n]) while slot 0 stores (row[n],denominator).
+-- The threshold is strict, includes zero, and treats both signs alike.
+abbrev pub Small : ℤ → Type 0
+Small x = (neg (of_nat (2 ^ 512)) <ᶻ x) × (x <ᶻ of_nat (2 ^ 512))
+
+abbrev pub short : V.Pair → Bool
+short p = ltb (nat_abs p.0) (2 ^ 512) || ltb (nat_abs p.1) (2 ^ 512)
+
+pub signed : (a b : ℤ) → short (a,b) ≡ true ↔ (Small a ⊎ Small b)
+signed a b =
+    let law = W.symmetric (2 ^ 512) in
+    ((λ h. elim (dec_lt (nat_abs a) (2 ^ 512)) [
+       yes tiny ↦ inl ((law a).0 tiny)
+     | no big ↦ inr ((law b).0 (grind_qf (big,h))) ]),
+     λ h. elim h [
+       inl x ↦ grind_qf ((law a).1 x)
+     | inr y ↦ grind_qf ((law b).1 y) ])
+
+abbrev pub asymmetric : D.Terms → Bool
+asymmetric [] = true
+asymmetric (p ∷ ps) = short p && asymmetric ps
+
+pub every : (ps : D.Terms) →
+    asymmetric ps ≡ true ↔ ((i : ℕ) → i < length ps → short (V.pair ps i) ≡ true)
+every [] = ((λ h i lt. absurd (omega only lt)),λ _. refl)
+every (p ∷ ps) =
+    ((λ h. all (grind_qf) ((every ps).0 (grind_qf))),
+     λ all₀. let first = all₀ 0 omega in
+        let later = (every ps).1 (λ i lt. all₀ (suc i) (omega only lt)) in
+        grind_qf (first,later))
+  where
+    all : short p ≡ true → ((i : ℕ) → i < length ps → short (V.pair ps i) ≡ true) →
+        (i : ℕ) → i < length (p ∷ ps) → short (V.pair (p ∷ ps) i) ≡ true
+    all hit others zero lt = hit
+    all hit others (suc i) lt = others i (omega only lt)
+
+abbrev pub Asymmetric : H.Matrix → ℕ → ℕ → U.Point → ℤ → Type 0
+Asymmetric X n i y d = (Small d ⊎ Small (X i n)) ×
+    ((j : ℕ) → i < j → j < n → (Small (X i j) ⊎ Small (y j)))
+
+pub layout : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) → i < n →
+    asymmetric (D.input X n i y d) ≡ true ↔ Asymmetric X n i y d
+layout X n i y d lt =
+    let ps = D.input X n i y d in
+    let len = D.size X n i y d lt in
+    let rhs = signed (X i n) d in
+    ((λ active. let ok = (every ps).0 active in
+        (swap (rhs.0 (ok 0 omega)),
+         λ j lo hi.
+           let t = j - i in
+           let p = (D.order X n i y d).1 t (omega only lo) (omega only (lo,hi)) ∙
+                   ap (λ k. (X i k,y k)) {y = j} (omega only lo) in
+           (signed (X i j) (y j)).0 (sym (ap short p) ∙ ok t (omega only (len,lo,hi))))),
+     λ small. (every ps).1 (complete small))
+  where
+    swap : {A B : Type 0} → (A ⊎ B) → (B ⊎ A)
+    swap (inl x) = inr x
+    swap (inr y) = inl y
+    complete : Asymmetric X n i y d → (k : ℕ) → k < length (D.input X n i y d) →
+        short (V.pair (D.input X n i y d) k) ≡ true
+    complete small zero hi = (signed (X i n) d).1 (swap small.0)
+    complete small (suc t) hi =
+        let good : suc t < n - i = omega only (hi,D.size X n i y d lt) in
+        ap short ((D.order X n i y d).1 (suc t) omega good) ∙
+        (signed (X i (i + suc t)) (y (i + suc t))).1 (small.1 (i + suc t) omega (omega only good))
+
+-- The padding may cost one extra word on the long side. A square
+-- of width at least 33 still costs at least twice the rectangle.
+pub half : (n w x y : ℕ) → 33 ≤ w → x ≤ suc w → y ≤ 16 →
+    2 * (n * x * y) ≤ n * w * w
+half n w x y lo hi small =
+    let square = N.mul-le-mul_left w lo in
+    let rectangle = N.mul-le-mul hi small in
+    let ok : 2 * (x * y) ≤ w * w = omega only (square,rectangle,lo) in
+    let bill = N.mul-le-mul_left n ok in
+    omega only (bill,N.mul_assoc n x y,N.mul_assoc n w w,N.mul_assoc n 2 (x * y),
+         N.mul_comm n 2,N.mul_assoc 2 n (x * y))
+
+pub cost : (ps : D.Terms) (k : ℕ) → length ps ≡ k → D.Permit ps k → asymmetric ps ≡ true →
+    let w = V.width ps in let work = k * T.wx ps * T.wy ps in
+    (33 ≤ w) × (w ≤ 64) × (T.wx ps ≤ suc w) × (T.wy ps ≤ 16) ×
+    (2 * work ≤ D.work k w) × (work ≤ 4096) × (T.gate ps D.limit 4096 ≡ true)
+cost ps k len old active =
+    let w = V.width ps in
+    let broad = (D.policy ps k).0 old in
+    let dim : w ≤ 64 = elim (dec_le w 64) [
+       yes ok ↦ ok
+     | no bad ↦ let lo : 65 ≤ w = omega only bad in
+                let over = N.mul-le-mul (N.mul-le-mul broad.0 lo) lo in
+                absurd (omega only (over,broad.2)) ] in
+    let sizes = T.sizes ps dim in
+    let thin = T.slim ps 16 omega (λ i lt. small (V.pair ps i) ((every ps).0 active i lt)) in
+    let slim : T.wy ps ≤ 16 = omega only (sizes.1,thin) in
+    let bound = half k w (T.wx ps) (T.wy ps) broad.1 sizes.0 slim in
+    let hit : k * T.wx ps * T.wy ps ≤ 4096 = omega only (bound,broad.2) in
+    let eq = ap (λ n. n * T.wx ps * T.wy ps) len in
+    (broad.1,dim,sizes.0,slim,bound,hit,(T.eligible ps D.limit 4096).1
+      (omega,omega,omega only (broad.0,len),omega only (old.0.1,len),
+       (D.upper 512 ps omega).0 (omega only dim),omega,omega,omega only (eq,hit)))
+  where
+    small : (p : V.Pair) → short p ≡ true →
+        ((nat_abs p.0 < 2 ^ (32 * 16)) ⊎ (nat_abs p.1 < 2 ^ (32 * 16)))
+    small (x,y) ok = elim ((signed x y).0 ok) [
+      inl left ↦ inl ((W.symmetric _ x).1 left)
+     | inr right ↦ inr ((W.symmetric _ y).1 right) ]
+
+abbrev pub install : D.Terms → Call → Call
+install ps call = record call { hint = asymmetric ps; quota = 4096 }
+
+pub dispatch : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (start cap : ℕ) (call : Call) → i < n →
+    let ps = D.input X n i y d in
+    let chosen = install ps call in
+    (D.Eligible ps (n - i) start cap call.square × Pick chosen) ↔
+    (D.Qualifies X n i y d × Asymmetric X n i y d × (start + (n - i) ≤ cap) ×
+      (call.square.enabled ≡ true) × (call.square.before ≡ false) × (call.enabled ≡ true))
+dispatch X n i y d start cap call lt =
+    let law = D.actual X n i y d lt in
+    let side = layout X n i y d lt in
+    ((λ h. (law.1 h.0.1.1,side.0 h.1.0,h.0.1.0,h.0.0.0,h.0.0.1,h.1.1)),
+     λ h. (((h.3,h.4),(h.2,law.0 h.0)),(side.1 h.1,h.5)))
+
+pub bounded : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ) →
+    let ps = D.input X n i y d in
+    let fee = (n - i) * T.wx ps * T.wy ps in
+    i < n → D.Qualifies X n i y d → Asymmetric X n i y d →
+    (2 * fee ≤ D.work (n - i) (V.width ps)) × (fee ≤ 4096) ×
+    (T.gate ps D.limit 4096 ≡ true)
+bounded X n i y d lt host shape =
+    let ps = D.input X n i y d in
+    let good = cost ps (n - i) (D.size X n i y d lt) ((D.actual X n i y d lt).0 host)
+                    ((layout X n i y d lt).1 shape) in
+    (good.4,good.5,good.6)
+
+-- Missing export on a chosen panel is a decline, regardless of any
+-- pending square receipt. Once marked unavailable, the next eligible
+-- row uses the original square branch and hence its original decoder.
+pub missing : (ps : D.Terms) (count start now cap : ℕ) (call : Call) →
+    Pick call → call.panel ≡ none →
+    propose ps count start now cap call ≡ none
+missing ps count start now cap call chosen empty =
+    exclusive ps count start now cap call chosen (absent (response ps call) (λ z hit.
+       let clean = (T.clean ps D.limit call.quota call.xs call.ys call.panel z).0 hit in
+       none-ne-some z (sym (ap (T.adapter ps D.limit call.quota) empty) ∙ clean.2)))
+
+pub disabled : (ps : D.Terms) (count start now cap : ℕ) (call : Call) →
+    call.enabled ≡ false →
+    propose ps count start now cap call ≡ D.propose ps count start now cap call.square
+disabled ps count start now cap call off =
+    priority ps count start now cap call (response ps call) (λ h. grind_qf (off,h.1))
+
+-- The outer guard is still decisive, even for an otherwise small,
+-- highly asymmetric row that the stand-alone adapter could process.
+pub filtered : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (start now cap : ℕ) (call : Call) → i < n → ¬ D.Qualifies X n i y d →
+    propose (D.input X n i y d) (n - i) start now cap call ≡ none
+filtered X n i y d start now cap call lt bad =
+    declined (D.input X n i y d) (n - i) start now cap call
+      (λ old fresh. bad ((D.actual X n i y d lt).1 old.1.1))
+
+-- Under the signed tests of the actual row and with unchanged inputs,
+-- the gate and nonzero result code follow from the caller's workspace
+-- lengths and the Rattle contract. The original numerator is committed
+-- exactly when every ordered prefix fits and can be paid.
+pub production-row : (X : H.Matrix) (n i : ℕ) (y : U.Point) (d : ℤ)
+    (used cap : ℕ) (call : Call) (q : V.Reply) (w0 a0 n0 w1 n1 : V.Vec) →
+    let ps = D.input X n i y d in
+    i < n → D.Qualifies X n i y d → Asymmetric X n i y d →
+    call.square.enabled ≡ true → call.square.before ≡ false → call.square.after ≡ false →
+    call.enabled ≡ true → call.panel ≡ some q → call.xs ≡ T.packX ps → call.ys ≡ T.packY ps →
+    q.now ≡ ps → q.signs ≡ V.tags ps →
+    length w0 ≡ T.span ps + 1 → length a0 ≡ T.span ps + 1 → length n0 ≡ T.span ps + 2 →
+    T.Contract (T.packX ps) (T.packY ps) (V.tags ps) w0 a0 n0 w1 q.acc n1 (T.wx ps) (T.wy ps) q.code →
+    (q.code ≢ 0) × V.Canonical q × (V.read q ≡ B.amount X n i y d) ×
+    ((propose ps (n - i) used used cap (install ps call) ≡ some (B.amount X n i y d)) ↔
+       ((k : ℕ) → 0 < k → k ≤ length ps → D.Pass ps used cap k))
+production-row X n i y d used cap call q w0 a0 n0 w1 n1 lt host shape live free fresh
+       on raw hx hy current signs hw ha hn contract =
+    let ps = D.input X n i y d in
+    let h = issued X n i y d used cap (install ps call) q w0 a0 n0 w1 n1 lt
+           ((D.actual X n i y d lt).0 host) (((layout X n i y d lt).1 shape),on)
+           live free fresh raw hx hy (bounded X n i y d lt host shape).2
+           current signs hw ha hn contract in
+    let ok = affordable X n i y d used cap lt in
+    (h.0,h.1,h.2,((λ hit. ok.0 (h.3.0 hit)),λ good. h.3.1 (ok.1 good)))
+
+-- Descend once per row. The caller may choose a different hint, word
+-- budget or receipt for every row, ordered vector and starting ledger.
+abbrev pub Schedule : Type 0
+Schedule = ℕ → D.Terms → ℕ → Call
+
+abbrev pub production : Schedule → Schedule
+production plan i ps used = install ps (plan i ps used)
+
+abbrev pub prior : Schedule → D.Schedule
+prior plan i ps used = (plan i ps used).square
+
+abbrev pub run : Schedule → H.Matrix → ℕ → ℤ → ℕ → U.Point → ℕ → ℕ → Bool → B.Calls → B.Stage
+run plan X n d zero y used cap b calls = (used,false,some y)
+run plan X n d (suc i) y used cap b calls =
+    let call = plan i (D.input X n i y d) used in
+    B.follow (row X n i y d used cap b calls call)
+      (λ k q. run plan X n d i (B.put y i q) k cap b calls)
+
+pub sequence : (plan : Schedule) (X : H.Matrix) (n : ℕ) (d : ℤ) (k : ℕ)
+    (y : U.Point) (used cap : ℕ) (b : Bool) (calls : B.Calls) → k ≤ n →
+    run plan X n d k y used cap b calls ≡ D.run (prior plan) X n d k y used cap b calls
+sequence plan X n d zero y used cap b calls le = refl
+sequence plan X n d (suc i) y used cap b calls le =
+    let call = plan i (D.input X n i y d) used in
+    let next : ℕ → ℤ → B.Stage = λ k q. run plan X n d i (B.put y i q) k cap b calls in
+    let old : ℕ → ℤ → B.Stage = λ k q. D.run (prior plan) X n d i (B.put y i q) k cap b calls in
+    ap (λ v. B.follow v next) (row-same X n i y d used cap b calls call (omega only le)) ∙
+    continue (D.row X n i y d used cap b calls call.square) next old
+       (λ k q. sequence plan X n d i (B.put y i q) k cap b calls (omega only le))
+  where
+    continue : (v : C.Invoice) (f g : ℕ → ℤ → B.Stage) →
+        ((k : ℕ) (q : ℤ) → f k q ≡ g k q) → B.follow v f ≡ B.follow v g
+    continue (k,e,none) f g eq = refl
+    continue (k,e,some q) f g eq = eq k q
+
+abbrev pub back : Schedule → H.Matrix → ℕ → ℕ → ℕ → Bool → B.Calls → B.Result
+back plan X zero used cap b calls = (used,false,some ((λ _. 𝟘),𝟙))
+back plan X (suc i) used cap b calls =
+    let d = X i i in
+    ite (Z.ℤ_discrete d 𝟘) (used,false,none)
+       (B.finish d (run plan X (suc i) d i (B.initial X i) used cap b calls))
+
+abbrev pub after : Schedule → ℕ → ℕ → Bool → B.Calls → H.Report → B.Result
+after plan n cap b calls (used,e,none) = (used,e,none)
+after plan n cap b calls (used,e,some X) = back plan X n used cap b calls
+
+abbrev pub solve : Schedule → H.Policy → ℕ → H.Matrix → ℕ → ℕ → Bool → B.Calls → B.Result
+solve plan how n X used cap b calls =
+    after plan n cap b calls (U.result how n X used cap)
+
+pub unchanged-solve : (plan : Schedule) (how : H.Policy) (n : ℕ) (X : H.Matrix)
+    (used cap : ℕ) (b : Bool) (calls : B.Calls) →
+    solve plan how n X used cap b calls ≡ D.solve (prior plan) how n X used cap b calls
+unchanged-solve plan how n X used cap b calls = agree n (U.result how n X used cap)
+  where
+    agree : (m : ℕ) (v : H.Report) →
+        after plan m cap b calls v ≡ D.after (prior plan) m cap b calls v
+    agree m (k,e,none) = refl
+    agree zero (k,e,some Y) = refl
+    agree (suc i) (k,e,some Y) =
+        let d = Y i i in
+        ap (λ v. ite (Z.ℤ_discrete d 𝟘) (k,false,none) (B.finish d v))
+           (sequence plan Y (suc i) d i (B.initial Y i) k cap b calls omega)
+
+pub independent : (left right : Schedule) (how : H.Policy) (n : ℕ) (X : H.Matrix)
+    (used cap : ℕ) (b : Bool) (calls : B.Calls) →
+    solve left how n X used cap b calls ≡ solve right how n X used cap b calls
+independent left right how n X used cap b calls =
+    unchanged-solve left how n X used cap b calls ∙
+    D.solve-same (prior left) how n X used cap b calls ∙
+    sym (D.solve-same (prior right) how n X used cap b calls) ∙
+    sym (unchanged-solve right how n X used cap b calls)
+
+pub fallback : (plan : Schedule) (how : H.Policy) (old : C.Samples) (n : ℕ) (X : H.Matrix)
+    (used cap : ℕ) (calls original : B.Calls) →
+    solve (production plan) how n X used cap true calls ≡ B.baseline old n X used cap original
+fallback plan how old n X used cap calls original =
+    unchanged-solve (production plan) how n X used cap true calls ∙
+    D.fallback (prior (production plan)) how old n X used cap calls original
+
+pub original : (plan : Schedule) (how : H.Policy) (old : C.Samples)
+    (n : ℕ) (X : H.Matrix) (used cap : ℕ) (b : Bool) (calls : B.Calls) (a : B.Answer) →
+    let r = solve plan how n X used cap b calls in
+    U.Bounded X n → used ≤ cap → r.2 ≡ some a →
+    B.Good X n a × (r.0 ≡ used + C.fee n) × (r.0 ≤ cap) × (r.1 ≡ false)
+original plan how old n X used cap b calls a bounded₀ room found =
+    let e = unchanged-solve plan how n X used cap b calls in
+    let good = D.original (prior plan) how old n X used cap b calls a bounded₀ room
+                (sym (ap (λ v. v.2) e) ∙ found) in
+    (good.0,ap (λ v. v.0) e ∙ good.1,subst (◌≤ cap) (sym (ap (λ v. v.0) e)) good.2,
+      ap (λ v. v.1) e ∙ good.3)
+
+-- Count attempted work even for declined replies. The same single
+-- visit is either a square charge or a rectangular charge. Thus even
+-- *twice* the latter fits together with the squares in the old bound.
+abbrev pub charges : D.Terms → ℕ → ℕ → ℕ → Call → ℕ × ℕ
+charges ps k used cap call =
+    ite (ready ps k used cap call)
+      (ite (pick call) (0,k * T.wx ps * T.wy ps) (D.work k (V.width ps),0))
+      (0,0)
+
+abbrev pub receipt : Schedule → H.Matrix → ℕ → ℤ → ℕ → ℕ → Option (U.Point × ℕ) → ℕ × ℕ
+receipt plan X n d cap k none = (0,0)
+receipt plan X n d cap k (some (y,used)) =
+    let i = n - k in let ps = D.input X n i y d in
+    charges ps k used cap (production plan i ps used)
+
+pub local : (ps : D.Terms) (k used cap : ℕ) (call : Call) → length ps ≡ k →
+    let fee = charges ps k used cap (install ps call) in
+    fee.0 + 2 * fee.1 ≤ D.effort k (D.visit ps k used cap call.square)
+local ps k used cap call len =
+    let chosen = install ps call in
+    let on = ready ps k used cap chosen in
+    let wide : ℕ × ℕ = (0,k * T.wx ps * T.wy ps) in let old : ℕ × ℕ = (D.work k (V.width ps),0) in
+    let prices = ite (pick chosen) wide old in
+    let charge : (ℕ × ℕ) → ℕ = λ v. v.0 + 2 * v.1 in
+    elim (ready ps k used cap chosen) [
+        no off ↦
+          let a = ap charge (if_neg on off prices (0,0)) in
+          let b = ap (D.effort k) (if_neg on off (some ps) none) in
+          omega only (a,b)
+      | yes accepted ↦
+          let a = if_pos on accepted prices (0,0) in
+          let b = ap (D.effort k) (if_pos on accepted (some ps) none) in
+          elim (pick chosen) [
+            no square ↦ omega only (ap charge (a ∙ if_neg (pick chosen) square wide old),b)
+          | yes rect ↦ omega only (ap charge (a ∙ if_pos (pick chosen) rect wide old),b,
+                             (cost ps k len accepted.1.1 rect.0).4) ] ]
+
+totals : (x : ℕ → ℕ × ℕ) (y : ℕ → ℕ) (n : ℕ) →
+    ((k : ℕ) → 0 < k → k ≤ n → (x k).0 + 2 * (x k).1 ≤ y k) →
+    D.sum (λ k. (x k).0) n + 2 * D.sum (λ k. (x k).1) n ≤ D.sum y n
+totals x y zero le = omega
+totals x y (suc n) le =
+    let before = totals x y n (λ k lo hi. le k lo (omega only hi)) in
+    omega only (before,le (suc n) omega omega)
+
+pub back-work : (plan : Schedule) (X : H.Matrix) (n : ℕ) (d : ℤ) (cap : ℕ) (log : D.History) →
+    let old = λ (k : ℕ). D.request (prior plan) X n d cap k (log (n - k)) in
+    let bill = λ (k : ℕ). receipt plan X n d cap k (log (n - k)) in
+    let sq = D.sum (λ k. (bill k).0) n in
+    let rect = D.sum (λ k. (bill k).1) n in
+    (D.sum (λ k. D.visits k (old k)) n ≤ 6) ×
+    (sq + 2 * rect ≤ D.sum (λ k. D.effort k (old k)) n) ×
+    (sq + 2 * rect ≤ 48272) × (rect ≤ 24136)
+back-work plan X n d cap log =
+    let old = λ (k : ℕ). D.request (prior plan) X n d cap k (log (n - k)) in
+    let bill = λ (k : ℕ). receipt plan X n d cap k (log (n - k)) in
+    let sum = totals bill (λ k. D.effort k (old k)) n
+               (λ k lo hi. check k lo hi (log (n - k))) in
+    let bound = D.back-work (prior plan) X n d cap log in
+    (bound.0,sum,omega only (sum,bound.1),omega only (sum,bound.1))
+  where
+    check : (k : ℕ) → 0 < k → k ≤ n → (v : Option (U.Point × ℕ)) →
+        let p = receipt plan X n d cap k v in
+        p.0 + 2 * p.1 ≤ D.effort k (D.request (prior plan) X n d cap k v)
+    check k pos le none = omega
+    check k pos le (some (y,used)) =
+        let i = n - k in let ps = D.input X n i y d in
+        local ps k used cap (plan i ps used) (D.size X n i y d (omega only (pos,le)) ∙ omega only le)
+
+-- A two-product row at the inclusive large-operand threshold. Moving
+-- the other factor up by one unit keeps the old eligibility but flips
+-- the rectangle decision. The two products cancel. With only one unit
+-- of room the debit still fails on the second term.
+abbrev sample : ℤ → H.Matrix
+sample d zero j = of_nat (2 ^ 1024)
+sample d (suc i) zero = 𝟘
+sample d (suc i) (suc j) = d
+
+pub boundary : (call : Call) →
+    let a = of_nat (2 ^ 512 - 1) in let b = of_nat (2 ^ 512) in
+    let X = sample a in let Y = sample b in
+    let y : U.Point = λ _. a in
+    let ps = D.input X 2 0 y a in
+    D.Qualifies X 2 0 y a × Asymmetric X 2 0 y a ×
+    (T.gate ps D.limit 4096 ≡ true) ×
+    D.Qualifies Y 2 0 (λ _. b) b × (¬ Asymmetric Y 2 0 (λ _. b) b) ×
+    (dot X 2 0 y a 0 0 1 call ≡ (2,true,none)) ×
+    (dot X 2 0 y a 0 0 2 call ≡ (2,false,some 𝟘))
+boundary call =
+    let a = of_nat (2 ^ 512 - 1) in let b = of_nat (2 ^ 512) in
+    let x = of_nat (2 ^ 1024) in let X = sample a in
+    let y : U.Point = λ _. a in
+    let host = outer (2 ^ 512 - 1) omega in
+    let tiny : Small a = (W.symmetric _ a).0 (omega only (Z.nat_abs-of_nat (2 ^ 512 - 1))) in
+    let both : Asymmetric X 2 0 y a = (inl tiny,λ j l h. inr tiny) in
+    let dist : B.Fits (x *ᶻ a) = omega only (
+       Z.nat_abs-of_nat ((2 ^ 1024) * (2 ^ 512 - 1)),
+       ap nat_abs (Z.of_nat-mul (2 ^ 1024) (2 ^ 512 - 1))) in
+    let legal : B.Safe X 0 y 1 1 (x *ᶻ a) = (dist,omega Z.linear) in
+    (host,both,(bounded X 2 0 y a omega host both).2,
+     outer (2 ^ 512) omega,(λ h. elim h.0 [
+        inl u ↦ absurd (omega only ((W.symmetric _ b).1 u,Z.nat_abs-of_nat (2 ^ 512)))
+      | inr v ↦ absurd (omega only ((W.symmetric _ x).1 v,Z.nat_abs-of_nat (2 ^ 1024))) ]),
+     equivalence X 2 0 y a 0 0 1 call omega ∙
+       if_pos (B.test (x *ᶻ a) 0 1) (omega,dist) _ _ ∙
+       B.next-failure X 0 y 2 0 (B.step X 0 y 1 (x *ᶻ a)) 1 1 (λ h. omega only h.0),
+     equivalence X 2 0 y a 0 0 2 call omega ∙ B.paid X 0 y 1 1 (x *ᶻ a) 0 2 omega legal ∙
+       ap (λ v. (2,false,some v)) (omega Z.linear))
+  where
+    outer : (k : ℕ) → k ≤ 2 ^ 512 → D.Qualifies (sample (of_nat k)) 2 0 (λ _. of_nat k) (of_nat k)
+    outer k hi =
+        let inD : D.Inside 2 (of_nat k) = (W.symmetric _ _).0
+                 (omega only (hi,Z.nat_abs-of_nat k)) in
+        let inX : D.Inside 2 (of_nat (2 ^ 1024)) = (W.symmetric _ _).0
+                 (omega only (Z.nat_abs-of_nat (2 ^ 1024))) in
+        (omega,omega,inD,inX,λ j lo up. (inX,inD),
+          inl (inl (omega only (Z.nat_abs-of_nat (2 ^ 1024)))))

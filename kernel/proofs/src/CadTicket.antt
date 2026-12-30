@@ -1,0 +1,731 @@
+-- Section memoization is local to one continuousCad call. Coordinates
+-- and tickets are in forward order. The key 0 denotes last = -1, not
+-- an array access. Positive keys are one more than the axis number.
+use CadSectionSpec as R
+use CadPlanSpec as Plan
+use Flow.CadPlanChecked as P
+use Flow.CadSpecialization as S
+use Flow.CadSectionSources as W
+use Flow.CadSectionChecked as D
+use Flow.CadFront as F
+use Flow.CadObjectiveBounds as O
+from Flow.GlobalAttainment use Listed
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌ as ◌+ₙ◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Decide use dec_lt
+from native.List use length, take, set, get_or, get_or-set_same, get_or-set-ne,
+    length-set, length-append, length-take_of_le, get_or-append, get_or-append_right,
+    get_or-take, replicate, length-map, get_or-map
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘, ◌+◌, ◌*◌
+from reals.Field.FieldLaws use mul_comm, mul_assoc, mul-one, one-mul
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from native.Bool use eqb, ltb, ltb-eq-true_iff, ltb-eq-false_iff, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Option use Option
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, map
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+-- Characterize the actual loop over sparse axes by its least upper bound.
+-- An occurrence at the current coordinate influences the section degree
+-- but cannot participate in a prefix ticket.
+abbrev pub Span : ℕ → ℕ → List ℕ → ℕ → ℕ → Type 0
+Span d k xs start count = (i : ℕ) → i < count →
+    let x = get_or xs (start +ₙ i) 0 in x < d → suc x ≤ k
+
+step : (d k x : ℕ) (p : ℕ × Bool) →
+    (R.add d x p).0 ≤ k ↔ (p.0 ≤ k) × (x < d → suc x ≤ k)
+step d k x p = (λ h. (grind_qf,λ lt. grind_qf),λ h. grind_qf)
+
+pub scan : (d k : ℕ) (xs : List ℕ) (start count : ℕ) →
+    (R.scan d xs start count).0 ≤ k ↔ Span d k xs start count
+scan d k xs start zero = (λ _ i lt. absurd omega,λ _. omega)
+scan d k xs start (suc n) =
+    let prev = scan d k xs start n in
+    let z = step d k (get_or xs (start +ₙ n) 0) (R.scan d xs start n) in
+    (λ h i lt. elim (dec_lt i n) [
+       yes l ↦ prev.0 (z.0 h).0 i l
+     | no ge ↦ let eq : i ≡ n = omega in rw eq (z.0 h).1 ],
+     λ h. z.1 (prev.1 (λ i lt. h i omega),h n omega))
+
+pub bounded : (d : ℕ) (xs : List ℕ) (start count : ℕ) →
+    (R.scan d xs start count).0 ≤ d
+bounded d xs start count = (scan d d xs start count).1 (λ i lt h. h)
+
+-- Same enumeration as the adapter, including duplicates and any
+-- original zero-padded exponent vectors longer than depth + 1.
+abbrev pub positions : ℕ → List ℕ → List ℕ
+positions j [] = []
+positions j (zero ∷ es) = positions (suc j) es
+positions j (suc e ∷ es) = j ∷ positions (suc j) es
+
+abbrev pub axes : S.Sparse → List ℕ
+axes [] = []
+axes (m ∷ ms) = positions 0 m.1 ++ axes ms
+
+abbrev pub Bound : ℕ → ℕ → List ℕ → Type 0
+Bound d k js = (i : ℕ) → Listed js i → i < d → suc i ≤ k
+
+member : (xs : List ℕ) (x : ℕ) → Listed xs x →
+    (i : ℕ) × (i < length xs) × (get_or xs i 0 ≡ x)
+member [] x h = absurd h
+member (a ∷ xs) x (inl e) = (0,omega,sym e)
+member (a ∷ xs) x (inr h) =
+    let w = member xs x h in (suc w.0,omega only w.1,w.2)
+
+segment : (d k : ℕ) (before js after : List ℕ) →
+    Span d k (before ++ (js ++ after)) (length before) (length js) → Bound d k js
+segment d k before js after h j at lt =
+    let i = member js j at in
+    let t = length before +ₙ i.0 in
+    let ind : t - length before ≡ i.0 = omega in
+    let e = get_or-append_right before (js ++ after) 0 t omega
+      ∙ ap (λ r. get_or (js ++ after) r 0) ind
+      ∙ get_or-append js after 0 i.0 i.1 ∙ i.2 in
+    subst (λ u. u < d → suc u ≤ k) e (h i.0 i.1) lt
+
+abbrev pub Slice : List ℕ → List ℕ → ℕ → S.Sparse → Type 0
+Slice xs ends i p =
+    (before : List ℕ) × (after : List ℕ) ×
+       (xs ≡ before ++ (axes p ++ after)) ×
+       (R.start ends i ≡ length before) ×
+       (get_or ends i 0 ≡ length before +ₙ length (axes p))
+
+pub planned : (d : ℕ) (xs ends kinds : List ℕ) (out : List (ℕ × ℕ)) →
+    R.Plan d xs ends kinds out → (i : ℕ) → i < length kinds →
+    (p : S.Sparse) → Slice xs ends i p →
+    let key = (get_or out i (0,0)).1 in (key ≤ d) × Bound d key (axes p)
+planned d xs ends kinds out plan i lt p slice =
+    let start = R.start ends i in let count = get_or ends i 0 - start in
+    let key = (get_or out i (0,0)).1 in
+    let e : key ≡ (R.scan d xs start count).0 = ap (λ pair. pair.1) (plan.3 i lt).3 in
+    let span = (scan d key xs start count).0 (omega only e) in
+    let len : count ≡ length (axes p) = omega only (slice.3,slice.4) in
+    (omega only (e,bounded d xs start count),
+     segment d key slice.0 (axes p) slice.1
+        (subst (λ r. Span d key r (length slice.0) (length (axes p))) slice.2
+          (subst (λ r. Span d key xs r (length (axes p))) slice.3
+            (subst (Span d key xs start) len span))))
+
+-- A ticket array has one slot per possible level. Its unused suffix is
+-- intentionally *not* truncated. Only the coordinates are popped.
+abbrev pub State : Type 1
+State = ℕ × List ℕ × List ℝ
+
+abbrev pub Safe : State → Type 0
+Safe s = (length s.2 ≤ length s.1) × ((i : ℕ) → i < length s.2 →
+    (0 < get_or s.1 i 0) × (get_or s.1 i 0 ≤ s.0))
+
+abbrev pub initial : ℕ → State
+initial lim = (0,replicate lim 0,[])
+
+pub start : (lim : ℕ) → Safe (initial lim)
+start lim = (omega,λ i lt. absurd omega)
+
+abbrev pub push : State → ℕ → ℝ → State
+push s i x = (suc s.0,set s.1 i (suc s.0),take i s.2 ++ (x ∷ []))
+
+pub pushed : (s : State) (i : ℕ) (x : ℝ) → i ≤ length s.2 → i < length s.1 →
+    let t = push s i x in
+    (length t.1 ≡ length s.1) × (length t.2 ≡ suc i) ×
+    (get_or t.1 i 0 ≡ suc s.0) × (get_or t.2 i 𝟘 ≡ x) ×
+    ((j : ℕ) → j < i → (get_or t.1 j 0 ≡ get_or s.1 j 0) × (get_or t.2 j 𝟘 ≡ get_or s.2 j 𝟘))
+pushed s i x depth space =
+    let l = length-take_of_le i s.2 depth in
+    let z : i - length (take i s.2) ≡ 0 = omega only l in
+    (length-set s.1 i (suc s.0),length-append (take i s.2) (x ∷ []) ∙ rw l omega,
+     get_or-set_same s.1 i (suc s.0) 0 space,
+     get_or-append_right (take i s.2) (x ∷ []) 𝟘 i (omega only l) ∙ rw z refl,
+     λ j lt. (get_or-set-ne s.1 i j (suc s.0) 0 (λ e. omega only (e,lt)),
+        get_or-append (take i s.2) (x ∷ []) 𝟘 j (omega only (l,lt)) ∙ get_or-take i s.2 j 𝟘 lt))
+
+pub data Walk : State → State → Type 1 where
+  stay : (s : State) → Walk s s
+  visit : {s t : State} → Walk s t → (i : ℕ) (x : ℝ) →
+      i ≤ length t.2 → i < length t.1 → Walk s (push t i x)
+
+pub safe : {s t : State} → Walk s t → Safe s → Safe t
+safe (stay s) h = h
+safe (visit {t = t} walk i x depth space) h =
+    let p = pushed t i x depth space in let prev = safe walk h in
+    (omega only (space,p.0,p.1),λ j lt. elim (dec_lt j i) [
+       yes l ↦ let b = prev.1 j (omega only (l,depth)) in
+         rw (p.4 j l).0 (b.0,omega only b.1)
+     | no ge ↦ let eq : j ≡ i = omega only (lt,p.1,ge) in rw (eq,p.2) (omega,omega) ])
+
+-- The dimension bound and legal pop depth are consequences of the
+-- scheduler's actual success result. No assumption about which sibling
+-- was selected, or whether a root value was encountered earlier.
+take-bound : (n : ℕ) (xs : List ℕ) → length (take n xs) ≤ length xs
+take-bound zero xs = omega
+take-bound (suc n) [] = omega
+take-bound (suc n) (x ∷ xs) = omega only (take-bound n xs)
+
+pub scheduled : {s t : State} → Walk s t → (ss path : List ℕ) →
+    length path ≡ length t.2 → (cap action i j : ℕ) →
+    Plan.schedule ss path (length t.1) t.0 cap action ≡ (1,i,j) →
+    (x : ℝ) → (Walk s (push t i x)) ×
+       (length (P.push path i j) ≡ length (push t i x).2) ×
+       (get_or (push t i x).1 i 0 ≡ suc t.0) × (suc t.0 ≤ cap)
+scheduled {t = t} w ss path same cap action i j step x =
+    let p = P.advance ss path (length t.1) t.0 cap action i j step in
+    let b = length-append (take i path) (j ∷ []) in
+    let bound : i ≤ length t.2 = omega only (p.4,b,take-bound i path,same) in
+    let v = pushed t i x bound p.2 in
+    (visit w i x bound p.2,p.4 ∙ sym v.1,v.2,p.0)
+
+abbrev pub Same : List ℝ → List ℝ → ℕ → Type 1
+Same xs ys n = (j : ℕ) → j < n → get_or xs j 𝟘 ≡ get_or ys j 𝟘
+
+-- A live slot carrying an old ticket must have survived every pop.
+-- In particular a stale slot at that depth cannot become live again
+-- without first receiving a ticket newer than the saved node count.
+pub ancestor : {s t : State} → Walk s t →
+    (s.0 ≤ t.0) × ((i : ℕ) → i < length t.2 → get_or t.1 i 0 ≤ s.0 →
+        (i < length s.2) × (get_or s.1 i 0 ≡ get_or t.1 i 0) × Same s.2 t.2 (suc i))
+ancestor (stay s) = (omega,λ i lt old. (lt,refl,λ j l. refl))
+ancestor (visit {t = t} walk i x depth space) =
+    let prev = ancestor walk in let p = pushed t i x depth space in
+    (omega only prev.0,λ k lt old. elim (dec_lt k i) [
+       yes l ↦ let e = (p.4 k l).0 in
+          let a = prev.1 k (omega only (l,depth)) (omega only (old,e)) in
+          (a.0,a.1 ∙ sym e,λ j b. a.2 j b ∙ sym (p.4 j (omega only (l,b))).1)
+     | no ge ↦ let eq : k ≡ i = omega only (lt,p.1,ge) in
+          let f = ap (λ j. get_or (push t i x).1 j 0) eq ∙ p.2 in
+          absurd (omega only (f,prev.0,old)) ])
+
+abbrev pub ticket : State → ℕ → ℕ
+ticket s zero = 0
+ticket s (suc i) = get_or s.1 i 0
+
+abbrev pub Match : State → State → ℕ → Type 0
+Match s t k = (length s.2 ≡ length t.2) × (ticket s k ≡ ticket t k)
+
+pub prefix : {s t : State} → Walk s t → Safe s →
+    (k : ℕ) → k ≤ length s.2 → Match s t k → Same s.2 t.2 k
+prefix w h zero bound hit = λ j lt. absurd omega
+prefix w h (suc i) bound hit =
+    let lim = (h.1 i bound).1 in
+    ((ancestor w).1 i (omega only (bound,hit.0)) (omega only (lim,hit.1))).2
+
+-- The TypeScript specialization reads exactly the first d exponents
+-- and exponent d. This definition also handles a just-closed equation
+-- with trailing zero coordinates left in the original dense vector.
+abbrev pub collect : ℕ → S.Sparse → S.Univariate
+collect d [] = []
+collect d (m ∷ ms) = S.insert (get_or m.1 d 0) (m.0,take d m.1) (collect d ms)
+
+abbrev pub section : ℕ → S.Sparse → List ℝ → S.Poly
+section d p xs = S.specialize (collect d p) xs
+
+divide : (es : List ℕ) (xs : List ℝ) → S.Shape es xs →
+    (take (length xs) es,get_or es (length xs) 0) ≡ S.split es
+divide [] xs h = absurd h
+divide (d ∷ []) [] h = refl
+divide (d ∷ []) (x ∷ xs) h = absurd h
+divide (e ∷ d ∷ es) [] h = absurd h
+divide (e ∷ d ∷ es) (x ∷ xs) h =
+    ap (λ a. (e ∷ a.0,a.1)) (divide (d ∷ es) xs h)
+
+pub collect-law : (p : S.Sparse) (xs : List ℝ) → S.Arity p xs → collect (length xs) p ≡ S.collect p
+collect-law [] xs h = refl
+collect-law (m ∷ ms) xs h =
+    ap₂ (λ a b. S.insert a.1 (m.0,a.0) b) (divide m.1 xs h.0) (collect-law ms xs h.1)
+
+front : (a b : List ℕ) (i : ℕ) → Listed a i → Listed (a ++ b) i
+front [] b i h = absurd h
+front (x ∷ a) b i (inl e) = inl e
+front (x ∷ a) b i (inr h) = inr (front a b i h)
+
+back : (a b : List ℕ) (i : ℕ) → Listed b i → Listed (a ++ b) i
+back [] b i h = h
+back (x ∷ a) b i h = inr (back a b i h)
+
+abbrev Agrees : ℕ → ℕ → List ℝ → List ℝ → Type 1
+Agrees base k xs ys = (i : ℕ) → base +ₙ i < k → get_or xs i 𝟘 ≡ get_or ys i 𝟘
+
+-- At exponent zero the coordinate itself need not agree. At positive
+-- exponent the sparse scan bound supplies the needed strict inequality.
+pub monomial : (es : List ℕ) (base d k : ℕ) (xs ys : List ℝ) →
+    length xs ≡ d → length ys ≡ d → Bound (base +ₙ d) k (positions base es) →
+    Agrees base k xs ys → S.monomial (take d es) xs ≡ S.monomial (take d es) ys
+monomial es base zero k xs ys sx sy bound agree = refl
+monomial [] base (suc d) k xs ys sx sy bound agree = refl
+monomial (e ∷ es) base (suc d) k [] ys sx sy bound agree = absurd omega
+monomial (e ∷ es) base (suc d) k (x ∷ xs) [] sx sy bound agree = absurd omega
+monomial (zero ∷ es) base (suc d) k (x ∷ xs) (y ∷ ys) sx sy bound agree =
+    ap (S.power x 0 *◌) (monomial es (suc base) d k xs ys omega omega
+      (λ i h lt. bound i h omega) (λ i h. agree (suc i) omega))
+monomial (suc e ∷ es) base (suc d) k (x ∷ xs) (y ∷ ys) sx sy bound agree =
+    let a = bound base (inl refl) omega in
+    let same : x ≡ y = agree 0 (omega only a) in
+    ap₂ ◌*◌ (ap (λ z. S.power z (suc e)) same) (monomial es (suc base) d k xs ys omega omega
+      (λ i h lt. bound i (inr h) omega) (λ i h. agree (suc i) omega))
+
+head : List ℝ → ℝ
+head [] = 𝟘
+head (x ∷ xs) = x
+
+tail : List ℝ → List ℝ
+tail [] = []
+tail (x ∷ xs) = xs
+
+insert : (j : ℕ) (m : S.Term) (other : List ℕ) (p q : S.Univariate) (xs ys : List ℝ) →
+    S.monomial m.1 xs ≡ S.monomial other ys → S.specialize p xs ≡ S.specialize q ys →
+    S.specialize (S.insert j m p) xs ≡ S.specialize (S.insert j (m.0,other) q) ys
+unfolding head tail
+insert j m other [] (b ∷ q) xs ys same h = absurd (omega only (ap length h))
+insert j m other (a ∷ p) [] xs ys same h = absurd (omega only (ap length h))
+insert zero m other [] [] xs ys same h = ap (λ t. (S.embed m.0 * t + 𝟘) ∷ []) same
+insert zero m other (a ∷ p) (b ∷ q) xs ys same h =
+    λ i. (S.embed m.0 * same i + head (h i)) ∷ tail (h i)
+insert (suc j) m other [] [] xs ys same h = ap (𝟘 ∷◌) (insert j m other [] [] xs ys same h)
+insert (suc j) m other (a ∷ p) (b ∷ q) xs ys same h =
+    ap₂ ◌∷◌ (ap head h) (insert j m other p q xs ys same (ap tail h))
+
+pub coefficients : (d k : ℕ) (p : S.Sparse) (xs ys : List ℝ) →
+    length xs ≡ d → length ys ≡ d → Bound d k (axes p) → Same xs ys k →
+    section d p xs ≡ section d p ys
+coefficients d k [] xs ys sx sy bound same = refl
+coefficients d k (m ∷ ms) xs ys sx sy bound same =
+    let active = positions 0 m.1 in
+    let h = monomial m.1 0 d k xs ys sx sy
+        (λ i at lt. bound i (front active (axes ms) i at) omega)
+        (λ i lt. same i omega) in
+    insert (get_or m.1 d 0) (m.0,take d m.1) (take d m.1) (collect d ms) (collect d ms) xs ys h
+       (coefficients d k ms xs ys sx sy
+          (λ i at lt. bound i (back active (axes ms) i at) lt) same)
+
+mod _ {s t : State} (walk : Walk s t) (valid : Safe s) (p : S.Sparse) (k : ℕ)
+      (key : (k ≤ length s.2) × Bound (length s.2) k (axes p))
+      (hit : Match s t k) where
+  pub reuse : section (length s.2) p s.2 ≡ section (length t.2) p t.2
+  reuse =
+      coefficients (length s.2) k p s.2 t.2 refl (sym hit.0) key.1 (prefix walk valid k key.0 hit)
+        ∙ ap (λ d. section d p t.2) hit.0
+
+  pub ordinary : S.Arity p s.2 →
+      S.specialize (S.collect p) s.2 ≡ S.specialize (S.collect p) t.2
+  ordinary arity =
+      let e = collect-law p s.2 arity in
+      ap (λ a. S.specialize a s.2) (sym e) ∙ reuse
+        ∙ ap (λ a. S.specialize a t.2) (sym (ap (λ d. collect d p) hit.0) ∙ e)
+
+  -- Transfer a real root certificate, not just its number of roots.
+  -- In particular none and some [] remain distinct under reuse.
+  pub answer : (roots : Option (List ℝ)) →
+      W.Answer (section (length s.2) p s.2) roots →
+      W.Answer (section (length t.2) p t.2) roots
+  answer roots h = subst (λ u. W.Answer u roots) reuse h
+
+  pub carry : (Q : S.Poly → Type 1) → S.Arity p s.2 →
+      Q (S.specialize (S.collect p) s.2) → Q (S.specialize (S.collect p) t.2)
+  carry Q arity h = subst Q (ordinary arity) h
+
+-- Prove that every successfully emitted positive key was seen in this
+-- exact row. The adapter independently checks this and the upper bound
+-- before saving the plan. Duplicate axis indices are harmless.
+pub seen : (d : ℕ) (xs : List ℕ) (l n : ℕ) → 0 < (R.scan d xs l n).0 →
+    (i : ℕ) × (i < n) × (suc (get_or xs (l +ₙ i) 0) ≡ (R.scan d xs l n).0)
+seen d xs l zero hit = absurd omega
+seen d xs l (suc n) hit =
+    let p = R.scan d xs l n in let x = get_or xs (l +ₙ n) 0 in
+    elim (dec_lt p.0 (R.add d x p).0) [
+      yes lt ↦ (n,omega,grind_qf)
+    | no le ↦ let e : (R.add d x p).0 ≡ p.0 = grind_qf in
+        let i = seen d xs l n (omega only (e,hit)) in
+        (i.0,omega only i.1,i.2 ∙ sym e) ]
+
+abbrev pub packed : List S.Sparse → List ℕ
+packed [] = []
+packed (p ∷ ps) = axes p ++ packed ps
+
+abbrev pub ends : ℕ → List S.Sparse → List ℕ
+ends l [] = []
+ends l (p ∷ ps) =
+    let next = l +ₙ length (axes p) in next ∷ ends next ps
+
+abbrev cursor : ℕ → List ℕ → ℕ → ℕ
+cursor l v zero = l
+cursor l v (suc i) = get_or v i 0
+
+cursor-start : (v : List ℕ) (i : ℕ) → R.start v i ≡ cursor 0 v i
+cursor-start v zero = refl
+cursor-start v (suc i) = refl
+
+offsets : (l : ℕ) (before : List S.Sparse) (p : S.Sparse) (after : List S.Sparse) →
+    let ps = before ++ (p ∷ after) in
+    let j = length before in let n = l +ₙ length (packed before) in
+    (j < length (ends l ps)) × (cursor l (ends l ps) j ≡ n) ×
+    (get_or (ends l ps) j 0 ≡ n +ₙ length (axes p))
+offsets l [] p after = (omega,omega,omega)
+offsets l (q ∷ before) p after =
+    let next = l +ₙ length (axes q) in
+    let ps = before ++ (p ∷ after) in
+    let h = offsets next before p after in
+    let e = length-append (axes q) (packed before) in
+    let step : cursor l (next ∷ ends next ps) (suc (length before)) ≡ cursor next (ends next ps) (length before) =
+        move next (ends next ps) (length before) in
+    (omega only h.0,step ∙ (omega only (e,h.1)),omega only (e,h.2))
+  where
+    move : (k : ℕ) (v : List ℕ) (i : ℕ) → cursor l (k ∷ v) (suc i) ≡ cursor k v i
+    move k v zero = refl
+    move k v (suc i) = refl
+
+flatten : (xs ys : List S.Sparse) → packed (xs ++ ys) ≡ packed xs ++ packed ys
+flatten [] ys = refl
+flatten (p ∷ ps) ys = ap (axes p ++◌) (flatten ps ys)
+    ∙ sym (append_assoc (axes p) (packed ps) (packed ys))
+
+pub batch : (d : ℕ) (before : List S.Sparse) (p : S.Sparse) (after : List S.Sparse)
+    (kinds : List ℕ) (out : List (ℕ × ℕ)) →
+    let ps = before ++ (p ∷ after) in
+    R.Plan d (packed ps) (ends 0 ps) kinds out →
+    let k = (get_or out (length before) (0,0)).1 in
+    (k ≤ d) × Bound d k (axes p)
+batch d before p after kinds out plan =
+    let ps = before ++ (p ∷ after) in let j = length before in
+    let h = offsets 0 before p after in
+    let slice : Slice (packed ps) (ends 0 ps) j p =
+        (packed before,packed after,flatten before (p ∷ after),
+         cursor-start (ends 0 ps) j ∙ (omega only h.1),omega only h.2) in
+    planned d (packed ps) (ends 0 ps) kinds out plan j (omega only (h.0,plan.0)) p slice
+
+-- CadSectionSources uses the opposite coordinate order: specialize
+-- its first variable over a reversed prefix. Pad missing exponents with
+-- zeros before reversing so a short vector does not change its meaning.
+abbrev pub reverse : ℕ → List ℕ → List ℕ
+reverse zero es = []
+reverse (suc d) [] = reverse d [] ++ (0 ∷ [])
+reverse (suc d) (e ∷ es) = reverse d es ++ (e ∷ [])
+
+reverse-length : (d : ℕ) (es : List ℕ) → length (reverse d es) ≡ d
+reverse-length zero es = refl
+reverse-length (suc d) [] =
+    length-append (reverse d []) (0 ∷ []) ∙ (omega only (reverse-length d []))
+reverse-length (suc d) (e ∷ es) =
+    length-append (reverse d es) (e ∷ []) ∙ (omega only (reverse-length d es))
+
+snoc : (es : List ℕ) (xs : List ℝ) → length es ≡ length xs → (e : ℕ) (x : ℝ) →
+    S.monomial (es ++ (e ∷ [])) (xs ++ (x ∷ [])) ≡ S.monomial es xs * S.power x e
+snoc [] [] len e x = mul-one _ ∙ sym (one-mul _)
+snoc [] (y ∷ xs) len e x = absurd omega
+snoc (u ∷ es) [] len e x = absurd omega
+snoc (u ∷ es) (y ∷ xs) len e x =
+    ap (S.power y u *◌) (snoc es xs omega e x) ∙ sym (mul_assoc _ _ _)
+
+take-empty : (d : ℕ) → take {A = ℕ} d [] ≡ []
+take-empty zero = refl
+take-empty (suc d) = refl
+
+pub mirror : (es : List ℕ) (xs : List ℝ) →
+    S.monomial (take (length xs) es) xs ≡ S.monomial (reverse (length xs) es) (O.rev xs)
+mirror es [] = refl
+mirror [] (x ∷ xs) =
+    let ds = reverse (length xs) [] in
+    let f = snoc ds (O.rev xs) (reverse-length (length xs) [] ∙ sym (O.rev-length xs)) 0 x in
+    ap (λ es. S.monomial es xs) (sym (take-empty (length xs)))
+      ∙ mirror [] xs ∙ sym (mul-one _) ∙ sym f
+mirror (e ∷ es) (x ∷ xs) =
+    let ds = reverse (length xs) es in
+    let f = snoc ds (O.rev xs) (reverse-length (length xs) es ∙ sym (O.rev-length xs)) e x in
+    ap (S.power x e *◌) (mirror es xs) ∙ mul_comm _ _ ∙ sym f
+
+abbrev pub orient : ℕ → S.Sparse → S.Sparse
+orient d [] = []
+orient d (m ∷ ms) = (m.0,get_or m.1 d 0 ∷ reverse d m.1) ∷ orient d ms
+
+pub orientation : (p : S.Sparse) (xs : List ℝ) →
+    section (length xs) p xs ≡ W.specialize (O.rev xs) (orient (length xs) p)
+orientation [] xs = refl
+orientation (m ∷ ms) xs =
+    let d = length xs in
+    insert (get_or m.1 d 0) (m.0,take d m.1) (reverse d m.1) (collect d ms)
+      (F.front (orient d ms)) xs (O.rev xs) (mirror m.1 xs) (orientation ms xs)
+
+-- From an accepted section_plan packet to the cached root certificate
+-- at the present search frame. The cache map retains the same polynomial
+-- object and the saved depth. No condition is needed on the unused suffix
+-- of the exponent vectors or on the other frames visited in between.
+pub cached : {s t : State} → Walk s t → Safe s →
+    (before : List S.Sparse) (p : S.Sparse) (after : List S.Sparse)
+    (kinds : List ℕ) (out : List (ℕ × ℕ)) (roots : Option (List ℝ)) →
+    let ps = before ++ (p ∷ after) in
+    R.Plan (length s.2) (packed ps) (ends 0 ps) kinds out →
+    Match s t (get_or out (length before) (0,0)).1 →
+    W.Answer (section (length s.2) p s.2) roots →
+    W.Answer (W.specialize (O.rev t.2) (orient (length t.2) p)) roots
+cached {s = s} {t = t} walk valid before p after kinds out roots plan hit saved =
+    let key = batch (length s.2) before p after kinds out plan in
+    let h = answer walk valid p (get_or out (length before) (0,0)).1 key hit roots saved in
+    subst (λ poly. W.Answer poly roots) (orientation p t.2) h
+
+-- Recover row boundaries directly from the flattened input. This also
+-- works when several rows have the same end because they are constants.
+decompose : (ps : List S.Sparse) (i : ℕ) → i < length ps →
+    (before : List S.Sparse) × (after : List S.Sparse) ×
+    (length before ≡ i) × (ps ≡ before ++ (get_or ps i [] ∷ after))
+decompose [] i lt = absurd omega
+decompose (p ∷ ps) zero lt = ([],ps,refl,refl)
+decompose (p ∷ ps) (suc i) lt =
+    let h = decompose ps i omega in (p ∷ h.0,h.1,ap suc h.2,ap (p ∷◌) h.3)
+
+pub slice : (ps : List S.Sparse) (i : ℕ) → i < length ps →
+    Slice (packed ps) (ends 0 ps) i (get_or ps i [])
+slice ps i lt =
+    let h = decompose ps i lt in let p = get_or ps i [] in
+    let qs = h.0 ++ (p ∷ h.1) in
+    let end = offsets 0 h.0 p h.1 in
+    let k = length h.0 in
+    let row : Slice (packed qs) (ends 0 qs) k p =
+        (packed h.0,packed h.1,flatten h.0 (p ∷ h.1),
+         cursor-start (ends 0 qs) k ∙ (omega only end.1),omega only end.2) in
+    subst (λ rs. Slice (packed rs) (ends 0 rs) i p) (sym h.3)
+      (subst (λ j. Slice (packed qs) (ends 0 qs) j p) h.2 row)
+
+end-length : (l : ℕ) (ps : List S.Sparse) → length (ends l ps) ≡ length ps
+end-length l [] = refl
+end-length l (p ∷ ps) = ap suc (end-length (l +ₙ length (axes p)) ps)
+
+pub needed : (d : ℕ) (ps : List S.Sparse) (i : ℕ) → i < length ps →
+    Listed (axes (get_or ps i [])) d → D.Needs d (packed ps) (ends 0 ps) i
+needed d ps i lt at =
+    let h = slice ps i lt in let js = axes (get_or ps i []) in
+    let x = member js d at in let j = length h.0 +ₙ x.0 in
+    let ind : j - length h.0 ≡ x.0 = omega in
+    let e = ap (λ v. get_or v j 0) h.2
+      ∙ get_or-append_right h.0 (js ++ h.1) 0 j omega
+      ∙ ap (λ r. get_or (js ++ h.1) r 0) ind
+      ∙ get_or-append js h.1 0 x.0 x.1 ∙ x.2 in
+    (j,omega only h.3,omega only (x.1,h.4),e)
+
+pub projections : (d : ℕ) (ps qs : List S.Sparse) (kinds : List ℕ) (out : D.Plan) →
+    R.Plan d (packed ps) (ends 0 ps) kinds out → length qs ≡ length ps →
+    ((i : ℕ) → i < length qs → W.Uses (get_or qs i []) → Listed (axes (get_or ps i [])) d) →
+    W.Packed qs (W.Needed d (packed ps) (ends 0 ps) kinds)
+projections d ps qs kinds out plan size support i lt used =
+    (omega only (lt,size,plan.0,end-length 0 ps),
+     needed d ps i (omega only (lt,size)) (support i lt used))
+
+occur : (base d : ℕ) (es : List ℕ) → 0 < get_or es d 0 →
+    Listed (positions base es) (base +ₙ d)
+occur base d [] hit = absurd omega
+occur base zero (zero ∷ es) hit = absurd omega
+occur base zero (suc e ∷ es) hit = inl omega
+occur base (suc d) (zero ∷ es) hit =
+    subst (Listed (positions (suc base) es)) omega
+       (occur (suc base) d es hit)
+occur base (suc d) (suc e ∷ es) hit =
+    inr (subst (Listed (positions (suc base) es)) omega
+       (occur (suc base) d es hit))
+
+pub support : (d : ℕ) (p : S.Sparse) → W.Uses (orient d p) → Listed (axes p) d
+support d [] used = absurd used
+support d (m ∷ ms) used = check (get_or m.1 d 0) refl (support d ms) used
+  where
+    check : (e : ℕ) → get_or m.1 d 0 ≡ e →
+        (W.Uses (orient d ms) → Listed (axes ms) d) →
+        W.Uses ((m.0,e ∷ reverse d m.1) ∷ orient d ms) → Listed (axes (m ∷ ms)) d
+    check zero eq next h = back (positions 0 m.1) (axes ms) d (next h)
+    check (suc e) eq next h =
+        front (positions 0 m.1) (axes ms) d
+           (subst (Listed (positions 0 m.1)) omega (occur 0 d m.1 (omega only eq)))
+
+pub oriented : (d : ℕ) (ps : List S.Sparse) (kinds : List ℕ) (out : D.Plan) →
+    R.Plan d (packed ps) (ends 0 ps) kinds out →
+    W.Packed (map (orient d) ps) (W.Needed d (packed ps) (ends 0 ps) kinds)
+oriented d ps kinds out plan =
+    projections d ps (map (orient d) ps) kinds out plan (length-map ps (orient d))
+       (λ i lt h. support d (get_or ps i []) (subst W.Uses (get_or-map ps [] i (orient d)) h))
+
+-- The converse rules out a spurious current-coordinate match from
+-- adjacent rows, padding or the default returned by get_or.
+locate : (xs : List ℕ) (i : ℕ) → i < length xs → Listed xs (get_or xs i 0)
+locate [] i h = absurd omega
+locate (x ∷ xs) zero h = inl refl
+locate (x ∷ xs) (suc i) h = inr (locate xs i omega)
+
+pub unpack : (d : ℕ) (ps : List S.Sparse) (i : ℕ) → i < length ps →
+    D.Needs d (packed ps) (ends 0 ps) i → Listed (axes (get_or ps i [])) d
+unpack d ps i lt at =
+    let h = slice ps i lt in let js = axes (get_or ps i []) in
+    let j = at.0 - length h.0 in
+    let l : j < length js = omega only (at.1,at.2,h.3,h.4) in
+    let e = ap (λ v. get_or v at.0 0) h.2
+      ∙ get_or-append_right h.0 (js ++ h.1) 0 at.0 (omega only (h.3,at.1))
+      ∙ get_or-append js h.1 0 j l in
+    subst (Listed js) (sym e ∙ at.3) (locate js j l)
+
+lower : (base d : ℕ) (es : List ℕ) → Listed (positions base es) d → base ≤ d
+lower base d [] at = absurd at
+lower base d (zero ∷ es) at = omega only (lower (suc base) d es at)
+lower base d (suc e ∷ es) (inl eq) = omega
+lower base d (suc e ∷ es) (inr at) = omega only (lower (suc base) d es at)
+
+positive : (base d : ℕ) (es : List ℕ) → Listed (positions base es) (base +ₙ d) →
+    0 < get_or es d 0
+positive base d [] h = absurd h
+positive base zero (zero ∷ es) h = absurd (omega only (lower (suc base) (base +ₙ 0) es h))
+positive base zero (suc e ∷ es) h = omega
+positive base (suc d) (zero ∷ es) h =
+    positive (suc base) d es (subst (Listed (positions (suc base) es)) omega h)
+positive base (suc d) (suc e ∷ es) (inl eq) = absurd omega
+positive base (suc d) (suc e ∷ es) (inr h) =
+    positive (suc base) d es (subst (Listed (positions (suc base) es)) omega h)
+
+which : (a b : List ℕ) (i : ℕ) → Listed (a ++ b) i → Listed a i ⊎ Listed b i
+which [] b i h = inr h
+which (x ∷ a) b i (inl eq) = inl (inl eq)
+which (x ∷ a) b i (inr h) = elim (which a b i h) [
+    inl left ↦ inl (inr left) | inr right ↦ inr right ]
+
+pub active : (d : ℕ) (p : S.Sparse) → Listed (axes p) d → W.Uses (orient d p)
+active d [] at = absurd at
+active d (m ∷ ms) h =
+    let ih = active d ms in
+    let step = elim (which (positions 0 m.1) (axes ms) d h) as
+           (λ _. (0 < get_or m.1 d 0) ⊎ W.Uses (orient d ms)) [
+        inl a ↦ inl (positive 0 d m.1 (subst (Listed (positions 0 m.1)) omega a))
+      | inr b ↦ inr (ih b) ] in
+    check (get_or m.1 d 0) step
+  where
+    check : (e : ℕ) → (0 < e) ⊎ W.Uses (orient d ms) →
+        W.Uses ((m.0,e ∷ reverse d m.1) ∷ orient d ms)
+    check zero (inl bad) = absurd omega
+    check zero (inr h) = h
+    check (suc n) h = tt
+
+pub projected : (d : ℕ) (ps : List S.Sparse) (kinds : List ℕ) (out : D.Plan) →
+    R.Plan d (packed ps) (ends 0 ps) kinds out →
+    (i : ℕ) → i < length ps →
+    (D.kind out i ≡ 3) ↔ ((get_or kinds i 0 ≡ 3) × W.Uses (orient d (get_or ps i [])))
+projected d ps kinds out plan i lt =
+    let p = get_or ps i [] in
+    let row = D.projected d (packed ps) (ends 0 ps) kinds out plan i
+          (omega only (plan.0,end-length 0 ps,lt)) in
+    (λ h. ((row.0 h).0,active d p (unpack d ps i lt (row.0 h).1)),
+     λ h. row.1 (h.0,needed d ps i lt (support d p h.1)))
+
+-- Host compatibility path when the kernel is disabled or declines a
+-- packet. Both counters are one-based: the inner loop stops immediately
+-- if it reaches the best coordinate supplied by an earlier monomial.
+abbrev pub backward : List ℕ → ℕ → ℕ → ℕ
+backward es best zero = best
+backward es best (suc n) =
+    cond (ltb best (suc n))
+      (cond (eqb (get_or es n 0) 0) (backward es best n) (suc n)) best
+
+abbrev pub fallback : ℕ → S.Sparse → ℕ → ℕ
+fallback d [] best = best
+fallback d (m ∷ ms) best = fallback d ms (backward m.1 best d)
+
+abbrev Upper : List ℕ → ℕ → ℕ → Type 0
+Upper es d k = (i : ℕ) → i < d → 0 < get_or es i 0 → i < k
+
+descent : (es : List ℕ) (best n k : ℕ) →
+    (backward es best n ≤ k) ↔ ((best ≤ k) × Upper es n k)
+descent es best zero k = (λ h. (h,λ i l. absurd omega),λ h. h.0)
+descent es best (suc n) k = elim (dec_lt best (suc n)) [
+    no done ↦ rw ((ltb-eq-false_iff best (suc n)).1 (omega only done))
+      (λ h. (h,λ i lt pos. omega only (lt,h,done)),λ h. h.0)
+  | yes test ↦ let small = (ltb-eq-true_iff best (suc n)).1 test in
+      elim (dec_lt 0 (get_or es n 0)) [
+        yes found ↦ let nz = (eqb-eq-false_iff (get_or es n 0) 0).1 (λ e. omega only (found,e)) in
+          rw (small,nz)
+            (λ h. (omega only (test,h),λ i lt pos. omega only (lt,h)),λ h. h.1 n omega found)
+      | no miss ↦ let z = (eqb-eq-true_iff (get_or es n 0) 0).1 (omega only miss) in
+          let prev = descent es best n k in
+          rw (small,z) (λ h. ((prev.0 h).0,λ i lt pos. elim (dec_lt i n) [
+            yes l ↦ (prev.0 h).1 i l pos
+          | no ge ↦ let e : i ≡ n = omega only (ge,lt) in
+              let nz = ap (λ j. get_or es j 0) e in absurd (omega only (nz,pos,miss)) ]),
+            λ h. prev.1 (h.0,λ i lt pos. h.1 i (omega only lt) pos)) ] ]
+
+pub fallback-bound : (p : S.Sparse) (d best k : ℕ) →
+    (fallback d p best ≤ k) ↔ ((best ≤ k) × Bound d k (axes p))
+fallback-bound [] d best k = (λ h. (h,λ i at. absurd at),λ h. h.0)
+fallback-bound (m ∷ ms) d best k =
+    let head = descent m.1 best d k in
+    let rest = fallback-bound ms d (backward m.1 best d) k in
+    let js = positions 0 m.1 in
+    (λ h. let tail = rest.0 h in
+       let row = head.0 tail.0 in
+       (row.0,λ i at lt. elim (which js (axes ms) i at) [
+          inl a ↦ row.1 i lt (positive 0 i m.1 (subst (Listed js) omega a))
+        | inr b ↦ tail.1 i b lt ]),
+     λ h. rest.1
+        (head.1 (h.0,λ i lt pos. h.1 i
+             (front js (axes ms) i (subst (Listed js) omega (occur 0 i m.1 pos))) lt),
+         λ i at lt. h.1 i (back js (axes ms) i at) lt))
+
+pub equivalent : (d : ℕ) (ps : List S.Sparse) (kinds : List ℕ) (out : D.Plan) →
+    R.Plan d (packed ps) (ends 0 ps) kinds out → (i : ℕ) → i < length ps →
+    (get_or out i (0,0)).1 ≡ fallback d (get_or ps i []) 0
+equivalent d ps kinds out plan i lt =
+    let xs = packed ps in let v = ends 0 ps in let p = get_or ps i [] in
+    let key = (get_or out i (0,0)).1 in let host = fallback d p 0 in
+    let size : i < length kinds = omega only (plan.0,end-length 0 ps,lt) in
+    let b = planned d xs v kinds out plan i size p (slice ps i lt) in
+    let le = (fallback-bound p d 0 key).1 (omega,b.1) in
+    let bound = ((fallback-bound p d 0 host).0 omega).1 in
+    let l = R.start v i in let n = get_or v i 0 - l in
+    let row = plan.3 i size in
+    let same : key ≡ (R.scan d xs l n).0 = ap (λ a. a.1) row.3 in
+    elim (dec_lt 0 key) [
+      no empty ↦ omega only (le,empty)
+    | yes positive-key ↦ let w = seen d xs l n (omega only (same,positive-key)) in
+        let j = l +ₙ w.0 in let a = get_or xs j 0 in
+        let occurs : D.Needs a xs v i = (j,omega,omega only (w.1,row.0),refl) in
+        let high = bound a (unpack a ps i lt occurs) (omega only (w.2,same,b.0)) in
+        omega only (same,le,w.2,high) ]
+
+-- Both the lookup and the depth guard occur before reading the saved
+-- root list. The admission limits on map size, depth and root count
+-- only reduce the set of cache entries, so the result holds without
+-- assuming the cache is full, nonempty, or even enabled.
+abbrev pub lookup : State → State → ℕ → Bool
+lookup s t key = eqb (length s.2) (length t.2) && eqb (ticket s key) (ticket t key)
+
+pub lookup-law : (s t : State) (key : ℕ) → (lookup s t key ≡ true) ↔ Match s t key
+lookup-law s t key = grind_qf
+
+pub miss : {s t : State} → Walk s t → Safe s → (key : ℕ) → key ≤ length s.2 →
+    ((length s.2 ≢ length t.2) ⊎
+      ((j : ℕ) × (j < key) × (get_or s.2 j 𝟘 ≢ get_or t.2 j 𝟘))) → lookup s t key ≡ false
+miss {s = s} {t = t} w valid key bound changed =
+    let no-hit = λ (hit : lookup s t key ≡ true).
+        let pair = (lookup-law s t key).0 hit in
+        elim changed as (λ _. ⊥) [
+           inl depth ↦ depth pair.0
+         | inr diff ↦ diff.2 (prefix w valid key bound pair diff.0 diff.1) ] in
+    fail (lookup s t key) no-hit
+  where
+    fail : (b : Bool) → ¬ (b ≡ true) → b ≡ false
+    fail true contradiction = absurd (contradiction refl)
+    fail false h = refl
+
+pub host : {s t : State} (limit : ℕ) → Walk (initial limit) s → Walk s t →
+    (p : S.Sparse) (roots : Option (List ℝ)) →
+    lookup s t (fallback (length s.2) p 0) ≡ true →
+    W.Answer (section (length s.2) p s.2) roots →
+    W.Answer (W.specialize (O.rev t.2) (orient (length t.2) p)) roots
+host {s = s} {t = t} limit old walk p roots hit saved =
+    let d = length s.2 in let k = fallback d p 0 in
+    let size = (fallback-bound p d 0 d).1 (omega,λ i _ low. low) in
+    let b = ((fallback-bound p d 0 k).0 omega).1 in
+    let h = answer walk (safe old (start limit)) p k (size,b)
+         ((lookup-law s t k).0 hit) roots saved in
+    subst (λ poly. W.Answer poly roots) (orientation p t.2) h
+
+pub accepted : {s t : State} (limit : ℕ) → Walk (initial limit) s → Walk s t →
+    (ps : List S.Sparse) (kinds : List ℕ) (out : D.Plan) (ok : Bool) (i : ℕ)
+    (roots : Option (List ℝ)) → i < length ps →
+    (ok ≡ true → R.Plan (length s.2) (packed ps) (ends 0 ps) kinds out) → ok ≡ true →
+    lookup s t (get_or out i (0,0)).1 ≡ true →
+    let p = get_or ps i [] in
+    W.Answer (section (length s.2) p s.2) roots →
+    W.Answer (W.specialize (O.rev t.2) (orient (length t.2) p)) roots
+accepted {s = s} {t = t} limit old walk ps kinds out ok i roots lt program success hit saved =
+    let e = equivalent (length s.2) ps kinds out (program success) i lt in
+    host limit old walk (get_or ps i []) roots
+       (subst (λ k. lookup s t k ≡ true) e hit) saved

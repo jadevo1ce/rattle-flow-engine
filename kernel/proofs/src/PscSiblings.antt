@@ -1,0 +1,670 @@
+-- Cross-principal jobs in cadProjection.ts, after seen and degree drops.
+-- An event is (input row ID, primitive candidate ID). Distinct surviving
+-- degrees of one input have distinct keys. Repeating a key in the same
+-- row is harmless here. Histories and batches are newest first.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb, leb-eq-true_iff, leb-eq-false_iff
+from native.List use length, length-append
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌, ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+abbrev pub Events : Type 0
+Events = List (ℕ × ℕ)
+
+abbrev pub Batches : Type 0
+Batches = List (ℕ × List ℕ)
+
+pub record State : Type 0 where
+  pub slot : ℕ → ℕ
+  pub owner : ℕ → ℕ
+  pub keys : List ℕ
+  pub batches : Batches
+
+-- 0 unseen, 1 shared, r+2 owned only by row r. The original owner
+-- is no longer inspected once shared has been set.
+abbrev pub advance : ℕ → ℕ → ℕ
+advance r a = cond (eqb a 0) (r + 2) (cond (eqb a (r + 2)) a 1)
+
+-- Fresh: previous rows only (shared heads remain eligible).
+-- First reuse: only unshared siblings with the same first owner.
+-- Filtering the insertion-ordered registry preserves both scan orders.
+abbrev pub due : ℕ → ℕ → ℕ → Bool
+due r a b = cond (eqb a 0)
+    (not (eqb b 0) && not (eqb b (r + 2)))
+    (not (eqb a 1) && not (eqb a (r + 2)) && eqb a b)
+
+abbrev pub filter : (ℕ → Bool) → List ℕ → List ℕ
+filter p [] = []
+filter p (i ∷ is) = let t = filter p is in cond (p i) (i ∷ t) t
+
+abbrev pub count : ℕ → List ℕ → ℕ
+count q [] = 0
+count q (i ∷ is) = cond (eqb q i) 1 0 + count q is
+
+abbrev pub calls : ℕ → ℕ → Batches → ℕ
+calls a b [] = 0
+calls a b (job ∷ js) = cond (eqb a job.0) (count b job.1) 0
+    + cond (eqb b job.0) (count a job.1) 0 + calls a b js
+
+abbrev empty : State
+empty = record { slot = λ _. 0; owner = λ _. 0; keys = []; batches = [] }
+
+mod _ (numeric : ℕ → Bool) where
+  abbrev pub eligible : ℕ → ℕ → Bool
+  eligible k j = not (eqb k j) && not (numeric k && numeric j)
+
+  abbrev pub partners : State → ℕ → ℕ → List ℕ
+  partners s r k = filter (λ j. eligible k j && due r (s.slot k) (s.slot j)) s.keys
+
+  abbrev pub visit : State → ℕ → ℕ → State
+  visit s r k = record {
+    slot = λ j. cond (eqb j k) (advance r (s.slot j)) (s.slot j);
+    owner = λ j. cond (eqb j k && eqb (s.slot j) 0) r (s.owner j);
+    keys = cond (eqb (s.slot k) 0) (s.keys ++ [ k ]) s.keys;
+    batches = (k, partners s r k) ∷ s.batches;
+  }
+
+  unfoldable pub run : Events → State
+  run [] = empty
+  run (e ∷ es) = visit (run es) e.0 e.1
+
+keep-count : (q k : ℕ) (ks : List ℕ) (b : Bool) →
+    count q (cond b (k ∷ ks) ks) ≡ cond b (cond (eqb q k) 1 0) 0 + count q ks
+keep-count q k ks true = refl
+keep-count q k ks false = omega
+
+filtered : (q : ℕ) (p : ℕ → Bool) (ks : List ℕ) →
+    count q (filter p ks) ≡ cond (p q) (count q ks) 0
+filtered q p [] = grind_qf
+filtered q p (k ∷ ks) =
+    rw (keep-count q k (filter p ks) (p k), filtered q p ks) grind_qf
+
+snoc : (q k : ℕ) (ks : List ℕ) →
+    count q (ks ++ [ k ]) ≡ count q ks + cond (eqb q k) 1 0
+snoc q k [] = omega
+snoc q k (j ∷ ks) = omega (snoc q k ks)
+
+register : (q k : ℕ) (ks : List ℕ) (b : Bool) →
+    count q (cond b (ks ++ [ k ]) ks) ≡ count q ks + cond (b && eqb q k) 1 0
+register q k ks true = snoc q k ks
+register q k ks false = omega
+
+abbrev present : ℕ → ℕ
+present a = cond (eqb a 0) 0 1
+
+-- A pair is needed iff both keys have appeared and they do not
+-- both belong exclusively to the same input.
+abbrev pub demand : ℕ → ℕ → Bool
+demand a b = not (eqb a 0) && not (eqb b 0) && (eqb a 1 || not (eqb a b))
+
+abbrev bill : Bool → ℕ → ℕ → ℕ
+bill ok a b = cond (ok && demand a b) 1 0
+
+-- Only one transition can turn a missing obligation into a paid one.
+delta : (r a b : ℕ) (ok : Bool) →
+    cond (ok && due r a b) (present b) 0 + bill ok a b ≡ bill ok (advance r a) b
+delta r a b ok = grind_qf
+
+mod _ (numeric : ℕ → Bool) where
+  pub interned : (es : Events) (q : ℕ) →
+      count q (run numeric es).keys ≡ present ((run numeric es).slot q)
+  unfolding run
+  interned [] q = refl
+  interned (e ∷ es) q =
+      rw (register q e.1 (run numeric es).keys (eqb ((run numeric es).slot e.1) 0),
+          interned es q) grind_qf
+
+  pub batch : (es : Events) (r k j : ℕ) →
+      count j (partners numeric (run numeric es) r k) ≡
+      cond (eligible numeric k j &&
+        due r ((run numeric es).slot k) ((run numeric es).slot j))
+        (present ((run numeric es).slot j)) 0
+  batch es r k j =
+      let s = run numeric es in
+      let p = λ (u : ℕ). eligible numeric k u && due r (s.slot k) (s.slot u) in
+      filtered j p s.keys ∙ ap (λ n. cond (p j) n 0) (interned es j)
+
+  -- Count both orientations in the actual filtered batches. This
+  -- invariant holds for every processed prefix, including empty scans.
+  pub balance : (es : Events) (a b : ℕ) →
+      calls a b (run numeric es).batches ≡
+      bill (eligible numeric a b) ((run numeric es).slot a) ((run numeric es).slot b)
+  unfolding run
+  balance [] a b = grind_qf
+  balance (e ∷ es) a b =
+      let s = run numeric es in
+      rw (batch es e.0 e.1 b, batch es e.0 e.1 a, balance es a b)
+      (grind_qf (delta e.0 (s.slot e.1) (s.slot b) (eligible numeric e.1 b),
+                 delta e.0 (s.slot e.1) (s.slot a) (eligible numeric e.1 a)))
+
+  pub first-reuse : (es : Events) (k j r owner : ℕ) →
+      (run numeric es).slot k ≡ owner + 2 → (run numeric es).slot j ≡ owner + 2 →
+      r ≢ owner → eligible numeric k j ≡ true →
+      count j (partners numeric (run numeric es) r k) ≡ 1
+  first-reuse es k j r owner x y ne ok = grind_qf (batch es r k j)
+
+  pub no-redo : (es : Events) (k r : ℕ) →
+      (run numeric es).slot k ≡ 1 → (j : ℕ) →
+      count j (partners numeric (run numeric es) r k) ≡ 0
+  no-redo es k r shared j = grind_qf (batch es r k j)
+
+-- The input predicate below does not mention the registry or the job
+-- list. Rows are contributor IDs, not degree numbers or occurrence IDs.
+abbrev pub Has : Events → ℕ → ℕ → Type 0
+Has [] r k = ⊥
+Has (e ∷ es) r k = ((r ≡ e.0) × (k ≡ e.1)) ⊎ Has es r k
+
+abbrev pub Cross : Events → ℕ → ℕ → Type 0
+Cross es a b = (r : ℕ) × (s : ℕ) × Has es r a × Has es s b × (r ≢ s)
+
+abbrev Owners : Events → ℕ → ℕ → Type 0
+Owners es k n =
+    ((r : ℕ) → Has es r k → n ≢ 1 → n ≡ r + 2) ×
+    ((r : ℕ) → n ≡ r + 2 → Has es r k) ×
+    (n ≡ 1 → (r : ℕ) → (s : ℕ) × Has es s k × (s ≢ r))
+
+update : (es : Events) (k n : ℕ) (e : ℕ × ℕ) → Owners es k n →
+    Owners (e ∷ es) k (cond (eqb k e.1) (advance e.0 n) n)
+update es k n e h =
+    ((λ r m ne. elim m [
+         inl i ↦ grind_qf (i.0,i.1)
+       | inr i ↦ grind_qf (h.0 r i (λ t. grind_qf)) ]),
+     (λ r eq. elim (ℕ_discrete k e.1) [
+        yes same ↦ inl (grind_qf, same)
+      | no diff ↦ inr (h.1 r grind_qf) ]),
+     λ shared r. elim (ℕ_discrete n 1) [
+        yes old ↦ let w = h.2 old r in (w.0, inr w.1, w.2)
+      | no fresh ↦ elim (ℕ_discrete e.0 r) [
+          yes same ↦ (n - 2, inr (h.1 (n - 2) grind_qf), λ bad. grind_qf)
+        | no diff ↦ (e.0, inl (refl, grind_qf), diff) ] ])
+
+pub owners : (numeric : ℕ → Bool) (es : Events) (k : ℕ) →
+    Owners es k ((run numeric es).slot k)
+unfolding run
+owners numeric [] k = ((λ r h. absurd h), (λ r h. absurd omega), λ h. absurd omega)
+owners numeric (e ∷ es) k = update es k ((run numeric es).slot k) e (owners numeric es k)
+
+example : (es : Events) (k n : ℕ) → Owners es k n → n ≢ 0 →
+    (r : ℕ) × Has es r k
+example es k n h live = elim (ℕ_discrete n 1) [
+    yes shared ↦ let w = h.2 shared 0 in (w.0, w.1)
+  | no solo ↦ (n - 2, h.1 (n - 2) omega) ]
+
+sources : (es : Events) (a b n m : ℕ) → Owners es a n → Owners es b m →
+    (demand n m ≡ true) ↔ Cross es a b
+sources es a b n m x y =
+    ((λ paid. elim (ℕ_discrete n 1) [
+        yes shared ↦
+          let v = example es b m y (λ bad. grind_qf) in
+          let u = x.2 shared v.0 in (u.0, v.0, u.1, v.1, u.2)
+      | no first ↦
+          let u = example es a n x (λ bad. grind_qf) in
+          elim (ℕ_discrete m 1) [
+            yes shared ↦ let v = y.2 shared u.0 in (u.0, v.0, u.1, v.1, λ e. v.2 (sym e))
+          | no second ↦
+              let v = example es b m y (λ bad. grind_qf) in
+              (u.0, v.0, u.1, v.1, λ e. grind_qf (x.0 u.0 u.1 first, y.0 v.0 v.1 second)) ] ]),
+     λ w. elim (ℕ_discrete n 1) [
+       yes shared ↦ elim (ℕ_discrete m 1) [
+           yes both ↦ grind_qf
+         | no second ↦ grind_qf (y.0 w.1 w.3 second) ]
+     | no first ↦ elim (ℕ_discrete m 1) [
+           yes shared ↦ grind_qf (x.0 w.0 w.2 first)
+         | no second ↦ grind_qf (x.0 w.0 w.2 first, y.0 w.1 w.3 second, w.4) ] ])
+
+mod _ (numeric : ℕ → Bool) where
+  abbrev pub Required : Events → ℕ → ℕ → Type 0
+  Required es a b = (a ≢ b) × ¬ ((numeric a ≡ true) × (numeric b ≡ true)) × Cross es a b
+
+  pub at-most-once : (es : Events) (a b : ℕ) → calls a b (run numeric es).batches ≤ 1
+  at-most-once es a b = grind_qf (balance numeric es a b)
+
+  -- Exact equivalence, including overlapping contributor sets.
+  pub scheduled : (es : Events) (a b : ℕ) →
+      (calls a b (run numeric es).batches ≡ 1) ↔ Required es a b
+  scheduled es a b =
+      let cost = balance numeric es a b in
+      let s = run numeric es in
+      let cross = sources es a b (s.slot a) (s.slot b) (owners numeric es a) (owners numeric es b) in
+      ((λ h. ((λ e. grind_qf), (λ both. grind_qf (both.0,both.1)), cross.0 grind_qf)),
+       λ w. elim (ℕ_discrete a b) [
+           yes e ↦ absurd (w.0 e)
+         | no diff ↦
+             let ok : eligible numeric a b ≡ true =
+               elim (numeric a) as (λ u. ¬ ((u ≡ true) × (numeric b ≡ true)) →
+                     not (eqb a b) && not (u && numeric b) ≡ true) [
+                 true ↦ λ bad. grind_qf (λ (e : numeric b ≡ true). bad (refl,e))
+               | false ↦ λ bad. grind_qf ] w.1 in
+             grind_qf (cross.1 w.2) ])
+
+  pub skipped : (es : Events) (a b : ℕ) → ¬ Required es a b →
+      calls a b (run numeric es).batches ≡ 0
+  skipped es a b miss =
+      let no-one = λ (h : calls a b (run numeric es).batches ≡ 1).
+            miss ((scheduled es a b).0 h) in
+      grind_qf (at-most-once es a b)
+
+-- The outer loop receives one list per surviving input, in descending
+-- degree order. Empty rows, overlaps and arbitrary key IDs are allowed.
+abbrev pub Rows : Type 0
+Rows = List (List ℕ)
+
+abbrev pub push-row : ℕ → List ℕ → Events → Events
+push-row r [] es = es
+push-row r (k ∷ ks) es = push-row r ks ((r,k) ∷ es)
+
+abbrev pub collect : ℕ → Rows → Events → Events
+collect r [] es = es
+collect r (ks ∷ rows) es = collect (suc r) rows (push-row r ks es)
+
+abbrev pub history : Rows → Events
+history rows = collect 0 rows []
+
+abbrev pub Member : ℕ → List ℕ → Type 0
+Member k [] = ⊥
+Member k (j ∷ js) = (k ≡ j) ⊎ Member k js
+
+abbrev pub InRows : ℕ → Rows → ℕ → ℕ → Type 0
+InRows n [] r k = ⊥
+InRows n (ks ∷ rows) r k = ((r ≡ n) × Member k ks) ⊎ InRows (suc n) rows r k
+
+in-row : (n : ℕ) (ks : List ℕ) (es : Events) (r k : ℕ) →
+    Has (push-row n ks es) r k ↔ (((r ≡ n) × Member k ks) ⊎ Has es r k)
+in-row n [] es r k =
+    ((λ h. inr h), λ h. elim h [ inl u ↦ absurd u.1 | inr u ↦ u ])
+in-row n (j ∷ js) es r k =
+    let recs = in-row n js ((n,j) ∷ es) r k in
+    ((λ h. elim (recs.0 h) [
+        inl u ↦ inl (u.0, inr u.1)
+      | inr u ↦ elim u [ inl v ↦ inl (v.0, inl v.1) | inr v ↦ inr v ] ]),
+     λ h. recs.1 (elim h [
+        inl u ↦ elim u.1 [ inl v ↦ inr (inl (u.0,v)) | inr v ↦ inl (u.0,v) ]
+      | inr u ↦ inr (inr u) ]))
+
+in-rows : (n : ℕ) (rows : Rows) (es : Events) (r k : ℕ) →
+    Has (collect n rows es) r k ↔ (InRows n rows r k ⊎ Has es r k)
+in-rows n [] es r k =
+    ((λ h. inr h), λ h. elim h [ inl u ↦ absurd u | inr u ↦ u ])
+in-rows n (ks ∷ rows) es r k =
+    let next = in-rows (suc n) rows (push-row n ks es) r k in
+    let here = in-row n ks es r k in
+    ((λ h. elim (next.0 h) [
+        inl u ↦ inl (inr u)
+      | inr u ↦ elim (here.0 u) [ inl v ↦ inl (inl v) | inr v ↦ inr v ] ]),
+     λ h. next.1 (elim h [
+        inl u ↦ elim u [ inl v ↦ inr (here.1 (inl v)) | inr v ↦ inl v ]
+      | inr u ↦ inr (here.1 (inr u)) ]))
+
+pub contributes : (rows : Rows) (r k : ℕ) → Has (history rows) r k ↔ InRows 0 rows r k
+contributes rows r k =
+    let ev = in-rows 0 rows [] r k in
+    ((λ h. elim (ev.0 h) [ inl u ↦ u | inr u ↦ absurd u ]), λ u. ev.1 (inl u))
+
+pub row-pairs : (numeric : ℕ → Bool) (rows : Rows) (a b : ℕ) →
+    (calls a b (run numeric (history rows)).batches ≡ 1) ↔
+    ((a ≢ b) × ¬ ((numeric a ≡ true) × (numeric b ≡ true)) ×
+     (r : ℕ) × (s : ℕ) × InRows 0 rows r a × InRows 0 rows s b × (r ≢ s))
+row-pairs numeric rows a b =
+    let ex = scheduled numeric (history rows) a b in
+    ((λ h. let w = ex.0 h in let c = w.2 in
+        (w.0,w.1,c.0,c.1,(contributes rows c.0 a).0 c.2,(contributes rows c.1 b).0 c.3,c.4)),
+     λ w. ex.1 (w.0,w.1,(w.2,w.3,(contributes rows w.2 a).1 w.4,
+                                     (contributes rows w.3 b).1 w.5,w.6)))
+
+abbrev pub Narrow : Rows → Type 0
+Narrow [] = Unit
+Narrow (ks ∷ rows) = (length ks ≤ 32) × Narrow rows
+
+abbrev pub Fits : Rows → Type 0
+Fits rows = (length rows ≤ 8192) × Narrow rows
+
+row-size : (r : ℕ) (ks : List ℕ) (es : Events) →
+    length (push-row r ks es) ≡ length ks + length es
+row-size r [] es = omega
+row-size r (k ∷ ks) es = omega (row-size r ks ((r,k) ∷ es))
+
+size : (r : ℕ) (rows : Rows) (es : Events) → Narrow rows →
+    length (collect r rows es) ≤ length rows * 32 + length es
+size r [] es ok = omega
+size r (ks ∷ rows) es ok =
+    omega (size (suc r) rows (push-row r ks es) ok.1, row-size r ks es, ok.0)
+
+snoc-size : (b : Bool) (ks : List ℕ) (k : ℕ) →
+    length (cond b (ks ++ [ k ]) ks) ≤ suc (length ks)
+snoc-size true ks k = omega (length-append ks [ k ])
+snoc-size false ks k = omega
+
+pub registry-size : (numeric : ℕ → Bool) (es : Events) →
+    length (run numeric es).keys ≤ length es
+unfolding run
+registry-size numeric [] = omega
+registry-size numeric (e ∷ es) =
+    let s = run numeric es in
+    omega (registry-size numeric es, snoc-size (eqb (s.slot e.1) 0) s.keys e.1)
+
+cons-size : (b : Bool) (ks : List ℕ) (k : ℕ) →
+    length (cond b (k ∷ ks) ks) ≤ suc (length ks)
+cons-size true ks k = omega
+cons-size false ks k = omega
+
+pub filter-size : (p : ℕ → Bool) (ks : List ℕ) → length (filter p ks) ≤ length ks
+filter-size p [] = omega
+filter-size p (k ∷ ks) = omega (cons-size (p k) (filter p ks) k, filter-size p ks)
+
+abbrev pub Within : ℕ → Batches → Type 0
+Within n [] = Unit
+Within n (j ∷ js) = (length j.1 ≤ n) × Within n js
+
+pub batch-size : (numeric : ℕ → Bool) (es : Events) (n : ℕ) →
+    length es ≤ n → Within n (run numeric es).batches
+unfolding run
+batch-size numeric [] n ok = tt
+batch-size numeric (e ∷ es) n ok =
+    let s = run numeric es in
+    let p = λ (j : ℕ). eligible numeric e.1 j && due e.0 (s.slot e.1) (s.slot j) in
+    (omega (filter-size p s.keys, registry-size numeric es), batch-size numeric es n omega)
+
+pub capacity : (numeric : ℕ → Bool) (rows : Rows) → Fits rows →
+    (length (run numeric (history rows)).keys ≤ 262144) ×
+    Within 262144 (run numeric (history rows)).batches
+capacity numeric rows ok =
+    let n : length (history rows) ≤ 262144 = omega (size 0 rows [] ok.1,ok.0) in
+    (omega (registry-size numeric (history rows)), batch-size numeric (history rows) 262144 n)
+
+-- Each cross-principal call spends one unit before doing arithmetic.
+-- Group the other nonnegative charges (derivatives, matrices, etc.)
+-- into extra. This describes only the spend guard, not the separate
+-- refusal paths for coefficient width, emitted terms or output count.
+abbrev pub pair-cost : Batches → ℕ
+pair-cost [] = 0
+pair-cost (j ∷ js) = length j.1 + pair-cost js
+
+abbrev pub afford : Batches → ℕ → Bool
+afford [] n = true
+afford (j ∷ js) n = leb (length j.1) n && afford js (n - length j.1)
+
+pub charge : (js : Batches) (n : ℕ) → afford js n ≡ leb (pair-cost js) n
+charge [] n = grind_qf
+charge (j ∷ js) n = grind_qf (charge js (n - length j.1))
+
+abbrev pub publish : Batches → ℕ → Option Batches
+publish js extra = cond (leb extra 3000000 && afford js (3000000 - extra)) (some js) none
+
+pub charged : (js : Batches) (extra : ℕ) →
+    publish js extra ≡ cond (leb (pair-cost js + extra) 3000000) (some js) none
+charged js extra = ap (λ b. cond b (some js) none) (grind_qf (charge js (3000000 - extra)))
+
+pub cutoff : (js : Batches) (extra : ℕ) → 3000000 < pair-cost js + extra →
+    publish js extra ≡ none
+cutoff js extra h = charged js extra ∙
+    ap (λ b. cond b (some js) none) ((leb-eq-false_iff (pair-cost js + extra) 3000000).1 h)
+
+pub complete : (numeric : ℕ → Bool) (rows : Rows) (extra : ℕ) →
+    pair-cost (run numeric (history rows)).batches + extra ≤ 3000000 →
+    publish (run numeric (history rows)).batches extra ≡ some (run numeric (history rows)).batches
+complete numeric rows extra h =
+    let js = (run numeric (history rows)).batches in
+    charged js extra ∙
+       ap (λ b. cond b (some js) none) ((leb-eq-true_iff (pair-cost js + extra) 3000000).1 h)
+
+-- Restore the actual two stages of schedule. Insertion order restricted
+-- by first owner gives previous, nonNumeric or the complete sibling list.
+-- Unlike the compact slot, the first owner is retained after sharing.
+mod _ (numeric : ℕ → Bool) where
+  abbrev pub pool : State → ℕ → ℕ → ℕ → Bool
+  pool s r k j = cond (eqb (s.slot k) 0)
+      (not (eqb (s.owner j) r) && not (numeric k && numeric j))
+      (eqb (s.owner k) (s.owner j))
+
+  abbrev pub others : State → ℕ → ℕ → List ℕ
+  others s r k = filter (pool s r k) s.keys
+
+  abbrev pub job : State → ℕ → ℕ → Bool
+  job s k j = cond (eqb (s.slot k) 0) true
+      (not (eqb (s.slot k) 1) && not (eqb k j) && not (eqb (s.slot j) 1)
+       && not (numeric k && numeric j))
+
+  abbrev pub dispatch : State → ℕ → ℕ → List ℕ
+  dispatch s r k = filter (job s k) (others s r k)
+
+-- The global registry contains exactly one entry per ID (interned).
+-- These bounds refer to the raw input array, before jobs are masked.
+pub raw-capacity : (numeric : ℕ → Bool) (es : Events) (r k : ℕ) →
+    length (others numeric (run numeric es) r k) ≤ length es
+raw-capacity numeric es r k =
+    let s = run numeric es in
+    omega (filter-size (pool numeric s r k) s.keys,registry-size numeric es)
+
+abbrev Known : ℕ → State → Type 0
+Known r s = (j : ℕ) → s.slot j ≢ 0 →
+    (s.owner j ≤ r) × (s.slot j ≡ 1 → s.owner j < r) ×
+    (s.slot j ≢ 1 → s.slot j ≡ s.owner j + 2)
+
+abbrev Ready : ℕ → State → List ℕ → Type 0
+Ready r s ks = (k : ℕ) → Member k ks → s.slot k ≢ 0 → s.owner k < r
+
+abbrev Earlier : ℕ → State → Type 0
+Earlier r s = (k : ℕ) → s.slot k ≢ 0 → s.owner k < r
+
+abbrev pub Distinct : List ℕ → Type 0
+Distinct [] = Unit
+Distinct (k ∷ ks) = ¬ Member k ks × Distinct ks
+
+abbrev pub Proper : Rows → Type 0
+Proper [] = Unit
+Proper (ks ∷ rows) = Distinct ks × Proper rows
+
+known-step : (numeric : ℕ → Bool) (s : State) (r k : ℕ) → Known r s →
+    Known r (visit numeric s r k)
+known-step numeric s r k h j live =
+    elim (ℕ_discrete (s.slot j) 0) [
+        yes fresh ↦ (grind_qf, (λ eq. grind_qf), λ ne. grind_qf)
+      | no old ↦ let a = h j old in
+          elim (ℕ_discrete (s.slot j) 1) [
+            yes shared ↦ (grind_qf (a.0), (λ eq. grind_qf (a.1 shared)), λ ne. grind_qf)
+          | no solo ↦ (grind_qf (a.0), (λ eq. grind_qf (a.0,a.2 solo)),
+                       λ ne. grind_qf (a.2 solo)) ] ]
+
+known-next : (s : State) (r : ℕ) → Known r s → Known (suc r) s × Earlier (suc r) s
+known-next s r h =
+    ((λ j live. let a = h j live in (omega (a.0),(λ eq. omega (a.0)),a.2)),
+     λ j live. omega ((h j live).0))
+
+ready-step : (numeric : ℕ → Bool) (s : State) (r k : ℕ) (ks : List ℕ) →
+    ¬ Member k ks → Ready r s (k ∷ ks) → Ready r (visit numeric s r k) ks
+ready-step numeric s r k ks fresh h j mem live =
+    let ne : j ≢ k = λ eq. fresh (subst (λ t. Member t ks) eq mem) in
+    grind_qf (h j (inr mem) (λ z. grind_qf))
+
+filter-step : (q : ℕ → Bool) (k : ℕ) (ks js : List ℕ) (b : Bool) →
+    filter q ks ≡ js → filter q (cond b (k ∷ ks) ks) ≡ cond (b && q k) (k ∷ js) js
+filter-step q k ks js true h = rw (h) refl
+filter-step q k ks js false h = h
+
+filter-both : (p q : ℕ → Bool) (ks : List ℕ) →
+    filter q (filter p ks) ≡ filter (λ j. p j && q j) ks
+filter-both p q [] = refl
+filter-both p q (k ∷ ks) =
+    filter-step q k (filter p ks) (filter (λ j. p j && q j) ks) (p k) (filter-both p q ks)
+
+filter-agree : (p q : ℕ → Bool) (ks : List ℕ) →
+    ((j : ℕ) → 0 < count j ks → p j ≡ q j) → filter p ks ≡ filter q ks
+filter-agree p q [] agree = refl
+filter-agree p q (k ∷ ks) agree =
+    rw (agree k grind_qf, filter-agree p q ks (λ j h. agree j omega)) refl
+
+pub same-jobs : (numeric : ℕ → Bool) (es : Events) (r k : ℕ) →
+    Known r (run numeric es) →
+    ((run numeric es).slot k ≢ 0 → (run numeric es).owner k < r) →
+    dispatch numeric (run numeric es) r k ≡ partners numeric (run numeric es) r k
+same-jobs numeric es r k good older =
+    let s = run numeric es in
+    let p = pool numeric s r k in
+    let q = job numeric s k in
+    let t = λ (j : ℕ). eligible numeric k j && due r (s.slot k) (s.slot j) in
+    filter-both p q s.keys ∙ filter-agree (λ j. p j && q j) t s.keys
+      (λ j live.
+        let y = good j (λ z. grind_qf (interned numeric es j)) in
+        let nonzero : s.slot j ≢ 0 = λ z. grind_qf (interned numeric es j) in
+        elim (ℕ_discrete (s.slot k) 0) [
+          yes fresh ↦ elim (ℕ_discrete (s.slot j) 1) [
+              yes shared ↦ grind_qf (y.1 shared)
+            | no solo ↦ grind_qf (y.2 solo) ]
+        | no old ↦ elim (ℕ_discrete (s.slot k) 1) [
+            yes done ↦ grind_qf
+          | no left ↦ let x = (good k old).2 left in
+            elim (ℕ_discrete (s.slot j) 1) [
+              yes shared ↦ grind_qf
+            | no solo ↦ grind_qf (older old,y.2 solo) ] ] ])
+
+nonshrinking : (r : ℕ) (rows : Rows) (es : Events) →
+    length es ≤ length (collect r rows es)
+nonshrinking r [] es = omega
+nonshrinking r (ks ∷ rows) es =
+    omega (row-size r ks es,nonshrinking (suc r) rows (push-row r ks es))
+
+-- Scan each row in its original degree order. Proper follows from
+-- differing surviving degrees in one row. No disjointness between rows
+-- is required, even if several siblings reappear in the same later row.
+mod _ (numeric : ℕ → Bool) where
+  abbrev pub step : State → ℕ → ℕ → State
+  step s r k =
+      let v = visit numeric s r k in
+      record { slot = v.slot; owner = v.owner; keys = v.keys;
+               batches = (k,dispatch numeric s r k) ∷ s.batches }
+
+  abbrev pub scan : ℕ → List ℕ → State → State
+  scan r [] s = s
+  scan r (k ∷ ks) s = scan r ks (step s r k)
+
+  abbrev pub schedule : ℕ → Rows → State → State
+  schedule r [] s = s
+  schedule r (ks ∷ rows) s = schedule (suc r) rows (scan r ks s)
+
+  abbrev pub safe-row : ℕ → List ℕ → State → Type 0
+  safe-row r [] s = Unit
+  safe-row r (k ∷ ks) s = (length (others numeric s r k) ≤ 262144) ×
+      safe-row r ks (step s r k)
+
+  abbrev pub safe : ℕ → Rows → State → Type 0
+  safe r [] s = Unit
+  safe r (ks ∷ rows) s = safe-row r ks s × safe (suc r) rows (scan r ks s)
+
+  step-same : (es : Events) (r k : ℕ) → Known r (run numeric es) →
+      ((run numeric es).slot k ≢ 0 → (run numeric es).owner k < r) →
+      step (run numeric es) r k ≡ run numeric ((r,k) ∷ es)
+  unfolding run
+  step-same es r k h u = rw (same-jobs numeric es r k h u) refl
+
+  scan-same : (r : ℕ) (ks : List ℕ) (es : Events) →
+      Distinct ks → Known r (run numeric es) → Ready r (run numeric es) ks →
+      (scan r ks (run numeric es) ≡ run numeric (push-row r ks es)) ×
+      Known r (run numeric (push-row r ks es)) ×
+      (length (push-row r ks es) ≤ 262144 → safe-row r ks (run numeric es))
+  unfolding run
+  scan-same r [] es distinct h u = (refl,h,λ ok. tt)
+  scan-same r (k ∷ ks) es distinct h u =
+      let s = run numeric es in
+      let eq = step-same es r k h (u k (inl refl)) in
+      let recs = scan-same r ks ((r,k) ∷ es) distinct.1 (known-step numeric s r k h)
+                   (ready-step numeric s r k ks distinct.0 u) in
+      (ap (scan r ks) eq ∙ recs.0, recs.1,
+        λ ok. (omega (row-size r (k ∷ ks) es,raw-capacity numeric es r k),
+               subst (safe-row r ks) (sym eq) (recs.2 ok)))
+
+  schedule-same : (r : ℕ) (rows : Rows) (es : Events) →
+      Proper rows → Known r (run numeric es) → Earlier r (run numeric es) →
+      (schedule r rows (run numeric es) ≡ run numeric (collect r rows es)) ×
+      (length (collect r rows es) ≤ 262144 → safe r rows (run numeric es))
+  schedule-same r [] es proper h u = (refl,λ ok. tt)
+  schedule-same r (ks ∷ rows) es proper h u =
+      let sc = scan-same r ks es proper.0 h (λ j m. u j) in
+      let nx = known-next (run numeric (push-row r ks es)) r sc.1 in
+      let rest = schedule-same (suc r) rows (push-row r ks es) proper.1 nx.0 nx.1 in
+      (ap (schedule (suc r) rows) sc.0 ∙ rest.0,
+       λ ok. (sc.2 (omega (nonshrinking (suc r) rows (push-row r ks es))),
+              subst (safe (suc r) rows) (sym sc.0) (rest.1 ok)))
+
+  abbrev pub project : Rows → State
+  project rows = schedule 0 rows empty
+
+  pub refinement : (rows : Rows) → Proper rows →
+      project rows ≡ run numeric (history rows)
+  unfolding run
+  refinement rows proper = (schedule-same 0 rows [] proper
+      (λ k live. absurd (live refl)) (λ k live. absurd (live refl))).0
+
+  pub buffers : (rows : Rows) → Proper rows → Fits rows → safe 0 rows empty
+  unfolding run
+  buffers rows proper fit = (schedule-same 0 rows [] proper
+      (λ k live. absurd (live refl)) (λ k live. absurd (live refl))).1
+      (omega (size 0 rows [] fit.1,fit.0))
+
+  pub exact : (rows : Rows) → Proper rows → (a b : ℕ) →
+      (calls a b (project rows).batches ≡ 1) ↔
+      ((a ≢ b) × ¬ ((numeric a ≡ true) × (numeric b ≡ true)) ×
+       (r : ℕ) × (s : ℕ) × InRows 0 rows r a × InRows 0 rows s b × (r ≢ s))
+  exact rows proper a b = rw (refinement rows proper) (row-pairs numeric rows a b)
+
+  pub unique : (rows : Rows) → Proper rows → (a b : ℕ) →
+      calls a b (project rows).batches ≤ 1
+  unique rows proper a b = rw (refinement rows proper) (at-most-once numeric (history rows) a b)
+
+-- Primitive normalization does not change the degree of a surviving
+-- reductum. Model this by a degree attached to each key, not each row.
+mod _ (degree : ℕ → ℕ) where
+  abbrev pub descending : ℕ → List ℕ → Type 0
+  descending d [] = Unit
+  descending d (k ∷ ks) = (0 < degree k) × (degree k ≤ d) × descending (degree k - 1) ks
+
+  abbrev pub drops : Rows → Type 0
+  drops [] = Unit
+  drops (ks ∷ rows) = descending 32 ks × drops rows
+
+  bounded : (d : ℕ) (ks : List ℕ) → descending d ks → (j : ℕ) →
+      Member j ks → degree j ≤ d
+  bounded d [] ok j mem = absurd mem
+  bounded d (k ∷ ks) ok j mem = elim mem [
+      inl e ↦ grind_qf (ok.1)
+    | inr m ↦ omega (ok.1,bounded (degree k - 1) ks ok.2 j m) ]
+
+  pub reducta : (d : ℕ) (ks : List ℕ) → descending d ks → Distinct ks × (length ks ≤ d)
+  reducta d [] ok = (tt,omega)
+  reducta d (k ∷ ks) ok =
+      let t = reducta (degree k - 1) ks ok.2 in
+      (((λ mem. absurd (omega (ok.0,bounded (degree k - 1) ks ok.2 k mem))),t.0),
+       omega (ok.0,ok.1,t.1))
+
+  pub valid : (rows : Rows) → drops rows → Proper rows × Narrow rows
+  valid [] h = (tt,tt)
+  valid (ks ∷ rows) h =
+      let a = reducta 32 ks h.0 in
+      let b = valid rows h.1 in
+      ((a.0,b.0),(a.1,b.1))
+
+  pub certified : (numeric : ℕ → Bool) (rows : Rows) → length rows ≤ 8192 → drops rows →
+      safe numeric 0 rows empty × ((a b : ℕ) →
+       (calls a b (project numeric rows).batches ≤ 1) ×
+       ((calls a b (project numeric rows).batches ≡ 1) ↔
+        ((a ≢ b) × ¬ ((numeric a ≡ true) × (numeric b ≡ true)) ×
+         (r : ℕ) × (s : ℕ) × InRows 0 rows r a × InRows 0 rows s b × (r ≢ s))))
+  certified numeric rows ok h =
+      let v = valid rows h in
+      (buffers numeric rows v.0 (ok,v.1),
+       λ a b. (unique numeric rows v.0 a b,exact numeric rows v.0 a b))
+
+-- The first reuse of 2 pays for 1, later sharing 1 and 2 costs nothing.
+-- Fresh 3 still sees both shared keys, in original insertion order.
+pub overlap : (project (λ _. false) [ [ 1,2 ],[ 2 ],[ 3,1 ],[ 2 ] ]).batches ≡
+    [ (2,[]),(1,[]),(3,[ 1,2 ]),(2,[ 1 ]),(2,[]),(1,[]) ]
+overlap = refl
+
+-- A fresh numeric key skips numeric predecessors. A shared symbol
+-- remains visible to subsequent fresh numeric keys.
+pub mixed : (project (λ k. not (eqb k 2)) [ [ 1,2 ],[ 2 ],[ 3 ],[ 1 ] ]).batches ≡
+    [ (1,[]),(3,[ 2 ]),(2,[ 1 ]),(2,[]),(1,[]) ]
+mixed = refl

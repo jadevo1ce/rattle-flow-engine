@@ -1,0 +1,645 @@
+-- Public breakpoint planning and the optional integer residual pass.
+-- A signature is interpreted extensionally by its sorted (group,revision)
+-- entries. Amounts below use a common exact unit, including the tolerance.
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Decide use dec_lt
+from native.Bridge use le_prop
+from native.List use length
+from std.Bool use
+    Bool, So, and-eq-true_iff, beq, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, Mem, [], all, all-eq-true, any, eq-or-mem_of_mem-cons, not-mem-nil, mem-cons_of_mem, mem-cons_self, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+use std.Logic.Or
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Snapshot of one round. A stored provenance edge points to an earlier
+-- group, even if the target of that earlier group has since been withdrawn.
+pub record Snapshot (G R : Type 0) : Type 0 where
+  pub area : G → R
+  pub root : R → Bool
+  pub live : G → Bool
+  pub feeds : G → R → Bool
+  pub variable : G → R → Bool
+  pub saved : G → G → Bool
+  pub self : (g : G) → So (saved g g)
+  pub revision : G → ℕ
+
+mod _ {G R : Type 0} (s : Snapshot G R) where
+  -- First traversal: inspect all current ancestry, including stale entries.
+  pub data Ancestor (i : G) : G → Type 0 where
+    direct : {j : G} → So (s.saved i j) → Ancestor i j
+    earlier : {j k : G} → Ancestor i j → So (s.saved j k) → Ancestor i k
+
+  pub transitive : (i j k : G) → Ancestor i j → Ancestor j k → Ancestor i k
+  transitive i j k p (direct e) = earlier p e
+  transitive i j k p (earlier {j = m} q e) = earlier (transitive i j m p q) e
+
+  pub least_ancestry : (i : G) (seen : G → Type 0)
+      → ((j : G) → So (s.saved i j) → seen j)
+      → ((j k : G) → seen j → So (s.saved j k) → seen k)
+      → (k : G) → Ancestor i k → seen k
+  least_ancestry i seen init step k (direct e) = init k e
+  least_ancestry i seen init step k (earlier {j} p e) =
+      step j k (least_ancestry i seen init step j p) e
+
+  abbrev pub Incoming : G → G → Type 0
+  Incoming g i = So (s.live i) × So (s.feeds i (s.area g))
+      × ((a : G) → Ancestor i a → s.area a ≢ s.area g)
+
+  abbrev pub Active : G → Type 0
+  Active g = So (s.root (s.area g)) ⊎ ((i : G) × Incoming g i × So (s.variable i (s.area g)))
+
+  -- Second traversal: seed with admissible suppliers and expand only live
+  -- targets. The same snapshot is used by every group in this batch.
+  pub data Cone (g : G) : G → Type 0 where
+    seed : {i : G} → Active g → Incoming g i → Cone g i
+    extend : {i j : G} → Cone g i → So (s.saved i j) → So (s.live j) → Cone g j
+
+  pub least_cone : (g : G) (seen : G → Type 0)
+      → ((i : G) → Active g → Incoming g i → seen i)
+      → ((i j : G) → seen i → So (s.saved i j) → So (s.live j) → seen j)
+      → (j : G) → Cone g j → seen j
+  least_cone g seen init step j (seed a e) = init j a e
+  least_cone g seen init step j (extend {i} p e live) =
+      step i j (least_cone g seen init step i p) e live
+
+  pub live_member : (g i : G) → Cone g i → So (s.live i)
+  live_member g i (seed a e) = e.0
+  live_member g i (extend p e live) = live
+
+  -- A return through any number of stale ancestors is excluded, even
+  -- when the destination is another group in the same region.
+  pub guard : (g i : G) → Cone g i → (a : G) → Ancestor i a → s.area a ≢ s.area g
+  guard g i (seed active e) a p = e.2 a p
+  guard g i (extend {i = j} q e live) a p =
+      guard g j q a (transitive j i a (direct e) p)
+
+  pub independent : (g i : G) → Cone g i → s.area i ≢ s.area g
+  independent g i p = guard g i p i (direct (s.self i))
+
+  pub fixed_alone : (g : G) → s.root (s.area g) ≡ false
+      → ((i : G) → Incoming g i → s.variable i (s.area g) ≡ false) → ¬ Active g
+  fixed_alone g noRoot fixed (inl root) = true≢false (sym root ∙ noRoot)
+  fixed_alone g noRoot fixed (inr e) = true≢false (sym e.2 ∙ fixed e.0 e.1)
+
+  abbrev pub Version : G → G → ℕ → Type 0
+  Version g i n = Cone g i × (s.revision i ≡ n)
+
+-- An inactive signature differs from a probe with an empty causal cone.
+mod _ {G R : Type 0} (old now : Snapshot G R) (g : G) where
+  abbrev pub SameInputs : Type 0
+  SameInputs = (Active old g ↔ Active now g)
+      × ((i : G) (n : ℕ) → Version old g i n ↔ Version now g i n)
+
+  abbrev pub Ready : Type 0
+  Ready = Active now g × ¬ SameInputs
+
+  pub changed_version : (i : G) → Active now g → Cone now g i
+      → old.revision i ≢ now.revision i → Ready
+  changed_version i act current changed =
+      (act, λ same. changed ((same.1 i (now.revision i)).1 (current, refl)).1)
+
+  pub added_input : (i : G) → Active now g → Cone now g i → ¬ Cone old g i → Ready
+  added_input i act current absent =
+      (act, λ same. absent ((same.1 i (now.revision i)).1 (current, refl)).0)
+
+  -- A late independent variable input reopens a join regardless of any
+  -- shorter path already present. No assumption on group order is needed.
+  pub late_join : (i : G) → old.live i ≡ false → Incoming now g i
+      → So (now.variable i (now.area g)) → Ready
+  late_join i missing incoming variable =
+      let active : Active now g = inr (i, incoming, variable) in
+      added_input i active (seed active incoming)
+        λ prior. true≢false (sym (live_member old g i prior) ∙ missing)
+
+  -- Every ready group must be probed or reported pending at the budget.
+  pub schedule : (calls limit : ℕ) → Ready
+      → ((calls < limit) × Ready) ⊎ ((limit ≤ calls) × Ready)
+  schedule calls limit ready = go (dec_lt calls limit)
+    where
+      go : Dec (calls < limit) → ((calls < limit) × Ready) ⊎ ((limit ≤ calls) × Ready)
+      go (yes h) = inl (h, ready)
+      go (no h) = inr (omega, ready)
+
+-- Retain earlier evidence only for two certified positive caps with equal
+-- full objective signatures. Equality here includes the exact target when
+-- the original planner supplied one, never a numerical tolerance test.
+pub record Evidence : Type 0 where
+  pub oldPositive : Bool
+  pub newPositive : Bool
+  pub oldCertain : Bool
+  pub newCertain : Bool
+  pub sameSignature : Bool
+
+abbrev pub retain : Evidence → Bool
+retain e = e.oldPositive && e.newPositive && e.oldCertain && e.newCertain && e.sameSignature
+
+pub retain_exact : (e : Evidence) → So (retain e)
+    ↔ (So e.oldPositive × So e.newPositive × So e.oldCertain × So e.newCertain × So e.sameSignature)
+retain_exact e = (λ h. grind_qf, λ h. grind_qf)
+
+mod _ {G R : Type 0} (s : Snapshot G R) (g : G) (e : Evidence) where
+  -- Set union in the actual update. Inherited records come from the same
+  -- snapshot as the probe. Earlier entries are never deleted.
+  abbrev pub Remember : G → Type 0
+  Remember a = So (s.saved g a)
+      ⊎ ((retain e ≡ false) × (i : G) × Cone s g i × So (s.saved i a))
+
+  pub persists : (a : G) → So (s.saved g a) → Remember a
+  persists a old = inl old
+
+  pub retained : So (retain e) → (a : G) → Remember a → So (s.saved g a)
+  retained yesKeep a (inl saved) = saved
+  retained yesKeep a (inr added) = absurd (true≢false (sym yesKeep ∙ added.0))
+
+  pub inherits : retain e ≡ false → (i : G) → Cone s g i → Remember i
+  inherits fresh i causal = inr (fresh, i, causal, s.self i)
+
+  -- Each unanchored destination passes the initial region-level filter.
+  -- Variable returns are excluded, fixed recipients still count in a
+  -- published target, and at least one variable destination must survive.
+  abbrev pub Allowed : R → Bool → Type 0
+  Allowed r variable = (variable ≡ false) ⊎ ((a : G) → Remember a → s.area a ≢ r)
+
+  abbrev pub Offered : (R → Bool → Bool) → R → Bool → Type 0
+  Offered raw r variable = So (e.newPositive) × So (raw r variable) × Allowed r variable
+      × ((other : R) × So (raw other true) × Allowed other true)
+
+  pub variable_blocked : (raw : R → Bool → Bool) (r : R) (a : G) → Remember a
+      → s.area a ≡ r → ¬ Offered raw r true
+  variable_blocked raw r a ancestor same offer =
+      elim offer.2 [ inl impossible ↦ true≢false impossible | inr free ↦ free a ancestor same ]
+
+  pub no_self : (raw : R → Bool → Bool) → ¬ Offered raw (s.area g) true
+  no_self raw = variable_blocked raw (s.area g) g (inl (s.self g)) refl
+
+  pub no_return : (raw : R → Bool → Bool) → retain e ≡ false
+      → (i a : G) → Cone s g i → So (s.saved i a) → ¬ Offered raw (s.area a) true
+  no_return raw add i a p old = variable_blocked raw (s.area a) a (inr (add, i, p, old)) refl
+
+  pub fixed_kept : (raw : R → Bool → Bool) (r other : R) → So (raw r false)
+      → Offered raw other true → Offered raw r false
+  fixed_kept raw r other fixed variable =
+      (variable.0, fixed, inl refl, (other, variable.1, variable.2))
+
+  pub no_fixed_only : (raw : R → Bool → Bool)
+      → ((r : R) → So (raw r true) → ¬ Allowed r true)
+      → (r : R) (v : Bool) → ¬ Offered raw r v
+  no_fixed_only raw noVar r v offer = noVar offer.3.0 offer.3.1 offer.3.2
+
+-- Three independent nonnegative slack rows in the final joint LP.
+-- The third row is shared by all allocations feeding this consumer region.
+pub allocation_limits : (x sameSource sameRecipient cap produced consumed a b c : ℕ)
+    → x + sameSource + a ≡ cap → x + sameSource + b ≡ produced
+    → x + sameRecipient + c ≡ consumed
+    → (x + sameSource ≤ cap) × (x + sameSource ≤ produced) × (x + sameRecipient ≤ consumed)
+allocation_limits x sameSource sameRecipient cap produced consumed a b c budget production useRow =
+    (omega, omega, omega)
+
+-- Stop conditions of the planning loop, before the physical result is
+-- annotated. A withdrawal may deactivate a descendant in the next round.
+pub data ProbeAction : Type 0 where
+  probe rescan unresolved fallback verified : ProbeAction
+
+abbrev pub action : ℕ → ℕ → ℕ → Bool → ℕ → ℕ → ProbeAction
+action calls limit (suc ready) withdrew failures numeric =
+    cond (ltb calls limit) probe unresolved
+action calls limit zero true failures numeric = rescan
+action calls limit zero false (suc failed) numeric = unresolved
+action calls limit zero false zero (suc missing) = fallback
+action calls limit zero false zero zero = verified
+
+pub pending_unverified : (calls limit ready failed numeric : ℕ) (withdrew : Bool)
+    → limit ≤ calls → action calls limit (suc ready) withdrew failed numeric ≡ unresolved
+pending_unverified calls limit ready failed numeric withdrew full = grind
+
+pub verified_end : (calls limit ready failed numeric : ℕ) (withdrew : Bool)
+    → action calls limit ready withdrew failed numeric ≡ verified
+    → (ready ≡ 0) × (withdrew ≡ false) × (failed ≡ 0) × (numeric ≡ 0)
+verified_end calls limit zero zero zero false ok = (refl, refl, refl, refl)
+verified_end calls limit zero zero (suc n) false ok = absurd cc
+verified_end calls limit zero (suc n) numeric false ok = absurd cc
+verified_end calls limit zero failed numeric true ok = absurd cc
+verified_end calls limit (suc n) failed numeric withdrew ok = absurd grind
+
+-- Residual topology: edges are those of the restricted material/driver
+-- graph, with no edge leaving the terminal. Paths have positive length.
+mod _ {V : Type 0} (edge : V → V → Bool) where
+  pub data Forward (x : V) : V → Type 0 where
+    one : {y : V} → So (edge x y) → Forward x y
+    more : {y z : V} → Forward x y → So (edge y z) → Forward x z
+
+  pub producer_outside : (source driver : V) → ¬ Forward source source
+      → So (edge driver source) → ¬ Forward source driver
+  producer_outside source driver acyclic produces path = acyclic (more path produces)
+
+  pub terminal_stops : (terminal : V) → ((v : V) → edge terminal v ≡ false)
+      → (v : V) → ¬ Forward terminal v
+  terminal_stops terminal stops v (one e) = true≢false (sym e ∙ stops v)
+  terminal_stops terminal stops v (more {y} path e) = terminal_stops terminal stops y path
+
+-- Base and residual values of a net external are represented as extP-extN.
+-- Truncating subtraction extracts exactly the positive import or export.
+pub record Point (M D : Type 0) : Type 0 where
+  pub positive : M → ℕ
+  pub negative : M → ℕ
+  pub scale : D → ℕ
+
+pub record Focus (M D : Type 0) : Type 0 where
+  pub imports : List M
+  pub unchanged : List D
+  pub sources : List M
+  pub path : M → List M
+  pub terminal : M
+  pub otherCuts : List M
+
+mod _ {M D : Type 0} where
+  abbrev pub incoming : Point M D → M → ℕ
+  incoming p m = p.positive m - p.negative m
+
+  abbrev pub outgoing : Point M D → M → ℕ
+  outgoing p m = p.negative m - p.positive m
+
+  -- Proposal LP. The cap applies to the signed net. The source count is
+  -- fixed by intersecting [n,n] with any branch bounds [lo,hi].
+  pub proposal_cap : (base candidate : Point M D) (m : M) (other slack : ℕ)
+      → candidate.positive m + slack ≡ candidate.negative m + min (incoming base m) other
+      → (incoming candidate m ≤ incoming base m) × (incoming candidate m ≤ other)
+  proposal_cap base candidate m other slack row = (grind, grind)
+
+  pub frozen : (proposal : Point M D) (d : D) (n lo hi : ℕ)
+      → max n lo ≤ proposal.scale d → proposal.scale d ≤ min n hi
+      → (proposal.scale d ≡ n) × (lo ≤ n) × (n ≤ hi)
+  frozen proposal d n lo hi lower upper = (grind, grind, grind)
+
+  -- Stable single-recipe scales determine the exact source budget after
+  -- protecting other consumers. Each list entry is one driver and rate.
+  abbrev pub volume : Point M D → List (D × ℕ) → ℕ
+  volume p [] = 0
+  volume p (x ∷ rest) = p.scale x.0 * x.1 + volume p rest
+
+  pub frozen_volume : (a b : Point M D) (rows : List (D × ℕ))
+      → ((x : D × ℕ) → Mem x rows → a.scale x.0 ≡ b.scale x.0)
+      → volume a rows ≡ volume b rows
+  frozen_volume a b [] same = refl
+  frozen_volume a b (x ∷ rest) same =
+      rw (same x mem-cons_self, frozen_volume a b rest λ y m. same y (mem-cons_of_mem x m))
+
+  pub residual_budget : (a b : Point M D) (supply protected : List (D × ℕ))
+      → ((x : D × ℕ) → Mem x supply → a.scale x.0 ≡ b.scale x.0)
+      → ((x : D × ℕ) → Mem x protected → a.scale x.0 ≡ b.scale x.0)
+      → (spent surplus : ℕ) → volume b supply ≡ volume b protected + spent + surplus
+      → spent + surplus ≡ volume a supply - volume a protected
+  residual_budget a b supply protected sameS sameP spent surplus balance =
+      omega (frozen_volume a b supply sameS, frozen_volume a b protected sameP)
+
+-- Extract a concrete improving source from the successful existential test.
+choose_any : {A : Type 0} (xs : List A) (p : A → Bool) → So (any xs p)
+    → (x : A) × Mem x xs × So (p x)
+unfolding any
+choose_any [] p ok = absurd (false≢true ok)
+choose_any {A} (x ∷ xs) p ok = go (choose_any xs p) (p x) refl
+  where
+    go : (So (any xs p) → (y : A) × Mem y xs × So (p y))
+        → (b : Bool) → p x ≡ b → (y : A) × Mem y (x ∷ xs) × So (p y)
+    go tail true e = (x, mem-cons_self, e)
+    go tail false e =
+        let w = tail (rw e at ok) in (w.0, mem-cons_of_mem x w.1, w.2)
+
+-- Final checks after re-solving with the selected integer counts in the
+-- original objective domain. M and D index normalized material boundaries
+-- and driver/recipe coordinates. Numeric certification is a separate gate.
+mod _ {M D : Type 0} (f : Focus M D) (a b : Point M D) (tol : ℕ) where
+  abbrev pub stable : D → Bool
+  stable d = leb (a.scale d) (b.scale d + tol) && leb (b.scale d) (a.scale d + tol)
+
+  abbrev pub capped : M → Bool
+  capped m = leb (incoming b m) (incoming a m + tol)
+
+  abbrev pub no_extra : M → Bool
+  no_extra m = leb (outgoing b m) (outgoing a m + tol)
+
+  abbrev pub improves : M → Bool
+  improves m = ltb (outgoing b m + tol) (outgoing a m)
+
+  abbrev pub terminal_gain : Bool
+  terminal_gain = ltb (outgoing a f.terminal + tol) (outgoing b f.terminal)
+
+  abbrev pub valid_source : M → Bool
+  valid_source m = no_extra m && cond (improves m) (terminal_gain && all (f.path m) no_extra) true
+
+  abbrev pub checks : Bool
+  checks = all f.unchanged stable && (all f.imports capped && (all f.sources valid_source
+      && (all f.otherCuts (λ m. not (improves m)) && any f.sources improves)))
+
+  abbrev pub Safe : Type 0
+  Safe =
+      ((d : D) → Mem d f.unchanged
+         → (a.scale d ≤ b.scale d + tol) × (b.scale d ≤ a.scale d + tol))
+      × ((m : M) → Mem m f.imports → incoming b m ≤ incoming a m + tol)
+      × ((m : M) → Mem m f.sources → outgoing b m ≤ outgoing a m + tol)
+      × ((m : M) → Mem m f.sources → outgoing b m + tol < outgoing a m
+           → (p : M) → Mem p (f.path m) → outgoing b p ≤ outgoing a p + tol)
+      × ((m : M) → Mem m f.otherCuts → outgoing a m ≤ outgoing b m + tol)
+      × ((m : M) × Mem m f.sources × (outgoing b m + tol < outgoing a m))
+      × (outgoing a f.terminal + tol < outgoing b f.terminal)
+
+  improved_checks : (m : M) → So (valid_source m) → So (improves m)
+      → So terminal_gain × So (all (f.path m) no_extra)
+  improved_checks m ok better =
+      let branch = (and-eq-true_iff (no_extra m)
+            (cond (improves m) (terminal_gain && all (f.path m) no_extra) true)).0 ok in
+      (and-eq-true_iff terminal_gain (all (f.path m) no_extra)).0 (rw better at branch.1)
+
+  pub safe_checks : So checks → Safe
+  safe_checks ok =
+      let p = (and-eq-true_iff (all f.unchanged stable) (all f.imports capped &&
+            (all f.sources valid_source && (all f.otherCuts (λ m. not (improves m)) &&
+              any f.sources improves)))).0 ok in
+      let q = (and-eq-true_iff (all f.imports capped) (all f.sources valid_source &&
+            (all f.otherCuts (λ m. not (improves m)) && any f.sources improves))).0 p.1 in
+      let r = (and-eq-true_iff (all f.sources valid_source)
+            (all f.otherCuts (λ m. not (improves m)) && any f.sources improves)).0 q.1 in
+      let t = (and-eq-true_iff (all f.otherCuts (λ m. not (improves m))) (any f.sources improves)).0 r.1 in
+      let every = (all-eq-true {l = f.sources} {p = valid_source}).0 r.0 in
+      let win = choose_any f.sources improves t.1 in
+      ((λ d m. grind ((all-eq-true {l = f.unchanged} {p = stable}).0 p.0 d m)),
+       (λ x m. (leb-eq-true_iff _ _).0 ((all-eq-true {l = f.imports} {p = capped}).0 q.0 x m)),
+       (λ x m. (leb-eq-true_iff _ _).0 ((and-eq-true_iff (no_extra x)
+            (cond (improves x) (terminal_gain && all (f.path x) no_extra) true)).0 (every x m)).0),
+       (λ x m less y n.
+          let path = improved_checks x (every x m) ((ltb-eq-true_iff _ _).1 less) in
+          (leb-eq-true_iff _ _).0 ((all-eq-true {l = f.path x} {p = no_extra}).0 path.1 y n)),
+       (λ x m. grind ((all-eq-true {l = f.otherCuts} {p = λ y. not (improves y)}).0 t.0 x m)),
+       (win.0, win.1, (ltb-eq-true_iff _ _).0 win.2),
+       (ltb-eq-true_iff _ _).0 (improved_checks win.0 (every win.0 win.1) win.2).0)
+
+mod _ {M D : Type 0} where
+  abbrev pub imported : Point M D → List M → ℕ
+  imported p [] = 0
+  imported p (m ∷ ms) = incoming p m + imported p ms
+
+  pub total_cap : (a b : Point M D) (tol : ℕ) (ms : List M)
+      → ((m : M) → Mem m ms → incoming b m ≤ incoming a m + tol)
+      → imported b ms ≤ imported a ms + length ms * tol
+  total_cap a b tol [] h = omega
+  total_cap a b tol (m ∷ ms) h =
+      omega (h m mem-cons_self, total_cap a b tol ms λ x p. h x (mem-cons_of_mem m p))
+
+  -- Exact non-increase follows with zero tolerance, or when every positive
+  -- change on the selected grid is strictly larger than the tolerance.
+  pub exact_imports : (f : Focus M D) (a b : Point M D) (tol : ℕ)
+      → Safe f a b tol
+      → ((m : M) → Mem m f.imports → incoming a m < incoming b m
+          → incoming a m + tol < incoming b m)
+      → imported b f.imports ≤ imported a f.imports
+  exact_imports f a b tol safe gap =
+      let pointwise : (m : M) → Mem m f.imports → incoming b m ≤ incoming a m + 0 =
+            λ m h. grind (safe.1 m h, gap m h) in
+      omega (total_cap a b 0 f.imports pointwise)
+
+-- Decision table inside the optional pass, after structural eligibility and
+-- the single-terminal check. "invalid" includes failed numeric verification,
+-- unavailable ranges, conflicts and unusable integer proposals.
+pub data Trial : Type 0 where
+  incomplete invalid ambiguous determined : Trial
+
+pub data Finish : Type 0 where
+  use_base node_budget keep_ambiguity publish : Finish
+
+abbrev pub certify : Trial → Bool → Finish
+certify incomplete ok = node_budget
+certify invalid ok = use_base
+certify ambiguous ok = use_base
+certify determined ok = cond ok publish use_base
+
+abbrev pub after_proposal : ℕ → Trial → Trial → Bool → Finish
+after_proposal n incomplete c ok = node_budget
+after_proposal n invalid c ok = use_base
+after_proposal n ambiguous c ok = keep_ambiguity
+after_proposal zero determined c ok = node_budget
+after_proposal (suc n) determined c ok = certify c ok
+
+abbrev pub finish : ℕ → ℕ → ℕ → Trial → Trial → Bool → Finish
+finish budget base proposal p c ok =
+    cond (ltb base budget) (after_proposal (budget - base - proposal) p c ok) node_budget
+
+pub exhausted_base : (budget base proposal : ℕ) (p c : Trial) (ok : Bool) → budget ≤ base
+    → finish budget base proposal p c ok ≡ node_budget
+exhausted_base budget base proposal p c ok exhausted = grind
+
+pub exhausted_proposal : (budget base proposal : ℕ) (c : Trial) (ok : Bool)
+    → budget ≤ base + proposal → finish budget base proposal determined c ok ≡ node_budget
+exhausted_proposal budget base proposal c ok empty =
+    let no_room : budget - base - proposal ≡ 0 = omega in rw no_room grind
+
+pub incomplete_proposal : (budget base proposal : ℕ) (c : Trial) (ok : Bool)
+    → finish budget base proposal incomplete c ok ≡ node_budget
+incomplete_proposal budget base proposal c ok = grind
+
+pub incomplete_certification : (budget base proposal : ℕ) (ok : Bool)
+    → finish budget base proposal determined incomplete ok ≡ node_budget
+incomplete_certification budget base proposal ok = grind
+
+pub bad_proposal_keeps_base : (budget base proposal : ℕ) (c : Trial) (ok : Bool)
+    → base < budget → finish budget base proposal invalid c ok ≡ use_base
+bad_proposal_keeps_base budget base proposal c ok room = grind
+
+pub nonunique_proposal : (budget base proposal : ℕ) (c : Trial) (ok : Bool)
+    → base < budget → finish budget base proposal ambiguous c ok ≡ keep_ambiguity
+nonunique_proposal budget base proposal c ok room = grind
+
+pub shared_budget : (limit base proposal review retry : ℕ)
+    → base ≤ limit → proposal ≤ limit - base
+    → review ≤ limit - base - proposal → retry ≤ limit - base - proposal - review
+    → base + proposal + review + retry ≤ limit
+shared_budget limit base proposal review retry a b c d = omega
+
+certified_only : (c : Trial) (ok : Bool) → certify c ok ≡ publish
+    → (c ≡ determined) × So ok
+certified_only incomplete ok h = absurd cc
+certified_only invalid ok h = absurd cc
+certified_only ambiguous ok h = absurd cc
+certified_only determined ok h = (refl, grind)
+
+proposal_only : (left : ℕ) (p c : Trial) (ok : Bool) → after_proposal left p c ok ≡ publish
+    → (0 < left) × (p ≡ determined) × (c ≡ determined) × So ok
+proposal_only left incomplete c ok h = absurd cc
+proposal_only left invalid c ok h = absurd cc
+proposal_only left ambiguous c ok h = absurd cc
+proposal_only zero determined c ok h = absurd cc
+proposal_only (suc left) determined c ok h =
+    (omega, refl, (certified_only c ok h).0, (certified_only c ok h).1)
+
+-- Joint postcondition for any published, determined residual refinement.
+pub published_safe : {M D : Type 0} (f : Focus M D) (a b : Point M D) (tol : ℕ)
+    → (budget base proposal : ℕ) (p c : Trial)
+    → finish budget base proposal p c (checks f a b tol) ≡ publish
+    → (base + proposal < budget) × (p ≡ determined) × (c ≡ determined)
+       × Safe f a b tol × (imported b f.imports ≤ imported a f.imports + length f.imports * tol)
+published_safe f a b tol budget base proposal p c h =
+    let branch : after_proposal (budget - base - proposal) p c (checks f a b tol) ≡ publish =
+          grind_qf in
+    let gate = proposal_only (budget - base - proposal) p c (checks f a b tol) branch in
+    let safe = safe_checks f a b tol gate.3 in
+    (omega gate.0, gate.1, gate.2, safe, total_cap a b tol f.imports safe.1)
+
+-- A growth of provenance changes a revision even if the filtered target
+-- signature did not change. Group IDs are enumerated once in the planner.
+abbrev flag : Bool → ℕ
+flag true = 1
+flag false = 0
+
+flag_mono : (a b : Bool) → (So a → So b) → flag a ≤ flag b
+flag_mono false b h = omega
+flag_mono true true h = omega
+flag_mono true false h = absurd (false≢true (h refl))
+
+mod _ {G : Type 0} (p : G → Bool) where
+  abbrev pub size : List G → ℕ
+  size [] = 0
+  size (g ∷ gs) = flag (p g) + size gs
+
+mod _ {G : Type 0} (p q : G → Bool) (inc : (g : G) → So (p g) → So (q g)) where
+  size_mono : (gs : List G) → size p gs ≤ size q gs
+  size_mono [] = omega
+  size_mono (g ∷ gs) = omega (flag_mono (p g) (q g) (inc g), size_mono gs)
+
+  pub size_grows : (gs : List G) (x : G) → Mem x gs → p x ≡ false → So (q x)
+      → size p gs < size q gs
+  size_grows [] x m before after = absurd (not-mem-nil m)
+  size_grows (g ∷ gs) x m before after =
+      Or.elim le_prop (eq-or-mem_of_mem-cons m)
+        (λ e. omega (size_mono gs, ap flag (sym (ap p e) ∙ before),
+          ap flag (sym (ap q e) ∙ after)))
+        λ tail. omega (flag_mono (p g) (q g) (inc g), size_grows gs x tail before after)
+
+-- Revision is updated by the exact signature comparison or a change of set size.
+abbrev pub revise : ℕ → Bool → ℕ → ℕ → ℕ
+revise n changed before after = cond (changed || not (leb after before && leb before after)) (suc n) n
+
+-- A new independent dependency on an upstream group forces a re-probe
+-- downstream if the upstream group is still in the live cone. This covers
+-- changes to provenance alone, even with bitwise unchanged numeric caps.
+pub dependency_reopens : {G R : Type 0} (gs : List G) (old now : Snapshot G R)
+    → (parent child added : G) (e : Evidence) (signatureChanged : Bool)
+    → Mem added gs → old.saved parent added ≡ false
+    → Cone old parent added → retain e ≡ false
+    → ((x : G) → So (now.saved parent x) ↔ Remember old parent e x)
+    → now.revision parent ≡ revise (old.revision parent) signatureChanged
+        (size (old.saved parent) gs) (size (now.saved parent) gs)
+    → Active now child → Cone now child parent → Ready old now child
+dependency_reopens {G} gs old now parent child added e changed m absent cause fresh updated revision live p =
+    let inc : (x : G) → So (old.saved parent x) → So (now.saved parent x) = λ x oldMark. (updated x).1 (inl oldMark) in
+    let grew = size_grows (old.saved parent) (now.saved parent) inc gs added m absent
+          ((updated added).1 (inherits old parent e fresh added cause)) in
+    changed_version old now child parent live p (λ same. absurd (grind grew))
+
+-- Refinement cannot be reported complete when a required stage is pending.
+-- For a non-conflict primary solve the supply marker takes precedence.
+pub data PublicStatus : Type 0 where
+  still_planning supply_unverified range_unavailable budget_pending : PublicStatus
+  base_result nonunique accepted : PublicStatus
+
+abbrev pub report : ProbeAction → Finish → PublicStatus
+report probe result = still_planning
+report rescan result = still_planning
+report unresolved result = supply_unverified
+report fallback result = range_unavailable
+report verified node_budget = budget_pending
+report verified use_base = base_result
+report verified keep_ambiguity = nonunique
+report verified publish = accepted
+
+report_gates : (stage : ProbeAction) (residual : Finish)
+    → report stage residual ≡ accepted → (stage ≡ verified) × (residual ≡ publish)
+report_gates probe r h = absurd cc
+report_gates rescan r h = absurd cc
+report_gates unresolved r h = absurd cc
+report_gates fallback r h = absurd cc
+report_gates verified node_budget h = absurd cc
+report_gates verified use_base h = absurd cc
+report_gates verified keep_ambiguity h = absurd cc
+report_gates verified publish h = (refl, refl)
+
+pub two_stage : {M D : Type 0} (f : Focus M D) (a b : Point M D) (tol : ℕ)
+    → (calls limit ready failed numeric : ℕ) (withdrew : Bool)
+    → (budget base proposal : ℕ) (p c : Trial)
+    → report (action calls limit ready withdrew failed numeric)
+        (finish budget base proposal p c (checks f a b tol)) ≡ accepted
+    → (ready ≡ 0) × (withdrew ≡ false) × (failed ≡ 0) × (numeric ≡ 0)
+      × (base + proposal < budget) × (p ≡ determined) × (c ≡ determined)
+      × Safe f a b tol × (imported b f.imports ≤ imported a f.imports + length f.imports * tol)
+two_stage f a b tol calls limit ready failed numeric withdrew budget base proposal p c h =
+    let gates = report_gates (action calls limit ready withdrew failed numeric)
+          (finish budget base proposal p c (checks f a b tol)) h in
+    let plan = verified_end calls limit ready failed numeric withdrew gates.0 in
+    let result = published_safe f a b tol budget base proposal p c gates.1 in
+    (plan.0, plan.1, plan.2, plan.3, result.0, result.1, result.2, result.3, result.4)
+
+-- The middle group need not still have a live cap for this exclusion.
+pub indirect_return : {G R : Type 0} (s : Snapshot G R) (g i j : G)
+    → So (s.saved i j) → So (s.saved j g) → ¬ Incoming s g i
+indirect_return s g i j first second valid =
+    valid.2 g (earlier (direct first) second) refl
+
+-- A late upstream input on the two-region graph. There is no root
+-- in the destination and its previous signature was inactive.
+same_bool : (x y : Bool) → So (beq x y) → x ≡ y
+same_bool false false h = refl
+same_bool false true h = absurd (false≢true h)
+same_bool true false h = absurd (false≢true h)
+same_bool true true h = refl
+
+abbrev pair_graph : Bool → Snapshot Bool Bool
+pair_graph present = record {
+  area = λ x. x; root = λ x. x;
+  live = λ x. x && present; feeds = λ x y. x && not y;
+  variable = λ x y. x && not y;
+  saved = beq; self = self_edge; revision = λ x. flag (x && present);
+}
+  where
+    self_edge : (x : Bool) → So (beq x x)
+    self_edge false = refl
+    self_edge true = refl
+
+pair_ready : Ready (pair_graph false) (pair_graph true) false
+pair_ready =
+    let original = least_ancestry (pair_graph true) true (λ y. true ≡ y)
+          (same_bool true) (λ x y h e. h ∙ same_bool x y e) in
+    late_join (pair_graph false) (pair_graph true) false true refl
+      (refl, refl, λ a path same. true≢false (original a path ∙ same)) refl
+
+-- The final import check has a tolerance. This example isolates its exact
+-- boundary: one tick is permitted, two ticks are rejected. It is a test of
+-- the gate itself; the physical LP certificate is an independent condition.
+data Material : Type 0 where
+  feed stock terminal : Material
+
+abbrev scope : Focus Material Bool
+scope = record {
+  imports = [ feed ]; unchanged = [ false ]; sources = [ stock ];
+  path = λ _. []; terminal = terminal; otherCuts = [ terminal ];
+}
+
+abbrev values : ℕ → ℕ → ℕ → Point Material Bool
+values supply left output = record {
+  positive = elim [ feed ↦ supply | stock ↦ 0 | terminal ↦ 0 ];
+  negative = elim [ feed ↦ 0 | stock ↦ left | terminal ↦ output ];
+  scale = λ _. 2;
+}
+
+tolerance_example :
+    (checks scope (values 10 5 1) (values 11 1 5) 1 ≡ true)
+    × (checks scope (values 10 5 1) (values 12 1 5) 1 ≡ false)
+    × (checks scope (values 10 5 1) (values 11 1 5) 0 ≡ false)
+unfolding all any
+tolerance_example = (refl, refl, refl)
+
+budget_example :
+    (finish 8 5 3 determined determined true ≡ node_budget)
+    × (finish 9 5 3 determined determined true ≡ publish)
+    × (finish 9 5 3 determined invalid true ≡ use_base)
+    × (finish 9 5 3 ambiguous invalid true ≡ keep_ambiguity)
+budget_example = (refl, refl, refl, refl)

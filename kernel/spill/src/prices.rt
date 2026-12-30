@@ -1,0 +1,214 @@
+ghost { use Rattle.spill.specs.Prices as P };
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+type Row = (u64,u64,u64,u64);
+type Key = (u64,u64,u64);
+
+// The packet contains raw binary64 words. Keep every distinct finite
+// value (including subnormals), and identify only the two signed zeros.
+fn fee(bits: u64) -> u64
+    ensures { result ≡ P.fee bits }
+{
+    if bits == 9223372036854775808 { 0 } else { bits }
+}
+
+fn unordered(bits: u64) -> bool
+    ensures { result ≡ P.unordered bits }
+{
+    bits % 9223372036854775808 > 9218868437227405312
+}
+
+// Bits 0,1 mean solver-owned and export-only. Bits 2..9 are pool,
+// import-only, breakpoint, maximize-import, max-import, min-export,
+// fixed value and explicit priority. The export priority must equal 1.
+fn key(r: Row, index: u32) -> Key
+    ensures { result ≡ P.key r index }
+{
+    if r.3 >= 16384 || r.3 % 1024 != 3 || r.0 != 4607182418800017408 {
+        return (0,0,0);
+    }
+    let tag = if unordered(r.1) | unordered(r.2) {
+        17u64 + index as u64
+    } else {
+        1 + r.3 / 1024
+    };
+    (tag,fee(r.1),fee(r.2))
+}
+
+fn before(a: Key, b: Key) -> bool
+    ensures { result ≡ P.before a b }
+{
+    if a.0 != b.0 { return a.0 < b.0; }
+    if a.1 != b.1 { return a.1 < b.1; }
+    a.2 < b.2
+}
+
+fn same(a: Key, b: Key) -> bool
+    ensures { result ≡ P.same a b }
+{
+    (a.0 == b.0) & (a.1 == b.1) & (a.2 == b.2)
+}
+
+fn previous(rows: &[Row], order: &[u32], prices: &[u32], i: usize, k: Key, c: usize) -> bool
+    requires { (length prices.now ≡ length rows.now) × (i < length order.now) }
+    ensures { result ≡ true → P.Previous rows.now order.now prices.now i k c }
+{
+    if i == 0 { return true; }
+    let q = order[i-1] as usize;
+    if q >= rows.len() { return false; }
+    let prev = key(rows[q],order[i-1]);
+    if before(k,prev) { return false; }
+    if same(k,prev) { return c == prices[q] as usize; }
+    k.0 == 0 || c == i + 1
+}
+
+// There is no assumption on how the order was built. Verify both
+// directions of the permutation and every adjacent class transition.
+fn inspect(rows: &[Row], order: &[u32], inverse: &[u32], prices: &[u32]) -> bool
+    requires {
+        (length order.now ≡ length rows.now) × (length inverse.now ≡ length rows.now) ×
+        (length prices.now ≡ length rows.now)
+    }
+    ensures { result ≡ true → P.Checked rows.now order.now inverse.now prices.now (length order.now) }
+{
+    let mut i = 0usize;
+    while i < order.len() {
+        let p = order[i] as usize;
+        if p >= rows.len() || inverse[p] as usize != i { return false; }
+        let k = key(rows[p],order[i]);
+        let c = prices[p] as usize;
+        if c > i + 1 || (c == 0) != (k.0 == 0) { return false; }
+        if !previous(rows,order,prices,i,k,c) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn covered(order: &[u32], inverse: &[u32]) -> bool
+    ensures { result ≡ true → P.Covered order.now inverse.now (length inverse.now) }
+{
+    let mut i = 0usize;
+    while i < inverse.len() {
+        let pos = inverse[i] as usize;
+        if pos >= order.len() || order[pos] as usize != i { return false; }
+        i += 1;
+    }
+    true
+}
+
+// 0 rejects the receipt, 1 ends the scan, 2 requests port classification.
+pub fn review_spill_prices(rows: &[Row], order: &[u32], inverse: &[u32], prices: &[u32]) -> u32
+    ensures { result ≤ 2 }
+    ensures published { result ≢ 0 → P.Published rows.now order.now inverse.now prices.now result }
+{
+    let n = rows.len();
+    if order.len() != n || inverse.len() != n || prices.len() != n { return 0; }
+    if !covered(order,inverse) || !inspect(rows,order,inverse,prices) { return 0; }
+    if n < 2 { return 1; }
+    let p = order[n-2] as usize;
+    if p >= n { return 0; }
+    if prices[p] == 0 { 1 } else { 2 }
+}
+
+// Merge runs of increasing width. The proposer has no authority to
+// discard a row, split a fee class or create a new automatic outlet.
+fn merge(rows: &[Row], src: &[u32], dst: &mut [u32], width: usize) -> bool {
+    let n = rows.len();
+    if src.len() != n || dst.len() != n || n > 268435456 { return false; }
+    if width == 0 || width > 536870912 { return false; }
+    let mut block = 0usize;
+    while block < n {
+        let mid = if block + width < n { block + width } else { n };
+        let end = if mid + width < n { mid + width } else { n };
+        let mut i = block;
+        let mut j = mid;
+        let mut out = block;
+        while out < end {
+            let left = if i < mid && j < end {
+                let a = src[i];
+                let b = src[j];
+                if a as usize >= n || b as usize >= n { return false; }
+                !before(key(rows[b as usize],b),key(rows[a as usize],a))
+            } else { i < mid };
+            if left {
+                if i >= n { return false; }
+                dst[out] = src[i];
+                i += 1;
+            } else {
+                if j >= n { return false; }
+                dst[out] = src[j];
+                j += 1;
+            }
+            out += 1;
+        }
+        block = end;
+    }
+    true
+}
+
+pub fn spill_prices(rows: &[Row], order: &mut [u32], inverse: &mut [u32], prices: &mut [u32]) -> u32
+    ensures { result ≤ 2 }
+    ensures published { result ≢ 0 → P.Published rows.now order.new inverse.new prices.new result }
+{
+    let n = rows.len();
+    if n > 268435456 || order.len() != n || inverse.len() != n || prices.len() != n { return 0; }
+    let mut i = 0usize;
+    while i < n {
+        order[i] = i as u32;
+        i += 1;
+    }
+    let mut width = 1usize;
+    while width < n {
+        if !merge(rows,order,inverse,width) { return 0; }
+        if !merge(rows,inverse,order,width * 2) { return 0; }
+        width *= 4;
+    }
+    let mut prev = (0u64,0u64,0u64);
+    let mut price = 0u32;
+    let mut j = 0usize;
+    while j < n {
+        let p = order[j] as usize;
+        if p >= n { return 0; }
+        let k = key(rows[p],order[j]);
+        if !same(k,prev) { price = (j + 1) as u32; }
+        inverse[p] = j as u32;
+        prices[p] = price;
+        prev = k;
+        j += 1;
+    }
+    review_spill_prices(rows,order,inverse,prices)
+}
+
+fn active(x: Scalar) -> bool
+    ensures { result ≡ P.active x }
+{
+    (x > 1e-9) & (x <= 1.7976931348623157e308)
+}
+
+pub fn spill_scale(input: Scalar, output: Scalar) -> Scalar
+    ensures { result ≡ P.scale input output }
+{
+    if !active(input) || !active(output) { return 0.0; }
+    let unit: Scalar = 1.0;
+    unit / input
+}
+
+pub fn review_spill_scale(input: Scalar, output: Scalar) -> Scalar
+    ensures { result ≡ P.scale input output }
+{
+    let unit: Scalar = 1.0;
+    if active(output) & active(input) { unit / input } else { 0.0 }
+}
+
+pub fn smoke() -> bool {
+    let one = 4607182418800017408u64;
+    let rows = [(one,0u64,one,3u64),(one,one,one,3),(one,9223372036854775808,one,3),(one,0,one,19)];
+    let mut order = [0u32;4];
+    let mut inverse = [0u32;4];
+    let mut prices = [0u32;4];
+    if spill_prices(&rows,&mut order,&mut inverse,&mut prices) != 2 { return false; }
+    if prices[0] != prices[2] || prices[0] == prices[1] || prices[3] != 0 { return false; }
+    prices[2] = prices[1];
+    if review_spill_prices(&rows,&order,&inverse,&prices) != 0 { return false; }
+    spill_scale(2.0,3.0) == 0.5 && review_spill_scale(2.0,1e-9) == 0.0
+}

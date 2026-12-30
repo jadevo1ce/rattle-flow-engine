@@ -1,0 +1,242 @@
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+type Pair = (u32,u32);
+ghost { use Rattle.causal.specs.Blocks as B };
+
+// A nonzero remainder from a nearly cancelling self return makes the
+// entire material row uncertain. Zero itself contributes no incidence.
+pub fn block_rate(net: Scalar, input: Scalar, output: Scalar) -> u32
+    ensures { result ≡ B.rate net input output }
+{
+    if net == 0.0 { return 0; }
+    let gross = input + output;
+    let unit: Scalar = if gross > 1.0 { gross } else { 1.0 };
+    if net.abs() <= MaybeNan::new(1e-10) * unit { return 3; }
+    if net > 0.0 { 1 } else { 2 }
+}
+
+pub fn review_block_rate(net: Scalar, input: Scalar, output: Scalar) -> u32
+    ensures { result ≡ B.rate net input output }
+{
+    let gross = input + output;
+    let unit: Scalar = if !(gross > 1.0) { 1.0 } else { gross };
+    let sign = if net > 0.0 { 1u32 } else { 2u32 };
+    let tag = if net.abs() <= MaybeNan::new(1e-10) * unit { 3 } else { sign };
+    if net == 0.0 { 0 } else { tag }
+}
+
+pub fn block_driver(fixed: bool, count: Scalar, capped: bool, cap: Scalar,
+                    solver: bool, visible: bool) -> u32
+    ensures { result ≡ B.driver fixed count capped cap solver visible }
+{
+    if (fixed & !solver & (count == 0.0)) | (capped & (cap == 0.0)) { return 0; }
+    if fixed & (count > 0.0) & !solver & visible { 2 } else { 1 }
+}
+
+pub fn review_block_driver(fixed: bool, count: Scalar, capped: bool, cap: Scalar,
+                           solver: bool, visible: bool) -> u32
+    ensures { result ≡ B.driver fixed count capped cap solver visible }
+{
+    let needed = visible & !solver & fixed & (count > 0.0);
+    if capped && cap == 0.0 { return 0; }
+    if !solver && fixed && count == 0.0 { return 0; }
+    if needed { 2 } else { 1 }
+}
+
+pub fn block_port(present: bool, breakpoint: bool, outgoing: bool, visible: bool,
+                  kind: u32, raw: Scalar) -> (u32, Scalar)
+    ensures { result ≡ B.port present breakpoint outgoing visible kind raw }
+{
+    let limit = if kind == 2 { -raw } else { raw };
+    if !present { return (0,limit); }
+    let allowed = breakpoint | (!outgoing & ((kind == 0) | (limit > 0.0)));
+    if visible & ((kind == 2) | (kind == 3)) & (limit < 0.0) {
+        if allowed { return (3,limit); }
+        return (2,limit);
+    }
+    if allowed { (1,limit) } else { (0,limit) }
+}
+
+pub fn review_block_port(present: bool, breakpoint: bool, outgoing: bool, visible: bool,
+                         kind: u32, raw: Scalar) -> (u32, Scalar)
+    ensures { result ≡ B.port present breakpoint outgoing visible kind raw }
+{
+    let limit = if kind != 2 { raw } else { -raw };
+    let import = !outgoing & ((limit > 0.0) | (kind == 0));
+    let pin = ((kind == 3) | (kind == 2)) & visible & (limit < 0.0);
+    let role = if import | breakpoint { if pin { 3u32 } else { 1u32 } }
+               else if pin { 2u32 } else { 0u32 };
+    if present { (role,limit) } else { (0,limit) }
+}
+
+pub fn block_count(members: &[u32], allowed: bool) -> (u32, bool)
+    ensures { result ≡ B.available members.now allowed }
+{
+    let mut n = if allowed { 1u32 } else { 0u32 };
+    for &x in members {
+        if x > 0 && n < 513 { n += 1; }
+    }
+    (n,n == 0)
+}
+
+pub fn review_block_count(members: &[u32], allowed: bool) -> (u32, bool)
+    ensures { result ≡ B.available members.now allowed }
+{
+    let mut n = if !allowed { 0u32 } else { 1u32 };
+    for &x in members {
+        if n < 513 && x != 0 { n += 1; }
+    }
+    (n,!(n > 0))
+}
+
+pub fn block_root(closed: bool, visible: bool, uncertain: bool, consumers: usize, live: u32) -> bool
+    ensures { result ≡ B.root closed visible uncertain consumers live }
+{
+    closed && visible && !uncertain && consumers == 0 && live > 0
+}
+
+pub fn review_block_root(closed: bool, visible: bool, uncertain: bool, consumers: usize, live: u32) -> bool
+    ensures { result ≡ B.root closed visible uncertain consumers live }
+{
+    if uncertain || consumers > 0 || live == 0 { return false; }
+    visible && closed
+}
+
+// A zero is permanent. Only the transition 1 -> 0 enters the FIFO.
+// Initial zeros (pins and closed rows) have already been accounted for
+// in the incoming counters. They must never be charged twice.
+fn lose(source: u32, target: u32, cells: &mut [Pair], fifo: &mut [u32], tail: usize) -> usize
+    ensures { (result,cells.new,fifo.new) ≡ B.lose source target (tail,cells.old,fifo.old) }
+{
+    let v = target as usize;
+    if tail >= fifo.len() || v >= cells.len() { return tail; }
+    let cell = cells[v];
+    if cell.0 == 0 { return tail; }
+    if cell.0 == 1 {
+        cells[v] = (0,source);
+        fifo[tail] = target;
+        return tail + 1;
+    }
+    cells[v] = (cell.0 - 1, cell.1);
+    tail
+}
+
+fn visit(source: u32, targets: &[u32], cells: &mut [Pair], fifo: &mut [u32], start: usize) -> usize
+    ensures { (result,cells.new,fifo.new) ≡ B.visit source targets.now (start,cells.old,fifo.old) }
+{
+    let mut tail = start;
+    for &v in targets { tail = lose(source,v,cells,fifo,tail); }
+    tail
+}
+
+fn process(ranges: &[Pair], edges: &[u32], cells: &mut [Pair], fifo: &mut [u32],
+           head: usize, tail: usize) -> usize
+    requires { head < length fifo.old }
+    ensures { (result,cells.new,fifo.new) ≡ B.expand ranges.now edges.now head (tail,cells.old,fifo.old) }
+{
+    let source = fifo[head];
+    let v = source as usize;
+    if v >= ranges.len() { return tail; }
+    let span = ranges[v];
+    let lo = span.0 as usize;
+    let hi = span.1 as usize;
+    if lo > hi || hi > edges.len() { return tail; }
+    visit(source,&edges[lo..hi],cells,fifo,tail)
+}
+
+pub fn block_walk(ranges: &[Pair], edges: &[u32], cells: &mut [Pair], fifo: &mut [u32],
+                  seeds: usize) -> usize
+    ensures {
+        (result,cells.new,fifo.new) ≡ B.walk (length fifo.old) 0 ranges.now edges.now
+                (seeds,cells.old,fifo.old)
+    }
+{
+    let mut head = 0usize;
+    let mut tail = seeds;
+    while head < fifo.len() {
+        if head >= tail { return tail; }
+        tail = process(ranges,edges,cells,fifo,head,tail);
+        head += 1;
+    }
+    tail
+}
+
+pub fn review_block_walk(ranges: &[Pair], edges: &[u32], cells: &mut [Pair], fifo: &mut [u32],
+                         seeds: usize) -> usize
+    ensures {
+        (result,cells.new,fifo.new) ≡ B.walk (length fifo.old) 0 ranges.now edges.now
+                (seeds,cells.old,fifo.old)
+    }
+{
+    let mut head = 0usize;
+    let mut tail = seeds;
+    while head < fifo.len() {
+        if tail <= head { return tail; }
+        tail = process(ranges,edges,cells,fifo,head,tail);
+        head += 1;
+    }
+    tail
+}
+
+fn stopped(members: &[u32]) -> bool
+    ensures { result ≡ B.stopped members.now }
+{
+    for &n in members { if n != 0 { return false; } }
+    true
+}
+
+fn traced(causes: &[u32]) -> bool
+    ensures { result ≡ B.traced causes.now }
+{
+    for &n in causes { if n == 1 { return true; } }
+    false
+}
+
+pub fn block_required(role: u32, members: &[u32], causes: &[u32]) -> bool
+    ensures { result ≡ B.required role members.now causes.now }
+{
+    role == 2 && members.len() > 0 && stopped(members) && traced(causes)
+}
+
+pub fn review_block_required(role: u32, members: &[u32], causes: &[u32]) -> bool
+    ensures { result ≡ B.required role members.now causes.now }
+{
+    if !traced(causes) || !stopped(members) { return false; }
+    role == 2 && members.len() != 0
+}
+
+pub fn smoke() -> bool {
+    if !block_witness(false,false,2,&[0,1]) || review_block_witness(true,false,2,&[2]) { return false; }
+    let rate = block_rate(1.0,0.0,1.0);
+    if rate != review_block_rate(1.0,0.0,1.0) { return false; }
+    if block_driver(true,1.0,false,0.0,false,true) != review_block_driver(true,1.0,false,0.0,false,true) { return false; }
+    if block_port(false,false,false,true,0,0.0).0 != review_block_port(false,false,false,true,0,0.0).0 { return false; }
+    if block_count(&[0],false).0 != review_block_count(&[0],false).0 { return false; }
+    if !block_root(true,true,false,0,1) || !review_block_root(true,true,false,0,1) { return false; }
+    let ranges = [(0u32,1u32),(1,1)];
+    let mut cells = [(0u32,99u32),(1,99)];
+    let mut fifo = [0u32,99];
+    if block_walk(&ranges,&[1],&mut cells,&mut fifo,1) != 2 { return false; }
+    if cells[1].0 != 0 || cells[1].1 != 0 || fifo[1] != 1 { return false; }
+    if review_block_walk(&ranges,&[1],&mut cells,&mut fifo,1) != 1 { return false; }
+    block_required(2,&[0],&[1]) && !review_block_required(2,&[0,1],&[1])
+}
+
+// A shared cycle cannot be a reason for its own shutdown. Revalidate
+// every emitted zero against the original incidence, without counters.
+pub fn block_witness(recipe: bool, allowed: bool, stamp: u32, parents: &[u32]) -> bool
+    ensures { result ≡ B.witness recipe allowed stamp parents.now }
+{
+    if allowed || stamp == 0 || stamp == 4294967295 { return false; }
+    if recipe && parents.len() != 1 { return false; }
+    for &t in parents { if t >= stamp { return false; } }
+    true
+}
+
+pub fn review_block_witness(recipe: bool, allowed: bool, stamp: u32, parents: &[u32]) -> bool
+    ensures { result ≡ B.witness recipe allowed stamp parents.now }
+{
+    let mut ordered = true;
+    for &t in parents { ordered = ordered && t < stamp; }
+    ordered && (!recipe || parents.len() == 1) && stamp > 0 && stamp < 4294967295 && !allowed
+}

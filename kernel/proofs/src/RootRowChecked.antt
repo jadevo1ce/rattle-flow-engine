@@ -1,0 +1,423 @@
+-- Three accumulators in ascending degree. Index zero is the implicit
+-- unit. The host supplies two axis tags per term; the kernel computes
+-- each destination from the two role bytes, never from the coefficient.
+use RootRowSpec as P
+use RootRowSpec.Words as W
+use FixedWideSpec.Words as L
+use Flow.FixedWideChecked as K
+use Flow.FixedWideValue as U
+use Flow.RootRowValue as V
+use Flow.FixedCoordinates as F
+use Flow.RationalReplay as R
+use Flow.MachineInt as M
+use RattleIntegers.Integer as T
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌, ◌/◌, ◌%◌
+use native.Nat as N
+use native.Bits as H
+use native.Int as Z
+from native.Int use ℤ, 𝟘, of_nat, nat_abs, linear, ◌+◌ as ◌+ᶻ◌, ◌*◌ as ◌*ᶻ◌, ◌<◌ as ◌<ᶻ◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use length, get_or, get_or-eq_default
+from native.Decide use ℕ_discrete, dec_lt
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, subst, ap, ap₂, ◌∙◌
+
+-- Bridge the machine contract to the same independent sign/magnitude
+-- decoder used for full fixed-point replay.
+abbrev pub read : P.Vec → ℕ → ℕ → ℤ
+read = K.read
+
+power : (i : ℕ) → W.power i ≡ L.power i
+power zero = refl
+power (suc i) = ap (◌* W.radix) (power i)
+
+digits : (xs : P.Vec) (off i : ℕ) → W.part xs off i ≡ L.part xs off i
+digits xs off zero = refl
+digits xs off (suc i) = ap₂ ◌+◌ (digits xs off i)
+    (ap (◌* get_or xs (off + i) 0) (power i))
+
+pub decode : (xs : P.Vec) (w i : ℕ) → M.value (W.cell xs w i) ≡ read xs w i
+decode xs w i =
+    ap (λ m. M.value (W.signed (eqb (P.at xs (i * w)) 2) m)) (digits xs (i * w + 1) (w - 1))
+
+pub canonical : (xs : P.Vec) (w i : ℕ) → W.normal xs w i → L.normal xs w i
+canonical xs w i h =
+    let m = digits xs (i * w + 1) (w - 1) in
+    (h.0,(λ e. sym m ∙ h.1.0 e,λ e. h.1.1 (m ∙ e)))
+
+-- All packing assumptions are on the inputs. Neither the intermediate
+-- accumulators nor their final values are part of the encoding.
+abbrev pub Stream : P.Vec → P.Vec → ℕ → ℕ → F.Poly → Type 0
+Stream weights tags k i [] = i ≡ P.terms weights k
+Stream weights tags k i (t ∷ ts) =
+    (read weights (k + 1) i ≡ t.0) × (P.x tags i ≡ t.1) ×
+    (P.y tags i ≡ t.2) × Stream weights tags k (suc i) ts
+
+abbrev pub Packed : P.Vec → P.Vec → P.Vec → P.Vec → ℕ → ℕ →
+    ℤ → List ℤ → (ℕ → ℕ) → F.Poly → Type 0
+Packed scales weights tags roles s k d zs degrees p =
+    K.Scales scales s d zs ×
+    ((i : ℕ) → i < P.axes scales s → P.at roles i ≡ degrees i) ×
+    Stream weights tags k 0 p
+
+pub count : (weights tags : P.Vec) (k i : ℕ) (p : F.Poly) →
+    Stream weights tags k i p → i + length p ≡ P.terms weights k
+count weights tags k i [] h = omega only h
+count weights tags k i (t ∷ ts) h = omega only (count weights tags k (suc i) ts h.3)
+
+-- Read one slot at a time. The ABI frame only mentions individual
+-- words, so transfer both the sign and every magnitude word.
+same : (xs ys : P.Vec) (off n : ℕ) →
+    ((i : ℕ) → i < n → P.at ys (off + i) ≡ P.at xs (off + i)) →
+    L.part ys off n ≡ L.part xs off n
+same xs ys off zero h = refl
+same xs ys off (suc n) h = ap₂ ◌+◌ (same xs ys off n (λ i lt. h i (omega only lt)))
+    (ap (L.power n *◌) (h n omega))
+
+transfer : (xs ys : P.Vec) (w j : ℕ) → 0 < w →
+    ((i : ℕ) → j * w ≤ i → i < j * w + w → P.at ys i ≡ P.at xs i) →
+    (read ys w j ≡ read xs w j) × (L.normal xs w j → L.normal ys w j)
+transfer xs ys w j pos stable =
+    let tag = stable (j * w) omega (omega only pos) in
+    let mag : L.mag ys w j ≡ L.mag xs w j =
+          same xs ys (j * w + 1) (w - 1)
+            (λ i lt. stable (j * w + 1 + i) omega (omega only (lt,pos))) in
+    let cell = ap₂ L.signed (ap (λ t. eqb t 2) tag) mag in
+    (ap M.value cell,λ ok. (omega only (tag,ok.0),
+      (λ e. mag ∙ ok.1.0 (sym tag ∙ e),λ e. tag ∙ ok.1.1 (sym mag ∙ e))))
+
+blank : (off n : ℕ) → L.part [] off n ≡ 0
+blank off zero = refl
+blank off (suc n) = omega only (blank off n)
+
+cleared : (ys : P.Vec) (w j : ℕ) → 0 < w → P.Cleared ys (length ys) →
+    (read ys w j ≡ 𝟘) × L.normal ys w j
+cleared ys w j pos h =
+    let zeroes : (i : ℕ) → P.at ys i ≡ 0 = λ i. elim (dec_lt i (length ys)) [
+          yes lt ↦ h i lt
+        | no ge ↦ get_or-eq_default ys 0 (omega only ge) ] in
+    let keep = transfer [] ys w j pos (λ i _ _. zeroes i) in
+    let m : L.mag [] w j ≡ 0 = blank (j * w + 1) (w - 1) in
+    (keep.0 ∙ rw m refl, keep.1 (omega,(λ _. m,λ _. refl)))
+
+-- Project the state sequence to a single coefficient. The induction
+-- runs over checked instructions in their original order.
+mod _ (scales weights tags roles : P.Vec) (s k : ℕ) where
+  abbrev w : ℕ
+  w = P.width s k
+
+  abbrev pub amount : ℕ → ℤ
+  amount i = M.value (P.product scales weights tags s k i)
+
+  abbrev pub accumulated : ℕ → ℕ → ℤ
+  accumulated zero j = 𝟘
+  accumulated (suc i) j = accumulated i j +ᶻ cond (eqb (P.slot tags roles i) j) (amount i) 𝟘
+
+  step : (m : ℕ) (xs ys : P.Vec) → P.Step scales weights tags roles s k m xs ys →
+      ((j : ℕ) → (read xs w j ≡ accumulated m j) × L.normal xs w j) →
+      (j : ℕ) → Dec (P.slot tags roles m ≡ j) →
+      (read ys w j ≡ accumulated (suc m) j) × L.normal ys w j
+  step m xs ys h prior j (yes hit) =
+      let z = P.slot tags roles m in
+      let delta = sym (decode ys w z) ∙ ap M.value h.6 ∙ M.add _ _ ∙
+            ap (◌+ᶻ amount m) (decode xs w z ∙ (prior z).0) in
+      rw ((eqb-eq-true_iff _ _).1 hit,← hit) (delta,canonical ys w z h.4)
+  step m xs ys h prior j (no miss) =
+      let z = P.slot tags roles m in
+      let keep = transfer xs ys w j omega λ i lo hi. h.5 i (elim (dec_lt j z) [
+          yes lt ↦ inl (omega only (hi,N.mul-le-mul_right w lt))
+        | no ge ↦ inr (omega only (lo,N.mul-le-mul_right {m = suc z} {n = j} w (omega only (ge,miss)))) ]) in
+      rw ((eqb-eq-false_iff _ _).1 miss,Z.add-zero) (keep.0 ∙ (prior j).0,keep.1 (prior j).1)
+
+  pub contents : (m : ℕ) (ys : P.Vec) → P.batch scales weights tags roles s k m ys →
+      (j : ℕ) → (read ys w j ≡ accumulated m j) × L.normal ys w j
+  contents zero ys h j = cleared ys w j omega h
+  contents (suc m) ys h j =
+      step m h.0 ys h.2 (contents m h.0 h.1) j (ℕ_discrete (P.slot tags roles m) j)
+
+  pub arguments : (m : ℕ) (ys : P.Vec) → P.batch scales weights tags roles s k m ys →
+      (i : ℕ) → i < m → (P.x tags i < P.axes scales s) × (P.y tags i < P.axes scales s) ×
+          (P.slot tags roles i < 3) × W.normal weights (k + 1) i
+  arguments zero ys h i lt = absurd (omega only lt)
+  arguments (suc m) ys h i lt =
+      elim (dec_lt i m) [
+        yes before ↦ arguments m h.0 h.1 i before
+      | no last ↦ let e : i ≡ m = omega only (last,lt) in
+           rw e (h.2.0,h.2.1,h.2.2,h.2.3) ]
+
+-- Both indices are checked before using the mathematical slot lookup.
+-- The destination is computed from the role bytes at those same indices.
+mod _ (scales weights tags roles : P.Vec) (s k : ℕ) (d : ℤ) (zs : List ℤ)
+      (degrees : ℕ → ℕ) (coords : K.Scales scales s d zs)
+      (flags : (i : ℕ) → i < P.axes scales s → P.at roles i ≡ degrees i)
+      (out : P.Vec) (trace : P.batch scales weights tags roles s k (P.terms weights k) out) where
+  pub replay-terms : (i j : ℕ) (p : F.Poly) → Stream weights tags k i p →
+      accumulated scales weights tags roles s k (P.terms weights k) j ≡
+        accumulated scales weights tags roles s k i j +ᶻ V.split d zs degrees p j
+  replay-terms i j [] h = rw (h,Z.add-zero) refl
+  replay-terms i j (t ∷ ts) h =
+      let len = count weights tags k i (t ∷ ts) h in
+      let ok = arguments scales weights tags roles s k _ out trace i (omega only len) in
+      let x = P.x tags i in let y = P.y tags i in
+      let px = decode scales (s + 1) x ∙ coords.1 x ok.0 ∙ ap (R.slot d zs) h.1 in
+      let py = decode scales (s + 1) y ∙ coords.1 y ok.1 ∙ ap (R.slot d zs) h.2 in
+      let weight = decode weights (k + 1) i ∙ h.0 in
+      let value : amount scales weights tags roles s k i ≡ R.product d zs t =
+            M.mul _ _ ∙ ap₂ ◌*ᶻ◌ (M.mul _ _ ∙ ap₂ ◌*ᶻ◌ weight px) py in
+      let slot : P.slot tags roles i ≡ degrees t.1 + degrees t.2 =
+            ap₂ ◌+◌ (flags x ok.0 ∙ ap degrees h.1) (flags y ok.1 ∙ ap degrees h.2) in
+      replay-terms (suc i) j ts h.3 ∙ rw (slot,value) (Z.add_assoc _ _ _)
+
+pub accepted : (scales weights tags roles out : P.Vec) (s k : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → P.Accepted scales weights tags roles out s k →
+    Packed scales weights tags roles s k d zs degrees p →
+    (j : ℕ) → j < 3 → read out (P.width s k) j ≡ V.split d zs degrees p j
+accepted scales weights tags roles out s k d zs degrees p actual pack j lt =
+    (contents scales weights tags roles s k _ out actual.4 j).0 ∙
+    replay-terms scales weights tags roles s k d zs degrees pack.0 pack.1 out actual.4 0 j p pack.2 ∙
+    Z.zero-add _
+
+pub sane : (scales roles : P.Vec) (w n : ℕ) → P.Sane scales roles w n →
+    (i : ℕ) → i < n → P.Axis scales roles w i
+sane scales roles w zero h i lt = absurd (omega only lt)
+sane scales roles w (suc n) h i lt = elim (dec_lt i n) [
+    yes before ↦ sane scales roles w n h.0 i before
+  | no last ↦ let e : i ≡ n = omega only (lt,last) in rw e h.1 ]
+
+pub positive : (scales weights tags roles out : P.Vec) (s k : ℕ) →
+    P.Accepted scales weights tags roles out s k → 𝟘 <ᶻ read scales (s + 1) 0
+positive scales weights tags roles out s k h =
+    let clean = (sane scales roles (s + 1) _ h.3 0 (omega only h.0.3)).0 in
+    let e : P.at scales (0 * (s + 1)) ≡ 1 = rw (N.zero-mul (s + 1)) h.1 in
+    elim (K.signed scales (s + 1) 0 (canonical scales (s + 1) 0 clean)) [
+      inl z ↦ absurd (omega only (z.0,e))
+    | inr (inl p) ↦ p.1
+    | inr (inr n) ↦ absurd (omega only (n.0,e)) ]
+
+pub valid : (scales weights tags roles out : P.Vec) (s k : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → P.Accepted scales weights tags roles out s k →
+    Packed scales weights tags roles s k d zs degrees p →
+    (𝟘 <ᶻ d) × (degrees 0 ≡ 0) × (length p ≤ 8193) ×
+    ((i : ℕ) → i ≤ length zs → (degrees i ≤ 1) × (degrees i ≡ 1 → R.slot d zs i ≡ d))
+valid scales weights tags roles out s k d zs degrees p actual pack =
+    let pos = positive scales weights tags roles out s k actual in
+    let first : read scales (s + 1) 0 ≡ d = pack.0.1 0 (omega only actual.0.3) in
+    let unit = sym (pack.1 0 (omega only actual.0.3)) ∙ actual.2 in
+    let size = count weights tags k 0 p pack.2 in
+    (subst (𝟘 <ᶻ◌) first pos,unit,omega only (size,actual.0.5),
+     λ i le.
+        let lt : i < P.axes scales s = omega only (le,pack.0.0) in
+        let axis = sane scales roles (s + 1) _ actual.3 i lt in
+        let flag = pack.1 i lt in
+        (omega only (flag,axis.1),λ e. sym (pack.0.1 i lt) ∙ sym (decode scales (s + 1) i) ∙
+          ap M.value (axis.2 (flag ∙ e)) ∙ decode scales (s + 1) 0 ∙ first))
+
+-- A slot occupies at most 63 magnitude words because every legal
+-- weight needs at least one. The first scale is D itself.
+pub denominator : (scales weights tags roles out : P.Vec) (s k d : ℕ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → P.Accepted scales weights tags roles out s k →
+    Packed scales weights tags roles s k (of_nat d) zs degrees p →
+    W.digits scales (length scales) → d < 2 ^ 2016
+denominator scales weights tags roles out s k d zs degrees p actual pack words =
+    let bound = K.slots scales s (of_nat d) zs actual.0.7 words pack.0 0 in
+    let small : 32 * s ≤ 2016 = omega only (actual.0.1,actual.0.2) in
+    subst (◌< 2 ^ 2016) (Z.nat_abs-of_nat d)
+        (N.lt_of_lt_of_le bound (H.two-pow-le-two-pow _ _ small))
+
+-- No term is lost to a lookup outside the coordinate array or to a
+-- fourth lane. The empty polynomial is permitted and has no lookups.
+abbrev pub Indices : ℕ → (ℕ → ℕ) → F.Poly → Type 0
+Indices n degrees [] = Unit
+Indices n degrees (t ∷ ts) =
+    (t.1 ≤ n) × (t.2 ≤ n) × (degrees t.1 + degrees t.2 < 3) × Indices n degrees ts
+
+pub indices : (scales weights tags roles out : P.Vec) (s k : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → P.Accepted scales weights tags roles out s k →
+    Packed scales weights tags roles s k d zs degrees p → Indices (length zs) degrees p
+indices scales weights tags roles out s k d zs degrees p h pack = go 0 p pack.2
+  where
+    go : (i : ℕ) (q : F.Poly) → Stream weights tags k i q → Indices (length zs) degrees q
+    go i [] store = tt
+    go i (t ∷ ts) store =
+        let len = count weights tags k i (t ∷ ts) store in
+        let arg = arguments scales weights tags roles s k _ out h.4 i (omega only len) in
+        let ax = pack.1 (P.x tags i) arg.0 ∙ ap degrees store.1 in
+        let ay = pack.1 (P.y tags i) arg.1 ∙ ap degrees store.2 in
+        (omega only (arg.0,pack.0.0,store.1),omega only (arg.1,pack.0.0,store.2),
+         subst (◌< 3) (ap₂ ◌+◌ ax ay) arg.2,go (suc i) ts store.3)
+
+-- Model the separate host accumulation before normalization. The input
+-- is a source polynomial, independent of every byte of the reply.
+abbrev pub contribution : ℤ → List ℤ → (ℕ → ℕ) → ℕ → F.Triple → ℤ
+contribution d zs degrees j t =
+    cond (eqb (degrees t.1 + degrees t.2) j) (R.product d zs t) 𝟘
+
+abbrev pub scan : ℤ → List ℤ → (ℕ → ℕ) → ℕ → ℤ → F.Poly → ℤ
+scan d zs degrees j a [] = a
+scan d zs degrees j a (t ∷ ts) =
+    scan d zs degrees j (a +ᶻ contribution d zs degrees j t) ts
+
+pub fold : (d : ℤ) (zs : List ℤ) (degrees : ℕ → ℕ) (j : ℕ) (a : ℤ) (p : F.Poly) →
+    scan d zs degrees j a p ≡ a +ᶻ V.split d zs degrees p j
+fold d zs degrees j a [] = sym (Z.add-zero a)
+fold d zs degrees j a (t ∷ ts) =
+    fold d zs degrees j (a +ᶻ contribution d zs degrees j t) ts ∙ Z.add_assoc _ _ _
+
+abbrev pub Receipt : P.Vec → ℕ → ℤ → List ℤ → (ℕ → ℕ) → F.Poly → Type 0
+Receipt out w d zs degrees p = (j : ℕ) → j < 3 →
+    L.normal out w j × (read out w j ≡ scan d zs degrees j 𝟘 p)
+
+pub host : (scales weights tags roles out : P.Vec) (s k : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → P.Accepted scales weights tags roles out s k →
+    Packed scales weights tags roles s k d zs degrees p →
+    Receipt out (P.width s k) d zs degrees p
+host scales weights tags roles out s k d zs degrees p h pack j lt =
+    ((contents scales weights tags roles s k _ out h.4 j).1,
+     accepted scales weights tags roles out s k d zs degrees p h pack j lt ∙
+        sym (fold d zs degrees j 𝟘 p ∙ Z.zero-add _))
+
+-- The independent comparison authenticates all three coefficients,
+-- even if two different polynomials happen to agree at the given root.
+pub verified : (out : P.Vec) (w : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → Receipt out w d zs degrees p →
+    (j : ℕ) → j < 3 → read out w j ≡ V.split d zs degrees p j
+verified out w d zs degrees p receipt j lt = (receipt j lt).1 ∙
+    fold d zs degrees j 𝟘 p ∙ Z.zero-add _
+
+pub reject : (out : P.Vec) (w : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) (j : ℕ) → j < 3 →
+    ((L.normal out w j → ⊥) ⊎ (read out w j ≢ V.split d zs degrees p j)) →
+    Receipt out w d zs degrees p → ⊥
+reject out w d zs degrees p j lt bad h = elim bad [
+    inl sign ↦ sign (h j lt).0
+  | inr value ↦ value (verified out w d zs degrees p h j lt) ]
+
+-- The optional goal term raises the stream bound to 8193. The sign
+-- word contributes no magnitude, and one carry word still suffices.
+pub carry : (a n : ℕ) → n ≤ 8193 → n * U.capacity a < U.capacity (a + 1)
+carry a n h =
+    let eq : U.capacity (a + 1) ≡ 2 ^ 32 * U.capacity a =
+          ap (2 ^◌) {y = 32 + 32 * a} omega ∙ N.pow-add _ _ _ in
+    let small : n < 2 ^ 32 = omega only h in
+    subst (n * U.capacity a <◌) (sym eq) (N.mul-lt-mul_of_pos_right small (H.two-pow-pos _))
+
+pub factors : (weights tags : P.Vec) (k : ℕ) →
+    length weights ≡ P.terms weights k * (k + 1) → W.digits weights (length weights) →
+    (i : ℕ) (p : F.Poly) → Stream weights tags k i p → U.Weights k p
+factors weights tags k size words i [] h = tt
+factors weights tags k size words i (t ∷ ts) h =
+    let n = count weights tags k i (t ∷ ts) h in
+    let fit = K.fits weights k _ size words i (omega only n) in
+    (subst (U.Fits k) h.0 fit,factors weights tags k size words (suc i) ts h.3)
+
+abbrev pub Prefix : ℕ → ℤ → List ℤ → (ℕ → ℕ) → ℕ → ℤ → F.Poly → Type 0
+Prefix w d zs degrees j a [] = U.Fits w a
+Prefix w d zs degrees j a (t ∷ ts) =
+    U.Fits w a × Prefix w d zs degrees j (a +ᶻ contribution d zs degrees j t) ts
+
+selected : (a : ℕ) (x : ℤ) → U.Fits a x → (take : Bool) → U.Fits a (cond take x 𝟘)
+selected a x h true = h
+selected a x h false = subst (◌< U.capacity a) (sym (Z.nat_abs-of_nat 0)) (H.two-pow-pos _)
+
+pub prefixes : (s k : ℕ) (d : ℤ) (zs : List ℤ) (degrees : ℕ → ℕ) (p : F.Poly) →
+    U.Slots s d zs → U.Weights k p → length p ≤ 8193 → (j : ℕ) →
+    Prefix (2 * s + k + 1) d zs degrees j 𝟘 p ×
+    U.Fits (2 * s + k + 1) (V.split d zs degrees p j)
+prefixes s k d zs degrees p slots ws len j =
+    let r = all p ws 0 𝟘 (omega only len)
+          (omega only (Z.nat_abs-of_nat 0,N.zero-mul (U.capacity a))) in
+    (r.0,subst (U.Fits (a + 1)) (fold d zs degrees j 𝟘 p ∙ Z.zero-add _) r.1)
+  where
+    a : ℕ
+    a = 2 * s + k
+    all : (q : F.Poly) → U.Weights k q → (n : ℕ) (u : ℤ) →
+        n + length q ≤ 8193 → nat_abs u ≤ n * U.capacity a →
+        Prefix (a + 1) d zs degrees j u q × U.Fits (a + 1) (scan d zs degrees j u q)
+    all [] ok n u size mag =
+        let fit : U.Fits (a + 1) u = omega only (mag,carry a n (omega only size)) in
+        (fit,fit)
+    all (t ∷ ts) ok n u size mag =
+        let c = contribution d zs degrees j t in
+        let bound : U.Fits a c = selected a _ (U.term s k d zs t slots ok.0)
+              (eqb (degrees t.1 + degrees t.2) j) in
+        let next = all ts ok.1 (suc n) (u +ᶻ c) (omega only size)
+              (omega only (Z.nat_abs-add-le u c,bound,mag,N.suc-mul n (U.capacity a))) in
+        ((omega only (mag,carry a n (omega only size)),next.0),next.1)
+
+pub capacity : (scales weights tags roles out : P.Vec) (s k : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → P.Shape scales weights tags roles out s k →
+    W.digits scales (length scales) → W.digits weights (length weights) →
+    Packed scales weights tags roles s k d zs degrees p →
+    U.Slots s d zs × U.Weights k p × ((j : ℕ) →
+      Prefix (2 * s + k + 1) d zs degrees j 𝟘 p ×
+      U.Fits (2 * s + k + 1) (V.split d zs degrees p j))
+capacity scales weights tags roles out s k d zs degrees p shape input coeff pack =
+    let slots = K.slots scales s d zs shape.7 input pack.0 in
+    let ws = factors weights tags k shape.8 coeff 0 p pack.2 in
+    let n = count weights tags k 0 p pack.2 in
+    (slots,ws,prefixes s k d zs degrees p slots ws (omega only (n,shape.5)))
+
+-- The input link can be discharged from individual little-endian words,
+-- including the zero padding after the last significant word.
+abbrev pub Writes : P.Vec → ℕ → ℕ → ℕ → Type 0
+Writes xs off n a = (i : ℕ) → i < n → P.at xs (off + i) ≡ (a / L.power i) % L.radix
+
+pub remaining : (xs : P.Vec) (off n a : ℕ) → Writes xs off n a →
+    L.part xs off n + L.power n * (a / L.power n) ≡ a
+remaining xs off zero a h = rw (N.div-one a) omega
+remaining xs off (suc n) a h =
+    let b = L.power n in let q = a / b in
+    let word = h n omega in
+    let pair : b * P.at xs (off + n) + b * L.radix * (a / (b * L.radix)) ≡ b * q =
+        rw (word,← N.div-div-eq-div-mul a b L.radix,N.mul_assoc,← N.mul-add)
+            (ap (b *◌) (N.mod-add-div q L.radix)) in
+    N.add_assoc _ _ _ ∙ ap (L.part xs off n +◌) pair ∙
+      remaining xs off n a (λ i lt. h i (omega only lt))
+
+abbrev pub WritesCell : P.Vec → ℕ → ℕ → ℤ → Type 0
+WritesCell xs b i z = let start = i * (b + 1) in
+    K.Signs (P.at xs start) z × U.Fits b z × Writes xs (start + 1) b (nat_abs z)
+
+radix-power : (n : ℕ) → L.power n ≡ U.capacity n
+radix-power zero = refl
+radix-power (suc n) = rw (N.mul-suc 32 n,N.pow-add,radix-power n) refl
+
+recover : (tag : ℕ) (z : ℤ) → K.Signs tag z →
+    M.value (L.signed (eqb tag 2) (nat_abs z)) ≡ z
+recover tag z (inl h) = rw (h.0,h.1,Z.nat_abs-of_nat 0) refl
+recover tag z (inr (inl h)) = rw h.0 (omega only (linear,h.1))
+recover tag z (inr (inr h)) = rw (h.0,M.sub (T.pos 0) (T.pos (nat_abs z))) (omega only (linear,h.1))
+
+pub written : (xs : P.Vec) (b i : ℕ) (z : ℤ) → WritesCell xs b i z →
+    read xs (b + 1) i ≡ z
+written xs b i z h =
+    let off = i * (b + 1) + 1 in
+    let bound : nat_abs z < L.power b = rw (radix-power b) h.1 in
+    let mag : L.part xs off b ≡ nat_abs z =
+          rw (N.div-eq_of_lt bound,N.mul-zero,N.add-zero) at (remaining xs off b _ h.2) in
+    let width : b + 1 - 1 ≡ b = omega in
+    rw (width,mag) (recover _ z h.0)
+
+abbrev pub WritesTerms : P.Vec → P.Vec → ℕ → ℕ → F.Poly → Type 0
+WritesTerms weights tags k i [] = Unit
+WritesTerms weights tags k i (t ∷ ts) =
+    WritesCell weights k i t.0 × (P.at tags (2 * i) ≡ t.1) ×
+    (P.at tags (2 * i + 1) ≡ t.2) × WritesTerms weights tags k (suc i) ts
+
+pub packed : (scales weights tags roles out : P.Vec) (s k : ℕ) (d : ℤ) (zs : List ℤ)
+    (degrees : ℕ → ℕ) (p : F.Poly) → P.Shape scales weights tags roles out s k →
+    length roles ≡ suc (length zs) → length tags ≡ 2 * length p →
+    ((i : ℕ) → i < length roles →
+      WritesCell scales s i (R.slot d zs i) × (P.at roles i ≡ degrees i)) →
+    WritesTerms weights tags k 0 p → Packed scales weights tags roles s k d zs degrees p
+packed scales weights tags roles out s k d zs degrees p shape axes size cells terms =
+    ((sym shape.6 ∙ axes,λ i lt. written scales s i _ (cells i (omega only (lt,shape.6))).0),
+     (λ i lt. (cells i (omega only (lt,shape.6))).1),go 0 p (omega only (shape.9,size)) terms)
+  where
+    go : (i : ℕ) (q : F.Poly) → i + length q ≡ P.terms weights k →
+        WritesTerms weights tags k i q → Stream weights tags k i q
+    go i [] len h = omega only len
+    go i (t ∷ ts) len h =
+        (written weights k i t.0 h.0,h.1,h.2,go (suc i) ts (omega only len) h.3)

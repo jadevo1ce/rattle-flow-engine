@@ -1,0 +1,842 @@
+-- One synchronous Phase I window. The stored vector consists solely of
+-- binary64 words; proof witnesses, old gate outcomes and budgets are not
+-- data stored in the slot. S certifies the scan, F its terminal vector.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌%◌, ◌/◌
+from native.Nat use mod-add-div
+from native.Bool use eqb, leb
+from native.List use length, get_or
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, Bool-discrete
+from std.List use List, [], ◌∷◌, map, List-discrete
+from std.Option use Option, some, none, some_inj, none-ne-some
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr, ite, if_pos, if_neg
+from std.Path use ◌≡◌, ap, sym, subst, refl, ◌∙◌
+
+-- The same representation as PhaseCache: row count, cost width,
+-- scan allowance, noise word, credit and packed u32 payload. The
+-- selection contains the two ordered bases and the preparation hint.
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+abbrev pub Key : Type 0
+Key = ℕ × ℕ × ℕ × ℕ × ℕ × Vec
+
+abbrev pub Value : Type 0
+Value = Vec × Vec × Bool
+
+abbrev pub Entry : Type 0
+Entry = Key × Value
+
+abbrev pub Slot : Type 0
+Slot = Entry × Option Vec
+
+pub data Window : Type 0 where
+    shut : Window
+    vacant : Window
+    single : Slot → Window
+    pair : Slot → Slot → Window
+
+abbrev pub size : Entry → ℕ
+size e = 4 * (length e.0.5 + length e.1.0 + length e.1.1) + 64
+
+abbrev pub payload : Slot → ℕ
+payload (e,none) = size e
+payload (e,some xs) = size e + 8 * length xs
+
+abbrev pub Scan : Type 1
+Scan = Entry → Type 0
+
+abbrev pub Fresh : Type 1
+Fresh = Entry → Vec → Type 0
+
+abbrev pub Saved : Scan → Entry → Type 0
+Saved S e = S e × (length e.1.0 ≡ e.0.0) × (length e.1.1 ≡ e.0.0) × (size e ≤ 163840)
+
+abbrev pub Valid : Scan → Fresh → Slot → Type 0
+Valid S F (e,none) = Saved S e
+Valid S F (e,some xs) =
+    Saved S e × F e xs × (length xs ≡ e.0.0) × (size e + 8 * length xs ≤ 163840)
+
+abbrev pub Good : Scan → Fresh → Window → Type 0
+Good S F shut = Unit
+Good S F vacant = Unit
+Good S F (single a) = Valid S F a
+Good S F (pair a b) = Valid S F a × Valid S F b
+
+abbrev pub copy : Vec → Vec
+copy xs = map (λ x. x) xs
+
+pub copied : (xs : Vec) → copy xs ≡ xs
+copied [] = refl
+copied (x ∷ xs) = ap (x ∷◌) (copied xs)
+
+abbrev pub equal : Vec → Vec → Bool
+equal xs ys = ite (List-discrete ℕ_discrete xs ys) true false
+
+pub words : (xs ys : Vec) → (equal xs ys ≡ true) ↔ (xs ≡ ys)
+words xs ys =
+    let test = List-discrete ℕ_discrete xs ys in
+    ((λ h. elim (List-discrete ℕ_discrete xs ys) [
+        yes e ↦ e
+      | no ne ↦ absurd (grind_qf (if_neg test ne true false)) ]),
+     λ e. if_pos test e true false)
+
+abbrev pub same : Key → Key → Bool
+same a b = eqb a.0 b.0 && eqb a.1 b.1 && eqb a.2 b.2 && eqb a.3 b.3 &&
+           eqb a.4 b.4 && equal a.5 b.5
+
+pub exact : (a b : Key) → (same a b ≡ true) ↔ (a ≡ b)
+exact a b =
+    ((λ h. let p : a.0 ≡ b.0 = grind_qf in let q : a.1 ≡ b.1 = grind_qf in
+       let r : a.2 ≡ b.2 = grind_qf in let s : a.3 ≡ b.3 = grind_qf in
+       let t : a.4 ≡ b.4 = grind_qf in let u = (words a.5 b.5).0 grind_qf in
+       λ i. (p i,q i,r i,s i,t i,u i)),
+     λ e. rw e (grind_qf ((words b.5 b.5).1 refl)))
+
+-- The selected value in the current call comes from the matched
+-- slot. Check its identity explicitly when expressing the join.
+abbrev pub agrees : Value → Value → Bool
+agrees a b = equal a.0 b.0 && equal a.1 b.1 && ite (Bool-discrete a.2 b.2) true false
+
+pub agree : (a b : Value) → (agrees a b ≡ true) ↔ (a ≡ b)
+agree a b =
+    ((λ h.
+       let p = (words a.0 b.0).0 grind_qf in let q = (words a.1 b.1).0 grind_qf in
+       let r : a.2 ≡ b.2 = elim (Bool-discrete a.2 b.2) [
+          yes e ↦ e
+        | no ne ↦ absurd (grind_qf (if_neg (Bool-discrete a.2 b.2) ne true false)) ] in
+       λ i. (p i,q i,r i)),
+     λ e. rw e (grind_qf ((words b.0 b.0).1 refl,(words b.1 b.1).1 refl,
+                             if_pos (Bool-discrete b.2 b.2) refl true false)))
+
+abbrev pub find : Window → Key → Option Slot
+find shut k = none
+find vacant k = none
+find (single a) k = cond (same a.0.0 k) (some a) none
+find (pair a b) k = cond (same a.0.0 k) (some a) (cond (same b.0.0 k) (some b) none)
+
+abbrev pub load : Entry → Option Slot → Option Vec
+load e none = none
+load e (some (a,none)) = none
+load e (some (a,some v)) = cond (agrees a.1 e.1) (some (copy v)) none
+
+abbrev pub lookup : Window → Entry → Option Vec
+lookup w e = load e (find w e.0)
+
+abbrev pub Found : Scan → Fresh → Key → Option Slot → Type 0
+Found S F k none = Unit
+Found S F k (some a) = Valid S F a × (a.0.0 ≡ k)
+
+mod _ (S : Scan) (F : Fresh) where
+  earlier : (a : Slot) (k : Key) (next : Option Slot) →
+      Valid S F a → Found S F k next → Found S F k (cond (same a.0.0 k) (some a) next)
+  earlier a k next good tail =
+      let p : (same a.0.0 k ≡ true) ⊎ (same a.0.0 k ≡ false) = grind_qf in
+      elim p [
+        inl e ↦ rw e (good,(exact a.0.0 k).0 e)
+      | inr e ↦ rw e tail ]
+
+  pub found : (w : Window) (k : Key) → Good S F w → Found S F k (find w k)
+  found shut k good = tt
+  found vacant k good = tt
+  found (single a) k good = earlier a k none good tt
+  found (pair a b) k good = earlier a k (find (single b) k) good.0 (earlier b k none good.1 tt)
+
+  pub hit : (w : Window) (e : Entry) (v : Vec) → Good S F w → lookup w e ≡ some v →
+      S e × F e v × (length v ≡ e.0.0)
+  hit w e v good seen = at-slot (find w e.0) (found w e.0 good) seen
+    where
+      at-slot : (s : Option Slot) → Found S F e.0 s → load e s ≡ some v →
+          S e × F e v × (length v ≡ e.0.0)
+      at-slot none _ eq = absurd (none-ne-some _ eq)
+      at-slot (some (a,none)) _ eq = absurd (none-ne-some _ eq)
+      at-slot (some (a,some z)) h eq =
+          let p : (agrees a.1 e.1 ≡ true) ⊎ (agrees a.1 e.1 ≡ false) = grind_qf in
+          elim p [
+             inr bad ↦ absurd (none-ne-some _ (rw bad at eq))
+           | inl ok ↦
+             let key : a ≡ e = λ i. (h.1 i,(agree a.1 e.1).0 ok i) in
+             let read : z ≡ v = sym (copied z) ∙ some_inj.0 (rw ok at eq) in
+             rw (← key,← read) (h.0.0.0,h.0.1,h.0.2) ]
+
+-- The recovery matrix is row-major, without the final RHS lane.
+-- Read the exact two u32 words at each location in the scan key.
+abbrev pub Source : Type 0
+Source = Vec × Vec × Vec × ℕ
+
+abbrev pub read : Vec → ℕ → ℕ
+read packed i = get_or packed (2 * i) 0 + 4294967296 * get_or packed (2 * i + 1) 0
+
+abbrev pub word : Entry → ℕ → ℕ
+word e i = read e.0.5 i
+
+abbrev pub Staged : Entry → Source → Type 0
+Staged e s =
+    (length s.0 ≡ e.0.0 * e.0.1) × (length s.1 ≡ e.0.0) ×
+    (s.2 ≡ e.1.1) × (s.3 + e.0.0 ≡ e.0.1) ×
+    ((i : ℕ) → i < e.0.0 →
+       (get_or s.1 i 0 ≡ word e (i * (e.0.1 + 1) + e.0.1)) ×
+       ((j : ℕ) → j < e.0.1 → get_or s.0 (i * e.0.1 + j) 0 ≡ word e (i * (e.0.1 + 1) + j)))
+
+pub join : (pack : Vec → Vec → Vec)
+    (step : (x : ℕ) (xs t : Vec) → pack (x ∷ xs) t ≡ x % 4294967296 ∷ x / 4294967296 ∷ pack xs t)
+    (xs tail : Vec) (i : ℕ) → i < length xs → read (pack xs tail) i ≡ get_or xs i 0
+join pack step [] tail i lt = absurd (omega only lt)
+join pack step (x ∷ xs) tail zero lt =
+    ap (λ vs. read vs 0) (step x xs tail) ∙ mod-add-div x 4294967296
+join pack step (x ∷ xs) tail (suc i) lt =
+    let p : 2 * suc i ≡ suc (suc (2 * i)) = omega in
+    let q : 2 * suc i + 1 ≡ suc (suc (2 * i + 1)) = omega in
+    ap (λ vs. read vs (suc i)) (step x xs tail) ∙
+       (λ j. get_or (x % 4294967296 ∷ x / 4294967296 ∷ pack xs tail) (p j) 0 +
+           4294967296 * get_or (x % 4294967296 ∷ x / 4294967296 ∷ pack xs tail) (q j) 0) ∙
+       join pack step xs tail i (omega only lt)
+
+-- A row-by-row comparison is performed even on a scan hit. The extra
+-- storage is charged before reading the vector and before publishing one.
+abbrev pub all : (ℕ → Bool) → ℕ → Bool
+all f zero = true
+all f (suc k) = all f k && f k
+
+pub each : (f : ℕ → Bool) (k : ℕ) → (all f k ≡ true) ↔ ((i : ℕ) → i < k → f i ≡ true)
+each f zero = ((λ h i lt. absurd (omega only lt)),λ h. refl)
+each f (suc k) =
+    ((λ h i lt. elim (ℕ_discrete i k) [
+         yes eq ↦ rw eq grind_qf
+       | no ne ↦ (each f k).0 grind_qf i (omega only (ne,lt)) ]),
+     λ h. grind_qf ((each f k).1 (λ i lt. h i (omega only lt)),h k (omega)))
+
+abbrev pub matches : Entry → Source → ℕ → Bool
+matches e s i =
+    eqb (get_or s.1 i 0) (word e (i * (e.0.1 + 1) + e.0.1)) &&
+    all (λ j. eqb (get_or s.0 (i * e.0.1 + j) 0) (word e (i * (e.0.1 + 1) + j))) e.0.1
+
+abbrev pub extra : Entry → ℕ
+extra e = 4 * length e.0.5 + 16 * e.0.0 + 64
+
+abbrev pub guard : Entry → Source → Bool → Bool
+guard e s enabled =
+    enabled && not e.1.2 && leb 12 e.0.0 && leb e.0.0 192 && leb e.0.1 512 &&
+    leb 1 s.3 && leb (extra e) 163840 && eqb (s.3 + e.0.0) e.0.1 &&
+    eqb (length s.0) (e.0.0 * e.0.1) && eqb (length s.1) e.0.0 &&
+    eqb (length s.2) e.0.0 && equal s.2 e.1.1 && all (matches e s) e.0.0
+
+pub staged : (e : Entry) (s : Source) (enabled : Bool) → guard e s enabled ≡ true → Staged e s
+staged e s enabled ok =
+    (grind_qf,grind_qf,(words s.2 e.1.1).0 grind_qf,grind_qf, λ i hi.
+      let row = (each (matches e s) e.0.0).0 grind_qf i hi in
+      let cell : ℕ → Bool = λ j. eqb (get_or s.0 (i * e.0.1 + j) 0) (word e (i * (e.0.1 + 1) + j)) in
+      (grind_qf only row,λ j hj. grind_qf only ((each cell e.0.1).0 (grind_qf only row) j hj)))
+
+pub eligible : (e : Entry) (s : Source) (enabled : Bool) → guard e s enabled ≡ true →
+    (enabled ≡ true) × (e.1.2 ≡ false) × (12 ≤ e.0.0) × (e.0.0 ≤ 192) ×
+    (e.0.1 ≤ 512) × (1 ≤ s.3) × (extra e ≤ 163840) × (length s.2 ≡ e.0.0)
+eligible e s enabled ok = (grind_qf,grind_qf,grind_qf,grind_qf,grind_qf,grind_qf,grind_qf,grind_qf)
+
+-- The pending handle is a reference into this very FIFO. It does not
+-- allocate another entry and it is consumed before testing the source.
+abbrev pub Machine : Type 0
+Machine = Window × Option Entry
+
+abbrev pub peek : Machine → Source → Bool → Option Vec
+peek (w,none) s enabled = none
+peek (w,some e) s enabled = cond (guard e s enabled) (lookup w e) none
+
+either : (p : Bool) → (p ≡ true) ⊎ (p ≡ false)
+either p = grind_qf
+
+pub authorized : (S : Scan) (F : Fresh) (st : Machine) (s : Source) (enabled : Bool) (v : Vec) →
+    Good S F st.0 → peek st s enabled ≡ some v →
+    (e : Entry) × (st.1 ≡ some e) × Staged e s × S e × F e v × (length v ≡ e.0.0)
+authorized S F (w,none) s enabled v good seen = absurd (none-ne-some _ seen)
+authorized S F (w,some e) s enabled v good seen =
+    elim (either (guard e s enabled)) [
+      inr ne ↦ absurd (none-ne-some _ (rw ne at seen))
+    | inl eq ↦ let p = hit S F w e v good (rw eq at seen) in (e,refl,staged e s enabled eq,p.0,p.1,p.2) ]
+
+abbrev pub footprint : Window → ℕ
+footprint shut = 0
+footprint vacant = 0
+footprint (single a) = payload a
+footprint (pair a b) = payload a + payload b
+
+mod _ (S : Scan) (F : Fresh) where
+  pub saved : (a : Slot) → Valid S F a → Saved S a.0
+  saved (e,none) ok = ok
+  saved (e,some v) ok = ok.0
+
+  pub capacity : (a : Slot) → Valid S F a → payload a ≤ 163840
+  capacity (e,none) ok = ok.3
+  capacity (e,some v) ok = ok.3
+
+  pub storage : (w : Window) → Good S F w → footprint w ≤ 327680
+  storage shut h = omega
+  storage vacant h = omega
+  storage (single a) h = omega only (capacity a h)
+  storage (pair a b) h = omega only (capacity a h.0,capacity b h.1)
+
+pub exact-bytes : (S : Scan) (e : Entry) → Saved S e →
+    (size e ≡ 4 * length e.0.5 + 8 * e.0.0 + 64) × (size e + 8 * e.0.0 ≡ extra e)
+exact-bytes S e saved = (omega only (saved.1,saved.2),omega only (saved.1,saved.2))
+
+-- A replacement changes the optional vector of the selected entry.
+-- Its basis, scan key, hint and FIFO position all stay unchanged.
+abbrev pub owns : Slot → Entry → Bool
+owns a e = same a.0.0 e.0 && agrees a.0.1 e.1
+
+pub owner : (a : Slot) (e : Entry) → (owns a e ≡ true) ↔ (a.0 ≡ e)
+owner a e =
+    ((λ h. let k = (exact a.0.0 e.0).0 grind_qf in let v = (agree a.0.1 e.1).0 grind_qf in
+             λ i. (k i,v i)),
+     λ p. rw (← p) (grind_qf ((exact a.0.0 a.0.0).1 refl,(agree a.0.1 a.0.1).1 refl)))
+
+abbrev pub put : Window → Entry → Option Vec → Window
+put shut e v = shut
+put vacant e v = vacant
+put (single a) e v = single (cond (owns a e) (e,v) a)
+put (pair a b) e v =
+    cond (owns a e) (pair (e,v) b) (pair a (cond (owns b e) (e,v) b))
+
+abbrev pub scans : Window → List Entry
+scans shut = []
+scans vacant = []
+scans (single a) = a.0 ∷ []
+scans (pair a b) = a.0 ∷ b.0 ∷ []
+
+pub unchanged : (w : Window) (e : Entry) (v : Option Vec) →
+    scans (put w e v) ≡ scans w
+unchanged shut e v = refl
+unchanged vacant e v = refl
+unchanged (single a) e v = elim (either (owns a e)) [
+    inl h ↦ rw (h,(owner a e).0 h) refl
+  | inr h ↦ rw h refl ]
+unchanged (pair a b) e v = elim (either (owns a e)) [
+    inl h ↦ rw (h,(owner a e).0 h) refl
+  | inr h ↦ elim (either (owns b e)) [
+       inl k ↦ rw (h,k,(owner b e).0 k) refl
+     | inr k ↦ rw (h,k) refl ] ]
+
+pub uncrossed : (w : Window) (e : Entry) (v : Option Vec) (k : Key) →
+    e.0 ≢ k → find (put w e v) k ≡ find w k
+uncrossed shut e v k ne = refl
+uncrossed vacant e v k ne = refl
+uncrossed (single a) e v k ne =
+    let off : same e.0 k ≡ false = grind_qf ((exact e.0 k).0) in
+    elim (either (owns a e)) [
+       inl h ↦ rw (h,(owner a e).0 h,off) refl
+     | inr h ↦ rw h refl ]
+uncrossed (pair a b) e v k ne =
+    let off : same e.0 k ≡ false = grind_qf ((exact e.0 k).0) in
+    elim (either (owns a e)) [
+       inl h ↦ rw (h,(owner a e).0 h,off) refl
+     | inr h ↦ elim (either (owns b e)) [
+          inl g ↦ rw (h,g,(owner b e).0 g,off) refl
+        | inr g ↦ rw (h,g) refl ] ]
+
+pub put-good : (S : Scan) (F : Fresh) (w : Window) (e : Entry) (v : Option Vec) →
+    Good S F w → Valid S F (e,v) → Good S F (put w e v)
+put-good S F shut e v h ok = tt
+put-good S F vacant e v h ok = tt
+put-good S F (single a) e v h ok =
+    elim (either (owns a e)) [ inl on ↦ rw on ok | inr off ↦ rw off h ]
+put-good S F (pair a b) e v h ok =
+    elim (either (owns a e)) [
+        inl on ↦ rw on (ok,h.1)
+      | inr off ↦ rw off (h.0,elim (either (owns b e)) [ inl g ↦ rw g ok | inr g ↦ rw g h.1 ]) ]
+
+-- A fresh request always discards the previous pending handle.
+-- On a hit reuse its original entry in place. On a miss insert
+-- a scan without a terminal vector, evicting only the oldest scan.
+abbrev pub clear : Window → Window
+clear shut = shut
+clear _ = vacant
+
+abbrev pub open-window : Window → Bool
+open-window shut = false
+open-window _ = true
+
+abbrev pub push : Window → Entry → Window
+push shut e = shut
+push vacant e = single (e,none)
+push (single a) e = pair a (e,none)
+push (pair a b) e = pair b (e,none)
+
+abbrev pub handoff : Window → Key → Option Value → Option Slot → Machine
+handoff w k proposed (some a) = (w,some a.0)
+handoff w k none none = (clear w,none)
+handoff w k (some v) none =
+    cond (leb (size (k,v)) 163840) (push w (k,v),some (k,v)) (w,none)
+
+abbrev pub request : Window → Key → Option Value → Machine
+request w k proposed = cond (open-window w) (handoff w k proposed (find w k)) (shut,none)
+
+abbrev pub Current : Machine → Type 0
+Current (w,none) = Unit
+Current (w,some e) = (v : Option Vec) × (find w e.0 ≡ some (e,v))
+
+abbrev pub Safe : Scan → Fresh → Machine → Type 0
+Safe S F st = Good S F st.0 × Current st
+
+abbrev pub Receipted : Scan → Key → Option Value → Type 0
+Receipted S k none = Unit
+Receipted S k (some v) = S (k,v) × (length v.0 ≡ k.0) × (length v.1 ≡ k.0)
+
+pub clear-good : (S : Scan) (F : Fresh) (w : Window) → Good S F (clear w)
+clear-good S F shut = tt
+clear-good S F vacant = tt
+clear-good S F (single a) = tt
+clear-good S F (pair a b) = tt
+
+pub push-good : (S : Scan) (F : Fresh) (w : Window) (e : Entry) →
+    Good S F w → Saved S e → Good S F (push w e)
+push-good S F shut e good h = tt
+push-good S F vacant e good h = h
+push-good S F (single a) e good h = (good,h)
+push-good S F (pair a b) e good h = (good.1,h)
+
+pub newest : (w : Window) (e : Entry) → open-window w ≡ true → find w e.0 ≡ none →
+    find (push w e) e.0 ≡ some (e,none)
+newest shut e opened miss = absurd grind_qf
+newest vacant e opened miss = rw ((exact e.0 e.0).1 refl) refl
+newest (single a) e opened miss = elim (either (same a.0.0 e.0)) [
+    inl h ↦ absurd (none-ne-some _ (sym (rw h at miss)))
+  | inr h ↦ rw (h,(exact e.0 e.0).1 refl) refl ]
+newest (pair a b) e opened miss = elim (either (same a.0.0 e.0)) [
+    inl h ↦ absurd (none-ne-some _ (sym (rw h at miss)))
+  | inr h ↦ elim (either (same b.0.0 e.0)) [
+        inl g ↦ absurd (none-ne-some _ (sym (rw (h,g) at miss)))
+      | inr g ↦ rw (g,(exact e.0 e.0).1 refl) refl ] ]
+
+-- A cold receipt is required only on a real miss. Hitting a slot
+-- needs no successful second scan, even as a premise of this theorem.
+abbrev pub Issued : Scan → Window → Key → Option Value → Type 0
+Issued S w k p = open-window w ≡ true → find w k ≡ none →
+    ((v : Value) → p ≡ some v → size (k,v) ≤ 163840 → Receipted S k (some v))
+
+pub enrolled : (S : Scan) (F : Fresh) (w : Window) (k : Key) (p : Option Value) →
+    Good S F w → Issued S w k p → Safe S F (request w k p)
+enrolled S F w k p good h = elim (either (open-window w)) [
+    inr closed ↦ rw closed (tt,tt)
+  | inl opened ↦ rw opened (go p (find w k) opened h refl) ]
+  where
+    go : (r : Option Value) (a : Option Slot) → open-window w ≡ true →
+        Issued S w k r → find w k ≡ a → Safe S F (handoff w k r a)
+    go r (some a) _ _ seen =
+        let info : Found S F k (some a) = subst (Found S F k) seen (found S F w k good) in
+        (good,(a.1,ap (find w) info.1 ∙ seen))
+    go none none _ _ _ = (clear-good S F w,tt)
+    go (some v) none op ok miss = elim (either (leb (size (k,v)) 163840)) [
+        inr bad ↦ rw bad (good,tt)
+      | inl fits ↦
+        let bound : size (k,v) ≤ 163840 = grind_qf in
+        let receipt = ok op miss v refl bound in
+        rw fits (push-good S F w (k,v) good (receipt.0,receipt.1,receipt.2,bound),
+                  (none,newest w (k,v) op miss)) ]
+
+pub current : (S : Scan) (F : Fresh) (w : Window) (e : Entry) →
+    Safe S F (w,some e) → Saved S e
+current S F w e ok =
+    let p = ok.1 in
+    let info : Found S F e.0 (some (e,p.0)) = subst (Found S F e.0) p.1 (found S F w e.0 ok.0) in
+    saved S F (e,p.0) info.0
+
+pub latest : (S : Scan) (F : Fresh) (w : Window) (k : Key) (p : Option Value) (e : Entry) →
+    Good S F w → (request w k p).1 ≡ some e → e.0 ≡ k
+latest S F w k p e good here = elim (either (open-window w)) [
+    inr closed ↦ absurd (none-ne-some _ (rw closed at here))
+  | inl opened ↦ go p (find w k) (found S F w k good) (rw opened at here) ]
+  where
+    go : (r : Option Value) (a : Option Slot) → Found S F k a →
+        (handoff w k r a).1 ≡ some e → e.0 ≡ k
+    go r (some a) h eq = rw (← some_inj.0 eq) h.1
+    go none none _ eq = absurd (none-ne-some _ eq)
+    go (some v) none _ eq = elim (either (leb (size (k,v)) 163840)) [
+        inr bad ↦ absurd (none-ne-some _ (rw bad at eq))
+      | inl fits ↦ rw (← some_inj.0 (rw fits at eq)) refl ]
+
+-- first(...) returns undefined for ordinary fallback, false for a cold
+-- call that did not prove rejection and true only after the current gate
+-- returned null. enabled includes availability and the physical array
+-- shape checks. The gate is supplied by this invocation, never by a slot.
+abbrev pub Probe : Type 0
+Probe = Source × Bool × Option Vec × (Vec → Bool)
+
+abbrev pub Outcome : Type 0
+Outcome = Window × Option Bool
+
+abbrev pub cold : Window → Entry → Option Vec → (Vec → Bool) → Outcome
+cold w e none gate = (w,some false)
+cold w e (some v) gate =
+    cond (gate v) (put w e (some (copy v)),some true) (w,some false)
+
+abbrev pub invoke : Window → Entry → Probe → Option Vec → Outcome
+invoke w e q none = cold w e q.2 q.3
+invoke w e q (some v) =
+    cond (q.3 v) (w,some true) (put w e none,none)
+
+abbrev pub first : Machine → Probe → Outcome
+first (w,none) q = (w,none)
+first (w,some e) q =
+    cond (guard e q.0 q.1) (invoke w e q (lookup w e)) (w,none)
+
+abbrev pub consume : Machine → Probe → Machine
+consume st q = ((first st q).0,none)
+
+pub once : (st : Machine) (q next : Probe) → first (consume st q) next ≡ ((first st q).0,none)
+once st q next = refl
+
+pub missed : (w : Window) (e : Entry) (q : Probe) → guard e q.0 q.1 ≡ false →
+    first (w,some e) q ≡ (w,none)
+missed w e q bad = rw bad refl
+
+pub excess : (w : Window) (e : Entry) (q : Probe) → 163840 < extra e →
+    first (w,some e) q ≡ (w,none)
+excess w e q over = missed w e q (grind_qf)
+
+pub changed : (w : Window) (e : Entry) (q : Probe) (v : Vec) →
+    peek (w,some e) q.0 q.1 ≡ some v → q.3 v ≡ false →
+    first (w,some e) q ≡ (put w e none,none)
+changed w e q v h bad = elim (either (guard e q.0 q.1)) [
+   inr ne ↦ absurd (none-ne-some _ (rw ne at h))
+ | inl ok ↦
+    let p : lookup w e ≡ some v = rw ok at h in
+    rw (ok,p,bad) refl ]
+
+pub recheck : (w : Window) (e : Entry) (q : Probe) (v : Vec) →
+    peek (w,some e) q.0 q.1 ≡ some v →
+    (first (w,some e) q).1 ≡ cond (q.3 v) (some true) none
+recheck w e q v h = elim (either (guard e q.0 q.1)) [
+   inr ne ↦ absurd (none-ne-some _ (rw ne at h))
+ | inl ok ↦
+    let p : lookup w e ≡ some v = rw ok at h in
+    elim (either (q.3 v)) [
+       inl on ↦ rw (ok,p,on) refl
+     | inr off ↦ rw (ok,p,off) refl ] ]
+
+-- Require the real terminal receipt only when a cold vector is actually
+-- produced, survives the new finish gate and can be inserted.
+abbrev pub Direct : Fresh → Machine → Probe → Type 0
+Direct F st q = (e : Entry) (v : Vec) → st.1 ≡ some e →
+    guard e q.0 q.1 ≡ true → lookup st.0 e ≡ none → q.2 ≡ some v → q.3 v ≡ true →
+    F e v × (length v ≡ e.0.0)
+
+abbrev pub Tested : Scan → Fresh → Entry → Probe → Option Bool → Type 0
+Tested S F e q none = Unit
+Tested S F e q (some false) = Unit
+Tested S F e q (some true) =
+    (v : Vec) × Staged e q.0 × S e × F e v × (length v ≡ e.0.0) × (q.3 v ≡ true)
+
+abbrev pub Verified : Scan → Fresh → Window → Entry → Probe → Outcome → Type 0
+Verified S F w e q r =
+    Good S F r.0 × Tested S F e q r.1 × (scans r.0 ≡ scans w) ×
+    ((k : Key) → e.0 ≢ k → find r.0 k ≡ find w k)
+
+pub verified : (S : Scan) (F : Fresh) (w : Window) (e : Entry) (q : Probe) →
+    Safe S F (w,some e) → Direct F (w,some e) q →
+    Verified S F w e q (first (w,some e) q)
+verified S F w e q safe legal = elim (either (guard e q.0 q.1)) [
+    inr bad ↦ rw bad (safe.0,tt,refl,λ k ne. refl)
+  | inl ok ↦ rw ok (run (lookup w e) ok refl) ]
+  where
+    store : (b : Option Vec) → guard e q.0 q.1 ≡ true → lookup w e ≡ none →
+        q.2 ≡ b → Verified S F w e q (cold w e b q.3)
+    store none h miss eq = (safe.0,tt,refl,λ k ne. refl)
+    store (some v) h miss eq = elim (either (q.3 v)) [
+       inr nohit ↦ rw nohit (safe.0,tt,refl,λ k ne. refl)
+     | inl pass ↦
+       let issued = current S F w e safe in
+       let vld = legal e v refl h miss eq pass in
+       let small = (eligible e q.0 q.1 h).6 in
+       let stored : Valid S F (e,some (copy v)) =
+             rw (copied v) (issued,vld.0,vld.1,omega only (vld.1,small,(exact-bytes S e issued).1)) in
+       rw pass (put-good S F w e (some (copy v)) safe.0 stored,
+                (v,staged e q.0 q.1 h,issued.0,vld.0,vld.1,pass),
+                unchanged w e (some (copy v)),uncrossed w e (some (copy v))) ]
+
+    run : (old : Option Vec) → guard e q.0 q.1 ≡ true → lookup w e ≡ old →
+        Verified S F w e q (invoke w e q old)
+    run none h miss = store q.2 h miss refl
+    run (some v) h seen =
+        let prior = hit S F w e v safe.0 seen in
+        elim (either (q.3 v)) [
+          inl pass ↦ rw pass
+            (safe.0,(v,staged e q.0 q.1 h,prior.0,prior.1,prior.2,pass),refl,λ k ne. refl)
+        | inr fail ↦ rw fail
+            (put-good S F w e none safe.0 (current S F w e safe),tt,
+                unchanged w e none,uncrossed w e none) ]
+
+pub checked : (S : Scan) (F : Fresh) (st : Machine) (q : Probe) →
+    Safe S F st → Direct F st q → Safe S F (consume st q) × (scans (consume st q).0 ≡ scans st.0)
+checked S F (w,none) q safe h = (safe,refl)
+checked S F (w,some e) q safe h =
+    let p = verified S F w e q safe h in ((p.0,tt),p.2)
+
+pub finish : (S : Scan) (F : Fresh) (st : Machine) (q : Probe) →
+    Safe S F st → Direct F st q → (first st q).1 ≡ some true →
+    (e : Entry) × (v : Vec) × (st.1 ≡ some e) × Staged e q.0 × S e × F e v ×
+        (length v ≡ e.0.0) × (q.3 v ≡ true)
+finish S F (w,none) q safe h eq = absurd (none-ne-some _ eq)
+finish S F (w,some e) q safe h eq =
+    let p = subst (Tested S F e q) eq (verified S F w e q safe h).1 in
+    (e,p.0,refl,p.1,p.2,p.3,p.4,p.5)
+
+-- A failed check must drop the vector. A cold result cannot be saved
+-- by that fallback: the next request has to reissue a scan first.
+pub written : (w : Window) (e : Entry) (old next : Option Vec) →
+    find w e.0 ≡ some (e,old) → find (put w e next) e.0 ≡ some (e,next)
+written shut e old next seen = absurd (none-ne-some _ seen)
+written vacant e old next seen = absurd (none-ne-some _ seen)
+written (single a) e old next seen = elim (either (same a.0.0 e.0)) [
+    inr off ↦ absurd (none-ne-some _ (rw off at seen))
+  | inl on ↦
+    let eq : a ≡ (e,old) = some_inj.0 (rw on at seen) in
+    let own = (owner a e).1 (ap (λ s. s.0) eq) in
+    rw (own,(exact e.0 e.0).1 refl) refl ]
+written (pair a b) e old next seen = elim (either (same a.0.0 e.0)) [
+    inl on ↦
+    let eq : a ≡ (e,old) = some_inj.0 (rw on at seen) in
+    let own = (owner a e).1 (ap (λ s. s.0) eq) in
+    rw (own,(exact e.0 e.0).1 refl) refl
+  | inr off ↦
+    let miss : owns a e ≡ false = grind_qf in
+    elim (either (same b.0.0 e.0)) [
+       inr nohit ↦ absurd (none-ne-some _ (rw (off,nohit) at seen))
+     | inl ok ↦
+       let eq : b ≡ (e,old) = some_inj.0 (rw (off,ok) at seen) in
+       let own = (owner b e).1 (ap (λ s. s.0) eq) in
+       rw (miss,own,off,(exact e.0 e.0).1 refl) refl ] ]
+
+pub invalidated : (w : Window) (e : Entry) (q : Probe) (v : Vec) →
+    Current (w,some e) → peek (w,some e) q.0 q.1 ≡ some v → q.3 v ≡ false →
+    (first (w,some e) q).1 ≡ none × (lookup (consume (w,some e) q).0 e ≡ none)
+invalidated w e q v curr here changed-gate =
+    let eq = changed w e q v here changed-gate in
+    (ap (λ r. r.1) eq,
+       ap (λ r. lookup r.0 e) eq ∙ ap (load e) (written w e curr.0 none curr.1))
+
+pub published : (w : Window) (e : Entry) (q : Probe) (v : Vec) →
+    Current (w,some e) → guard e q.0 q.1 ≡ true → lookup w e ≡ none →
+    q.2 ≡ some v → q.3 v ≡ true → lookup (consume (w,some e) q).0 e ≡ some v
+published w e q v curr ok miss cold pass =
+    let tab : (consume (w,some e) q).0 ≡ put w e (some (copy v)) = rw (ok,miss,cold,pass) refl in
+    let seen = ap (λ z. find z e.0) tab ∙ written w e curr.0 (some (copy v)) curr.1 in
+    ap (load e) seen ∙ (rw ((agree e.1 e.1).1 refl) (ap some (copied (copy v) ∙ copied v)))
+
+-- Exception and ordinary clear discard the entries. Re-entry and scope
+-- exit close the window permanently. An interrupted publication emits a
+-- reset or a close instead of a write; no detached slot enters the FIFO.
+pub data Event : Type 0 where
+    scan : Key → Option Value → Event
+    probe : Probe → Event
+    reset : Event
+    close : Event
+
+abbrev pub start : Machine
+start = (vacant,none)
+
+abbrev pub closed : Machine
+closed = (shut,none)
+
+abbrev pub step : Machine → Event → Machine
+step st (scan k p) = request st.0 k p
+step st (probe q) = consume st q
+step st reset = (clear st.0,none)
+step st close = closed
+
+abbrev pub result : Machine → Event → Option Bool
+result st (probe q) = (first st q).1
+result st _ = none
+
+abbrev pub run : Machine → List Event → Machine
+run st [] = st
+run st (a ∷ xs) = run (step st a) xs
+
+abbrev pub Legal : Scan → Fresh → Machine → Event → Type 0
+Legal S F st (scan k p) = Issued S st.0 k p
+Legal S F st (probe q) = Direct F st q
+Legal S F st _ = Unit
+
+abbrev pub Trace : Scan → Fresh → Machine → List Event → Type 0
+Trace S F st [] = Unit
+Trace S F st (a ∷ xs) = Legal S F st a × Trace S F (step st a) xs
+
+pub sticky : (a : Event) → (step closed a ≡ closed) × (result closed a ≡ none)
+sticky (scan k p) = (refl,refl)
+sticky (probe q) = (refl,refl)
+sticky reset = (refl,refl)
+sticky close = (refl,refl)
+
+pub expired : (es : List Event) → run closed es ≡ closed
+expired [] = refl
+expired (a ∷ xs) = ap (λ s. run s xs) (sticky a).0 ∙ expired xs
+
+pub isolated : (st : Machine) (es : List Event) → open-window st.0 ≡ true →
+    run st (reset ∷ es) ≡ run start es
+isolated (shut,h) es op = absurd grind_qf
+isolated (vacant,h) es op = refl
+isolated (single a,h) es op = refl
+isolated (pair a b,h) es op = refl
+
+abbrev pub Proof : Scan → Fresh → Machine → Event → Type 0
+Proof S F st (probe q) =
+    (e : Entry) × (v : Vec) × (st.1 ≡ some e) × Staged e q.0 × S e × F e v ×
+        (length v ≡ e.0.0) × (q.3 v ≡ true)
+Proof S F st _ = Unit
+
+-- Replay includes an actual check at every positive result; it also
+-- counts the initial and final windows, even for an empty trace.
+abbrev pub Replay : Scan → Fresh → Machine → List Event → Type 0
+Replay S F st [] = Safe S F st × (footprint st.0 ≤ 327680)
+Replay S F st (a ∷ xs) =
+    Safe S F st × (footprint st.0 ≤ 327680) ×
+    (result st a ≡ some true → Proof S F st a) × Replay S F (step st a) xs
+
+mod _ (S : Scan) (F : Fresh) where
+    pub advance : (st : Machine) (a : Event) → Safe S F st → Legal S F st a →
+        Safe S F (step st a) × (result st a ≡ some true → Proof S F st a)
+    advance st (scan k p) safe h = (enrolled S F st.0 k p safe.0 h,λ _. tt)
+    advance st (probe q) safe h = ((checked S F st q safe h).0,finish S F st q safe h)
+    advance st reset safe h = ((clear-good S F st.0,tt),λ _. tt)
+    advance st close safe h = ((tt,tt),λ _. tt)
+
+    pub induct : (st : Machine) (es : List Event) → Safe S F st → Trace S F st es →
+        Replay S F st es × Safe S F (run st es)
+    induct st [] safe trace = ((safe,storage S F st.0 safe.0),safe)
+    induct st (a ∷ xs) safe trace =
+        let now = advance st a safe trace.0 in
+        let next = induct (step st a) xs now.0 trace.1 in
+        ((safe,storage S F st.0 safe.0,now.1,next.0),next.1)
+
+    pub replay : (es : List Event) → Trace S F start es →
+        Replay S F start es × Safe S F (run start es)
+    replay es = induct start es (tt,tt)
+
+-- Restrict the gate premise to the exact argument that was tested,
+-- whether it was freshly returned or read from the selected slot.
+abbrev pub Called : Machine → Probe → Entry → Vec → Type 0
+Called st q e v = (st.1 ≡ some e) × (guard e q.0 q.1 ≡ true) ×
+    ((lookup st.0 e ≡ some v) ⊎ ((lookup st.0 e ≡ none) × (q.2 ≡ some v)))
+
+pub calling : (st : Machine) (q : Probe) → (first st q).1 ≡ some true →
+    (e : Entry) × (v : Vec) × Called st q e v × (q.3 v ≡ true)
+calling (w,none) q eq = absurd (none-ne-some _ eq)
+calling (w,some e) q eq = elim (either (guard e q.0 q.1)) [
+    inr off ↦ absurd (none-ne-some _ (rw off at eq))
+  | inl on ↦ warm (lookup w e) on refl (rw on at eq) ]
+  where
+    answer : Type 0
+    answer = (a : Entry) × (v : Vec) × Called (w,some e) q a v × (q.3 v ≡ true)
+
+    direct : (b : Option Vec) → guard e q.0 q.1 ≡ true → lookup w e ≡ none →
+        q.2 ≡ b → (cold w e b q.3).1 ≡ some true → answer
+    direct none on old got passed = absurd (grind_qf (some_inj.0 passed))
+    direct (some v) on old got passed = elim (either (q.3 v)) [
+        inl yes-gate ↦ (e,v,(refl,on,inr (old,got)),yes-gate)
+      | inr no-gate ↦ absurd (grind_qf (some_inj.0 (rw no-gate at passed))) ]
+
+    warm : (b : Option Vec) → guard e q.0 q.1 ≡ true → lookup w e ≡ b →
+        (invoke w e q b).1 ≡ some true → answer
+    warm none on old passed = direct q.2 on old refl passed
+    warm (some v) on old passed = elim (either (q.3 v)) [
+        inl yes-gate ↦ (e,v,(refl,on,inl old),yes-gate)
+      | inr no-gate ↦ absurd (none-ne-some _ (rw no-gate at passed)) ]
+
+pub actual : (S : Scan) (F : Fresh) (st : Machine) (q : Probe) →
+    Safe S F st → Direct F st q → (first st q).1 ≡ some true →
+    (e : Entry) × (v : Vec) × Called st q e v × Staged e q.0 × S e × F e v ×
+        (length v ≡ e.0.0) × (q.3 v ≡ true)
+actual S F st q safe h eq =
+    let test = calling st q eq in
+    let e = test.0 in let v = test.1 in let seen = test.2 in
+    let source = staged e q.0 q.1 seen.1 in
+    let saved = current S F st.0 e (subst (λ x. Safe S F (st.0,x)) seen.0 safe) in
+    let source-vector : F e v × (length v ≡ e.0.0) = elim seen.2 [
+        inl warm ↦ let p = hit S F st.0 e v safe.0 warm in (p.1,p.2)
+      | inr cold ↦ h e v seen.0 seen.1 cold.0 cold.1 test.3 ] in
+    (e,v,seen,source,saved.0,source-vector.0,source-vector.1,test.3)
+
+-- Recover the concrete generating call from any hit. The input log is
+-- a proof device; neither it nor finish results are part of the FIFO.
+pub data Origin (e : Entry) (v : Vec) : Machine → List Event → Type 0 where
+    produced : {st : Machine} {q : Probe} {es : List Event} →
+        st.1 ≡ some e → guard e q.0 q.1 ≡ true → lookup st.0 e ≡ none →
+        q.2 ≡ some v → q.3 v ≡ true → Origin e v st (probe q ∷ es)
+    later : {st : Machine} {a : Event} {es : List Event} →
+        Origin e v (step st a) es → Origin e v st (a ∷ es)
+
+pub history : (S : Scan) (F H : Fresh) (st : Machine) (es : List Event) →
+    Trace S F st es → ((e : Entry) (v : Vec) → F e v → Origin e v st es → H e v) →
+    Trace S H st es
+history S F H st [] h pack = tt
+history S F H st (a ∷ es) h pack =
+    (one a h.0 pack,
+        history S F H (step st a) es h.1 (λ e v p trace. pack e v p (later trace)))
+  where
+    one : (b : Event) → Legal S F st b →
+        ((e : Entry) (v : Vec) → F e v → Origin e v st (b ∷ es) → H e v) → Legal S H st b
+    one (scan k p) issued attach = issued
+    one (probe q) direct attach = λ e v cur ok miss got pass.
+        let call = direct e v cur ok miss got pass in
+        (attach e v call.0 (produced cur ok miss got pass),call.1)
+    one reset h attach = tt
+    one close h attach = tt
+
+pub provenance : (S : Scan) (F : Fresh) (es : List Event) (s : Source) (enabled : Bool) (v : Vec) →
+    Trace S F start es → peek (run start es) s enabled ≡ some v →
+    (e : Entry) × ((run start es).1 ≡ some e) × Staged e s × S e × F e v ×
+        Origin e v start es × (length v ≡ e.0.0)
+provenance S F es s enabled v trace got =
+    let H : Fresh = λ e x. F e x × Origin e x start es in
+    let prior = history S F H start es trace (λ e x p log. (p,log)) in
+    let current = (replay S H es prior).1 in
+    let ok = authorized S H (run start es) s enabled v current.0 got in
+    (ok.0,ok.1,ok.2,ok.3,ok.4.0,ok.4.1,ok.5)
+
+-- An older key cannot be used after another request, even for the
+-- same physical matrix. Only the immediately preceding scan qualifies.
+abbrev pub last-key : Option Key → List Event → Option Key
+last-key k [] = k
+last-key k (scan key p ∷ xs) = last-key (some key) xs
+last-key k (probe q ∷ xs) = last-key none xs
+last-key k (reset ∷ xs) = last-key none xs
+last-key k (close ∷ xs) = last-key none xs
+
+abbrev pub Bound : Machine → Option Key → Type 0
+Bound st k = (e : Entry) → st.1 ≡ some e → k ≡ some e.0
+
+pub recent : (S : Scan) (F : Fresh) (st : Machine) (k : Option Key) (es : List Event) →
+    Safe S F st → Bound st k → Trace S F st es → Bound (run st es) (last-key k es)
+recent S F st k [] safe bound trace = bound
+recent S F st k (scan key p ∷ xs) safe bound trace =
+    recent S F (request st.0 key p) (some key) xs (enrolled S F st.0 key p safe.0 trace.0)
+        (λ e seen. ap some (sym (latest S F st.0 key p e safe.0 seen))) trace.1
+recent S F st k (probe q ∷ xs) safe bound trace =
+    recent S F (consume st q) none xs (checked S F st q safe trace.0).0
+        (λ e seen. absurd (none-ne-some _ seen)) trace.1
+recent S F st k (reset ∷ xs) safe bound trace =
+    recent S F (clear st.0,none) none xs (clear-good S F st.0,tt)
+        (λ e seen. absurd (none-ne-some _ seen)) trace.1
+recent S F st k (close ∷ xs) safe bound trace =
+    recent S F closed none xs (tt,tt) (λ e seen. absurd (none-ne-some _ seen)) trace.1
+
+pub original : (e : Entry) (v : Vec) (st : Machine) (es : List Event) →
+    Origin e v st es →
+    (q : Probe) × Staged e q.0 × (q.2 ≡ some v) × (q.3 v ≡ true)
+original e v st [] h = elim h [ ]
+original e v st (probe q ∷ xs) (produced cur ok miss got pass) =
+    (q,staged e q.0 q.1 ok,got,pass)
+original e v st (a ∷ xs) (later h) = original e v (step st a) xs h
+
+pub reused : (S : Scan) (F : Fresh) (es : List Event) (q : Probe) (v : Vec) →
+    Trace S F start es → peek (run start es) q.0 q.1 ≡ some v →
+    (e : Entry) × (prior : Probe) × (last-key none es ≡ some e.0) ×
+    Staged e prior.0 × Staged e q.0 × S e × F e v × (prior.2 ≡ some v) ×
+    (prior.3 v ≡ true) × ((first (run start es) q).1 ≡ cond (q.3 v) (some true) none)
+reused S F es q v trace here =
+    let st = run start es in
+    let p = provenance S F es q.0 q.1 v trace here in
+    let old = original p.0 v start es p.5 in
+    let last = recent S F start none es (tt,tt) (λ e h. absurd (none-ne-some _ h)) trace p.0 p.1 in
+    let key : st ≡ (st.0,some p.0) = λ i. (st.0,p.1 i) in
+    let now = recheck st.0 p.0 q v (ap (λ x. peek x q.0 q.1) (sym key) ∙ here) in
+    (p.0,old.0,last,old.1,p.2,p.3,p.4,old.2,old.3,ap (λ x. (first x q).1) key ∙ now)

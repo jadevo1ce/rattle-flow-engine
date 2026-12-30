@@ -1,0 +1,533 @@
+-- Two-entry Phase I cache for a single synchronous stage scope.
+-- These are the packed machine words, after the ordinary host guards.
+-- The actual source/certificate is deliberately not part of the reply.
+use Rattle.PhaseOne as P
+use Rattle.PhaseReuse as R
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌%◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use binary64
+from native.Bool use eqb, leb, eqb-eq-true_iff, leb-eq-true_iff, leb-eq-false_iff
+from native.List use length, get_or, drop, length-map, get_or-map_same, ext_get_or
+from native.Nat use mod-add-div, mod-eq_of_lt
+from std.Bool use Bool, true, false, false≢true, cond, ◌&&◌, and-eq-true_iff
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, none, some, some-ne-none
+from std.Logic use ◌↔◌
+from std.Path use ◌≡◌, ap, sym, subst, refl, ◌∙◌
+
+-- The first list interleaves the RHS at the end of each row. Noise is
+-- the finite binary64 word compared using Object.is. Scans and work are
+-- the allowances on entry to each pass, never the previous remainders.
+pub record Input : Type 0 where
+    pub table : P.Ids
+    pub basis : P.Ids
+    pub cost : P.Ids
+    pub noise : ℕ
+    pub scans : ℕ
+    pub credit : ℕ
+
+abbrev pub Shape : Input → Type 0
+Shape x = length x.table ≡ length x.basis * (length x.cost + 1)
+
+-- A u32 view reads little-endian halves of every binary64 slot followed
+-- by the u32 basis, stopping exactly at the first history slot.
+abbrev pub limbs : P.Ids → P.Ids → P.Ids
+limbs [] tail = tail
+limbs (x ∷ xs) tail = x % 4294967296 ∷ x / 4294967296 ∷ limbs xs tail
+
+abbrev pub Key : Type 0
+Key = ℕ × ℕ × ℕ × ℕ × ℕ × P.Ids
+
+abbrev pub packed : Input → Key
+packed x = (length x.basis, length x.cost, x.scans, x.noise, x.credit,
+            limbs x.table (limbs x.cost x.basis))
+
+limb-count : (xs tail : P.Ids) → length (limbs xs tail) ≡ 2 * length xs + length tail
+limb-count [] tail = omega
+limb-count (x ∷ xs) tail = omega only (limb-count xs tail)
+
+pub cells : (x : Input) → Shape x →
+    length (packed x).5 ≡ 2 * (length x.basis * (length x.cost + 1) + length x.cost) + length x.basis
+cells x ok = omega only (ok,limb-count x.table (limbs x.cost x.basis),limb-count x.cost x.basis)
+
+-- Reconstruct each binary64 word before comparing its numerical value.
+-- Neither sign bits of zero nor low mantissa bits can be discarded.
+pub split : (xs ys a b : P.Ids) → length xs ≡ length ys →
+    limbs xs a ≡ limbs ys b → (xs ≡ ys) × (a ≡ b)
+split [] [] a b sizes same = (refl,same)
+split [] (y ∷ ys) a b sizes same = absurd (omega only sizes)
+split (x ∷ xs) [] a b sizes same = absurd (omega only sizes)
+split (x ∷ xs) (y ∷ ys) a b sizes same =
+    let head : x ≡ y =
+        sym (mod-add-div x 4294967296) ∙
+        ap (λ l. get_or l 0 0 + 4294967296 * get_or l 1 0) same ∙
+        mod-add-div y 4294967296 in
+    let rest = split xs ys a b (omega only sizes) (ap (drop 2) same) in
+    ((λ i. head i ∷ rest.0 i),rest.1)
+
+pub faithful : (x y : Input) → Shape x → Shape y → packed x ≡ packed y → x ≡ y
+faithful x y left right eq =
+    let rows : length x.basis ≡ length y.basis = ap (λ k. k.0) eq in
+    let cols : length x.cost ≡ length y.cost = ap (λ k. k.1) eq in
+    let table = split x.table y.table (limbs x.cost x.basis) (limbs y.cost y.basis)
+        (left ∙ (λ i. rows i * (cols i + 1)) ∙ sym right) (ap (λ k. k.5) eq) in
+    let prices = split x.cost y.cost x.basis y.basis cols table.1 in
+    λ i. record { table = table.0 i; basis = prices.1 i; cost = prices.0 i;
+                  noise = (eq i).3; scans = (eq i).2; credit = (eq i).4 }
+
+abbrev pub words : P.Ids → P.Ids → Bool
+words [] [] = true
+words [] (_ ∷ _) = false
+words (_ ∷ _) [] = false
+words (a ∷ xs) (b ∷ ys) = eqb a b && words xs ys
+
+abbrev pub equal-words : P.Ids → P.Ids → Bool
+equal-words xs ys = eqb (length xs) (length ys) && words xs ys
+
+abbrev pub same : Key → Key → Bool
+same x y =
+    eqb x.0 y.0 && (eqb x.1 y.1 && (eqb x.2 y.2 && (eqb x.3 y.3 &&
+        (eqb x.4 y.4 && equal-words x.5 y.5))))
+
+check : (x y : ℕ) (rest : Bool) → eqb x y && rest ≡ true → (x ≡ y) × (rest ≡ true)
+check x y rest h = let both = (and-eq-true_iff (eqb x y) rest).0 h in
+    ((eqb-eq-true_iff x y).0 both.0,both.1)
+
+words-sound : (xs ys : P.Ids) → words xs ys ≡ true → xs ≡ ys
+words-sound [] [] _ = refl
+words-sound [] (_ ∷ _) h = absurd (false≢true h)
+words-sound (_ ∷ _) [] h = absurd (false≢true h)
+words-sound (a ∷ xs) (b ∷ ys) h =
+    let step = check a b (words xs ys) h in
+    λ i. step.0 i ∷ words-sound xs ys step.1 i
+
+words-self : (xs : P.Ids) → words xs xs ≡ true
+words-self [] = refl
+words-self (a ∷ xs) = rw ((eqb-eq-true_iff a a).1 refl) (words-self xs)
+
+pub equal : (x y : Key) → (same x y ≡ true) ↔ (x ≡ y)
+equal x y =
+    let a = eqb x.4 y.4 && equal-words x.5 y.5 in
+    let b = eqb x.3 y.3 && a in
+    let c = eqb x.2 y.2 && b in
+    let d = eqb x.1 y.1 && c in
+    ((λ h.
+        let a0 = check x.0 y.0 d h in let a1 = check x.1 y.1 c a0.1 in
+        let a2 = check x.2 y.2 b a1.1 in let a3 = check x.3 y.3 a a2.1 in
+        let a4 = check x.4 y.4 (equal-words x.5 y.5) a3.1 in
+        let a5 = check (length x.5) (length y.5) (words x.5 y.5) a4.1 in
+        λ i. (a0.0 i,a1.0 i,a2.0 i,a3.0 i,a4.0 i,words-sound x.5 y.5 a5.1 i)),
+     λ e.
+       let law : (j : ℕ) → eqb j j ≡ true = λ j. (eqb-eq-true_iff j j).1 refl in
+       rw (e,law y.0,law y.1,law y.2,law y.3,law y.4,law (length y.5)) (words-self y.5))
+
+pub exact : (x y : Input) → Shape x → Shape y →
+    (same (packed x) (packed y) ≡ true) ↔ (x ≡ y)
+exact x y left right =
+    ((λ h. faithful x y left right ((equal (packed x) (packed y)).0 h)),
+     λ e. (equal (packed x) (packed y)).1 (ap packed e))
+
+-- Decode exactly the three input slices, not the old in-place outputs.
+abbrev pub read : Input → R.Key
+read x = (map (of_bits binary64) x.table,x.basis,map (of_bits binary64) x.cost,
+          of_bits binary64 x.noise,x.scans,x.credit)
+
+pub dimensions : (x : Input) →
+    (length (read x).0 ≡ length x.table) × (length (read x).1 ≡ (packed x).0) ×
+    (length (read x).2 ≡ (packed x).1) × ((read x).4 ≡ (packed x).2) ×
+    ((read x).5 ≡ (packed x).4)
+dimensions x = (length-map x.table (of_bits binary64),refl,
+                 length-map x.cost (of_bits binary64),refl,refl)
+
+abbrev pub Valid : Input → Type 0
+Valid x = Shape x × (length x.cost < 16384)
+
+-- slice and Array.from make separate value copies; Uint32Array.from also
+-- truncates each basis ID. The adapter's range check rules out truncation.
+abbrev pub clone : P.Ids → P.Ids
+clone xs = map (λ x. x) xs
+
+pub copied : (xs : P.Ids) → clone xs ≡ xs
+copied [] = refl
+copied (x ∷ xs) = ap (x ∷◌) (copied xs)
+
+abbrev pub twin : R.Value → R.Value
+twin value = (clone value.0,clone value.1,value.2)
+
+pub twin-eq : (v : R.Value) → twin v ≡ v
+twin-eq v = λ i. (copied v.0 i,copied v.1 i,v.2)
+
+abbrev pub to32 : P.Ids → P.Ids
+to32 xs = map (λ j. j % 4294967296) xs
+
+pub lossless : (xs : P.Ids) (rows cols : ℕ) → cols < 16384 →
+    P.Usable xs rows cols → to32 xs ≡ xs
+lossless xs rows cols cap usable =
+    let size = length-map xs (λ j. j % 4294967296) in
+    ext_get_or 0 (to32 xs) xs size (λ i hi.
+        let lt : i < length xs = omega only (size,hi) in
+        let bound = usable.1 i (omega only (lt,usable.0)) in
+        get_or-map_same xs 0 i (λ j. j % 4294967296) lt
+          ∙ mod-eq_of_lt (omega only (bound,cap)))
+
+abbrev pub Entry : Type 0
+Entry = Key × R.Value
+
+abbrev pub snapshot : Input → R.Report → Entry
+snapshot x r =
+    let k = packed x in
+    ((k.0,k.1,k.2,k.3,k.4,clone k.5),(to32 r.5,to32 r.3,R.prepare (read x) r (length x.basis)))
+
+pub snapshot-eq : (x : Input) (r : R.Report) → Valid x → R.Accept (read x) r →
+    snapshot x r ≡ (packed x,R.value (read x) r)
+snapshot-eq x r valid accepted =
+    let k = packed x in
+    let m = length x.basis in let w = length (read x).2 in
+    let cap : w < 16384 = omega only (valid.1,(dimensions x).2) in
+    let before = lossless r.5 m w cap accepted.0.1 in
+    let after = lossless r.3 m w cap accepted.0.2 in
+    λ i. ((k.0,k.1,k.2,k.3,k.4,copied k.5 i),
+          (before i,after i,R.prepare (read x) r m))
+
+abbrev pub bytes : Input → ℕ
+bytes x =
+    let m = length x.basis in let w = length x.cost in
+    8 * (m * (w + 1) + w) + 4 * m + 8 * m + 64
+
+abbrev pub eligible : Input → Bool
+eligible x = leb (bytes x) 163840
+
+abbrev pub size : Entry → ℕ
+size e = 4 * (length e.0.5 + length e.1.0 + length e.1.1) + 64
+
+pub payload : (x : Input) (r : R.Report) → Valid x → R.Accept (read x) r →
+    size (snapshot x r) ≡ bytes x
+payload x r valid accepted =
+    ap size (snapshot-eq x r valid accepted) ∙
+       (omega only (cells x valid.0,accepted.0.1.0,accepted.0.2.0))
+
+-- All admitted entries have an authentic successful source. The logical
+-- witness is for the proof only; it is not kept by the implementation.
+abbrev pub Sound : Entry → Type 0
+Sound e =
+    (x : Input) × Valid x × (packed x ≡ e.0) × R.Valid (read x) e.1 × (size e ≤ 163840)
+
+pub issued : (x : Input) (r : R.Report) →
+    Valid x → R.Call (read x) r → R.Accept (read x) r → eligible x ≡ true →
+    Sound (snapshot x r)
+issued x r valid call accepted small =
+    let stored = snapshot-eq x r valid accepted in
+    let bounds = (leb-eq-true_iff (bytes x) 163840).0 small in
+    (x,valid,sym (ap (λ z. z.0) stored),(r,call,accepted,sym (ap (λ z. z.1) stored)),
+      omega only (bounds,payload x r valid accepted))
+
+pub reuse : (x : Input) (e : Entry) → Valid x → Sound e →
+    same e.0 (packed x) ≡ true → R.Valid (read x) (twin e.1)
+reuse x e valid old hit =
+    let key = old.2 ∙ (equal e.0 (packed x)).0 hit in
+    let raw = faithful old.0 x old.1.0 valid.0 key in
+    subst (λ z. R.Valid (read z) (twin e.1)) raw
+          (subst (R.Valid (read old.0)) (sym (twin-eq e.1)) old.3)
+
+
+-- Oldest first. The shut state is absorbing, including when a nested
+-- invocation closes the window between the snapshot and the insertion.
+pub data Window : Type 0 where
+    shut : Window
+    vacant : Window
+    single : Entry → Window
+    pair : Entry → Entry → Window
+
+abbrev pub weight : Window → ℕ
+weight shut = 0
+weight vacant = 0
+weight (single a) = size a
+weight (pair a b) = size a + size b
+
+abbrev pub Good : Window → Type 0
+Good shut = Unit
+Good vacant = Unit
+Good (single a) = Sound a
+Good (pair a b) = Sound a × Sound b
+
+pub bound : (w : Window) → Good w → weight w ≤ 327680
+bound shut _ = omega
+bound vacant _ = omega
+bound (single a) h = omega only h.4
+bound (pair a b) h = omega only (h.0.4,h.1.4)
+
+abbrev pub push : Window → Entry → Window
+push shut _ = shut
+push vacant x = single x
+push (single a) x = pair a x
+push (pair a b) x = pair b x
+
+pub appended : (w : Window) (e : Entry) → Good w → Sound e → Good (push w e)
+appended shut _ _ _ = tt
+appended vacant _ _ h = h
+appended (single a) _ h ok = (h,ok)
+appended (pair a b) _ h ok = (h.1,ok)
+
+abbrev pub clear : Window → Window
+clear shut = shut
+clear _ = vacant
+
+pub cleared : (w : Window) → Good (clear w)
+cleared shut = tt
+cleared vacant = tt
+cleared (single _) = tt
+cleared (pair _ _) = tt
+
+abbrev pub lookup : Window → Input → Option R.Value
+lookup shut _ = none
+lookup vacant _ = none
+lookup (single a) x = cond (same a.0 (packed x)) (some (twin a.1)) none
+lookup (pair a b) x = cond (same a.0 (packed x)) (some (twin a.1))
+    (cond (same b.0 (packed x)) (some (twin b.1)) none)
+
+abbrev pub Found : Input → Option R.Value → Type 0
+Found x none = Unit
+Found x (some value) = R.Valid (read x) value
+
+first-match : (x : Input) (a : Entry) (next : Option R.Value) →
+    Valid x → Sound a → Found x next →
+    Found x (cond (same a.0 (packed x)) (some (twin a.1)) next)
+first-match x a next valid sound rest =
+    go (same a.0 (packed x)) refl
+  where
+    go : (hit : Bool) → same a.0 (packed x) ≡ hit →
+         Found x (cond hit (some (twin a.1)) next)
+    go true eq = reuse x a valid sound eq
+    go false _ = rest
+
+pub found : (w : Window) (x : Input) → Good w → Valid x → Found x (lookup w x)
+found shut x _ _ = tt
+found vacant x _ _ = tt
+found (single a) x h ok = first-match x a none ok h tt
+found (pair a b) x h ok =
+    first-match x a (lookup (single b) x) ok h.0 (first-match x b none ok h.1 tt)
+
+-- A hit is valid without a second execution. Should the same key be
+-- run with different scratch buffers, the original contract forces
+-- acceptance and the exact same before/after IDs and preparation flag.
+pub hit : (w : Window) (x : Input) (v : R.Value) →
+    Good w → Valid x → lookup w x ≡ some v → R.Valid (read x) v
+hit w x v h ok seen = subst (Found x) seen (found w x h ok)
+
+pub replay : (w : Window) (x : Input) (v : R.Value) (r : R.Report) →
+    Good w → Valid x → lookup w x ≡ some v → R.Call (read x) r →
+    R.Accept (read x) r × (R.value (read x) r ≡ v)
+replay w x v r h ok seen = R.forced (read x) v r (hit w x v h ok seen)
+
+-- The report r below is a counterfactual on a hit. It is not inspected
+-- by that branch. On a miss it is the current run_phase_one receipt.
+abbrev pub Checked : Input → R.Report → Bool → Type 0
+Checked x r ok = Valid x × R.Call (read x) r × ((ok ≡ true) ↔ R.Accept (read x) r)
+
+abbrev pub Answer : Type 0
+Answer = Option R.Value × Window
+
+abbrev pub answer : Input → R.Report → Bool → Option R.Value
+answer x r ok = cond ok (some (R.value (read x) r)) none
+
+abbrev pub miss : Window → Input → R.Report → Bool → Answer
+miss w x r false = (none,clear w)
+miss w x r true =
+    (some (R.value (read x) r),cond (eligible x) (push w (snapshot x r)) w)
+
+abbrev pub reply : Window → Input → R.Report → Bool → Option R.Value → Answer
+reply w x r ok none = miss w x r ok
+reply w x r ok (some v) = (some v,w)
+
+abbrev pub request : Window → Input → R.Report → Bool → Answer
+request w x r ok = reply w x r ok (cond (eligible x) (lookup w x) none)
+
+abbrev pub Equivalent : Input → R.Report → Bool → Answer → Type 0
+Equivalent x r ok result = (result.0 ≡ answer x r ok) × Good result.1
+
+pub missed : (w : Window) (x : Input) (r : R.Report) (ok : Bool) →
+    Good w → Checked x r ok → Equivalent x r ok (miss w x r ok)
+missed w x r false _ _ = (refl,cleared w)
+missed w x r true h k = (refl,keep (eligible x) refl)
+  where
+    keep : (small : Bool) → eligible x ≡ small →
+        Good (cond small (push w (snapshot x r)) w)
+    keep true e = appended w (snapshot x r) h (issued x r k.0 k.1 (k.2.0 refl) e)
+    keep false _ = h
+
+pub served : (w : Window) (x : Input) (r : R.Report) (ok : Bool)
+    (old : Option R.Value) → Good w → Checked x r ok → Found x old →
+    Equivalent x r ok (reply w x r ok old)
+served w x r ok none h k _ = missed w x r ok h k
+served w x r ok (some v) h k auth =
+    let same = R.forced (read x) v r auth k.1 in
+    (rw (k.2.1 same.0) (ap some (sym same.1)),h)
+
+pub step : (w : Window) (x : Input) (r : R.Report) (ok : Bool) →
+    Good w → Checked x r ok → Equivalent x r ok (request w x r ok)
+step w x r ok h k = served w x r ok (cond (eligible x) (lookup w x) none) h k (ready (eligible x))
+  where
+    ready : (small : Bool) → Found x (cond small (lookup w x) none)
+    ready false = tt
+    ready true = found w x h k.0
+
+
+pub fresh : (w : Window) (x : Input) (v : R.Value) (h b : P.Ids) →
+    Good w → Valid x → lookup w x ≡ some v → R.Fresh (read x) h b →
+    (r : R.Report) × (r.0 ≡ h) × (r.1 ≡ b) × R.Call (read x) r ×
+      R.Accept (read x) r × (R.value (read x) r ≡ v)
+fresh w x v h b valid shape seen =
+    R.available (read x) v h b (hit w x v valid shape seen)
+
+pub ledger : (w : Window) (x : Input) (v : R.Value) (r : R.Report) →
+    Good w → Valid x → lookup w x ≡ some v → R.Call (read x) r →
+    let k = read x in
+    (prior : R.Report) × R.Call k prior × (R.value k prior ≡ v) ×
+       (p : R.Trace k prior) × (q : R.Trace k r) × R.Accounted k prior r p q
+ledger w x v r valid shape seen call =
+    let k = read x in
+    let old = hit w x v valid shape seen in
+    let accepted = R.forced k v r old call in
+    let p = old.1.2.1 old.2.0.0 in
+    let q = call.2.1 accepted.0.0.0 in
+    (old.0,old.1,old.3,p,q,R.accounting k old.0 r p q)
+
+-- A hit copies the two results, but never moves the hit to the back.
+-- Successful oversize calls are ordinary uncached calls. A rejected
+-- call clears the open queue; reentrancy and exit close it permanently.
+pub fifo : (a b c : Entry) (x : Input) (r : R.Report) (ok : Bool) (v : R.Value) →
+    eligible x ≡ true → lookup (pair a b) x ≡ some v →
+    (request (pair a b) x r ok ≡ (some v,pair a b)) ×
+    (push (request (pair a b) x r ok).1 c ≡ pair b c)
+fifo a b c x r ok v small seen =
+    let answer' : request (pair a b) x r ok ≡ (some v,pair a b) =
+         rw (small,seen) refl in
+    (answer',ap (λ z. push z.1 c) answer')
+
+pub oversize : (w : Window) (x : Input) (r : R.Report) →
+    163840 < bytes x → request w x r true ≡ (some (R.value (read x) r),w)
+oversize w x r large =
+    let disabled : eligible x ≡ false = (leb-eq-false_iff (bytes x) 163840).1 large in
+    rw (disabled,disabled) refl
+
+pub refused : (w : Window) (x : Input) (r : R.Report) →
+    Good w → Checked x r false → request w x r false ≡ (none,clear w)
+refused w x r h k =
+    let selected = cond (eligible x) (lookup w x) none in
+    let eq = (step w x r false h k).0 in
+    empty selected eq
+  where
+    empty : (old : Option R.Value) →
+       (reply w x r false old).0 ≡ none → reply w x r false old ≡ (none,clear w)
+    empty none _ = refl
+    empty (some v) eq = absurd (some-ne-none v eq)
+
+pub data Event : Type 0 where
+    visit : Input → R.Report → Bool → Event
+    reset : Event
+    close : Event
+
+-- reset includes an invalid preflight, unavailable entry, trapped call
+-- or switching to the ordinary stage. close covers re-entry and exit.
+abbrev pub run : Window → Event → Answer
+run w (visit x r ok) = request w x r ok
+run w reset = (none,clear w)
+run w close = (none,shut)
+
+abbrev pub cold : Event → Option R.Value
+cold (visit x r ok) = answer x r ok
+cold reset = none
+cold close = none
+
+abbrev pub Legal : Event → Type 0
+Legal (visit x r ok) = Checked x r ok
+Legal _ = Unit
+
+pub closed : (e : Event) → run shut e ≡ (cold e,shut)
+closed (visit x r ok) = detached ok (eligible x) refl
+  where
+    detached : (b small : Bool) → eligible x ≡ small → request shut x r b ≡ (answer x r b,shut)
+    detached false true eq = rw eq refl
+    detached false false eq = rw eq refl
+    detached true true eq = rw (eq,eq) refl
+    detached true false eq = rw (eq,eq) refl
+closed reset = refl
+closed close = refl
+
+pub outcome : (w : Window) (e : Event) → Good w → Legal e →
+    ((run w e).0 ≡ cold e) × Good (run w e).1
+outcome w (visit x r ok) valid legal = step w x r ok valid legal
+outcome w reset _ _ = (refl,cleared w)
+outcome w close _ _ = (refl,tt)
+
+abbrev pub Allowed : List Event → Type 0
+Allowed [] = Unit
+Allowed (e ∷ es) = Legal e × Allowed es
+
+abbrev pub execute : Window → List Event → List (Option R.Value) × Window
+execute w [] = ([],w)
+execute w (e ∷ es) =
+    let h = run w e in let t = execute h.1 es in (h.0 ∷ t.0,t.1)
+
+pub replayed : (w : Window) (es : List Event) → Good w → Allowed es →
+    ((execute w es).0 ≡ map cold es) × Good (execute w es).1
+replayed w [] valid _ = (refl,valid)
+replayed w (e ∷ es) valid legal =
+    let h = outcome w e valid legal.0 in
+    let t = replayed (run w e).1 es h.1 legal.1 in
+    ((λ i. h.0 i ∷ t.0 i),t.1)
+
+pub isolated : (es : List Event) → execute shut es ≡ (map cold es,shut)
+isolated [] = refl
+isolated (e ∷ es) = rw (closed e,isolated es) refl
+
+pub session : (es : List Event) → Allowed es →
+    ((execute vacant es).0 ≡ map cold es) ×
+    (weight (execute vacant es).1 ≤ 327680) ×
+    (run (execute vacant es).1 close ≡ (none,shut))
+session es legal =
+    let correct = replayed vacant es tt legal in
+    (correct.0,bound (execute vacant es).1 correct.1,refl)
+
+
+-- The short circuit needs only a matching stored key. It does not
+-- inspect the call nor an acceptance flag. The latter quantify what
+-- the current cold execution could do with its own dirty scratch.
+pub skipped : (w : Window) (x : Input) (v : R.Value) (h b : P.Ids) →
+    Good w → Valid x → eligible x ≡ true → lookup w x ≡ some v → R.Fresh (read x) h b →
+    let k = read x in
+    ((r : R.Report) (ok : Bool) → request w x r ok ≡ (some v,w)) ×
+    ((r : R.Report) × (r.0 ≡ h) × (r.1 ≡ b) × R.Call k r × R.Accept k r × (R.value k r ≡ v)) ×
+    ((r : R.Report) → R.Call k r → R.Accept k r × (R.value k r ≡ v))
+skipped w x v h b valid shape small seen room =
+    let both = R.omit (read x) v h b (hit w x v valid shape seen) room in
+    ((λ r ok. rw (small,seen) refl),both.0,both.1)
+
+-- Neither exact rows nor a certificate are stored; every continuation
+-- still receives the current source and current budget.
+pub resume : {Source Budget Result : Type 0} →
+    (w : Window) (x : Input) (v : R.Value) (r : R.Report) →
+    Good w → Valid x → lookup w x ≡ some v → R.Call (read x) r →
+    (next : Source → Budget → P.Ids → P.Ids → Bool → Result) →
+    (source : Source) (budget : Budget) →
+    next source budget v.1 v.0 v.2 ≡
+    next source budget r.3 r.5 (R.prepare (read x) r (length x.basis))
+resume w x v r valid shape seen call = R.resume (read x) v r (hit w x v valid shape seen) call
+
+-- One equation and two columns, with an initial artificial basic column.
+-- Vary one packed word or one scalar at a time.
+abbrev example : ℕ → ℕ → ℕ → ℕ → Input
+example a rhs cost work = record {
+    table = a ∷ 4607182418800017408 ∷ rhs ∷ [];
+    basis = 1 ∷ [];
+    cost = cost ∷ 4607182418800017408 ∷ [];
+    noise = 4395513236313604096; scans = 1024; credit = work }
+
+pub distinguish :
+    let base = packed (example 0 4607182418800017408 0 67108864) in
+    (same base base ≡ true) ×
+    (same base (packed (example 9223372036854775808 4607182418800017408 0 67108864)) ≡ false) ×
+    (same base (packed (example 0 4607182418800017409 0 67108864)) ≡ false) ×
+    (same base (packed (example 0 4607182418800017408 9223372036854775808 67108864)) ≡ false) ×
+    (same base (packed (example 0 4607182418800017408 0 67108863)) ≡ false)
+distinguish = (refl,refl,refl,refl,refl)

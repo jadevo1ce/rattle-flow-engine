@@ -1,0 +1,778 @@
+-- A u32 slice is a fixed-width buffer. Its contents after status zero
+-- are unspecified on a well-shaped overflow, but unchanged on an
+-- invalid request. Run records the postconditions of limb_power.
+use LimbPowerSpec as P
+use Flow.LimbPowerValue as V
+use Flow.AffinePolynomial as A
+use Flow.SturmChain as J
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use 𝟘
+use Flow.LimbPacked as L
+use Flow.LimbDigit as D
+use Flow.LimbFuseRun as F
+use Flow.LimbFuseValue as U
+from Flow.MultiDivision use B, Words, value
+from Prim.Native.Nat use ℕ, zero, suc, log2, min, max, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Bits as Bits
+use Flow.LimbEstimate as E
+use native.Int as Z
+from native.Int use ℤ, of_nat, nat_abs, neg, ◌*◌ as ◌*ᶻ◌
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length, get_or, drop, length-drop
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff, ltb, leb, ltb-eq-true_iff, leb-eq-true_iff
+from std.Bool use Bool, true, false, cond, not, Bool-discrete, and-eq-true_iff, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none, none-ne-some, some-injective
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, ap, ap₂, sym, refl, subst, ◌∙◌
+
+abbrev pub Vec : Type 0
+Vec = List ℕ
+
+-- Match the spec's indexed low prefixes to the balanced host decoder,
+-- which first discards any number of high zero words.
+radix : (i : ℕ) → P.power i ≡ D.power i
+radix zero = refl
+radix (suc i) = ap (◌* B) (radix i)
+
+pub capacity : (i : ℕ) → P.power i ≡ 2 ^ (32 * i)
+capacity = P.bits
+
+prefix : (xs : Vec) (i : ℕ) → P.low xs i ≡ D.low xs i
+prefix xs zero = refl
+prefix xs (suc i) = ap₂ ◌+◌ (prefix xs i) (ap (◌* get_or xs i 0) (radix i))
+
+pub unsigned : (xs : Vec) → P.value xs ≡ value xs
+unsigned xs = prefix xs (length xs) ∙ L.low-value xs
+
+pub read : (xs : Vec) (typed : Words xs) → (L.read xs typed).0 ≡ P.value xs
+read xs typed = (L.read xs typed).1 ∙ sym (unsigned xs)
+
+pub bound : (xs : Vec) → Words xs → P.value xs < P.power (length xs)
+bound xs typed =
+    subst (λ n. P.value xs < n) (sym (radix (length xs)))
+       (subst (◌< D.power (length xs)) (sym (prefix xs (length xs)))
+         (D.bounded xs (length xs) typed omega))
+
+pub record Run (xs : Vec) (s e : ℕ) (before out : Vec) (code : ℕ) : Type 0 where
+  pub same : length out ≡ length before
+  pub typed : Words out
+  pub untouched : ¬ P.Shape xs s e before → (code ≡ 0) × (out ≡ before)
+  pub accepted : code ≢ 0 → P.Accepted xs s e out code
+  pub overflow : P.Shape xs s e before → code ≡ 0 → P.power (length before) ≤ P.value xs ^ e
+
+pub available : (xs : Vec) (s e : ℕ) (before out : Vec) (code : ℕ) →
+    Run xs s e before out code →
+    ((code ≢ 0) ↔ (P.Shape xs s e before × (P.value xs ^ e < P.power (length before))))
+available xs s e before out code h =
+    ((λ live.
+       let k = h.accepted live in let dom = k.0 in
+       ((dom.0,dom.1,dom.2,dom.3,omega only (h.same,dom.4),omega only (h.same,dom.5)),
+         subst (λ n. P.value xs ^ e < P.power n) h.same
+           (subst (◌< P.power (length out)) k.1 (bound out h.typed)))),
+     λ ok z. absurd (omega only (ok.1,h.overflow ok.0 z)))
+
+pub rejected : (xs : Vec) (s e : ℕ) (before out : Vec) (code : ℕ) →
+    Run xs s e before out code →
+    ((code ≡ 0) ↔ ((¬ P.Shape xs s e before) ⊎ (P.power (length before) ≤ P.value xs ^ e)))
+rejected xs s e before out code h =
+    let iff = available xs s e before out code h in
+    ((λ z. elim (dec_lt (P.value xs ^ e) (P.power (length before))) [
+         yes lt ↦ inl (λ good. iff.1 (good,lt) z)
+       | no large ↦ inr (omega only large) ]),
+     λ cause. elim (ℕ_discrete code 0) [
+         yes z ↦ z
+       | no live ↦ elim cause [
+           inl invalid ↦ absurd (invalid (iff.0 live).0)
+         | inr spilled ↦ absurd (omega only (spilled,(iff.0 live).1)) ] ])
+
+-- The ABI has no negative zero. This includes an explicitly negative
+-- input zero and every parity of the exponent.
+pub canonical : (xs : Vec) (s e : ℕ) (out : Vec) (code : ℕ) →
+    P.Accepted xs s e out code → (code ≡ 1) ⊎ ((code ≡ 2) × (0 < P.value out))
+canonical xs s e out code h =
+    let x = P.value xs in
+    elim (ℕ_discrete x 0) [
+      yes z ↦ inl (h.2 ∙ rw ((eqb-eq-true_iff _ _).1 z) refl)
+    | no nz ↦ elim (ℕ_discrete s 1) [
+        no pos ↦ inl (h.2 ∙ rw ((eqb-eq-false_iff _ _).1 nz,(eqb-eq-false_iff _ _).1 pos) refl)
+      | yes minus ↦ elim (ℕ_discrete (e % 2) 1) [
+          no even ↦ inl (h.2 ∙ rw ((eqb-eq-false_iff _ _).1 nz,(eqb-eq-true_iff _ _).1 minus,
+                                    (eqb-eq-false_iff _ _).1 even) refl)
+        | yes odd ↦ inr
+            (h.2 ∙ rw ((eqb-eq-false_iff _ _).1 nz,(eqb-eq-true_iff _ _).1 minus,
+                       (eqb-eq-true_iff _ _).1 odd) refl,
+             omega only (N.one-le-pow e x (omega only nz),h.1)) ] ] ]
+
+
+-- Read the binary sign from neg and the original magnitude, even if
+-- the accumulator is padded or its lower limb alone is zero.
+pub signed : (x s e : ℕ) →
+    U.decode (P.sign x s e) (x ^ e) ≡ V.power (U.signed s x) e
+signed zero s e = elim (ℕ_discrete s 1) [
+    yes minus ↦ rw minus (sym (V.natural 0 e) ∙ ap (λ z. V.power z e) (sym Z.neg-zero))
+  | no plus ↦ rw ((eqb-eq-false_iff _ _).1 plus) (sym (V.natural 0 e)) ]
+signed (suc x) s e =
+    let nz = (eqb-eq-false_iff (suc x) 0).1 (λ h. absurd (omega h)) in
+    elim (ℕ_discrete s 1) [
+      no plus ↦ rw (nz,(eqb-eq-false_iff _ _).1 plus) (sym (V.natural (suc x) e))
+    | yes minus ↦ rw (nz,minus)
+         (cases (V.odd e) (suc x ^ e) ∙ sym (V.negative (suc x) e)) ]
+  where
+    cases : (b : Bool) (n : ℕ) →
+       U.decode (cond b 2 1) n ≡ cond b (neg (of_nat n)) (of_nat n)
+    cases true n = refl
+    cases false n = refl
+
+abbrev pub base : Vec → ℕ → ℤ
+base xs s = U.signed s (P.value xs)
+
+pub exact : (xs : Vec) (s e : ℕ) (out : Vec) (typed : Words out) (code : ℕ) →
+    P.Accepted xs s e out code →
+    U.decode code (L.read out typed).0 ≡ V.power (base xs s) e
+exact xs s e out typed code h =
+    ap₂ U.decode h.2 (read out typed ∙ h.1) ∙ signed (P.value xs) s e
+
+-- Square and multiply-by-base use only the live prefixes. The
+-- remaining words may still be from the preceding operation.
+abbrev pub Live : Vec → ℕ → Vec → ℕ → Type 0
+Live xs k a n = (0 < n) × (n ≤ length a) × (P.low a n ≡ P.raised (P.value xs) k)
+
+abbrev pub accumulator : Vec → ℕ → ℕ → Vec → ℕ → ℤ
+accumulator xs s k a n = U.decode (P.sign (P.value xs) s k) (P.low a n)
+
+pub start : (xs a : Vec) (m : ℕ) → 0 < m → m ≤ length a →
+    P.low xs m ≡ P.value xs → P.low a m ≡ P.low xs m → Live xs 1 a m
+start xs a m pos room trimmed copied = (pos,room,copied ∙ trimmed ∙ sym (P.one _))
+
+pub current : (xs : Vec) (s k : ℕ) (a : Vec) (n : ℕ) → Live xs k a n →
+    accumulator xs s k a n ≡ V.power (base xs s) k
+current xs s k a n h =
+    ap (U.decode (P.sign (P.value xs) s k)) (h.2 ∙ P.as-power _ _) ∙ signed (P.value xs) s k
+
+abbrev pub next : ℕ → Bool → ℕ
+next k square = cond square (k + k) (k + 1)
+
+-- This packages exactly the product and trim equations, independent
+-- of the contents of unused words in either temporary.
+abbrev pub Product : Vec → ℕ → Vec → ℕ → Bool → Vec → ℕ → Type 0
+Product xs m a n square b r =
+    let v = cond square n m in
+    (P.low b (n + v) ≡ P.low a n * cond square (P.low a n) (P.low xs m)) ×
+    (0 < r) × (r ≤ n + v) × (P.low b r ≡ P.low b (n + v))
+
+pub computed : (xs : Vec) (m k : ℕ) (a : Vec) (n : ℕ) (sq : Bool) (b : Vec) (r : ℕ) →
+    P.low xs m ≡ P.value xs → Live xs k a n → Product xs m a n sq b r →
+    P.low b r ≡ P.raised (P.value xs) (next k sq)
+computed xs m k a n true b r input live t =
+    t.3 ∙ t.0 ∙ ap₂ ◌*◌ live.2 live.2 ∙ sym (P.double _ _)
+computed xs m k a n false b r input live t =
+    t.3 ∙ t.0 ∙ ap₂ ◌*◌ live.2 input ∙ sym (P.more _ _)
+
+pub move : (xs : Vec) (s m k : ℕ) (a : Vec) (n : ℕ) (sq : Bool) (b : Vec) (r : ℕ) (out : Vec) →
+    P.low xs m ≡ P.value xs → Live xs k a n → Product xs m a n sq b r →
+    r ≤ length out → P.low out r ≡ P.low b r →
+    let d = accumulator xs s k a n in
+    Live xs (next k sq) out r × (accumulator xs s (next k sq) out r ≡ d *ᶻ cond sq d (base xs s))
+move xs s m k a n sq b r out input live t fits copy =
+    let h : Live xs (next k sq) out r =
+      (t.1,fits,copy ∙ computed xs m k a n sq b r input live t) in
+    (h,current xs s _ out r h ∙ law sq (base xs s) (accumulator xs s k a n) (current xs s k a n live))
+  where
+    law : (v : Bool) (z d : ℤ) → d ≡ V.power z k →
+        V.power z (next k v) ≡ d *ᶻ cond v d z
+    law true z d e = Z.pow-add z k k ∙ ap₂ ◌*ᶻ◌ (sym e) (sym e)
+    law false z d e =
+        let eq : k + 1 ≡ suc k = omega in
+        ap (V.power z) eq ∙ Z.pow-suc z k ∙ ap (◌*ᶻ z) (sym e)
+
+pub padded : (xs : Vec) (s e : ℕ) (a : Vec) (n : ℕ) (out : Vec) →
+    Live xs e a n → P.value out ≡ P.low a n → P.Shape xs s e out →
+    P.Accepted xs s e out (P.sign (P.value xs) s e)
+padded xs s e a n out live filled shape =
+    (shape,filled ∙ live.2 ∙ P.as-power _ _,refl)
+
+
+-- Right at trim, a lost limb is enough to refute fit of the final
+-- power. Conversely, no intermediate multiplication can spill when
+-- that power fits, including the case of a zero base.
+pub spilled : (xs : Vec) (m k e : ℕ) (a : Vec) (n : ℕ) (sq : Bool) (b : Vec) (r w : ℕ) →
+    P.low xs m ≡ P.value xs → Live xs k a n → Product xs m a n sq b r →
+    0 < k → k < e → (sq ≡ true → k + k ≤ e) →
+    P.power w ≤ P.low b (n + cond sq n m) → P.power w ≤ P.value xs ^ e
+spilled xs m k e a n sq b r w input live h pos less safe trim =
+    let x = P.value xs in let j = next k sq in
+    let eq = sym h.3 ∙ computed xs m k a n sq b r input live h ∙ P.as-power x j in
+    let range = advance k e sq pos less safe in
+    omega only (trim,eq,P.monotone x j e range.0 range.1,P.as-power x j,P.as-power x e)
+  where
+    advance : (i d : ℕ) (step : Bool) → 0 < i → i < d → (step ≡ true → i + i ≤ d) →
+        (0 < next i step) × (next i step ≤ d)
+    advance i d true p l s = (omega,s refl)
+    advance i d false p l s = (omega,omega)
+
+
+-- The signed decoder common to limbFuse and limbPower takes status
+-- and magnitude. limbPower has no extra carry slot, so the shared
+-- check's carry bound is discharged by zero.
+abbrev pub Reply : Type 0
+Reply = ℕ × ℕ
+
+abbrev pub readback : (out : Vec) → Words out → ℕ → Reply
+readback out typed code = (code,(L.read out typed).0)
+
+abbrev pub decode : Reply → ℤ
+decode r = F.decode (r.0,0,r.1)
+
+abbrev pub check : ℤ → ℕ → Reply → Bool
+check z e r = F.check (V.power z e) (r.0,0,r.1)
+
+abbrev pub fault : ℤ → ℕ → Reply → Bool
+fault z e r = F.fault (V.power z e) (r.0,0,r.1)
+
+abbrev pub result : ℤ → ℕ → Reply → Option ℤ
+result z e r = cond (check z e r) (some (decode r)) none
+
+abbrev pub Tag : Reply → Type 0
+Tag r = (r.0 ≡ 1) ⊎ ((r.0 ≡ 2) × (0 < r.1))
+
+pub verify : (z : ℤ) (e : ℕ) (r : Reply) →
+    (check z e r ≡ true) ↔ (Tag r × (decode r ≡ V.power z e))
+verify z e r =
+    let h = F.verify (V.power z e) (r.0,0,r.1) in
+    ((λ a. ((h.0 a).0,(h.0 a).2)),λ b. h.1 (b.0,omega,b.1))
+
+pub invalid : (z : ℤ) (e : ℕ) (r : Reply) →
+    (fault z e r ≡ true) ↔ ((r.0 ≢ 0) × (check z e r ≡ false))
+invalid z e r = F.isolated (V.power z e) (r.0,0,r.1)
+
+pub dirty : (z : ℤ) (e n : ℕ) →
+    (result z e (0,n) ≡ none) × (fault z e (0,n) ≡ false)
+dirty z e n = (refl,refl)
+
+pub malformed : (z : ℤ) (e : ℕ) (r : Reply) → r.0 ≢ 0 →
+    (¬ Tag r) ⊎ (decode r ≢ V.power z e) →
+    (result z e r ≡ none) × (fault z e r ≡ true)
+malformed z e r live cause =
+    let h : check z e r ≡ false = elim (Bool-discrete (check z e r) true) [
+          yes ok ↦ elim cause [
+            inl tag ↦ absurd (tag ((verify z e r).0 ok).0)
+          | inr err ↦ absurd (err ((verify z e r).0 ok).1) ]
+        | no bad ↦ grind only bad ] in
+    (rw h refl,(invalid z e r).1 (live,h))
+
+pub receipt : (xs : Vec) (s e : ℕ) (out : Vec) (typed : Words out) (code : ℕ) →
+    P.Accepted xs s e out code →
+    let r = readback out typed code in let z = base xs s in
+    Tag r × (check z e r ≡ true) × (decode r ≡ V.power z e) ×
+    (result z e r ≡ some (V.power z e)) × (fault z e r ≡ false)
+receipt xs s e out typed code h =
+    let r = readback out typed code in let z = base xs s in
+    let tag : Tag r = elim (canonical xs s e out code h) [
+           inl pos ↦ inl pos
+         | inr negated ↦ inr (negated.0,omega only (negated.1,read out typed)) ] in
+    let d : decode r ≡ U.decode code r.1 =
+        elim tag [ inl plus ↦ rw plus refl | inr minus ↦ rw minus.0 refl ] in
+    let equal = d ∙ exact xs s e out typed code h in
+    let ok = (verify z e r).1 (tag,equal) in
+    (tag,ok,equal,rw ok (ap some equal),grind only ok)
+
+
+-- The host obtains its bit count from the highest word. Establish
+-- minimality from the codec trace, including the block and pair paths,
+-- rather than requiring a leading-nonzero assumption on the caller.
+extend : (n i : ℕ) (xs : Vec) → B ^ i ≤ n →
+    (0 < n / B ^ i → B ^ (length (drop i xs) - 1) ≤ n / B ^ i) →
+    B ^ (length xs - 1) ≤ n
+extend n i xs enough tail =
+    let p = B ^ i in let j = length (drop i xs) - 1 in
+    let pos = N.one-le-pow i B (N.zero-lt-suc _) in
+    let live : 0 < n / p = (N.le-div_iff_mul-le pos).1 (rw (N.one-mul p) enough) in
+    let high = (N.le-div_iff_mul-le pos).0 (tail live) in
+    let bound : length xs - 1 ≤ j + i = omega only (length-drop i xs) in
+    omega only (N.pow-le-pow_right {n = B} omega bound,N.pow-add B j i,high)
+
+pub shortest : (n : ℕ) (xs : Vec) → L.Stores n xs →
+    (n ≡ 0 → length xs ≡ 1) × (0 < n → B ^ (length xs - 1) ≤ n)
+shortest n xs (L.last _ _ tiny len eq) =
+    ((λ _. len),λ pos. rw len (omega only pos))
+shortest n xs (L.pair _ _ large tiny len eq) =
+    ((λ z. absurd (omega only (large,z))),λ _. rw len large)
+shortest n xs (L.pairs-left _ _ large tiny lo tail) =
+    ((λ z. absurd (omega only (large,z))),λ _.
+        extend n 2 xs large (shortest _ _ tail).1)
+shortest n xs (L.block-left _ _ large lo tail) =
+    ((λ z. absurd (omega only (large,z))),λ _.
+        extend n 32 xs (omega only large) (shortest _ _ tail).1)
+
+abbrev pub clz32 : ℕ → ℕ
+clz32 h = cond (eqb h 0) 32 (31 - log2 h)
+
+abbrev pub width-bits : Vec → ℕ
+width-bits xs = max 1 (length xs * 32 - clz32 (get_or xs (length xs - 1) 0))
+
+abbrev pub words : Vec → ℕ → ℕ
+words xs e = max 1 (min 1024 ((width-bits xs * e + 31) / 32))
+
+log-range : (x b : ℕ) → x < 2 ^ b → 0 < x → log2 x < b
+log-range x b small pos = elim (dec_lt (log2 x) b) [
+    yes fit ↦ fit
+  | no bad ↦ absurd (omega only (small,Bits.log2_self-le x pos,
+        Bits.two-pow-le-two-pow b (log2 x) (omega only bad))) ]
+
+pub top : (n w h : ℕ) → 0 < n → 0 < h → E.Leading n w h →
+    max 1 (w * 32 - clz32 h) ≡ V.bits n
+top n w h nz live hi =
+    let t = w - 1 in let p = B ^ t in let l = log2 h in
+    let shift : (j : ℕ) → 2 ^ (32 * t + j) ≡ p * 2 ^ j =
+       λ j. N.pow-add 2 (32 * t) j ∙ ap (◌* 2 ^ j) (L.bits t) in
+    let lo : 2 ^ (32 * t + l) ≤ n =
+       omega only (shift l,hi.2,N.mul-le-mul_left p (Bits.log2_self-le h live)) in
+    let ge : 32 * t + l ≤ log2 n = elim (dec_lt (log2 n) (32 * t + l)) [
+        yes short ↦ absurd (omega only (lo,Bits.lt-log2_self n,
+             Bits.two-pow-le-two-pow (suc (log2 n)) (32 * t + l) (omega only short)))
+      | no enough ↦ omega only enough ] in
+    let last : h + 1 ≤ 2 ^ suc l = omega only (Bits.lt-log2_self h) in
+    let below : n < 2 ^ (32 * t + suc l) =
+        omega only (shift (suc l),hi.3,N.mul-le-mul_left p last) in
+    rw ((eqb-eq-false_iff h 0).1 (λ z. omega only (z,live)))
+       (omega only (hi.0,ge,log-range n _ below nz,log-range h 32 hi.1 live))
+
+pub width : (n : ℕ) (xs : Vec) → F.Stored n 1024 xs → width-bits xs ≡ V.bits n
+width n xs h =
+    let sz = shortest n xs h.4 in
+    let high = get_or xs (length xs - 1) 0 in
+    let leading = subst (λ r. E.Leading r (length xs) high) h.1 (E.leading xs h.0 h.2) in
+    elim (dec_lt 0 n) [
+      yes pos ↦ top n _ _ pos ((L.full xs h.0 h.2).1 (omega only (h.1,sz.1 pos))) leading
+    | no iszero ↦
+        let z : n ≡ 0 = omega only iszero in let len = sz.0 z in
+        let hi : high ≡ 0 = omega only (leading.2,z,N.one-mul high,
+             ap (λ w. B ^ (w - 1) * high) len) in
+        rw (hi,len,z) refl ]
+
+
+abbrev pub limit : ℕ
+limit = 2 ^ 32768
+
+room : 1 < limit
+room = Bits.two-pow-lt-two-pow 0 32768 omega
+
+abbrev pub Stored : ℤ → Vec → Type 0
+Stored z xs = F.Stored (nat_abs z) 1024 xs
+
+pub input : (z : ℤ) (xs : Vec) → Stored z xs →
+    (P.value xs ≡ nat_abs z) × (U.negative z ≤ 1) × (base xs (U.negative z) ≡ z)
+input z xs stored =
+    let magnitude = unsigned xs ∙ stored.1 in
+    elim (U.polarity z) [
+      inl plus ↦ (magnitude,omega only plus.0,rw (plus.0,magnitude) plus.1)
+    | inr minus ↦ (magnitude,omega only minus.0,rw (minus.0,magnitude) minus.1) ]
+
+pub allocate : (z : ℤ) →
+    ((Z.neg (of_nat limit) Z.< z) × (z Z.< of_nat limit)) ↔ ((xs : Vec) × Stored z xs)
+allocate z =
+    let sign = V.symmetric limit z in let codec = F.codec (nat_abs z) in
+    ((λ h. codec.0 (sign.1 h)),λ h. sign.0 (codec.1 h))
+
+pub layout : (z : ℤ) (e : ℕ) (xs before : Vec) →
+    Stored z xs → e ≤ 65535 → length before ≡ words xs e →
+    P.Shape xs (U.negative z) e before × (length before ≡ V.width (nat_abs z) e) ×
+    (4 * (length xs - 1) + 4 ≤ 4096) × (4096 + 4 * length before ≤ 8192)
+layout z e xs before stored bounded allocated =
+    let a = width _ xs stored in
+    let eq = allocated ∙ ap (λ b. max 1 (min 1024 ((b * e + 31) / 32))) a in
+    let w = V.cover (nat_abs z) e in
+    ((stored.2,stored.3,(input z xs stored).1,bounded,omega only (eq,w.0),omega only (eq,w.1)),
+     eq,omega only stored.3,omega only (eq,w.1))
+
+-- This test concerns the mathematical result. A true ABI overflow
+-- cannot be caused by a smaller-than-needed word allocation.
+pub capacity-test : (z : ℤ) (e : ℕ) (xs before out : Vec) (code : ℕ) →
+    Stored z xs → e ≤ 65535 → length before ≡ words xs e →
+    Run xs (U.negative z) e before out code →
+    ((code ≢ 0) ↔ V.Fits limit (V.power z e))
+capacity-test z e xs before out code stored bounded allocated h =
+    let l = layout z e xs before stored bounded allocated in
+    let a = available xs _ e before out code h in
+    let x = nat_abs z in let w = V.cover x e in
+    let eq = ap (◌^ e) (input z xs stored).0 in
+    let cap = capacity (length before) ∙ ap (λ n. 2 ^ (32 * n)) l.1 in
+    let abs = V.magnitude z e in
+    ((λ live. omega only (abs,w.2.0 (omega only (eq,cap,(a.0 live).1)))),
+      λ fit. a.1 (l.0,omega only (eq,cap,w.2.1 (omega only (fit,abs)))))
+
+-- No canonical input packing or host allocation rule is needed for
+-- this statement. Every legal raw width has its own exact power bound.
+pub raw : (xs : Vec) (s e : ℕ) (before out : Vec) (code : ℕ) →
+    P.Shape xs s e before → (h : Run xs s e before out code) →
+    let z = base xs s in let r = readback out h.typed code in
+    (result z e r ≡ V.raise (2 ^ (32 * length before)) z e) × (fault z e r ≡ false)
+raw xs s e before out code shape h =
+    let w = length before in let cap = 2 ^ (32 * w) in
+    let z = base xs s in let r = readback out h.typed code in
+    let room : 1 < cap = Bits.two-pow-lt-two-pow 0 (32 * w) (omega only shape.4) in
+    let value : nat_abs (V.power z e) ≡ P.value xs ^ e =
+       V.magnitude z e ∙ ap (◌^ e) (V.unsigned (eqb s 1) (P.value xs)) in
+    elim (ℕ_discrete code 0) [
+      yes zero-code ↦
+        let fail = (V.rejected cap z e room).1 (omega only (capacity w,value,h.overflow shape zero-code)) in
+        let clean = dirty z e r.1 in
+        (ap (λ c. result z e (c,r.1)) zero-code ∙ clean.0 ∙ sym fail,
+         ap (λ c. fault z e (c,r.1)) zero-code ∙ clean.1)
+    | no live ↦
+        let passed = receipt xs s e out h.typed code (h.accepted live) in
+        let fit = ((available xs s e before out code h).0 live).1 in
+        let success = (V.exact cap z e (V.power z e) room).1
+                         (refl,omega only (value,fit,capacity w)) in
+        (passed.3 ∙ sym success,passed.4) ]
+
+pub dispatch : (xs : Vec) (s e : ℕ) (before out : Vec) (code m p : ℕ) →
+    P.Shape xs s e before → (h : Run xs s e before out code) →
+    P.low xs m ≡ P.value xs → (p < 32768 → P.low xs m ≡ 2 ^ p) →
+    result (base xs s) e (readback out h.typed code) ≡
+      V.dispatch (length before) (eqb s 1) (P.value xs) e p
+dispatch xs s e before out code m p shape h trim certified =
+    (raw xs s e before out code shape h).0 ∙
+    sym (V.run-law (length before) (eqb s 1) (P.value xs) e p shape.4 shape.3
+          (λ hit. sym trim ∙ certified hit))
+
+pub commit : (z : ℤ) (e : ℕ) (xs before out : Vec) (code : ℕ) →
+    Stored z xs → e ≤ 65535 → length before ≡ words xs e →
+    (h : Run xs (U.negative z) e before out code) →
+    let r = readback out h.typed code in
+    (result z e r ≡ V.raise limit z e) × (fault z e r ≡ false)
+commit z e xs before out code stored bounded allocated h =
+    let l = layout z e xs before stored bounded allocated in
+    let eq = (input z xs stored).2 in let r = readback out h.typed code in
+    let law = raw xs _ e before out code l.0 h in
+    (ap (λ x. result x e r) (sym eq) ∙ law.0 ∙
+       ap₂ (λ w x. V.raise (2 ^ (32 * w)) x e) l.1 eq ∙ V.allocated z e,
+     ap (λ x. fault x e r) (sym eq) ∙ law.1)
+
+pub fast : (z : ℤ) (e : ℕ) (xs before out : Vec) (code : ℕ) →
+    Stored z xs → e ≤ 65535 → length before ≡ words xs e →
+    (h : Run xs (U.negative z) e before out code) →
+    result z e (readback out h.typed code) ≡ V.fast limit z e
+fast z e xs before out code stored bounded allocated h =
+    (commit z e xs before out code stored bounded allocated h).0 ∙ sym (V.equal limit z e room bounded)
+
+
+-- The preflight check uses magnitude >> ceil(32768/e). An exponent
+-- of zero skips the shift. Bounds on n are the u32 ABI's narrower
+-- 16-bit exponent gate, independent of workspace capacity.
+abbrev pub allowed : Bool → ℤ → ℕ → Bool
+allowed active z e = (active && ltb (nat_abs z) limit) && leb e 65535
+
+abbrev pub invoke : Bool → ℤ → ℕ → Bool
+invoke active z e = allowed active z e && not (V.shift (nat_abs z) e)
+
+pub admitted : (active : Bool) (z : ℤ) (e : ℕ) →
+    (invoke active z e ≡ true) ↔
+      ((active ≡ true) × ((xs : Vec) × Stored z xs) × (e ≤ 65535) × ((V.bits (nat_abs z) - 1) * e < 32768))
+admitted active z e =
+    let n = nat_abs z in let bits = (V.bits n - 1) * e in
+    let u = and-eq-true_iff (allowed active z e) (not (V.shift n e)) in
+    let v = and-eq-true_iff (active && ltb n limit) (leb e 65535) in
+    let w = and-eq-true_iff active (ltb n limit) in
+    let a = ltb-eq-true_iff n limit in let b = leb-eq-true_iff e 65535 in
+    ((λ ok. let yes = u.0 ok in let valid = v.0 yes.0 in let base-ok = w.0 valid.0 in
+       let no : ¬ (32768 ≤ bits) = λ bad. absurd (grind only (yes.1,(V.shift-check n e).1 bad)) in
+       (base-ok.0,(F.codec n).0 (a.0 base-ok.1),b.0 valid.1,omega only no)),
+      λ h. let no : V.shift n e ≢ true = λ hit. absurd (omega only (h.3,(V.shift-check n e).0 hit)) in
+         u.1 (v.1 (w.1 (h.0,a.1 ((F.codec n).1 h.1)),b.1 h.2),grind only no))
+
+-- Missing module, setup failure and trap return no packet. A supplied
+-- packet is checked against the host integer power even if corrupted.
+abbrev pub adapter : Bool → ℤ → ℕ → Option Reply → Option ℤ
+adapter active z e none = none
+adapter active z e (some r) = cond (invoke active z e) (result z e r) none
+
+pub complete : (z : ℤ) (e : ℕ) (xs before out : Vec) (code : ℕ) →
+    Stored z xs → e ≤ 65535 → length before ≡ words xs e →
+    (h : Run xs (U.negative z) e before out code) →
+    adapter true z e (some (readback out h.typed code)) ≡ V.raise limit z e
+complete z e xs before out code stored bounded allocated h =
+    let x = nat_abs z in
+    let active : allowed true z e ≡ true = (and-eq-true_iff _ _).1
+        ((and-eq-true_iff _ _).1 (refl,(ltb-eq-true_iff _ _).1 ((F.codec x).1 (xs,stored))),
+         (leb-eq-true_iff _ _).1 bounded) in
+    elim (Bool-discrete (V.shift x e) true) [
+       yes wide ↦ rw (active,wide) (sym (V.blocked z e wide))
+     | no small ↦ let go : V.shift x e ≡ false = grind only small in
+         rw (active,go) (commit z e xs before out code stored bounded allocated h).0 ]
+
+pub checked : (active : Bool) (z : ℤ) (e : ℕ) (packet : Option Reply) (y : ℤ) →
+    adapter active z e packet ≡ some y → y ≡ V.power z e
+checked active z e none y ok = absurd (none-ne-some y ok)
+checked active z e (some r) y ok =
+    elim (Bool-discrete (invoke active z e) true) [
+      no no-call ↦ let skipped : invoke active z e ≡ false = grind only no-call in
+        let off : adapter active z e (some r) ≡ none = rw skipped refl in
+        absurd (none-ne-some y (sym off ∙ ok))
+    | yes call ↦ elim (Bool-discrete (check z e r) true) [
+        no bad ↦ let failed : check z e r ≡ false = grind only bad in
+            let off : adapter active z e (some r) ≡ none = rw (call,failed) refl in
+            absurd (none-ne-some y (sym off ∙ ok))
+      | yes pass ↦
+          let value : adapter active z e (some r) ≡ some (decode r) = rw (call,pass) refl in
+          some-injective _ _ (sym ok ∙ value) ∙ ((verify z e r).0 pass).1 ] ]
+
+
+-- The actual production selector. The cost crossover cutoff is an
+-- argument: changing it never changes the value or overflow behavior.
+abbrev pub retry : ℤ → ℕ → Option ℤ → Option ℤ
+retry z e none = V.raise limit z e
+retry z e (some y) = V.guard limit y
+
+abbrev pub select : Bool → ℕ → ℤ → ℕ → Option Reply → Option ℤ
+select active cutoff z e packet =
+    let x = nat_abs z in
+    cond (V.shift x e) none
+      (cond (not active) (V.guard limit (V.power z e))
+        (cond (ltb x (2 ^ V.ceiling 1024 (e - 2))) (V.guard limit (V.power z e))
+         (cond (leb cutoff e) (retry z e (adapter active z e packet)) (V.raise limit z e))))
+
+abbrev pub production : Bool → ℕ → ℤ → ℕ → Option Reply → Option ℤ
+production active cutoff z zero packet = some Z.𝟙
+production active cutoff z (suc e) packet =
+    let n = suc e in
+    cond (eqb n 1) (V.guard limit z)
+      (cond (Z.eqb z Z.𝟘) (V.guard limit z)
+        (cond (Z.eqb z Z.𝟙) (V.guard limit z)
+          (cond (Z.eqb z (neg Z.𝟙)) (some (cond (V.odd n) (neg Z.𝟙) Z.𝟙))
+            (cond (eqb n 2) (V.guard limit (z *ᶻ z))
+              (select active cutoff z n packet)))))
+
+choose : (b : Bool) (x y t : Option ℤ) →
+    (b ≡ true → x ≡ t) → y ≡ t → cond b x y ≡ t
+choose true x y t hit miss = hit refl
+choose false x y t hit miss = miss
+
+pub resumed : (active : Bool) (z : ℤ) (e : ℕ) (packet : Option Reply) →
+    retry z e (adapter active z e packet) ≡ V.raise limit z e
+resumed active z e packet = law (adapter active z e packet) refl
+  where
+    law : (reply : Option ℤ) → adapter active z e packet ≡ reply →
+        retry z e reply ≡ V.raise limit z e
+    law none eq = refl
+    law (some y) eq =
+        ap (V.guard limit) (checked active z e packet y eq) ∙ sym (V.sequential limit z e room)
+
+pub policy : (active : Bool) (cutoff : ℕ) (z : ℤ) (e : ℕ) (packet : Option Reply) →
+    select active cutoff z e packet ≡ V.raise limit z e
+policy active cutoff z e packet =
+    let x = nat_abs z in let basic = sym (V.sequential limit z e room) in
+    choose (V.shift x e) _ _ _ (λ hit. sym (V.blocked z e hit))
+      (choose (not active) _ _ _ (λ _. basic)
+        (choose (ltb x (2 ^ V.ceiling 1024 (e - 2))) _ _ _ (λ _. basic)
+          (choose (leb cutoff e) _ _ _ (λ _. resumed active z e packet) refl)))
+
+pub preserved : (active : Bool) (cutoff : ℕ) (z : ℤ) (e : ℕ) (packet : Option Reply) →
+    production active cutoff z e packet ≡ V.raise limit z e
+preserved active cutoff z zero packet = sym (V.kept limit Z.𝟙 (omega only (room,Z.nat_abs-of_nat 1)))
+preserved active cutoff z (suc e) packet =
+    let n = suc e in
+    let basic = sym (V.sequential limit z n room) in
+    let standard : (w : ℤ) → V.power z n ≡ w → V.guard limit w ≡ V.raise limit z n =
+        λ w eq. ap (V.guard limit) (sym eq) ∙ basic in
+    let simple : (w : ℤ) → Z.eqb z w ≡ true → V.power w n ≡ w → V.power z n ≡ z =
+        λ w yes eq. rw ((Z.eqb-eq-true_iff _ _).0 yes) eq in
+    let minus : Z.eqb z (neg Z.𝟙) ≡ true →
+         some (cond (V.odd n) (neg Z.𝟙) Z.𝟙) ≡ V.raise limit z n =
+        λ ok. let value = ap (λ x. V.power x n) ((Z.eqb-eq-true_iff _ _).0 ok) ∙ V.minus-one n in
+          sym ((V.exact limit z n _ room).1 (sym value,safe (V.odd n))) in
+    choose (eqb n 1) _ _ _ (λ ok. standard z (rw ((eqb-eq-true_iff _ _).0 ok) (V.first z)))
+      (choose (Z.eqb z Z.𝟘) _ _ _ (λ ok. standard z (simple _ ok (V.nil e)))
+        (choose (Z.eqb z Z.𝟙) _ _ _ (λ ok. standard z (simple _ ok (V.unit n)))
+          (choose (Z.eqb z (neg Z.𝟙)) _ _ _ minus
+            (choose (eqb n 2) _ _ _ (λ ok. standard _ (rw ((eqb-eq-true_iff _ _).0 ok) (V.second z)))
+               (policy active cutoff z n packet)))))
+  where
+    safe : (b : Bool) → V.Fits limit (cond b (neg Z.𝟙) Z.𝟙)
+    safe true = omega only (room,Z.nat_abs-neg Z.𝟙,Z.nat_abs-of_nat 1)
+    safe false = omega only (room,Z.nat_abs-of_nat 1)
+
+pub published : (active : Bool) (cutoff : ℕ) (z : ℤ) (e : ℕ) (packet : Option Reply) (y : ℤ) →
+    (production active cutoff z e packet ≡ some y) ↔
+    ((y ≡ V.power z e) × (Z.neg (of_nat limit) Z.< y) × (y Z.< of_nat limit))
+published active cutoff z e packet y =
+    let eq = preserved active cutoff z e packet in
+    let h = V.exact limit z e y room in let b = V.symmetric limit y in
+    ((λ ok. let read = h.0 (sym eq ∙ ok) in (read.0,(b.0 read.1).0,(b.0 read.1).1)),
+     λ fit. eq ∙ h.1 (fit.0,b.1 (fit.1,fit.2)))
+
+pub stopped : (active : Bool) (cutoff : ℕ) (z : ℤ) (e : ℕ) (packet : Option Reply) →
+    (production active cutoff z e packet ≡ none) ↔ (limit ≤ nat_abs z ^ e)
+stopped active cutoff z e packet =
+    let eq = preserved active cutoff z e packet in let h = V.rejected limit z e room in
+    let value = V.magnitude z e in
+    ((λ stop. omega only (value,h.0 (sym eq ∙ stop))),
+     λ hit. eq ∙ h.1 (omega only (value,hit)))
+
+
+-- Discard the bytes on every status zero. Only invalid shape is
+-- required to preserve the buffer; overflow may have written a prefix.
+pub discard : (xs : Vec) (s e : ℕ) (before out : Vec) (code : ℕ) →
+    (h : Run xs s e before out code) → code ≡ 0 →
+    let r = readback out h.typed code in let z = base xs s in
+    (result z e r ≡ none) × (fault z e r ≡ false) ×
+    (((¬ P.Shape xs s e before) × (out ≡ before)) ⊎
+     (P.Shape xs s e before × (P.power (length before) ≤ P.value xs ^ e)))
+discard xs s e before out code h zero-code =
+    let r = readback out h.typed code in let z = base xs s in
+    let clean = dirty z e r.1 in
+    (ap (λ c. result z e (c,r.1)) zero-code ∙ clean.0,
+     ap (λ c. fault z e (c,r.1)) zero-code ∙ clean.1,
+     elim (shape xs s e before) [
+       inl ok ↦ inr (ok,h.overflow ok zero-code)
+     | inr bad ↦ inl (bad,(h.untouched bad).1) ])
+  where
+    shape : (a : Vec) (i n : ℕ) (b : Vec) → P.Shape a i n b ⊎ (¬ P.Shape a i n b)
+    shape a i n b =
+      elim (dec_lt 0 (length a)) [
+        no bad ↦ inr (λ ok. bad ok.0)
+      | yes have ↦ elim (dec_lt 1024 (length a)) [
+        yes big ↦ inr (λ ok. omega only (big,ok.1))
+      | no small ↦ elim (dec_lt 1 i) [
+        yes flag ↦ inr (λ ok. omega only (flag,ok.2))
+      | no sign ↦ elim (dec_lt 65535 n) [
+        yes high ↦ inr (λ ok. omega only (high,ok.3))
+      | no range ↦ elim (dec_lt 0 (length b)) [
+        no empty ↦ inr (λ ok. empty ok.4)
+      | yes size ↦ elim (dec_lt 1024 (length b)) [
+        yes wide ↦ inr (λ ok. omega only (wide,ok.5))
+      | no fit ↦ inl (have,omega only small,omega only sign,omega only range,size,omega only fit)
+      ] ] ] ] ] ]
+
+-- singleton bypasses the product loop after bit has certified one
+-- set bit. Derive the exact status cutoff independently of padding.
+pub bit : (xs : Vec) (m p e : ℕ) → P.low xs m ≡ P.value xs → P.low xs m ≡ 2 ^ p →
+    P.value xs ^ e ≡ 2 ^ (p * e)
+bit xs m p e trimmed certified =
+    ap (◌^ e) (sym trimmed ∙ certified) ∙ sym (P.as-power (2 ^ p) e) ∙ P.power-of-bit p e
+
+pub single : (xs : Vec) (m p s e : ℕ) (before out : Vec) (code : ℕ) →
+    Run xs s e before out code → P.Shape xs s e before →
+    P.low xs m ≡ P.value xs → P.low xs m ≡ 2 ^ p →
+    ((code ≢ 0) ↔ ((p * e) / 32 < length before))
+single xs m p s e before out code h shape trimmed certified =
+    let index = p * e in let w = length before in
+    let pass = available xs s e before out code h in let eq = bit xs m p e trimmed certified in
+    ((λ live. elim (dec_lt (index / 32) w) [
+        yes fits ↦ fits
+      | no high ↦ absurd (omega only (eq,(pass.0 live).1,P.oversized w index (omega only high))) ]),
+     λ fits. pass.1 (shape,omega only (eq,P.bits w,
+         Bits.two-pow-lt-two-pow index (32 * w) (omega only fits))))
+
+-- In the written buffer, only the selected word is nonzero. The first
+-- equality is clear(out,i), the last is the pad(out,i+1,width) result.
+pub placed : (xs : Vec) (m p s e : ℕ) (out : Vec) →
+    P.low xs m ≡ P.value xs → P.low xs m ≡ 2 ^ p → P.Shape xs s e out →
+    let index = p * e in let i = index / 32 in
+    P.low out i ≡ 0 → get_or out i 0 ≡ 2 ^ (index % 32) → P.value out ≡ P.low out (suc i) →
+    P.Accepted xs s e out (P.sign (P.value xs) s e)
+placed xs m p s e out trimmed certified shape clear mask pad =
+    let index = p * e in let i = index / 32 in let r = index % 32 in
+    let eq : P.low out (suc i) ≡ 2 ^ index =
+         rw (P.low,clear,mask,N.zero-add _) (P.bit-value i r ∙ ap (2 ^◌) (N.div-add-mod index 32)) in
+    (shape,pad ∙ eq ∙ sym (bit xs m p e trimmed certified),refl)
+
+
+-- The final two operands in a straight-line evaluation are already
+-- wide when the production cutoff permits an attempt.
+pub crossover : (x e : ℕ) → 0 < x → 2 < e →
+    (2 ^ V.ceiling 1024 (e - 2) ≤ x) ↔ (1024 ≤ (V.bits x - 1) * (e - 2))
+crossover x e pos large =
+    let n = e - 2 in let k = V.ceiling 1024 n in let p = 2 ^ k in
+    let a = V.above x k pos in
+    let b = V.ceiling-law 1024 n (V.bits x - 1) (omega only large) in
+    let c = N.le-div_iff_mul-le {k = p} {x = 1} {y = x} (Bits.two-pow-pos k) in
+    ((λ hit. b.0 (a.0 (c.1 (rw (N.one-mul p) hit)))),
+     λ wide. omega only (N.one-mul p,c.0 (a.1 (b.1 wide))))
+
+pub costs : (z : ℤ) (e : ℕ) → 2 < e → 2 ^ V.ceiling 1024 (e - 2) ≤ nat_abs z →
+    (2 ^ 1024 ≤ nat_abs (V.power z (e - 2))) × (2 ^ 1024 ≤ nat_abs (V.power z (e - 1)))
+costs z e large hit =
+    let x = nat_abs z in
+    let pos : 0 < x = omega only (hit,Bits.two-pow-pos (V.ceiling 1024 (e - 2))) in
+    let bound = (crossover x e pos large).0 hit in
+    let wide : 2 ^ 1024 ≤ x ^ (e - 2) =
+        omega only (V.lower x (e - 2) (λ eq. omega only (eq,pos)),
+            Bits.two-pow-le-two-pow 1024 ((V.bits x - 1) * (e - 2)) bound) in
+    let step : e - 2 ≤ e - 1 = omega in
+    (omega only (wide,V.magnitude z (e - 2)),
+     omega only (wide,V.magnitude z (e - 1),N.pow-le-pow_right {n = x} pos step))
+
+-- Even repeated calls at equal arguments may give different packets,
+-- e.g. a malformed first reply disables the second call.
+abbrev pub scaled : Bool → ℕ → ℤ → ℤ → ℤ → ℤ → ℕ → Option Reply → Option Reply → Option (List ℤ)
+scaled active cutoff a b s d n left right =
+    V.merge n (V.times limit a (production active cutoff s (suc n) left))
+              (V.times limit b (production active cutoff d (suc n) right))
+
+pair : (active : Bool) (cutoff : ℕ) (a b s d : ℤ) (n : ℕ) (left right : Option Reply) →
+    scaled active cutoff a b s d n left right ≡ V.direct limit (V.raise limit) a b s d n
+pair active cutoff a b s d n left right =
+    let x = preserved active cutoff s (suc n) left in
+    let y = preserved active cutoff d (suc n) right in
+    ap₂ (λ u v. V.merge n (V.times limit a u) (V.times limit b v)) x y
+
+pub binomial : (active : Bool) (cutoff : ℕ) (a b s d : ℤ) (n : ℕ) →
+    V.Fits limit b → b ≢ Z.𝟘 → (left right : Option Reply) →
+    scaled active cutoff a b s d n left right ≡ V.dense limit a b s d n
+binomial active cutoff a b s d n fit nz left right =
+    pair active cutoff a b s d n left right ∙
+    V.optimized limit (V.raise limit) a b s d n room fit nz refl refl
+
+pub assembled : (active : Bool) (cutoff : ℕ) (a b s d : ℤ) (n : ℕ) (left right : Option Reply) →
+    V.Fits limit b → a ≢ Z.𝟘 → b ≢ Z.𝟘 → (p : List ℤ) →
+    (scaled active cutoff a b s d n left right ≡ some p) ↔
+      ((p ≡ V.image a b s d n) × V.Stages limit a b s d n)
+assembled active cutoff a b s d n left right fit na nb p =
+    let eq = pair active cutoff a b s d n left right in
+    let h = V.assembled limit (V.raise limit) a b s d n p room fit na nb refl refl in
+    ((λ ok. h.0 (sym eq ∙ ok)),λ safe. eq ∙ h.1 safe)
+
+-- The solver takes primitive content only after both endpoint products
+-- have passed their guards. This form also applies to negative scales.
+pub roots : (active : Bool) (cutoff : ℕ) (a b s d : ℤ) (n : ℕ) (left right : Option Reply) →
+    V.Fits limit b → a ≢ Z.𝟘 → b ≢ Z.𝟘 → s ≢ Z.𝟘 → (p q : List ℤ) →
+    scaled active cutoff a b s d n left right ≡ some p → J.Primitive p q →
+    (x y : ℝ) → A.Graph Z.𝟘 s d x y →
+    (J.eval (V.binomial a b n) x ≡ 𝟘) ↔ (J.eval q y ≡ 𝟘)
+roots active cutoff a b s d n left right fit na nb ns p q success primitive =
+    let h = (assembled active cutoff a b s d n left right fit na nb p).0 success in
+    V.roots a b s d n q ns (subst (λ row. J.Primitive row q) h.0 primitive)
+
+-- Branching on the actual prefix schedule and the trim result is safe
+-- for every prefix, not only for an accumulator at the final exponent.
+pub transition : (xs : Vec) (s m k e : ℕ) (a : Vec) (n : ℕ) (b : Vec) (r : ℕ) (out : Vec) →
+    P.low xs m ≡ P.value xs → Live xs k a n → 0 < k → k < e → e ≤ 65535 →
+    let sq = V.square-next k e in let size = n + cond sq n m in
+    let d = accumulator xs s k a n in let w = length out in
+    Product xs m a n sq b r →
+    (w < r → P.power w ≤ P.low b size) → (r ≤ w → P.low out r ≡ P.low b r) →
+    ((w < r) × (P.power w ≤ P.value xs ^ e)) ⊎
+      ((r ≤ w) × Live xs (next k sq) out r × (accumulator xs s (next k sq) out r ≡ d *ᶻ cond sq d (base xs s)))
+transition xs s m k e a n b r out input live pos lt range t overflow copy =
+    let w = length out in let sq = V.square-next k e in
+    elim (dec_lt w r) [
+      yes wide ↦ inl (wide,spilled xs m k e a n sq b r w input live t pos lt (V.bounded k e range) (overflow wide))
+    | no short ↦ let room : r ≤ w = omega only short in
+        let advanced = move xs s m k a n sq b r out input live t room (copy room) in
+        inr (room,advanced.0,advanced.1) ]
+
+pub examples :
+    P.Accepted [ 0 ] 1 0 [ 1, 0 ] 1 ×
+    P.Accepted [ 0 ] 1 65535 [ 0 ] 1 ×
+    P.Accepted [ 2, 0, 0 ] 1 63 [ 0, 2147483648 ] 2 ×
+    (P.power 2 ≡ P.value [ 2 ] ^ 64) ×
+    (width-bits [ 0 ] ≡ 1) × (width-bits [ 0, 2147483648 ] ≡ 64) ×
+    (words [ 0, 2147483648 ] 2 ≡ 4)
+examples =
+    (((omega,omega,omega,omega,omega,omega),refl,refl),
+     ((omega,omega,omega,omega,omega,omega),P.zero-positive 65535 omega ∙ refl,refl),
+     ((omega,omega,omega,omega,omega,omega),refl,refl),refl,refl,refl,refl)

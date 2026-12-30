@@ -1,0 +1,607 @@
+-- Trace instruction stream for integer bucket elimination. The forward
+-- stream stores a 1-based table offset at each pivot and a zero tag for
+-- each parent. Execution reads the stream backwards. Labels are indexed
+-- by the dense runtime columns, independently of logical variable IDs.
+pub from BagTraceSpec use Op, scan, trace
+use Flow.BagReplay as R
+use Flow.BagIndex as I
+use Flow.BagElimination as E
+use Flow.BagPlan as B
+use Flow.BagFactors as A
+use Flow.IntegerTree as T
+use Flow.IntegerTreeTables as U
+use Flow.FixedCoordinates as F
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌^◌, ◌-◌, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.Bool use eqb, ltb, leb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length, length-append, get_or, get_or-append, get_or-append_right,
+    get_or-set_same, get_or-set-ne, length-set, set, replicate, length-replicate, get_or-replicate, get_or-eq_default
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.Bool use Bool, true, false, ◌&&◌, not, ◌||◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some_inj, none-ne-some
+from std.Path use ◌≡◌, refl, sym, subst, ap, ap₂, fun_ext, ◌∙◌
+
+-- Labels, mixed-radix row and count of restored axes.
+abbrev pub State : Type 0
+State = T.Labels × ℕ × ℕ
+
+abbrev pub blank : T.Labels
+blank i = 8
+
+abbrev gate : Bool → State → Option State
+gate true s = some s
+gate false s = none
+
+abbrev pub valid : ℕ → T.Labels → ℕ → Bool
+valid n ws i = ltb i n && ltb 1 (ws i) && ltb (ws i) 9
+
+abbrev pub accept : ℕ → T.Labels → T.Labels → ℕ → Op → State → Option State
+accept n ws mem total (i, zero) s =
+    let k = s.1 * ws i + s.0 i in
+    gate (valid n ws i && ltb (s.0 i) (ws i) && ltb k 65536) (s.0, k, s.2)
+accept n ws mem total (i, suc off) s =
+    let k = off + s.1 in
+    gate (valid n ws i && eqb (s.0 i) 8 && ltb s.2 n && ltb k total && ltb (mem k) (ws i))
+        (E.write s.0 i (mem k), 0, suc s.2)
+
+abbrev step : ℕ → T.Labels → T.Labels → ℕ → Op → Option State → Option State
+step n ws mem total op none = none
+step n ws mem total op (some s) = accept n ws mem total op s
+
+abbrev pub loop : ℕ → T.Labels → T.Labels → ℕ → List Op → Option State
+loop n ws mem total [] = some (blank, 0, 0)
+loop n ws mem total (op ∷ ops) = step n ws mem total op (loop n ws mem total ops)
+
+-- A logical axis i is stored at dense column rho(i). The mapping is
+-- required to be injective only on free variables. Singleton variables
+-- are handled separately when converting the solution to a point.
+abbrev pub Width : ℕ → Type 0
+Width a = (2 ≤ a) × (a ≤ 8)
+
+abbrev pub Packed : T.Labels → T.Labels → ℕ → T.Labels → List ℕ → Type 0
+Packed w rho n ws vs = (i : ℕ) → T.Member i vs →
+    (rho i < n) × Width (w i) × (ws (rho i) ≡ w i) ×
+    ((j : ℕ) → T.Member j vs → rho i ≡ rho j → i ≡ j)
+
+abbrev pub codes : T.Labels → List ℕ → List Op
+codes rho [] = []
+codes rho (v ∷ vs) = (rho v, 0) ∷ codes rho vs
+
+abbrev pub count : T.Labels → B.Graph → List ℕ → ℕ
+count w g [] = 0
+count w g (v ∷ vs) = I.cells w (B.parents g v vs) + count w (B.fill g v) vs
+
+abbrev pub program : T.Labels → T.Labels → B.Graph → List ℕ → ℕ → List Op
+program w rho g [] off = []
+program w rho g (v ∷ vs) off =
+    let ps = B.parents g v vs in
+    (rho v, suc off) ∷ (codes rho ps ++ program w rho (B.fill g v) vs (off + I.cells w ps))
+
+abbrev pub Maps : T.Labels → List ℕ → T.Labels → T.Labels → Type 0
+Maps rho vs y x = (i : ℕ) → T.Member i vs → y (rho i) ≡ x i
+
+restrict : (w rho : T.Labels) (n : ℕ) (ws : T.Labels) (vs ps : List ℕ) →
+    Packed w rho n ws vs → B.Subset ps vs → Packed w rho n ws ps
+restrict w rho n ws vs ps pack sub i h =
+    let a = pack i (sub i h) in (a.0, a.1, a.2, λ j m. a.3 j (sub j m))
+
+column : (n : ℕ) (ws : T.Labels) (i : ℕ) → i < n → Width (ws i) → valid n ws i ≡ true
+column n ws i lt a = grind
+
+-- Reading parents in reverse is Horner evaluation of the little-endian
+-- mixed-radix code. Every partial index must fit, including the last one.
+pub address : (w rho : T.Labels) (n : ℕ) (ws mem : T.Labels) (total : ℕ)
+    (ps : List ℕ) (tail : List Op) (x y : T.Labels) (k : ℕ) →
+    Packed w rho n ws ps → I.cells w ps ≤ 65536 → I.Legal w ps x → Maps rho ps y x →
+    loop n ws mem total tail ≡ some (y, 0, k) →
+    loop n ws mem total (codes rho ps ++ tail) ≡ some (y, I.index w ps x, k)
+address w rho n ws mem total [] tail x y k pack bound ok match start = start
+address w rho n ws mem total (v ∷ ps) tail x y k pack bound ok match start =
+    let a = pack v (inl refl) in
+    let rest = restrict w rho n ws (v ∷ ps) ps pack (λ i h. inr h) in
+    let small : I.cells w ps ≤ 65536 =
+          omega only (bound, N.le-mul_of_pos_right {m = w v} (I.cells w ps) (omega only a.1.0), N.mul_comm (w v) (I.cells w ps)) in
+    let ih = address w rho n ws mem total ps tail x y k rest small
+        (λ i h. ok i (inr h)) (λ i h. match i (inr h)) start in
+    let e = match v (inl refl) in
+    let t = I.index w ps x in
+    let code = I.index w (v ∷ ps) x in
+    let eq : t * ws (rho v) + y (rho v) ≡ code =
+        ap₂ ◌+◌ (ap (t *◌) a.2 ∙ N.mul_comm _ _) e ∙ N.add_comm _ _ in
+    let col = column n ws (rho v) a.0 (subst Width (sym a.2) a.1) in
+    let digit : y (rho v) < ws (rho v) = omega only (e, a.2, ok v (inl refl)) in
+    let size : t * ws (rho v) + y (rho v) < 65536 =
+        omega only (eq, I.bound w (v ∷ ps) x ok, bound) in
+    let guard : (valid n ws (rho v) && ltb (y (rho v)) (ws (rho v)) &&
+            ltb (t * ws (rho v) + y (rho v)) 65536) ≡ true = grind in
+    ap (step n ws mem total (rho v, 0)) ih ∙
+      ap (λ b. gate b (y, t * ws (rho v) + y (rho v), k)) guard ∙
+      ap (λ j. some (y, j, k)) eq
+
+-- A forbidden minimizer uses the same sentinel as an unset column.
+abbrev pub encode : Option (ℕ × T.Score) → ℕ
+encode none = 8
+encode (some p) = p.0
+
+abbrev tab : ℕ → T.Labels → List ℕ
+tab zero f = []
+tab (suc n) f = f 0 ∷ tab n (λ i. f (suc i))
+
+tab-size : (n : ℕ) (f : T.Labels) → length (tab n f) ≡ n
+tab-size zero f = refl
+tab-size (suc n) f = ap suc (tab-size n (λ i. f (suc i)))
+
+tab-read : (n : ℕ) (f : T.Labels) (i : ℕ) → i < n → get_or (tab n f) i 8 ≡ f i
+tab-read zero f i h = absurd (omega h)
+tab-read (suc n) f zero h = refl
+tab-read (suc n) f (suc i) h = tab-read n (λ j. f (suc j)) i (omega h)
+
+abbrev pub read : List ℕ → T.Labels
+read cs i = get_or cs i 8
+
+mod _ (is : List ℕ) (w : T.Labels) where
+  abbrev table : B.Graph → ℕ → List ℕ → E.Bag → T.Labels
+  table g v vs fs k = encode (I.choose w g v vs fs is k)
+
+  abbrev pub Stored : B.Graph → List ℕ → E.Bag → T.Labels → ℕ → Type 0
+  Stored g [] fs mem off = Unit
+  Stored g (v ∷ vs) fs mem off =
+      let size = I.cells w (B.parents g v vs) in
+      ((k : ℕ) → k < size → mem (off + k) ≡ table g v vs fs k) ×
+        Stored (B.fill g v) vs (E.step is (U.domains w v) v fs) mem (off + size)
+
+  abbrev pub choices : B.Graph → List ℕ → E.Bag → List ℕ
+  choices g [] fs = []
+  choices g (v ∷ vs) fs =
+      let size = I.cells w (B.parents g v vs) in
+      tab size (table g v vs fs) ++ choices (B.fill g v) vs (E.step is (U.domains w v) v fs)
+
+  pub size : (g : B.Graph) (vs : List ℕ) (fs : E.Bag) →
+      length (choices g vs fs) ≡ count w g vs
+  size g [] fs = refl
+  size g (v ∷ vs) fs =
+      let m = I.cells w (B.parents g v vs) in
+      let f = table g v vs fs in
+      let g' = B.fill g v in
+      let fs' = E.step is (U.domains w v) v fs in
+      length-append (tab m f) (choices g' vs fs') ∙ ap₂ ◌+◌ (tab-size m f) (size g' vs fs')
+
+  pub stored : (g : B.Graph) (vs : List ℕ) (fs : E.Bag) (pre : List ℕ) →
+      Stored g vs fs (read (pre ++ choices g vs fs)) (length pre)
+  stored g [] fs pre = tt
+  stored g (v ∷ vs) fs pre =
+      let m = I.cells w (B.parents g v vs) in
+      let f = table g v vs fs in
+      let g' = B.fill g v in
+      let fs' = E.step is (U.domains w v) v fs in
+      let rest = choices g' vs fs' in
+      let base = length pre in
+      let end : length (pre ++ tab m f) ≡ base + m =
+            length-append pre (tab m f) ∙ ap (base +◌) (tab-size m f) in
+      let ih = stored g' vs fs' (pre ++ tab m f) in
+      ((λ k h. get_or-append_right pre (tab m f ++ rest) 8 (base + k) omega ∙
+          ap (λ j. get_or (tab m f ++ rest) j 8) (omega) ∙
+          get_or-append (tab m f) rest 8 k (omega only (h, tab-size m f)) ∙ tab-read m f k h),
+       subst (λ xs. Stored g' vs fs' (read xs) (base + m))
+          (append_assoc pre (tab m f) rest)
+          (subst (Stored g' vs fs' (read ((pre ++ tab m f) ++ rest))) end ih))
+
+  -- The decoded entry equals the winning label of the original bag,
+  -- including the tie rule. The address proof does not rely on finding
+  -- this label by a second search during reconstruction.
+  pub selected : (g : B.Graph) (v : ℕ) (vs : List ℕ) (fs : E.Bag) →
+      T.Distinct (v ∷ vs) → B.Ready g (v ∷ vs) fs → E.Sound fs →
+      (x : T.Labels) → T.flatDomain (U.domains w) vs x →
+      (a : ℕ) (b : T.Score) → E.best is (U.domains w v) v fs x ≡ some (a, b) →
+      let ps = B.parents g v vs in
+      (I.index w ps x < I.cells w ps) × (table g v vs fs (I.index w ps x) ≡ a)
+  selected g v vs fs dist plan sound x allowed a b winner =
+      let ps = B.parents g v vs in
+      let k = I.index w ps x in
+      let ok : I.Legal w ps x = λ i h.
+          (I.domains w vs x).0 allowed i (B.parent-subset g v vs i h) in
+      let bound = I.bound w ps x ok in
+      (bound, ap encode (I.decision w g v vs fs is k dist plan sound bound ∙
+         B.local g is (U.domains w v) v vs fs (I.decode w ps k) x plan sound
+           (I.decode-index w ps x ok) ∙ winner))
+
+abbrev pub Unused : T.Labels → List ℕ → T.Labels → Type 0
+Unused rho vs y = (j : ℕ) → ((i : ℕ) → T.Member i vs → ¬ (rho i ≡ j)) → y j ≡ 8
+
+abbrev pub Aligned : T.Labels → List ℕ → T.Labels → T.Labels → Type 0
+Aligned rho vs y x = Maps rho vs y x × Unused rho vs y
+
+abbrev pub Match : T.Labels → List ℕ → R.Result → Option State → Type 0
+Match rho vs R.infeasible r = Unit
+Match rho vs R.missing r = ⊥
+Match rho vs (R.solution x s) r =
+    (y : T.Labels) × (r ≡ some (y, 0, length vs)) × Aligned rho vs y x
+
+advance : (w rho : T.Labels) (n : ℕ) (ws : T.Labels) (v : ℕ) (vs : List ℕ) →
+    T.Distinct (v ∷ vs) → Packed w rho n ws (v ∷ vs) →
+    (x y : T.Labels) → Aligned rho vs y x → (a : ℕ) →
+    (y (rho v) ≡ 8) × Aligned rho (v ∷ vs) (E.write y (rho v) a) (E.write x v a)
+advance w rho n ws v vs distinct pack x y h a =
+    let fresh = h.1 (rho v) (λ i m e. distinct.0
+          (subst (λ j. T.Member j vs) ((pack i (inr m)).3 v (inl refl) e) m)) in
+    let at-v = E.same-write y (rho v) a ∙ sym (E.same-write x v a) in
+    (fresh, ((λ i m. elim m [
+          inl e ↦ subst (λ j. E.write y (rho v) a (rho j) ≡ E.write x v a j) (sym e) at-v
+        | inr k ↦ let diff : ¬ (i ≡ v) = λ e. distinct.0 (subst (λ j. T.Member j vs) e k) in
+            E.other-write y (rho v) a (rho i) (λ e. diff ((pack i (inr k)).3 v (inl refl) e))
+              ∙ h.0 i k ∙ sym (E.other-write x v a i diff)
+        ]),
+      (λ j miss. E.other-write y (rho v) a j (λ e. miss v (inl refl) (sym e)) ∙
+          h.1 j (λ i m. miss i (inr m)))))
+
+root : (rho : T.Labels) (is : List ℕ) (w : T.Labels) (fs : E.Bag) (r : R.Result) →
+    R.Correct is (U.domains w) [] fs r → Match rho [] r (some (blank, 0, 0))
+root rho is w fs R.infeasible h = tt
+root rho is w fs R.missing h = absurd h
+root rho is w fs (R.solution x s) h = (blank, refl, ((λ i m. absurd m), λ i h. refl))
+
+header : (n : ℕ) (ws mem y : T.Labels) (total i off j k a : ℕ) →
+    i < n → Width (ws i) → y i ≡ 8 → k < n →
+    off + j < total → mem (off + j) ≡ a → a < ws i →
+    accept n ws mem total (i, suc off) (y, j, k) ≡ some (E.write y i a, 0, suc k)
+header n ws mem y total i off j k a col width free left bound eq ok =
+    let guard : (valid n ws i && eqb (y i) 8 && ltb k n &&
+          ltb (off + j) total && ltb (mem (off + j)) (ws i)) ≡ true = grind in
+    ap (λ b. gate b (E.write y i (mem (off + j)), 0, suc k)) guard ∙
+      ap (λ u. some (E.write y i u, 0, suc k)) eq
+
+single : (v : ℕ) (row : R.Row) (x : T.Labels) (s : T.Score) (a : ℕ) → row x ≡ some a →
+    R.replay [ v ] [ row ] (R.solution x s) ≡ R.solution (E.write x v a) s
+single v row x s a eq =
+    ap (λ o. R.replay [ v ] [ (λ _. o) ] (R.solution x s)) eq
+
+mod _ (is : List ℕ) (w rho : T.Labels) (n : ℕ) (ws mem : T.Labels)
+    (total : ℕ) (cap : total ≤ 65536) where
+  abbrev solved : B.Graph → List ℕ → E.Bag → R.Result
+  solved g vs fs = R.solve is (U.domains w) vs fs (R.packed is w g vs fs)
+
+  verified : (g : B.Graph) (vs : List ℕ) (fs : E.Bag) →
+      T.Distinct vs → B.Ready g vs fs → E.Sound fs →
+      R.Correct is (U.domains w) vs fs (solved g vs fs)
+  verified g vs fs distinct plan sound =
+      R.correct is (U.domains w) vs fs _ distinct sound plan.0 (R.faithful is w g vs fs distinct sound plan)
+
+  mod _ (g : B.Graph) (v : ℕ) (vs : List ℕ) (fs : E.Bag) (off : ℕ)
+      (dist : T.Distinct (v ∷ vs)) (ready : B.Ready g (v ∷ vs) fs)
+      (sound : E.Sound fs) (pack : Packed w rho n ws (v ∷ vs))
+      (len : length (v ∷ vs) ≤ n) (fits : off + count w g (v ∷ vs) ≤ total)
+      (saved : Stored is w g (v ∷ vs) fs mem off) where
+    abbrev ps : List ℕ
+    ps = B.parents g v vs
+
+    abbrev next : E.Bag
+    next = E.step is (U.domains w v) v fs
+
+    abbrev tail : List Op
+    tail = program w rho (B.fill g v) vs (off + I.cells w ps)
+
+    lift : (r : R.Result) → R.Correct is (U.domains w) vs next r →
+        Match rho vs r (loop n ws mem total tail) →
+        Match rho (v ∷ vs) (R.replay [ v ] [ R.indexed is w g v vs fs ] r)
+          (loop n ws mem total (program w rho g (v ∷ vs) off))
+    lift R.infeasible ok ih = tt
+    lift R.missing ok ih = absurd ok
+    lift (R.solution x s) ok ih =
+        let a = E.lift is (U.domains w v) v fs x s sound ok.1 in
+        let pick = (R.faithful is w g (v ∷ vs) fs dist sound ready).0 x ok.0 a.0 a.1 a.2 in
+        let win = selected is w g v vs fs dist ready sound x ok.0 a.0 a.1 a.2 in
+        let j = I.index w ps x in
+        let at : mem (off + j) ≡ a.0 = saved.0 j win.0 ∙ win.1 in
+        let pp : B.Subset ps (v ∷ vs) = λ i m. inr (B.parent-subset g v vs i m) in
+        let legal : I.Legal w ps x = λ i m.
+            (I.domains w vs x).0 ok.0 i (B.parent-subset g v vs i m) in
+        let read = address w rho n ws mem total ps tail x ih.0 (length vs)
+              (restrict w rho n ws (v ∷ vs) ps pack pp) (omega only (fits, cap)) legal
+              (λ i m. ih.2.0 i (B.parent-subset g v vs i m)) ih.1 in
+        let write = advance w rho n ws v vs dist pack x ih.0 ih.2 a.0 in
+        let width = pack v (inl refl) in
+        let head = header n ws mem ih.0 total (rho v) off j (length vs) a.0 width.0
+              (subst Width (sym width.2) width.1) write.0 (omega only len)
+              (omega only (fits, win.0)) at
+              (subst (a.0 <◌) (sym width.2) ((U.index-law _ _).0 a.3)) in
+        let hit = single v (R.indexed is w g v vs fs) x s a.0 pick in
+        subst (λ z. Match rho (v ∷ vs) z (loop n ws mem total (program w rho g (v ∷ vs) off)))
+          (sym hit) (E.write ih.0 (rho v) a.0, ap (step n ws mem total (rho v, suc off)) read ∙ head,
+                      write.1)
+
+  -- The solved score is not recomputed by this loop. The labels come
+  -- from the stored tables in precisely the order used by BagReplay.
+  pub correspondence : (g : B.Graph) (vs : List ℕ) (fs : E.Bag) (off : ℕ) →
+      T.Distinct vs → B.Ready g vs fs → E.Sound fs → Packed w rho n ws vs →
+      length vs ≤ n → off + count w g vs ≤ total → Stored is w g vs fs mem off →
+      Match rho vs (solved g vs fs) (loop n ws mem total (program w rho g vs off))
+  correspondence g [] fs off dist ready sound pack len fits saved =
+      root rho is w fs (solved g [] fs) (verified g [] fs dist ready sound)
+  correspondence g (v ∷ vs) fs off dist ready sound pack len fits saved =
+      let g' = B.fill g v in
+      let fs' = E.step is (U.domains w v) v fs in
+      let plan = B.advance g is (U.domains w v) v vs fs ready in
+      let good = E.sound-step is (U.domains w v) v fs sound in
+      let ih = correspondence g' vs fs' (off + I.cells w (B.parents g v vs)) dist.1 plan good
+            (restrict w rho n ws (v ∷ vs) vs pack (λ i m. inr m)) (omega only len)
+            (omega only fits) saved.1 in
+      lift g v vs fs off dist ready sound pack len fits saved (solved g' vs fs')
+        (verified g' vs fs' dist.1 plan good) ih
+
+-- Widths are at least two. A bag fitting the 65536 assignment cap
+-- therefore has at most 16 columns, even before counting the other bags.
+lower : (w : T.Labels) (vs : List ℕ) → ((i : ℕ) → T.Member i vs → Width (w i)) →
+    2 ^ length vs ≤ I.cells w vs
+lower w [] h = omega
+lower w (v ∷ vs) h = subst (◌≤ I.cells w (v ∷ vs)) (sym (N.pow-succ' 2 (length vs)))
+    (N.mul-le-mul (h v (inl refl)).0 (lower w vs (λ i m. h i (inr m))))
+
+codes-size : (rho : T.Labels) (vs : List ℕ) → length (codes rho vs) ≡ length vs
+codes-size rho [] = refl
+codes-size rho (i ∷ vs) = ap suc (codes-size rho vs)
+
+pub capacity : (w rho : T.Labels) (g : B.Graph) (vs : List ℕ) (off : ℕ) →
+    ((i : ℕ) → T.Member i vs → Width (w i)) → I.cost w (B.bags g vs) ≤ 65536 →
+    (count w g vs ≤ I.cost w (B.bags g vs)) × (length (program w rho g vs off) ≤ 16 * length vs)
+capacity w rho g [] off widths cap = (omega, omega)
+capacity w rho g (v ∷ vs) off widths cap =
+    let ps = B.parents g v vs in
+    let g' = B.fill g v in
+    let tail = program w rho g' vs (off + I.cells w ps) in
+    let positive : 0 < w v = omega only (widths v (inl refl)).0 in
+    let small : I.cells w ps ≤ I.cells w (v ∷ ps) =
+          omega only (N.le-mul_of_pos_right (I.cells w ps) positive, N.mul_comm (w v) (I.cells w ps)) in
+    let steps = lower w (v ∷ ps) (λ i h. elim h [
+          inl eq ↦ widths i (inl eq) | inr m ↦ widths i (inr (B.parent-subset g v vs i m)) ]) in
+    let length-bound : length (v ∷ ps) ≤ 16 = elim (dec_lt 16 (length (v ∷ ps))) [
+          no h ↦ omega only h
+        | yes h ↦ absurd (omega only (cap, steps, N.pow-le-pow_right {n = 2} omega {i = 17}
+                {j = length (v ∷ ps)} (omega only h))) ] in
+    let ih = capacity w rho g' vs (off + I.cells w ps) (λ i m. widths i (inr m)) (omega only cap) in
+    (omega only (small, ih.0),
+     omega only (length-append (codes rho ps) tail, codes-size rho ps, length-bound, ih.1,
+         N.mul-suc 16 (length vs)))
+
+abbrev pub widths : List ℕ → T.Labels
+widths ws j = get_or ws j 0
+
+pub update : (xs : List ℕ) (i a : ℕ) → i < length xs →
+    read (set xs i a) ≡ E.write (read xs) i a
+update xs i a bound = fun_ext λ j. elim (ℕ_discrete i j) [
+    yes e ↦ subst (λ k. get_or (set xs i a) k 8 ≡ E.write (read xs) i a k)
+        e (get_or-set_same xs i a 8 bound ∙ sym (E.same-write (read xs) i a))
+  | no h ↦ get_or-set-ne xs i j a 8 h ∙ sym (E.other-write (read xs) i a j (λ e. h (sym e)))
+  ]
+
+passed : (b : Bool) (u v : State) → gate b u ≡ some v → (b ≡ true) × (u ≡ v)
+passed true u v e = (refl, some_inj.0 e)
+passed false u v e = absurd (none-ne-some v e)
+
+abbrev Head : List Op → Type 0
+Head ops = (j : ℕ) → ¬ (get_or ops 0 (0, 0) ≡ (j, 0))
+
+head : (w rho : T.Labels) (g : B.Graph) (vs : List ℕ) (off : ℕ) → 0 < length vs →
+    Head (program w rho g vs off)
+head w rho g [] off h = absurd (omega only h)
+head w rho g (v ∷ vs) off h = λ j e. omega only (ap (λ z. z.1) e)
+
+mod _ (ws : List ℕ) (ops : List Op) (cs : List ℕ) (first : Head ops) where
+  abbrev n : ℕ
+  n = length ws
+
+  abbrev pub Buffer : State → List ℕ → Type 0
+  Buffer s xs = (length xs ≡ n) × (read xs ≡ s.0)
+
+  abbrev before : State → List ℕ → ℕ → Bool × List ℕ
+  before s xs i = scan ws ops cs xs s.1 s.2 i
+
+  abbrev Write : State → List ℕ → ℕ → State → Type 0
+  Write s xs i t =
+      (ys : List ℕ) × Buffer t ys × (before s xs (suc i) ≡ before t ys i)
+
+  run-step : (i : ℕ) (p : Op) (s t : State) (xs : List ℕ) →
+      get_or ops i (0, 0) ≡ p → Buffer s xs →
+      accept n (widths ws) (read cs) (length cs) p s ≡ some t →
+      Write s xs i t
+  run-step i (j, zero) s t xs op h e =
+      let f = widths ws j in
+      let k = s.1 * f + s.0 j in
+      let b = valid n (widths ws) j && ltb (s.0 j) f && ltb k 65536 in
+      let ok = passed b (s.0, k, s.2) t e in
+      let guard : (leb n j || ltb f 2 || ltb 8 f) ≡ false = grind in
+      let ni : ¬ (i ≡ 0) = λ z. first j (subst (λ a. get_or ops a (0, 0) ≡ (j, 0)) z op) in
+      let safe : (leb f (s.0 j) || eqb i 0 || leb 65536 k) ≡ false = grind in
+      let old = ap (λ y. y j) h.1 in
+      let run : before s xs (suc i) ≡ before (s.0, k, s.2) xs i =
+            rw (op, old, guard, safe) refl in
+      subst (Write s xs i) ok.1 (xs, h, run)
+  run-step i (j, suc off) s t xs op h e =
+      let f = widths ws j in
+      let k = off + s.1 in
+      let a = read cs k in
+      let b = valid n (widths ws) j && eqb (s.0 j) 8 && ltb s.2 n &&
+            ltb k (length cs) && ltb a f in
+      let next : State = (E.write s.0 j a, 0, suc s.2) in
+      let ok = passed b next t e in
+      let guard : (leb n j || ltb f 2 || ltb 8 f) ≡ false = grind in
+      let safe : (not (eqb (s.0 j) 8) || leb n s.2 || leb (length cs) k || leb f a) ≡ false = grind in
+      let index : j < length xs = grind in
+      let old = ap (λ y. y j) h.1 in
+      let tag : eqb (suc off) 0 ≡ false = grind in
+      let bound : suc off - 1 ≡ off = omega in
+      let repeat : s.2 + 1 ≡ suc s.2 = omega in
+      let run : before s xs (suc i) ≡ before next (set xs j a) i =
+            rw (op, old, guard, tag, bound, safe, repeat) refl in
+      subst (Write s xs i) ok.1
+        (set xs j a, (length-set xs j a ∙ h.0, update xs j a index ∙ ap (λ u. E.write u j a) h.1), run)
+
+  abbrev Start : List ℕ
+  Start = replicate n 8
+
+  clear : read Start ≡ blank
+  clear = fun_ext λ i. elim (dec_lt i n) [
+      yes h ↦ get_or-replicate 8 8 n h
+    | no h ↦ get_or-eq_default Start 8 (omega only (h, length-replicate {A = ℕ} n 8)) ]
+
+  abbrev Segment : ℕ → List Op → Type 0
+  Segment i xs = (length ops ≡ i + length xs) ×
+      ((k : ℕ) → k < length xs → get_or ops (i + k) (0, 0) ≡ get_or xs k (0, 0))
+
+  abbrev Arrived : ℕ → State → Type 0
+  Arrived i t = (xs : List ℕ) × Buffer t xs ×
+      (scan ws ops cs Start 0 0 (length ops) ≡ before t xs i)
+
+  advance-array : (i : ℕ) (op : Op) (s : Option State) (t : State) →
+      get_or ops i (0, 0) ≡ op →
+      step n (widths ws) (read cs) (length cs) op s ≡ some t →
+      ((a : State) → s ≡ some a → Arrived (suc i) a) → Arrived i t
+  advance-array i op none t here e ih = absurd (none-ne-some _ e)
+  advance-array i op (some s) t here e ih =
+      let u = ih s refl in
+      let v = run-step i op s t u.0 here u.1 e in
+      (v.0, v.1, u.2 ∙ v.2)
+
+  pub suffix : (i : ℕ) (xs : List Op) → Segment i xs → (s : State) →
+      loop n (widths ws) (read cs) (length cs) xs ≡ some s → Arrived i s
+  suffix i [] segment s e =
+      let eq : length ops ≡ i = omega only segment.0 in
+      subst (Arrived i) (some_inj.0 e)
+        (Start, (length-replicate {A = ℕ} n 8, clear), ap (scan ws ops cs Start 0 0) eq)
+  suffix i (op ∷ xs) segment s e =
+      let j : i + 0 ≡ i = omega in
+      let here = sym (ap (λ a. get_or ops a (0, 0)) j) ∙ segment.1 0 omega in
+      let tail : Segment (suc i) xs =
+          (omega only segment.0, λ k h.
+            ap (λ a. get_or ops a (0, 0)) (N.suc-add i k ∙ sym (N.add-suc i k)) ∙
+            segment.1 (suc k) (omega only h)) in
+      advance-array i op _ s here e (suffix (suc i) xs tail)
+
+  pub arrays : (y : T.Labels) → 0 < n → n ≤ 64 → length ops ≤ 4096 →
+      length cs ≤ 65536 → loop n (widths ws) (read cs) (length cs) ops ≡ some (y, 0, n) →
+      (xs : List ℕ) × (trace ws ops cs Start ≡ (true, xs)) × (length xs ≡ n) × (read xs ≡ y)
+  arrays y pos small bound cap e =
+      let start : Segment 0 ops =
+          (omega, λ k h. ap (λ a. get_or ops a (0, 0)) (N.zero-add k)) in
+      let a = suffix 0 ops start (y, 0, n) e in
+      let init = length-replicate {A = ℕ} n 8 in
+      let guard : (eqb n 0 || ltb 64 n || not (eqb (length Start) n) ||
+            ltb 4096 (length ops) || ltb 65536 (length cs)) ≡ false = grind in
+      let done : eqb n n ≡ true = grind in
+      let run : trace ws ops cs Start ≡ (true, a.0) =
+          rw (guard) (a.2 ∙ ap (λ b. (b, a.0)) done) in
+      (a.0, run, a.1.0, a.1.1)
+
+-- The numbering supplied by the host has neither holes nor aliases.
+abbrev pub Dense : T.Labels → List ℕ → ℕ → Type 0
+Dense rho vs n = (j : ℕ) → j < n → (i : ℕ) × T.Member i vs × (rho i ≡ j)
+
+abbrev pub Bytecode : List ℕ → List ℕ → List Op → List ℕ → Type 0
+Bytecode ws cs ops ys =
+    (trace ws ops cs (replicate (length ws) 8) ≡ (true, ys)) ×
+    (length ys ≡ length ws) × ((j : ℕ) → j < length ws → read ys j < widths ws j)
+
+pub run : (is : List ℕ) (w rho : T.Labels) (ws vs : List ℕ) (fs : E.Bag) →
+    T.Distinct vs → E.Contained fs vs → E.Sound fs →
+    Packed w rho (length ws) (widths ws) vs → Dense rho vs (length ws) →
+    length vs ≡ length ws → 0 < length ws → length ws ≤ 64 →
+    I.cost w (B.bags (B.clique fs) vs) ≤ 65536 →
+    (x : T.Labels) (s : T.Score) → R.run is w vs fs ≡ R.solution x s →
+    (ys : List ℕ) × Bytecode ws (choices is w (B.clique fs) vs fs)
+        (program w rho (B.clique fs) vs 0) ys × Maps rho vs (read ys) x
+run is w rho ws vs fs distinct covered sound pack dense len pos small budget x s hit =
+    let g = B.clique fs in
+    let cs = choices is w g vs fs in
+    let ops = program w rho g vs 0 in
+    let fit = capacity w rho g vs 0 (λ i m. (pack i m).1) budget in
+    let cap : length cs ≤ 65536 = omega only (size is w g vs fs, fit.0, budget) in
+    let bound : length ops ≤ 4096 = omega only (len, small, fit.1) in
+    let z = correspondence is w rho (length ws) (widths ws) (read cs) (length cs) cap g vs fs 0
+          distinct (B.initial vs fs covered) sound pack (omega only len)
+          (omega only (size is w g vs fs)) (stored is w g vs fs []) in
+    let k = subst (λ r. Match rho vs r (loop (length ws) (widths ws) (read cs) (length cs) ops)) hit z in
+    let u = arrays ws ops cs (head w rho g vs 0 (omega only (pos, len))) k.0 pos small bound cap
+          (k.1 ∙ ap (λ n. some (k.0, 0, n)) len) in
+    let maps : Maps rho vs (read u.0) x = subst (λ y. Maps rho vs y x) (sym u.3) k.2.0 in
+    let h = subst (R.Correct is (U.domains w) vs fs) hit
+          (R.replayed is w vs fs distinct sound covered) in
+    let legal = (I.domains w vs x).0 h.0 in
+    (u.0, (u.1, u.2, λ j b.
+        let col = dense j b in
+        subst (λ a. read u.0 a < widths ws a) col.2
+           (omega only (maps col.0 col.1, (pack col.0 col.1).2, legal col.0 col.1))), maps)
+
+-- Project the returned buffer to the original variable identifiers.
+-- Values on pinned axes do not matter: BagFactors restores their constants.
+abbrev pub labels : T.Labels → List ℕ → T.Labels
+labels rho ys i = read ys (rho i)
+
+pub optimal : (is vs order : List ℕ) (lo hi : U.Point) (w rho : T.Labels) (ws : List ℕ)
+    (rs : F.Constraints) (gs : F.Goals) →
+    U.Widths vs lo hi w → U.RowScope vs rs → U.GoalScope vs gs →
+    A.Active vs order w → T.Distinct order →
+    Packed w rho (length ws) (widths ws) order → Dense rho order (length ws) →
+    length order ≡ length ws → 0 < length ws → length ws ≤ 64 →
+    let fs = R.owned order (A.compile lo w rs gs) in
+    let g = B.clique fs in
+    I.cost w (B.bags g order) ≤ 65536 →
+    (x : T.Labels) (s : T.Score) → R.run is w order fs ≡ R.solution x s →
+    (ys : List ℕ) × Bytecode ws (choices is w g order fs) (program w rho g order 0) ys ×
+      U.Feasible vs lo hi rs (A.restore lo w (labels rho ys)) ×
+      (U.scores (A.restore lo w (labels rho ys)) gs ≡ s) ×
+      ((y : U.Point) → U.Feasible vs lo hi rs y → T.Lex is s (U.scores y gs))
+optimal is vs [] lo hi w rho ws rs gs box rows goals active dist pack dense len pos small =
+    absurd (omega only (len, pos))
+optimal is vs (v ∷ tail) lo hi w rho ws rs gs box rows goals active dist pack dense len pos small =
+    λ budget x s hit.
+      let order = v ∷ tail in
+      let fs = A.compile lo w rs gs in
+      let sound = A.sound lo w rs gs in
+      let covered = A.covered vs order lo w rs gs rows goals active in
+      let snd = A.assign-sound v fs sound in
+      let sub = A.assign-covered v tail fs covered in
+      let a = run is w rho ws order (A.assign v fs) dist sub snd pack dense len pos small budget x s hit in
+      let b = R.raw-optimal is vs order lo hi w rs gs box rows goals active dist x s hit in
+      let c = subst (R.Correct is (U.domains w) order (A.assign v fs)) hit
+            (R.replayed is w order (A.assign v fs) dist snd sub) in
+      let y = labels rho a.0 in
+      let ok : I.Legal w order y = λ i m.
+          subst (◌< w i) (sym (a.2 i m)) ((I.domains w order x).0 c.0 i m) in
+      let eq = E.local fs y x sound (λ i m. a.2 i (covered i m))
+            ∙ sym (A.assigned v fs x) ∙ c.1 in
+      let report = A.decode-plan vs order lo hi w rs gs box active y s
+            ((I.domains w order y).1 ok) eq in
+      (a.0, a.1, report.0, report.1, b.3)
+
+-- On a feasible input there must be a winning replay. The caller need
+-- not assume a correct choice at any particular parent row.
+witness : (is : List ℕ) (w : T.Labels) (order : List ℕ) (fs : E.Bag) (r : R.Result) →
+    R.Correct is (U.domains w) order fs r → ¬ (r ≡ R.infeasible) →
+    (x : T.Labels) × (s : T.Score) × (r ≡ R.solution x s)
+witness is w order fs R.infeasible ok h = absurd (h refl)
+witness is w order fs R.missing ok h = absurd ok
+witness is w order fs (R.solution x s) ok h = (x, s, refl)
+
+pub feasible : (is vs order : List ℕ) (lo hi : U.Point) (w rho : T.Labels) (ws : List ℕ)
+    (rs : F.Constraints) (gs : F.Goals) →
+    U.Widths vs lo hi w → U.RowScope vs rs → U.GoalScope vs gs →
+    A.Active vs order w → T.Distinct order →
+    Packed w rho (length ws) (widths ws) order → Dense rho order (length ws) →
+    length order ≡ length ws → 0 < length ws → length ws ≤ 64 →
+    let fs = R.owned order (A.compile lo w rs gs) in
+    let g = B.clique fs in
+    I.cost w (B.bags g order) ≤ 65536 →
+    ((z : U.Point) × U.Feasible vs lo hi rs z) →
+    (ys : List ℕ) × Bytecode ws (choices is w g order fs) (program w rho g order 0) ys ×
+      U.Feasible vs lo hi rs (A.restore lo w (labels rho ys)) ×
+      ((y : U.Point) → U.Feasible vs lo hi rs y →
+        T.Lex is (U.scores (A.restore lo w (labels rho ys)) gs) (U.scores y gs))
+feasible is vs order lo hi w rho ws rs gs box rows goals active dist pack dense len pos small budget exists =
+    let fs = R.owned order (A.compile lo w rs gs) in
+    let valid = R.valid is vs order lo hi w rs gs box rows goals active dist in
+    let empty = R.raw-empty is vs order lo hi w rs gs box rows goals active dist in
+    let hit = witness is w order fs (R.run is w order fs) valid (λ e. empty.0 e exists) in
+    let r = optimal is vs order lo hi w rho ws rs gs box rows goals active dist
+          pack dense len pos small budget hit.0 hit.1 hit.2 in
+    (r.0, r.1, r.2, λ y h. subst (λ s. T.Lex is s (U.scores y gs)) (sym r.3) (r.4 y h))

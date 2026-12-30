@@ -1,0 +1,603 @@
+-- mixed.ts model(..., repair=true). All earlier constraints, including
+-- previous cuts and their slacks, remain in the parent. Only the last
+-- cut gets a violation variable. No floating LP status enters a proof.
+from Flow.Certificates use On, dot, dot_zero
+from Flow.Simplex use Equalities, Best, Reduced, relaxation-bound, phase-two-cert,
+    augmented, join, split-dot
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌ as ◌<ₙ◌
+from native.Decide use dec_le
+from native.List use get_or, length
+from native.Rat use ℚ, 𝟘, 𝟙, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, neg, add_assoc, add_comm,
+    add-zero, add-neg, add_mono, mul-one, mul-zero, zero-mul, mul-add, ≤_refl,
+    ≤_antisymm, ≤_dec, total, nat, nat_mono, computes, sound, ◌//◌
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Side : Type 0 where
+  upper : Side
+  lower : Side
+
+-- Orient each inequality as left ≤ right before adding its slack.
+abbrev pub left : Side → ℚ → ℚ → ℚ
+left upper value target = value
+left lower value target = target
+
+abbrev pub right : Side → ℚ → ℚ → ℚ
+right upper value target = target
+right lower value target = value
+
+abbrev pub Bound : Side → ℚ → ℚ → Type 0
+Bound side value target = left side value target ≤ right side value target
+
+-- The first branch has [1,-1] in the two fresh columns. Its sibling
+-- has [-1,1]. false is the ordinary slack, true the violation.
+abbrev pub coefficients : Side → Bool → ℚ
+coefficients upper false = 𝟙
+coefficients upper true = neg 𝟙
+coefficients lower false = neg 𝟙
+coefficients lower true = 𝟙
+
+abbrev pub Row : Side → ℚ → ℚ → ℚ → ℚ → Type 0
+Row side u t s v = u + (s * coefficients side false + (v * coefficients side true + 𝟘)) ≡ t
+
+zero-add : (q : ℚ) → 𝟘 + q ≡ q
+zero-add q = add_comm 𝟘 q ∙ add-zero q
+
+gap : (u t : ℚ) → u + (t + neg u) ≡ t
+gap u t = add_comm u (t + neg u) ∙ add_assoc t (neg u) u
+    ∙ ap (λ z. t + z) (add_comm (neg u) u ∙ add-neg u) ∙ add-zero t
+
+mul-neg-one : (q : ℚ) → q * neg 𝟙 ≡ neg q
+mul-neg-one q =
+    let u = q * neg 𝟙 in
+    let cancel = ap (λ z. z + u) (sym (mul-one q)) ∙ sym (mul-add q 𝟙 (neg 𝟙))
+          ∙ ap (λ t. q * t) (add-neg 𝟙) ∙ mul-zero q in
+    sym (gap q u) ∙ sym (add_assoc q u (neg q))
+      ∙ ap (λ z. z + neg q) cancel ∙ zero-add (neg q)
+
+shift : (a b c : ℚ) → (a + neg b ≡ c) ↔ (a ≡ c + b)
+shift a b c =
+    (λ h. sym (add-zero a)
+        ∙ ap (λ t. a + t) (sym (add_comm (neg b) b ∙ add-neg b))
+        ∙ sym (add_assoc a (neg b) b) ∙ ap (λ t. t + b) h,
+     λ h. ap (λ t. t + neg b) h ∙ add_assoc c b (neg b)
+        ∙ ap (λ t. c + t) (add-neg b) ∙ add-zero c)
+
+pub row-law : (side : Side) (u t s v : ℚ)
+    → Row side u t s v ↔ (left side u t + s ≡ right side u t + v)
+row-law upper u t s v =
+    let e = ap (λ z. u + z)
+          (ap₂ ◌+◌ (mul-one s) (add-zero (v * neg 𝟙) ∙ mul-neg-one v))
+          ∙ sym (add_assoc u s (neg v)) in
+    (λ h. (shift (u + s) v t).0 (sym e ∙ h), λ h. e ∙ (shift (u + s) v t).1 h)
+row-law lower u t s v =
+    let e = ap (λ z. u + z)
+          (ap₂ ◌+◌ (mul-neg-one s) (add-zero (v * 𝟙) ∙ mul-one v)
+            ∙ add_comm (neg s) v) ∙ sym (add_assoc u v (neg s)) in
+    (λ h. sym ((shift (u + v) s t).0 (sym e ∙ h)), λ h. e ∙ (shift (u + v) s t).1 (sym h))
+
+slack-law : (a b : ℚ) → (a ≤ b) ↔ ((s : ℚ) × (𝟘 ≤ s) × (a + s ≡ b))
+slack-law a b =
+    (λ h. (b + neg a, subst (λ t. t ≤ b + neg a) (add-neg a) (add_mono a b (neg a) h), gap a b),
+     λ h. subst (λ t. a ≤ t) (add_comm h.0 a ∙ h.2)
+       (subst (λ t. t ≤ h.0 + a) (zero-add a) (add_mono 𝟘 h.0 a h.1)))
+
+-- This also characterizes positive violations. For lower the exact
+-- inequality is t ≤ u+v, for upper it is u ≤ t+v.
+pub relaxed-row : (side : Side) (u t v : ℚ)
+    → (left side u t ≤ right side u t + v) ↔ ((s : ℚ) × (𝟘 ≤ s) × Row side u t s v)
+relaxed-row side u t v =
+    let law = slack-law (left side u t) (right side u t + v) in
+    (λ h. let w = law.0 h in (w.0, w.1, (row-law side u t w.0 v).1 w.2),
+     λ w. law.1 (w.0, w.1, (row-law side u t w.0 v).0 w.2))
+
+pub zero-row : (side : Side) (u t : ℚ)
+    → Bound side u t ↔ ((s : ℚ) × (𝟘 ≤ s) × Row side u t s 𝟘)
+zero-row side u t =
+    let law = relaxed-row side u t 𝟘 in
+    let p = λ (z : ℚ). left side u t ≤ z in
+    (λ h. law.0 (subst p (sym (add-zero (right side u t))) h),
+     λ w. subst p (add-zero (right side u t)) (law.1 w))
+
+-- Every parent point supports the repaired row. If the cut fails, the
+-- exact difference is a nonnegative admissible violation.
+pub repairable : (side : Side) (u t : ℚ)
+    → (s : ℚ) × (v : ℚ) × (𝟘 ≤ s) × (𝟘 ≤ v) × Row side u t s v
+repairable side u t =
+    let a = left side u t in
+    let b = right side u t in
+    elim (≤_dec a b) [
+      | inl h ↦ let w = (zero-row side u t).0 h in (w.0, 𝟘, w.1, ≤_refl 𝟘, w.2)
+      | inr h ↦ let w = (slack-law b a).0 (total a b h) in
+          (𝟘, w.0, ≤_refl 𝟘, w.1, (row-law side u t 𝟘 w.0).1 (add-zero a ∙ sym w.2))
+    ]
+
+-- The parent rows and columns come first. The last row and both appended
+-- columns are disjoint from every old label by construction.
+split-on : {I J : Type 0} (xs : List I) (ys : List (I ⊎ J)) (P : I ⊎ J → Type 0)
+    → On (map inl xs ++ ys) P ↔ (On xs (λ i. P (inl i)) × On ys P)
+split-on [] ys P = (λ h. (tt, h), λ h. h.1)
+split-on (i ∷ xs) ys P =
+    (λ h. let tail = (split-on xs ys P).0 h.1 in ((h.0, tail.0), tail.1),
+     λ h. (h.0.0, (split-on xs ys P).1 (h.0.1, h.1)))
+
+map-on : {I : Type 0} (xs : List I) (P Q : I → Type 0)
+    → ((i : I) → P i → Q i) → On xs P → On xs Q
+map-on [] P Q f h = tt
+map-on (i ∷ xs) P Q f h = (f i h.0, map-on xs P Q f h.1)
+
+abbrev pub pair : ℚ → ℚ → Bool → ℚ
+pair s v false = s
+pair s v true = v
+
+mod _ {C : Type 0} where
+  abbrev pub extended : List C → List (C ⊎ Bool)
+  extended cols = augmented cols [ false, true ]
+
+  abbrev pub original : (C ⊎ Bool → ℚ) → C → ℚ
+  original z j = z (inl j)
+
+  abbrev pub pack : (C → ℚ) → ℚ → ℚ → C ⊎ Bool → ℚ
+  pack x s v = join x (pair s v)
+
+  abbrev pub goal : C ⊎ Bool → ℚ
+  goal = pack (λ j. 𝟘) 𝟘 𝟙
+
+  -- repair_goal charges exactly the new violation column.
+  pub goal-value : (cols : List C) (z : C ⊎ Bool → ℚ)
+      → dot (extended cols) z goal ≡ z (inr true)
+  unfolding dot
+  goal-value cols z =
+      let v = z (inr true) in
+      let s = z (inr false) in
+      split-dot cols [ false, true ] z goal
+      ∙ ap₂ ◌+◌ (dot_zero cols (original z))
+          (ap₂ ◌+◌ (mul-zero s) (add-zero (v * 𝟙) ∙ mul-one v) ∙ zero-add v)
+      ∙ zero-add v
+
+  parent-value : (cols : List C) (z : C ⊎ Bool → ℚ) (a : C → ℚ)
+      → dot (extended cols) z (pack a 𝟘 𝟘) ≡ dot cols (original z) a
+  unfolding dot
+  parent-value cols z a =
+      split-dot cols [ false, true ] z (pack a 𝟘 𝟘)
+      ∙ ap (λ t. dot cols (original z) a + t) (dot_zero [ false, true ] (λ i. z (inr i)))
+      ∙ add-zero (dot cols (original z) a)
+
+  last-value : (cols : List C) (z : C ⊎ Bool → ℚ) (g : C → ℚ) (side : Side) (t : ℚ)
+      → (dot (extended cols) z (join g (coefficients side)) ≡ t)
+        ↔ Row side (dot cols (original z) g) t (z (inr false)) (z (inr true))
+  unfolding dot
+  last-value cols z g side t =
+      let e = split-dot cols [ false, true ] z (join g (coefficients side)) in
+      (λ h. sym e ∙ h, λ h. e ∙ h)
+
+mod _ {R C : Type 0} (rows : List R) (cols : List C)
+    (A : R → C → ℚ) (b : R → ℚ) (g : C → ℚ) (side : Side) (t : ℚ) where
+  -- g is the cut row on the parent columns. For a driver it has a one
+  -- at each selected recipe and zero elsewhere, including earlier slacks.
+  abbrev pub Child : (C → ℚ) → Type 0
+  Child x = Equalities rows cols A b x × Bound side (dot cols x g) t
+
+  abbrev pub equations : List (R ⊎ Unit {0})
+  equations = augmented rows [ tt ]
+
+  abbrev pub matrix : R ⊎ Unit {0} → C ⊎ Bool → ℚ
+  matrix (inl i) = pack (A i) 𝟘 𝟘
+  matrix (inr u) = join g (coefficients side)
+
+  abbrev pub rhs : R ⊎ Unit {0} → ℚ
+  rhs = join b (λ i. t)
+
+  abbrev pub Auxiliary : (C ⊎ Bool → ℚ) → Type 0
+  Auxiliary z = Equalities equations (extended cols) matrix rhs z
+
+  -- Bidirectional evaluation of every padded row, including the last one.
+  pub model-law : (z : C ⊎ Bool → ℚ)
+      → Auxiliary z ↔ (Equalities rows cols A b (original z) ×
+          (𝟘 ≤ z (inr false)) × (𝟘 ≤ z (inr true)) ×
+          Row side (dot cols (original z) g) t (z (inr false)) (z (inr true)))
+  model-law z =
+      let split-x = split-on cols [ inr false, inr true ] (λ j. 𝟘 ≤ z j) in
+      let split-eq = split-on rows [ inr tt ] (λ i. dot (extended cols) z (matrix i) ≡ rhs i) in
+      let old = λ (i : R). dot cols (original z) (A i) ≡ b i in
+      let new = λ (i : R). dot (extended cols) z (matrix (inl i)) ≡ b i in
+      let cut = last-value cols z g side t in
+      (λ h. let x = split-x.0 h.0 in
+            let e = split-eq.0 h.1 in
+            ((x.0, map-on rows new old (λ i q. sym (parent-value cols z (A i)) ∙ q) e.0),
+             x.1.0, x.1.1.0, cut.0 e.1.0),
+       λ h. (split-x.1 (h.0.0, (h.1, (h.2, tt))),
+             split-eq.1 (map-on rows old new (λ i q. parent-value cols z (A i) ∙ q) h.0.1,
+               (cut.1 h.3, tt))))
+
+  -- The unrepaired model has just one fresh column, the ordinary slack.
+  -- Removing a zero violation keeps that exact slack and every old value.
+  abbrev pub HardAt : (C → ℚ) → ℚ → Type 0
+  HardAt x s = Equalities rows cols A b x × (𝟘 ≤ s) ×
+      (dot cols x g + s * coefficients side false ≡ t)
+
+  pub retain-slack : (x : C → ℚ) (s : ℚ) → HardAt x s ↔ Auxiliary (pack x s 𝟘)
+  retain-slack x s =
+      let zero = add-zero (𝟘 * coefficients side true) ∙ zero-mul (coefficients side true) in
+      let slack = s * coefficients side false in
+      let eq = ap (λ w. dot cols x g + w) (ap (λ v. slack + v) zero ∙ add-zero slack) in
+      let model = model-law (pack x s 𝟘) in
+      (λ h. model.1 (h.0, h.1, ≤_refl 𝟘, eq ∙ h.2),
+       λ h. let w = model.0 h in (w.0, w.1, sym eq ∙ w.3))
+
+  pub restore-branch : (z : C ⊎ Bool → ℚ) → Auxiliary z
+      → dot (extended cols) z goal ≡ 𝟘 → HardAt (original z) (z (inr false))
+  restore-branch z hz cost =
+      let w = (model-law z).0 hz in
+      let eq = sym (goal-value cols z) ∙ cost in
+      let x = original z in
+      let s = z (inr false) in
+      let r = subst (Row side (dot cols x g) t s) eq w.3 in
+      (retain-slack x s).1 ((model-law (pack x s 𝟘)).1 (w.0, w.1, ≤_refl 𝟘, r))
+
+  pub repair-parent : (x : C → ℚ) → Equalities rows cols A b x
+      → (s : ℚ) × (v : ℚ) × Auxiliary (pack x s v)
+  repair-parent x hx =
+      let w = repairable side (dot cols x g) t in
+      (w.0, w.1, (model-law (pack x w.0 w.1)).1 (hx, w.2, w.3, w.4))
+
+  pub lift-child : (x : C → ℚ) → Child x
+      → (z : C ⊎ Bool → ℚ) × Auxiliary z × (dot (extended cols) z goal ≡ 𝟘) × (original z ≡ x)
+  lift-child x hx =
+      let w = (zero-row side (dot cols x g) t).0 hx.1 in
+      let z = pack x w.0 𝟘 in
+      (z, (model-law z).1 (hx.0, w.1, ≤_refl 𝟘, w.2), goal-value cols z, refl)
+
+  -- A checked zero objective recovers the same parent point without
+  -- a second LP solve. The point need not be integer.
+  pub recover-child : (z : C ⊎ Bool → ℚ) → Auxiliary z
+      → dot (extended cols) z goal ≡ 𝟘 → Child (original z)
+  recover-child z hz e =
+      let w = (model-law z).0 hz in
+      let v0 = sym (goal-value cols z) ∙ e in
+      let row0 = subst (Row side (dot cols (original z) g) t (z (inr false))) v0 w.3 in
+      (w.0, (zero-row side (dot cols (original z) g) t).1 (z (inr false), w.1, row0))
+
+  pub zero-projection : ((x : C → ℚ) × Child x) ↔
+      ((z : C ⊎ Bool → ℚ) × Auxiliary z × (dot (extended cols) z goal ≡ 𝟘))
+  zero-projection =
+      (λ x. let w = lift-child x.0 x.1 in (w.0, w.1, w.2),
+       λ z. (original z.0, recover-child z.0 z.1 z.2))
+
+  pub nonnegative : (z : C ⊎ Bool → ℚ) → Auxiliary z → 𝟘 ≤ dot (extended cols) z goal
+  nonnegative z hz = subst (λ v. 𝟘 ≤ v) (sym (goal-value cols z)) ((model-law z).0 hz).2
+
+  abbrev pub Empty : Type 0
+  Empty = (x : C → ℚ) → ¬ Child x
+
+  abbrev pub LowerBound : ℚ → Type 0
+  LowerBound l = (z : C ⊎ Bool → ℚ) → Auxiliary z → l ≤ dot (extended cols) z goal
+
+  -- The floating solver may have returned either status. Any strictly
+  -- positive certified lower bound rules out every exact point of this
+  -- child, including all further restrictions such as integrality.
+  pub positive-bound-empty : (l : ℚ) → 𝟘 < l → LowerBound l → Empty
+  positive-bound-empty l pos bound x hx =
+      let w = lift-child x hx in
+      pos (subst (λ v. l ≤ v) w.2 (bound w.0 w.1))
+
+  -- Concrete exact proof of the lower bound for equality constraints:
+  -- y is signed, with A_auxᵀy ≤ goal. No optimal primal point is required.
+  abbrev pub PositiveDual : (R ⊎ Unit {0} → ℚ) → Type 0
+  PositiveDual y = Reduced equations (extended cols) matrix rhs goal y × (𝟘 < dot equations y rhs)
+
+  pub certified-empty : (y : R ⊎ Unit {0} → ℚ) → PositiveDual y → Empty
+  certified-empty y cert = positive-bound-empty (dot equations y rhs) cert.1
+      (relaxation-bound equations (extended cols) matrix rhs goal y cert.0)
+
+  -- For the mixed.ts path a certified auxiliary optimizer gives the
+  -- complete test: the child exists iff the minimum is exactly zero.
+  pub minimum-zero : (z : C ⊎ Bool → ℚ) → Best equations (extended cols) matrix rhs goal z
+      → (dot (extended cols) z goal ≡ 𝟘) ↔ ((x : C → ℚ) × Child x)
+  minimum-zero z opt =
+      (λ e. (original z, recover-child z opt.0 e),
+       λ x. let w = lift-child x.0 x.1 in
+         ≤_antisymm (dot (extended cols) z goal) 𝟘
+           (subst (λ v. dot (extended cols) z goal ≤ v) w.2 (opt.1 w.0 w.1))
+           (nonnegative z opt.0))
+
+  pub minimum-positive : (z : C ⊎ Bool → ℚ) → Best equations (extended cols) matrix rhs goal z
+      → (𝟘 < dot (extended cols) z goal) ↔ Empty
+  minimum-positive z opt =
+      (λ pos. positive-bound-empty (dot (extended cols) z goal) pos opt.1,
+       λ no-child le. no-child (original z)
+         (recover-child z opt.0 (≤_antisymm _ _ le (nonnegative z opt.0))))
+
+  pub checked-minimum : (z : C ⊎ Bool → ℚ) (y : R ⊎ Unit {0} → ℚ)
+      → Auxiliary z → Reduced equations (extended cols) matrix rhs goal y
+      → dot (extended cols) z goal ≡ dot equations y rhs
+      → (𝟘 < dot (extended cols) z goal) ↔ Empty
+  checked-minimum z y hz dual gap-eq = minimum-positive z
+      (phase-two-cert equations (extended cols) matrix rhs goal z y hz dual gap-eq)
+
+-- Recipe-group rows use an exact 0/1 mask. Columns not selected, e.g.
+-- parent slacks, contribute zero. Every selected recipe contributes once
+-- for each occurrence in the ordered list of columns.
+abbrev pub mark : Bool → ℚ
+mark false = 𝟘
+mark true = 𝟙
+
+mod _ {C : Type 0} (group : C → Bool) (x : C → ℚ) where
+  abbrev pub activity : List C → ℚ
+  activity [] = 𝟘
+  activity (j ∷ js) = (elim (group j) [ false ↦ 𝟘 | true ↦ x j ]) + activity js
+
+  pub group-dot : (cols : List C) → dot cols x (λ j. mark (group j)) ≡ activity cols
+  unfolding dot
+  group-dot [] = refl
+  group-dot (j ∷ js) = ap₂ ◌+◌ (term j (group j)) (group-dot js)
+    where
+      term : (k : C) (v : Bool) → x k * mark v ≡ (elim v [ false ↦ 𝟘 | true ↦ x k ])
+      term k false = mul-zero (x k)
+      term k true = mul-one (x k)
+
+mod _ {R C : Type 0} (rows : List R) (cols : List C) (A : R → C → ℚ)
+    (b : R → ℚ) (group : C → Bool) (n : ℕ) where
+  abbrev pub Upper : (C → ℚ) → Type 0
+  Upper = Child rows cols A b (λ j. mark (group j)) upper (nat n)
+
+  abbrev pub Lower : (C → ℚ) → Type 0
+  Lower = Child rows cols A b (λ j. mark (group j)) lower (nat (suc n))
+
+  pub split : (x : C → ℚ) (k : ℕ) → Equalities rows cols A b x
+      → activity group x cols ≡ nat k → Upper x ⊎ Lower x
+  split x k hx count =
+      let value = group-dot group x cols ∙ count in
+      elim (dec_le k n) [
+        | yes h ↦ inl (hx, subst (λ v. v ≤ nat n) (sym value) (nat_mono k n h))
+        | no h ↦ inr (hx, subst (λ v. nat (suc n) ≤ v) (sym value) (nat_mono (suc n) k omega))
+      ]
+
+  -- A pair of strict auxiliary dual certificates closes the integer
+  -- parent on this group. Neither side constrains individual recipe shares.
+  pub both-children-empty : (lo hi : R ⊎ Unit {0} → ℚ)
+      → PositiveDual rows cols A b (λ j. mark (group j)) upper (nat n) lo
+      → PositiveDual rows cols A b (λ j. mark (group j)) lower (nat (suc n)) hi
+      → (x : C → ℚ) (k : ℕ) → Equalities rows cols A b x → activity group x cols ≡ nat k → ⊥
+  both-children-empty lo hi left-cert right-cert x k hx count =
+      elim (split x k hx count) [
+        | inl first ↦ certified-empty rows cols A b (λ j. mark (group j)) upper (nat n) lo left-cert x first
+        | inr second ↦ certified-empty rows cols A b (λ j. mark (group j)) lower (nat (suc n)) hi right-cert x second
+      ]
+
+-- Exact dyadic example. The parent forces x = 1 + 2⁻²⁴. A tolerance
+-- of 10⁻⁶ could admit it on the x ≤ 1 branch. Signed exact dual witnesses
+-- close both integer children even though the parent LP has a solution.
+mod _ where
+  unfolding computes dot
+
+  abbrev ids : List (Unit {0})
+  ids = [ tt ]
+
+  abbrev amount : ℚ
+  amount = 16777217 // 16777216
+
+  abbrev epsilon : ℚ
+  epsilon = 1 // 16777216
+
+  abbrev one : Unit {0} → ℚ
+  one i = 𝟙
+
+  abbrev forced : Unit {0} → ℚ
+  forced i = amount
+
+  abbrev A : Unit {0} → Unit {0} → ℚ
+  A i j = 𝟙
+
+  abbrev upper-dual : Unit {0} ⊎ Unit {0} → ℚ
+  upper-dual = join one (λ i. neg 𝟙)
+
+  abbrev lower-dual : Unit {0} ⊎ Unit {0} → ℚ
+  lower-dual = join (λ i. neg 𝟙) one
+
+  tolerance-gap : (amount ≡ 𝟙 + epsilon) × (𝟘 < epsilon) × (epsilon < 1 // 1000000)
+  tolerance-gap = (sound refl, λ h. h, λ h. h)
+
+  feasible-parent : Equalities ids ids A forced forced
+  feasible-parent = ((tt, tt), (sound refl, tt))
+
+  upper-proof : PositiveDual ids ids A forced one upper 𝟙 upper-dual
+  upper-proof = ((tt, (tt, (tt, tt))), λ h. h)
+
+  lower-proof : PositiveDual ids ids A forced one lower (nat 2) lower-dual
+  lower-proof = ((tt, (tt, (tt, tt))), λ h. h)
+
+  no-integer-parent : (x : Unit {0} → ℚ) (k : ℕ)
+      → Equalities ids ids A forced x → activity (λ i. true) x ids ≡ nat k → ⊥
+  no-integer-parent = both-children-empty ids ids A forced (λ i. true) 1 upper-dual lower-dual
+      upper-proof lower-proof
+
+  -- The upper auxiliary optimum is the tiny positive violation itself.
+  exact-tiny-optimum : Empty ids ids A forced one upper 𝟙
+  exact-tiny-optimum =
+      let z = pack forced 𝟘 epsilon in
+      let feasible : Auxiliary ids ids A forced one upper 𝟙 z =
+            ((tt, (tt, (tt, tt))), (sound refl, (sound refl, tt))) in
+      (checked-minimum ids ids A forced one upper 𝟙 z upper-dual feasible upper-proof.0
+        (sound refl)).0 (λ h. h)
+
+  -- By contrast x ≥ 1 is feasible. The same model admits both a positive
+  -- trial objective and a zero witness, so a positive trial cannot prune.
+  abbrev zero-trial : Unit {0} ⊎ Bool → ℚ
+  zero-trial = pack forced epsilon 𝟘
+
+  abbrev positive-trial : Unit {0} ⊎ Bool → ℚ
+  positive-trial = pack forced amount 𝟙
+
+  valid-zero : Auxiliary ids ids A forced one lower 𝟙 zero-trial
+  valid-zero = ((tt, (tt, (tt, tt))), (sound refl, (sound refl, tt)))
+
+  recovered : HardAt ids ids A forced one lower 𝟙 forced epsilon
+  recovered = restore-branch ids ids A forced one lower 𝟙 zero-trial valid-zero (sound refl)
+
+  positive-does-not-prove-empty :
+      Auxiliary ids ids A forced one lower 𝟙 positive-trial ×
+      (𝟘 < dot (extended ids) positive-trial goal) × (¬ Empty ids ids A forced one lower 𝟙)
+  positive-does-not-prove-empty =
+      (((tt, (tt, (tt, tt))), (sound refl, (sound refl, tt))), λ h. h,
+       λ empty. empty forced (recover-child ids ids A forced one lower 𝟙 zero-trial valid-zero (sound refl)))
+
+-- Retry the auxiliary problem by moving the newest equation to the front.
+-- Each row label carries its coefficients, exact RHS, any objective-lock
+-- metadata and its dual multiplier. No equation or variable is removed.
+-- The numerical basis may change. All statements here concern exact data.
+
+mod _ {I J : Type 0} (data-at : I → J) (fallback : J) where
+  -- For any row field, the old last entry moves to position zero and
+  -- every earlier entry moves forward by exactly one position.
+  pub newest-first : (prefix : List I) (last : I)
+      → get_or (map data-at (last ∷ prefix)) zero fallback
+        ≡ get_or (map data-at (prefix ++ [ last ])) (length prefix) fallback
+  newest-first [] last = refl
+  newest-first (i ∷ is) last = newest-first is last
+
+  pub prior-row-preserved : (prefix : List I) (last : I) (n : ℕ) → n <ₙ length prefix
+      → get_or (map data-at (last ∷ prefix)) (suc n) fallback
+        ≡ get_or (map data-at (prefix ++ [ last ])) n fallback
+  prior-row-preserved [] last n h = absurd omega
+  prior-row-preserved (i ∷ is) last zero h = refl
+  prior-row-preserved (i ∷ is) last (suc n) h = prior-row-preserved is last n omega
+
+mod _ {I : Type 0} where
+  pub front-checks : (prefix : List I) (last : I) (P : I → Type 0)
+      → On (prefix ++ [ last ]) P ↔ On (last ∷ prefix) P
+  front-checks [] last P = (λ h. h, λ h. h)
+  front-checks (i ∷ is) last P =
+      let rest = front-checks is last P in
+      (λ h. let k = rest.0 h.1 in (k.0, (h.0, k.1)),
+       λ h. (h.1.0, rest.1 (h.0, h.1.1)))
+
+  -- Preserve the weighted sum term for term, pairing the same multiplier
+  -- with the same row. This applies to both Aᵀy and bᵀy.
+  pub front-dot : (prefix : List I) (last : I) (y v : I → ℚ)
+      → dot (prefix ++ [ last ]) y v ≡ dot (last ∷ prefix) y v
+  unfolding dot
+  front-dot [] last y v = refl
+  front-dot (i ∷ is) last y v =
+      let a = y i * v i in
+      let b = y last * v last in
+      let tail = dot is y v in
+      ap (λ z. a + z) (front-dot is last y v)
+      ∙ sym (add_assoc a b tail) ∙ ap (λ z. z + tail) (add_comm a b) ∙ add_assoc b a tail
+
+mod _ {R C : Type 0} (prefix : List R) (last : R) (cols : List C)
+    (M : R → C → ℚ) (d : R → ℚ) where
+  pub front-feasible : (x : C → ℚ)
+      → Equalities (prefix ++ [ last ]) cols M d x ↔ Equalities (last ∷ prefix) cols M d x
+  front-feasible x =
+      let move = front-checks prefix last (λ i. dot cols x (M i) ≡ d i) in
+      (λ h. (h.0, move.0 h.1), λ h. (h.0, move.1 h.1))
+
+  pub front-optimal : (c x : C → ℚ)
+      → Best (prefix ++ [ last ]) cols M d c x ↔ Best (last ∷ prefix) cols M d c x
+  front-optimal c x =
+      (λ h. ((front-feasible x).0 h.0, λ w k. h.1 w ((front-feasible w).1 k)),
+       λ h. ((front-feasible x).1 h.0, λ w k. h.1 w ((front-feasible w).0 k)))
+
+  pub front-reduced : (c : C → ℚ) (y : R → ℚ)
+      → Reduced (prefix ++ [ last ]) cols M d c y ↔ Reduced (last ∷ prefix) cols M d c y
+  front-reduced c y =
+      let old = λ (j : C). dot (prefix ++ [ last ]) y (λ i. M i j) ≤ c j in
+      let new = λ (j : C). dot (last ∷ prefix) y (λ i. M i j) ≤ c j in
+      let value = λ (j : C). front-dot prefix last y (λ i. M i j) in
+      (map-on cols old new (λ j. subst (λ z. z ≤ c j) (value j)),
+       map-on cols new old (λ j. subst (λ z. z ≤ c j) (sym (value j))))
+
+  -- Primal feasibility, nonnegative reduced costs and zero duality gap
+  -- transfer together for every supplied pair of witnesses.
+  pub front-certificate : (c x : C → ℚ) (y : R → ℚ)
+      → (Equalities (prefix ++ [ last ]) cols M d x × Reduced (prefix ++ [ last ]) cols M d c y
+          × (dot cols x c ≡ dot (prefix ++ [ last ]) y d))
+        ↔ (Equalities (last ∷ prefix) cols M d x × Reduced (last ∷ prefix) cols M d c y
+          × (dot cols x c ≡ dot (last ∷ prefix) y d))
+  front-certificate c x y =
+      let cost = front-dot prefix last y d in
+      (λ h. ((front-feasible x).0 h.0, (front-reduced c y).0 h.1, h.2 ∙ cost),
+       λ h. ((front-feasible x).1 h.0, (front-reduced c y).1 h.1, h.2 ∙ sym cost))
+
+mod _ {R C : Type 0} (rows : List R) (cols : List C)
+    (A : R → C → ℚ) (b : R → ℚ) (g : C → ℚ) (side : Side) (t : ℚ) where
+  abbrev pub retry-rows : List (R ⊎ Unit {0})
+  retry-rows = inr tt ∷ map inl rows
+
+  abbrev pub retry-A : R ⊎ Unit {0} → C ⊎ Bool → ℚ
+  retry-A = matrix rows cols A b g side t
+
+  abbrev pub retry-b : R ⊎ Unit {0} → ℚ
+  retry-b = rhs rows cols A b g side t
+
+  pub retry-recheck : (z : C ⊎ Bool → ℚ)
+      → Equalities retry-rows (extended cols) retry-A retry-b z ↔ Auxiliary rows cols A b g side t z
+  retry-recheck z =
+      let move = front-feasible (map inl rows) (inr tt) (extended cols) retry-A retry-b z in
+      (move.1, move.0)
+
+  -- No success or failure on the initial numerical basis is needed.
+  -- A certified optimum from the retry decides emptiness of the ORIGINAL
+  -- branch. With zero objective it also restores the original slack.
+  pub retry-minimum : (z : C ⊎ Bool → ℚ) (y : R ⊎ Unit {0} → ℚ)
+      → Equalities retry-rows (extended cols) retry-A retry-b z
+      → Reduced retry-rows (extended cols) retry-A retry-b goal y
+      → dot (extended cols) z goal ≡ dot retry-rows y retry-b
+      → (𝟘 < dot (extended cols) z goal) ↔ Empty rows cols A b g side t
+  retry-minimum z y feasible dual gap-eq =
+      let cert = (front-certificate (map inl rows) (inr tt) (extended cols) retry-A retry-b goal z y).1
+            (feasible, dual, gap-eq) in
+      checked-minimum rows cols A b g side t z y cert.0 cert.1 cert.2
+
+  pub retry-zero : (z : C ⊎ Bool → ℚ)
+      → Equalities retry-rows (extended cols) retry-A retry-b z
+      → dot (extended cols) z goal ≡ 𝟘
+      → HardAt rows cols A b g side t (original z) (z (inr false))
+  retry-zero z hz = restore-branch rows cols A b g side t z ((retry-recheck z).0 hz)
+
+  -- A positive dual value alone suffices when its reduced costs have
+  -- been checked. Row rotation does not change that lower bound.
+  pub retry-dual-empty : (y : R ⊎ Unit {0} → ℚ)
+      → Reduced retry-rows (extended cols) retry-A retry-b goal y
+      → 𝟘 < dot retry-rows y retry-b → Empty rows cols A b g side t
+  retry-dual-empty y hy pos =
+      let dual = (front-reduced (map inl rows) (inr tt) (extended cols) retry-A retry-b goal y).1 hy in
+      let eq = front-dot (map inl rows) (inr tt) y retry-b in
+      certified-empty rows cols A b g side t y (dual, subst (λ v. 𝟘 < v) (sym eq) pos)
+
+-- Non-dyadic lock x = 1/3, ordinary equation x + w = 1, newest cut x ≥ 1.
+-- With the cut moved first the exact optimum is still 2/3. The old lock
+-- is essential: (1,0) would satisfy the ordinary equation and the cut.
+mod _ where
+  unfolding computes dot
+
+  abbrev labels : List Bool
+  labels = [ false, true ]
+
+  abbrev locked-A : Bool → Bool → ℚ
+  locked-A false j = 𝟙
+  locked-A true j = pair 𝟙 𝟘 j
+
+  abbrev locked-b : Bool → ℚ
+  locked-b = pair 𝟙 (1 // 3)
+
+  abbrev first-coord : Bool → ℚ
+  first-coord = pair 𝟙 𝟘
+
+  abbrev retry-point : Bool ⊎ Bool → ℚ
+  retry-point = pack (pair (1 // 3) (2 // 3)) 𝟘 (2 // 3)
+
+  abbrev retry-weights : Bool ⊎ Unit {0} → ℚ
+  retry-weights = join (pair 𝟘 (neg 𝟙)) (λ i. 𝟙)
+
+  lock-survives : Empty labels labels locked-A locked-b first-coord lower 𝟙
+  lock-survives =
+      (retry-minimum labels labels locked-A locked-b first-coord lower 𝟙 retry-point retry-weights
+        ((tt, (tt, (tt, (tt, tt)))), (sound refl, (sound refl, (sound refl, tt))))
+        (tt, (tt, (tt, (tt, tt)))) (sound refl)).0 (λ h. h)
+
+  without-lock : Child [ false ] labels locked-A locked-b first-coord lower 𝟙 first-coord
+  without-lock = (((tt, (tt, tt)), (sound refl, tt)), tt)

@@ -1,0 +1,317 @@
+ghost { from Rattle.fixedwide.specs.Words use low, power, radix, part, signed, cell, normal, frame };
+
+// The active-prefix product and its carry invariant follow limbroot.
+// The u64 accumulator fits exactly even for four maximal u32 operands.
+fn clear(out: &mut [u32], n: usize)
+    requires { n ≤ length out.old }
+    ensures { low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    while i < n {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+// Multiply by the suffix starting at j=start. An all-zero row still
+// initializes its last word, which may be dirty from a previous call.
+fn add_row(out: &mut [u32], i: usize, a: u32, ys: &[u32], m: usize, start: usize)
+    requires { i + m < length out.old × start ≤ m × m ≤ length ys.now }
+    ensures {
+        low out.new (i + m + 1) + power i * a * low ys.now start ≡
+        low out.old (i + m) + power i * a * low ys.now m
+    }
+{
+    let mut carry = 0u32;
+    let mut j = if a == 0 { m } else { start };
+    while j < m {
+        // Inline mac in this hot loop so the compiled Wasm does not
+        // rely on the engine inlining a multi-result call per product.
+        let t = (a as u64) * (ys[j] as u64) + (out[i + j] as u64) + (carry as u64);
+        let word = (t % 4294967296) as u32;
+        let high = (t / 4294967296) as u32;
+        out[i + j] = word;
+        carry = high;
+        j += 1;
+    }
+    out[i + j] = carry;
+}
+
+pub fn multiply(xs: &[u32], n: usize, ys: &[u32], m: usize, out: &mut [u32])
+    requires { n ≤ length xs.now × m ≤ length ys.now × n + m ≤ length out.old }
+    ensures { low out.new (n + m) ≡ low xs.now n * low ys.now m }
+{
+    clear(out, m);
+    let mut i = 0usize;
+    while i < n {
+        add_row(out, i, xs[i], ys, m, 0);
+        i += 1;
+    }
+}
+
+// Proof-only bound on a prefix of u32 digits.
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { low a.now n < power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+pub fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ low b.now n ≤ low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+// A short product is padded to the full destination width before saving.
+fn pad(out: &mut [u32], start: usize, end: usize)
+    requires { start ≤ end × end ≤ length out.old }
+    ensures { low out.new end ≡ low out.old start }
+{
+    let mut i = start;
+    while i < end {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+fn digit(x: u32, y: u32, c: u32, sub: bool) -> (u32, u32)
+    requires { c ≤ 1 }
+    ensures bound { result.1 ≤ 1 }
+    ensures plus { sub ≡ false → x + y + c ≡ result.0 + radix * result.1 }
+    ensures minus { sub ≡ true → x + radix * result.1 ≡ y + c + result.0 }
+{
+    if sub {
+        let z = (x as u64) + 4294967296 - (y as u64) - (c as u64);
+        if z < 4294967296 { return (z as u32, 1); }
+        return ((z - 4294967296) as u32, 0);
+    }
+    let z = (x as u64) + (y as u64) + (c as u64);
+    if z < 4294967296 { return (z as u32, 0); }
+    ((z - 4294967296) as u32, 1)
+}
+
+fn combine(a: &[u32], b: &[u32], sub: bool, n: usize, out: &mut [u32]) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now × n ≤ length out.old }
+    ensures plus { result ≡ true → sub ≡ false → low out.new n ≡ low a.now n + low b.now n }
+    ensures minus { result ≡ true → sub ≡ true → low a.now n ≡ low b.now n + low out.new n }
+{
+    let mut c = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        let (x,next) = digit(a[i],b[i],c,sub);
+        out[i] = x;
+        c = next;
+        i += 1;
+    }
+    c == 0
+}
+
+// True if all digits in [start,end) vanish.
+pub fn empty(a: &[u32], start: usize, end: usize) -> bool
+    requires { start ≤ end × end ≤ length a.now }
+    ensures { result ≡ true ↔ low a.now start ≡ low a.now end }
+{
+    let mut i = end;
+    while i > start {
+        i -= 1;
+        if a[i] != 0 {
+            bounded(a,i);
+            return false;
+        }
+    }
+    true
+}
+
+pub fn place(mem: &[u32], w: usize, idx: usize) -> Option<usize>
+    ensures { (k : ℕ) → result ≡ Some k → (k ≡ idx * w) × (k + w ≤ length mem.now) }
+{
+    let Some(base) = idx.checked_mul(w) else { return None; };
+    if base > mem.len() || w > mem.len() - base { return None; }
+    Some(base)
+}
+
+// Record the significant prefix while copying. Zero has length zero.
+// The sign check covers every digit, even when the sign word says zero.
+pub fn load(mem: &[u32], off: usize, n: usize, out: &mut [u32]) -> usize
+    requires { off + n ≤ length mem.now × n ≤ length out.old }
+    ensures { low out.new n ≡ part mem.now off n × result ≤ n × low out.new result ≡ low out.new n }
+    ensures zero { result ≡ 0 ↔ low out.new n ≡ 0 }
+{
+    let mut i = 0usize;
+    let mut k = 0usize;
+    while i < n {
+        let x = mem[off + i];
+        out[i] = x;
+        i += 1;
+        if x != 0 { k = i; }
+    }
+    k
+}
+
+// The destination need not contain an initialized number. Every word of
+// this slot is overwritten, and the other slots retain their old values.
+pub fn save(mem: &mut [u32], w: usize, z: usize, off: usize, neg: bool, a: &[u32], zero: bool)
+    requires {
+        off ≡ z * w × off + w ≤ length mem.old × 2 ≤ w × w - 1 ≤ length a.now ×
+        (zero ≡ true ↔ low a.now (w - 1) ≡ 0)
+    }
+    ensures exact { cell mem.new w z ≡ signed neg (low a.now (w - 1)) }
+    ensures shape { normal mem.new w z }
+    ensures outside { frame mem.old mem.new w z }
+{
+    let n = w - 1;
+    let sign = if zero { 0u32 } else if neg { 2 } else { 1 };
+    mem[off] = sign;
+    let mut i = 0usize;
+    while i < n {
+        mem[off + 1 + i] = a[i];
+        i += 1;
+    }
+}
+
+pub fn read_arg(mem: &[u32], w: usize, x: usize, a: &mut [u32]) -> Option<(bool,usize)>
+    requires { 2 ≤ w × w ≤ 129 × w - 1 ≤ length a.old }
+    ensures shape { (s : Bool) (k : ℕ) → result ≡ Some (s,k) → normal mem.now w x }
+    ensures size {
+        (s : Bool) (k : ℕ) → result ≡ Some (s,k) →
+        k < w × low a.new k ≡ low a.new (w - 1) × (k ≡ 0 ↔ low a.new k ≡ 0)
+    }
+    ensures exact { (s : Bool) (k : ℕ) → result ≡ Some (s,k) → cell mem.now w x ≡ signed s (low a.new (w - 1)) }
+{
+    let Some(off) = place(mem,w,x) else { return None; };
+    let sign = mem[off];
+    if sign > 2 { return None; }
+    let k = load(mem,off+1,w-1,a);
+    if (sign == 0) != (k == 0) { return None; }
+    Some((sign == 2, k))
+}
+
+// Each operand occupies only its own input width. Multiply the live
+// magnitude prefixes and pad just the final product for the addition.
+fn term(scales: &[u32], weights: &[u32], s: usize, k: usize, i: usize, x: usize, y: usize,
+        out: &mut [u32;128], a: &mut [u32;128], b: &mut [u32;64], c: &mut [u32;64],
+        first: &mut [u32;128]) -> Option<bool>
+    requires { 1 ≤ s × 1 ≤ k × 2 * s + k ≤ 127 }
+    ensures shape { (neg : Bool) → result ≡ Some neg → normal weights.now (k + 1) i }
+    ensures exact {
+        (neg : Bool) → result ≡ Some neg →
+        signed neg (low out.new (2 * s + k + 1)) ≡
+        (cell weights.now (k + 1) i *ℤ cell scales.now (s + 1) x) *ℤ cell scales.now (s + 1) y
+    }
+{
+    let Some((p,u)) = read_arg(weights,k+1,i,a) else { return None; };
+    let Some((q,v)) = read_arg(scales,s+1,x,b) else { return None; };
+    let Some((r,h)) = read_arg(scales,s+1,y,c) else { return None; };
+    multiply(a,u,b,v,first);
+    multiply(first,u+v,c,h,out);
+    pad(out,u+v+h,2*s+k+1);
+    Some((p != q) != r)
+}
+
+fn accumulate(mem: &mut [u32], w: usize, z: usize, b: &[u32;128], negative: bool,
+              a: &mut [u32;128], out: &mut [u32;128]) -> bool
+    requires { 2 ≤ w × w ≤ 129 }
+    ensures value {
+        result ≡ true → cell mem.new w z ≡ cell mem.old w z +ℤ signed negative (low b.now (w - 1))
+    }
+    ensures before { result ≡ true → normal mem.old w z }
+    ensures shape { result ≡ true → normal mem.new w z }
+    ensures outside { result ≡ true → frame mem.old mem.new w z }
+{
+    let Some(off) = place(mem,w,z) else { return false; };
+    let Some((s,u)) = read_arg(mem,w,z,a) else { return false; };
+    let n = w - 1;
+    if u == 0 { save(mem,w,z,off,negative,b,empty(b,0,n)); return true; }
+    let minus = s != negative;
+    if minus && !ge(a,b,n) {
+        if !combine(b,a,true,n,out) { return false; }
+        save(mem,w,z,off,negative,out,empty(out,0,n));
+    } else {
+        if !combine(a,b,minus,n,out) { return false; }
+        save(mem,w,z,off,s,out,empty(out,0,n));
+    }
+    true
+}
+
+pub fn add_term(scales: &[u32], weights: &[u32], s: usize, k: usize, i: usize,
+                x: usize, y: usize, z: usize, out: &mut [u32], a: &mut [u32;128],
+                b: &mut [u32;64], c: &mut [u32;64], d: &mut [u32;128], product: &mut [u32;128]) -> bool
+    requires { 1 ≤ s × 1 ≤ k × 2 * s + k ≤ 127 }
+    ensures size { length out.old ≡ length out.new }
+    ensures weight { result ≡ true → normal weights.now (k + 1) i }
+    ensures shape { result ≡ true → normal out.new (2 * s + k + 2) z }
+    ensures outside { result ≡ true → frame out.old out.new (2 * s + k + 2) z }
+    ensures value {
+        result ≡ true →
+        cell out.new (2 * s + k + 2) z ≡ cell out.old (2 * s + k + 2) z +ℤ
+        ((cell weights.now (k + 1) i *ℤ cell scales.now (s + 1) x) *ℤ cell scales.now (s + 1) y)
+    }
+{
+    // The weight and first product are dead once the full product is ready.
+    // Reuse their buffers for the old coefficient and the new sum.
+    let Some(negative) = term(scales,weights,s,k,i,x,y,product,a,b,c,d) else { return false; };
+    accumulate(out,2*s+k+2,z,product,negative,a,d)
+}
+
+pub fn valid(scales: &[u32], s: usize, i: usize, a: &mut [u32;64]) -> bool
+    requires { 1 ≤ s × s ≤ 63 }
+    ensures shape { result ≡ true → normal scales.now (s + 1) i }
+{
+    let Some((_sign,_k)) = read_arg(scales,s+1,i,a) else { return false; };
+    true
+}
+
+// Reverse check: form the two coordinate factors first. The original
+// coefficient is applied only after x*y has been computed, even for a
+// constant or a zero coefficient. All three input slots are validated.
+fn reverse_product(scales: &[u32], weights: &[u32], s: usize, k: usize, i: usize,
+                   x: usize, y: usize, out: &mut [u32;128], a: &mut [u32;128],
+                   b: &mut [u32;64], c: &mut [u32;64], pair: &mut [u32;128]) -> Option<bool>
+    requires { 1 ≤ s × 1 ≤ k × 2 * s + k ≤ 127 }
+    ensures shape { (neg : Bool) → result ≡ Some neg → normal weights.now (k + 1) i }
+    ensures exact {
+        (neg : Bool) → result ≡ Some neg →
+        signed neg (low out.new (2 * s + k + 1)) ≡
+        (cell weights.now (k + 1) i *ℤ cell scales.now (s + 1) x) *ℤ cell scales.now (s + 1) y
+    }
+{
+    let Some((p,u)) = read_arg(scales,s+1,x,b) else { return None; };
+    let Some((q,v)) = read_arg(scales,s+1,y,c) else { return None; };
+    let Some((r,h)) = read_arg(weights,k+1,i,a) else { return None; };
+    multiply(b,u,c,v,pair);
+    multiply(pair,u+v,a,h,out);
+    pad(out,u+v+h,2*s+k+1);
+    Some((p != q) != r)
+}
+
+// Recover the row immediately before term i. A successful reverse
+// step gives the original forward equation, including the old slot's
+// canonical sign. Other slots are unchanged in either direction.
+pub fn remove_term(scales: &[u32], weights: &[u32], s: usize, k: usize, i: usize,
+                   x: usize, y: usize, z: usize, out: &mut [u32], a: &mut [u32;128],
+                   b: &mut [u32;64], c: &mut [u32;64], d: &mut [u32;128], product: &mut [u32;128]) -> bool
+    requires { 1 ≤ s × 1 ≤ k × 2 * s + k ≤ 127 }
+    ensures size { length out.old ≡ length out.new }
+    ensures weight { result ≡ true → normal weights.now (k + 1) i }
+    ensures shape { result ≡ true → normal out.old (2 * s + k + 2) z }
+    ensures outside { result ≡ true → frame out.old out.new (2 * s + k + 2) z }
+    ensures value {
+        result ≡ true →
+        cell out.old (2 * s + k + 2) z ≡ cell out.new (2 * s + k + 2) z +ℤ
+        ((cell weights.now (k + 1) i *ℤ cell scales.now (s + 1) x) *ℤ cell scales.now (s + 1) y)
+    }
+{
+    let Some(negative) = reverse_product(scales,weights,s,k,i,x,y,product,a,b,c,d) else { return false; };
+    accumulate(out,2*s+k+2,z,product,!negative,a,d)
+}

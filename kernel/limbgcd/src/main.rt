@@ -1,0 +1,1004 @@
+#![total]
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_or };
+ghost { from Prim.Native.Nat use ◌%◌ };
+
+// One subtraction of a digit product. Biasing by B*(B-1) keeps
+// every intermediate between 0 and B²-1, including the final borrow.
+fn digit(x: u32, y: u32, q: u32, borrow: u32) -> (u32, u32)
+    ensures { x + specs.radix * result.1 ≡ y * q + borrow + result.0 }
+{
+    let p = (y as u64) * (q as u64);
+    let z = (x as u64) + 18446744069414584320 - p - (borrow as u64);
+    ((z % 4294967296) as u32, (4294967295 - z / 4294967296) as u32)
+}
+
+fn trim(a: &[u32], n: usize) -> usize
+    requires { n ≤ length a.now }
+    ensures size { result ≤ n }
+    ensures same { specs.low a.now result ≡ specs.low a.now n }
+    ensures top { 0 < result → 0 < get_or a.now (result - 1) 0 }
+{
+    let mut i = n;
+    while i > 0 {
+        if a[i - 1] != 0 { return i; }
+        i -= 1;
+    }
+    0
+}
+
+fn bounded(a: &[u32], n: usize)
+    requires { n ≤ length a.now }
+    ensures { specs.low a.now n < specs.power n }
+{}
+
+// Both operands have the same effective length. Stop at the first
+// unequal pair of high words, without scanning the rest of the vector.
+fn ge(a: &[u32], b: &[u32], n: usize) -> bool
+    requires { n ≤ length a.now × n ≤ length b.now }
+    ensures { result ≡ true ↔ specs.low b.now n ≤ specs.low a.now n }
+{
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let x = a[i];
+        let y = b[i];
+        bounded(a, i);
+        bounded(b, i);
+        if x != y { return x > y; }
+    }
+    true
+}
+
+fn block(a: &mut [u32], b: &[u32], m: usize, shift: usize, q: u32) -> u32
+    requires { m + shift ≤ length a.old × m ≤ length b.now }
+    ensures change {
+        specs.low a.old (m + shift) + specs.power (m + shift) * result
+        ≡ specs.low a.new (m + shift) + specs.power shift * q * specs.low b.now m
+    }
+    ensures higher {
+        get_or a.new (m + shift) 0 ≡ get_or a.old (m + shift) 0
+    }
+{
+    let mut i = 0usize;
+    let mut borrow = 0u32;
+    while i < m {
+        let j = i + shift;
+        let (x, carry) = digit(a[j], b[i], q, borrow);
+        a[j] = x;
+        borrow = carry;
+        i += 1;
+    }
+    borrow
+}
+
+fn subtract(a: &mut [u32], n: usize, b: &[u32], m: usize, shift: usize, q: u32)
+    requires size {
+        m + shift ≤ n × n ≤ m + shift + 1 × n ≤ length a.old × m ≤ length b.now
+    }
+    requires fits {
+        specs.power shift * q * specs.low b.now m ≤ specs.low a.old n
+    }
+    ensures change {
+        specs.low a.old n ≡ specs.low a.new n + specs.power shift * q * specs.low b.now m
+    }
+{
+    let end = m + shift;
+    let c = block(a, b, m, shift, q);
+    bounded(a, end);
+    if end < n {
+        a[end] -= c;
+    }
+}
+
+fn estimate(raw: u64, y: u32) -> u32
+    requires { y < raw × raw < specs.radix * (y + 1) }
+    ensures positive { 0 < result }
+    ensures safe { result * (y + 1) ≤ raw }
+{
+    (raw / ((y as u64) + 1)) as u32
+}
+
+// Choose a nonzero lower bound on the quotient. Align the top words
+// directly when x > y. Otherwise shift the product one word less so
+// that x*B / (y+1) is positive and still fits one digit.
+fn amount(a: &[u32], n: usize, b: &[u32], m: usize) -> (usize, u32)
+    requires size { 0 < m × m ≤ n × n ≤ length a.now × m ≤ length b.now }
+    requires top { 0 < get_or a.now (n - 1) 0 × 0 < get_or b.now (m - 1) 0 }
+    requires tie { n ≡ m → specs.low b.now m ≤ specs.low a.now n }
+    ensures align { m + result.0 ≤ n × n ≤ m + result.0 + 1 }
+    ensures positive { 0 < result.1 }
+    ensures fits {
+        specs.power result.0 * result.1 * specs.low b.now m ≤ specs.low a.now n
+    }
+{
+    let x = a[n - 1];
+    let y = b[m - 1];
+    bounded(b, m - 1);
+    if x > y {
+        return (n - m, estimate(x as u64, y));
+    }
+    if n > m {
+        return (n - m - 1, estimate((x as u64) * 4294967296, y));
+    }
+    (0, 1)
+}
+
+fn reduce(a: &mut [u32], n: usize, b: &[u32], m: usize) -> (usize, u32)
+    requires size { 0 < m × m ≤ n × n ≤ length a.old × m ≤ length b.now }
+    requires top { 0 < get_or a.old (n - 1) 0 × 0 < get_or b.now (m - 1) 0 }
+    requires tie { n ≡ m → specs.low b.now m ≤ specs.low a.old n }
+    ensures decrease { specs.low a.new n < specs.low a.old n }
+    ensures same {
+        specs.common (specs.low a.new n) (specs.low b.now m)
+        ≡ specs.common (specs.low a.old n) (specs.low b.now m)
+    }
+    ensures changed {
+        specs.low a.old n ≡ specs.low a.new n + specs.power result.0 * result.1 * specs.low b.now m
+    }
+    ensures shifted { m + result.0 ≤ n }
+{
+    // The exact single-word quotient needs no estimate or digit loop.
+    if n == 1 {
+        let x = a[0];
+        let y = b[0];
+        a[0] = x % y;
+        return (0, x / y);
+    }
+    let (shift, q) = amount(a, n, b, m);
+    subtract(a, n, b, m, shift, q);
+    (shift, q)
+}
+
+// A Lehmer batch operates on the top two words of equal-width inputs.
+// U,V are the positive and negative entries of the active row. The
+// uncertainty of the omitted suffix is bounded by the negative entry.
+// Reject a quotient that could turn the exact difference negative.
+fn advance(x: u64, y: u64, u: u32, v: u32, w: u32, z: u32) -> (u64, u32, u32, u32)
+    requires order { 0 < y × y ≤ x × v ≤ x }
+    requires small { u < 2147483648 × v < 2147483648 × w < 2147483648 × z < 2147483648 }
+    ensures size { result.1 < 2147483648 × result.2 < 2147483648 }
+    ensures high { result.2 ≤ result.0 }
+    ensures smaller { result.3 ≢ 0 → result.0 < x }
+    ensures step {
+        result.0 + result.3 * y ≡ x ×
+        result.1 ≡ u + result.3 * w × result.2 ≡ v + result.3 * z
+    }
+{
+    let k = x / y;
+    if k >= 2147483648 { return (x, u, v, 0); }
+    let p = (u as u64) + k * (w as u64);
+    let q = (v as u64) + k * (z as u64);
+    let next = x % y;
+    if p >= 2147483648 || q >= 2147483648 || next < q { return (x, u, v, 0); }
+    (next, p as u32, q as u32, k as u32)
+}
+
+// [u,-v; -w,z] starts at the identity. Adding a positive multiple
+// of the opposite negative row preserves determinant one.
+fn plan(left: u64, right: u64) -> (u32, u32, u32, u32)
+    ensures small { result.0 < 2147483648 × result.1 < 2147483648 × result.2 < 2147483648 × result.3 < 2147483648 }
+    ensures safe { specs.safe left right result.0 result.1 result.2 result.3 }
+{
+    let mut x = left;
+    let mut y = right;
+    let mut u = 1u32;
+    let mut v = 0u32;
+    let mut w = 0u32;
+    let mut z = 1u32;
+    'batch: loop {
+        if x >= y {
+            if y == 0 { return (u, v, w, z); }
+            let (next, p, q, k) = advance(x, y, u, v, w, z);
+            if k == 0 { return (u, v, w, z); }
+            x = next;
+            u = p;
+            v = q;
+        } else {
+            if x == 0 { return (u, v, w, z); }
+            let (next, p, q, k) = advance(y, x, z, w, v, u);
+            if k == 0 { return (u, v, w, z); }
+            y = next;
+            z = p;
+            w = q;
+        }
+    }
+}
+
+// Bias the carry by H=2^31. H*(B-1) cancels the incoming bias
+// and supplies it to the next digit, where B=2^32.
+fn combine(x: u32, y: u32, u: u32, v: u32, carry: u32) -> (u32, u32)
+    requires { u < 2147483648 × v < 2147483648 }
+    ensures {
+        u * x + carry + 9223372034707292160
+          ≡ v * y + result.0 + specs.radix * result.1
+    }
+{
+    let word = (u as u64) * (x as u64) + (carry as u64) + 9223372034707292160
+             - (v as u64) * (y as u64);
+    ((word % 4294967296) as u32, (word / 4294967296) as u32)
+}
+
+fn apply(a: &mut [u32], b: &mut [u32], n: usize, u: u32, v: u32, w: u32, z: u32)
+    requires size { n ≤ length a.old × n ≤ length b.old }
+    requires small { u < 2147483648 × v < 2147483648 × w < 2147483648 × z < 2147483648 }
+    requires good { specs.good (specs.low a.old n) (specs.low b.old n) u v w z }
+    ensures decrease { specs.low a.new n < specs.low a.old n × specs.low b.new n < specs.low b.old n }
+    ensures same {
+        specs.common (specs.low a.new n) (specs.low b.new n)
+        ≡ specs.common (specs.low a.old n) (specs.low b.old n)
+    }
+    ensures exact {
+        specs.Change (specs.low a.old n) (specs.low b.old n) (specs.low a.new n) (specs.low b.new n) u v w z
+    }
+{
+    bounded(a, n);
+    bounded(b, n);
+    let mut i = 0usize;
+    let mut c = 2147483648u32;
+    let mut d = 2147483648u32;
+    while i < n {
+        let x = a[i];
+        let y = b[i];
+        let (l, nc) = combine(x, y, u, v, c);
+        let (r, nd) = combine(y, x, z, w, d);
+        a[i] = l;
+        b[i] = r;
+        c = nc;
+        d = nd;
+        i += 1;
+    }
+    bounded(a, n);
+    bounded(b, n);
+}
+
+fn leading(a: &[u32], n: usize) -> u64
+    requires { 1 ≤ n × n ≤ length a.now }
+    ensures range {
+        specs.power (n - 2) * result ≤ specs.low a.now n ×
+        specs.low a.now n < specs.power (n - 2) * (result + 1)
+    }
+{
+    if n == 1 { return a[0] as u64; }
+    bounded(a, n - 2);
+    (a[n - 1] as u64) * 4294967296 + (a[n - 2] as u64)
+}
+
+// If the high windows cannot certify a two-sided batch, retain the
+// single safe subtraction. This includes equal or nearly equal limbs.
+fn pair(a: &mut [u32], b: &mut [u32], n: usize) -> (u32, u32, u32, u32)
+    requires size { 1 ≤ n × n ≤ length a.old × n ≤ length b.old }
+    requires top { 0 < get_or a.old (n - 1) 0 × 0 < get_or b.old (n - 1) 0 }
+    ensures sums { result.0 + result.1 ≤ 4294967296 × result.2 + result.3 ≤ 4294967296 }
+    ensures shorter {
+        specs.low a.new n + specs.low b.new n < specs.low a.old n + specs.low b.old n
+    }
+    ensures same {
+        specs.common (specs.low a.new n) (specs.low b.new n)
+        ≡ specs.common (specs.low a.old n) (specs.low b.old n)
+    }
+    ensures exact {
+        specs.Change (specs.low a.old n) (specs.low b.old n) (specs.low a.new n) (specs.low b.new n)
+          result.0 result.1 result.2 result.3
+    }
+{
+    let left = leading(a, n);
+    let right = leading(b, n);
+    let (u, v, w, z) = plan(left, right);
+    if v > 0 && w > 0 {
+        apply(a, b, n, u, v, w, z);
+        (u, v, w, z)
+    } else if ge(a, b, n) {
+        let (_, q) = reduce(a, n, b, n);
+        (1, q, 0, 1)
+    } else {
+        let (_, q) = reduce(b, n, a, n);
+        (1, 0, q, 1)
+    }
+}
+
+// Once the shorter operand is a single word, reduce the longer one
+// with a single high-to-low sweep. Subsequent iterations read only a[0].
+fn modulo(a: &mut [u32], n: usize, b: &[u32], c: &mut [u32], d: &[u32], nc: usize, nd: usize) -> usize
+    requires width { length c.old ≡ 4096 × length d.now ≡ 4096 × nc ≤ 4096 × nd ≤ 4096 }
+    ensures used { result ≤ 4096 }
+    requires shape { 1 < n × n ≤ length a.old × 1 ≤ length b.now }
+    requires top { 0 < get_or a.old (n - 1) 0 × 0 < get_or b.now 0 0 }
+    ensures decrease { specs.low a.new 1 < specs.low a.old n }
+    ensures same {
+        specs.common (specs.low a.new 1) (specs.low b.now 1)
+        ≡ specs.common (specs.low a.old n) (specs.low b.now 1)
+    }
+    ensures update {
+        n ≤ length c.old → specs.Progress c.old c.new nc result (specs.low d.now nd)
+          (specs.low a.old n) (specs.low a.new 1) (specs.low b.now 1)
+    }
+{
+    let mut top = nc;
+    let count = trim(d, nd);
+    let y = b[0] as u64;
+    let mut i = n;
+    let mut r = 0u64;
+    while i > 0 {
+        i -= 1;
+        let x = r * 4294967296 + (a[i] as u64);
+        r = x % y;
+        let q = (x / y) as u32;
+        top = add_shift(c, d, top, count, i, q);
+    }
+    a[0] = r as u32;
+    top
+}
+
+// Track one column of the transformation, as nonnegative magnitudes.
+// In the input order the live rows have coefficients (c,-d) on the
+// first input. For a longer second operand track (-c,d) on that input.
+fn compose(c: &mut [u32], d: &mut [u32], len: usize, u: u32, v: u32, w: u32, z: u32) -> usize
+    requires size { length c.old ≡ 4096 × length d.old ≡ 4096 × len ≤ 4096 }
+    requires sums { u + v ≤ 4294967296 × w + z ≤ 4294967296 }
+    ensures { result ≤ 4096 }
+    ensures first {
+        specs.Clear c.old len → specs.Store c.new result (u * specs.low c.old len + v * specs.low d.old len)
+    }
+    ensures second {
+        specs.Clear d.old len → specs.Store d.new result (w * specs.low c.old len + z * specs.low d.old len)
+    }
+{
+    let mut l = 0u64;
+    let mut r = 0u64;
+    let mut i = 0usize;
+    while i < len {
+        let x = c[i] as u64;
+        let y = d[i] as u64;
+        let a = (u as u64) * x + (v as u64) * y + l;
+        let b = (w as u64) * x + (z as u64) * y + r;
+        c[i] = (a % 4294967296) as u32;
+        d[i] = (b % 4294967296) as u32;
+        l = a / 4294967296;
+        r = b / 4294967296;
+        i += 1;
+    }
+    if len < 4096 && (l > 0 || r > 0) {
+        c[len] = l as u32;
+        d[len] = r as u32;
+        return len + 1;
+    }
+    len
+}
+
+fn add_shift(c: &mut [u32], d: &[u32], nc: usize, nd: usize, shift: usize, q: u32) -> usize
+    requires size { length c.old ≡ 4096 × length d.now ≡ 4096 × nc ≤ 4096 × nd ≤ 4096 }
+    ensures { result ≤ 4096 }
+    ensures exact {
+        shift < length c.old → specs.Clear c.old nc → specs.Store c.new result
+          (specs.value c.old + specs.power shift * q * specs.low d.now nd)
+    }
+{
+    if nd == 0 || shift >= 4096 || q == 0 { return nc; }
+    let mut carry = 0u64;
+    let mut i = 0usize;
+    while i < nd && i + shift < 4096 {
+        let j = i + shift;
+        let t = (d[i] as u64) * (q as u64) + (c[j] as u64) + carry;
+        c[j] = (t % 4294967296) as u32;
+        carry = t / 4294967296;
+        i += 1;
+    }
+    let mut j = i + shift;
+    while carry > 0 && j < 4096 {
+        let t = (c[j] as u64) + carry;
+        c[j] = (t % 4294967296) as u32;
+        carry = t / 4294967296;
+        j += 1;
+    }
+    if j > nc { j } else { nc }
+}
+
+fn witness(out: &mut [u32], co: &[u32])
+    requires { length out.old ≤ length co.now }
+    ensures exact { specs.value out.new ≡ specs.low co.now (length out.old) }
+{
+    let mut i = 0usize;
+    while i < out.len() {
+        out[i] = co[i];
+        i += 1;
+    }
+}
+
+// In-place on the magnitudes. The result selects buffer 1 or 2 and
+// returns its active little-endian length, including zero for gcd(0,0).
+// All unused words are scratch. Every successful step subtracts a positive
+// multiple and leaves the gcd unchanged, so no iteration cap is needed.
+pub fn full_gcd(a: &mut [u32], b: &mut [u32]) -> (u32, usize)
+    ensures valid { result.0 ≢ 0 ↔ specs.full_sized a.old b.old }
+    ensures code { result.0 ≤ 2 }
+    ensures zero { specs.value a.old ≡ 0 → specs.value b.old ≡ 0 → result.1 ≡ 0 }
+    ensures normalized_left {
+        result.0 ≡ 1 → 0 < result.1 → 0 < get_or a.new (result.1 - 1) 0
+    }
+    ensures normalized_right {
+        result.0 ≡ 2 → 0 < result.1 → 0 < get_or b.new (result.1 - 1) 0
+    }
+    ensures left {
+        result.0 ≡ 1 → result.1 ≤ length a.new × specs.low a.new result.1 < specs.power result.1 ×
+        specs.low a.new result.1 ≡ specs.common (specs.value a.old) (specs.value b.old)
+    }
+    ensures right {
+        result.0 ≡ 2 → result.1 ≤ length b.new × specs.low b.new result.1 < specs.power result.1 ×
+        specs.low b.new result.1 ≡ specs.common (specs.value a.old) (specs.value b.old)
+    }
+    ensures left_witness {
+        result.0 ≡ 1 → specs.Receipt a.old b.old 1 (specs.low a.new result.1) (specs.value b.new)
+    }
+    ensures right_witness {
+        result.0 ≡ 2 → specs.Receipt a.old b.old 2 (specs.low b.new result.1) (specs.value a.new)
+    }
+{
+    if a.len() == 0 || a.len() > 4096 || a.len() != b.len() { return (0, 0); }
+    let mut n = trim(a, a.len());
+    let mut m = trim(b, b.len());
+    let mut c = [0u32; 4096];
+    let mut d = [0u32; 4096];
+    if n < m { d[0] = 1; } else { c[0] = 1; }
+    let mut nc = 1usize;
+    let mut nd = 1usize;
+    'run: loop {
+        n = trim(a, n);
+        m = trim(b, m);
+        if n == 0 { bounded(b, m); witness(a, &d); return (2, m); }
+        if m == 0 { bounded(a, n); witness(b, &c); return (1, n); }
+        if n > 1 && m == 1 {
+            nc = modulo(a, n, b, &mut c, &d, nc, nd);
+            n = 1;
+        } else if m > 1 && n == 1 {
+            nd = modulo(b, m, a, &mut d, &c, nd, nc);
+            m = 1;
+        } else if n == m {
+            let (u, v, w, z) = pair(a, b, n);
+            if v == 0 {
+                nd = add_shift(&mut d, &c, nd, nc, 0, w);
+            } else if w == 0 {
+                nc = add_shift(&mut c, &d, nc, nd, 0, v);
+            } else {
+                let active = if nc > nd { nc } else { nd };
+                nc = compose(&mut c, &mut d, active, u, v, w, z);
+                nd = nc;
+            }
+        } else if n > m || (n == m && ge(a, b, n)) {
+            let (shift, q) = reduce(a, n, b, m);
+            nc = add_shift(&mut c, &d, nc, nd, shift, q);
+        } else {
+            let (shift, q) = reduce(b, m, a, n);
+            nd = add_shift(&mut d, &c, nd, nc, shift, q);
+        }
+    }
+}
+
+pub fn limb_gcd(a: &mut [u32], b: &mut [u32]) -> (u32, usize)
+    ensures valid { result.0 ≢ 0 ↔ specs.sized a.old b.old }
+    ensures code { result.0 ≤ 2 }
+    ensures zero { specs.value a.old ≡ 0 → specs.value b.old ≡ 0 → result.1 ≡ 0 }
+    ensures normalized_left {
+        result.0 ≡ 1 → 0 < result.1 → 0 < get_or a.new (result.1 - 1) 0
+    }
+    ensures normalized_right {
+        result.0 ≡ 2 → 0 < result.1 → 0 < get_or b.new (result.1 - 1) 0
+    }
+    ensures left {
+        result.0 ≡ 1 → result.1 ≤ length a.new × specs.low a.new result.1 < specs.power result.1 ×
+        specs.low a.new result.1 ≡ specs.common (specs.value a.old) (specs.value b.old)
+    }
+    ensures right {
+        result.0 ≡ 2 → result.1 ≤ length b.new × specs.low b.new result.1 < specs.power result.1 ×
+        specs.low b.new result.1 ≡ specs.common (specs.value a.old) (specs.value b.old)
+    }
+    ensures left_witness {
+        result.0 ≡ 1 → specs.Receipt a.old b.old 1 (specs.low a.new result.1) (specs.value b.new)
+    }
+    ensures right_witness {
+        result.0 ≡ 2 → specs.Receipt a.old b.old 2 (specs.low b.new result.1) (specs.value a.new)
+    }
+{
+    if a.len() > 512 { return (0, 0); }
+    full_gcd(a, b)
+}
+
+// Complete one Euclidean step. The digit reductions are internal and
+// do not debit the source budget, even for a multiword quotient.
+fn ordered_mod(a: &mut [u32], n: usize, b: &[u32], m: usize) -> usize
+    requires shape { n ≤ length a.old × m ≤ length b.now × 0 < m }
+    requires top { 0 < get_or b.now (m - 1) 0 }
+    ensures size { result ≤ n }
+    ensures high { 0 < result → 0 < get_or a.new (result - 1) 0 }
+    ensures exact { specs.low a.new result ≡ specs.low a.old n % specs.low b.now m }
+{
+    let mut k = n;
+    'digits: loop {
+        let i = trim(a,k);
+        if i < m { bounded(a,i); return i; }
+        if i == m && !ge(a,b,i) { return i; }
+        reduce(a,i,b,m);
+        k = i;
+    }
+}
+
+// Replay a divisibility certificate on its own scratch, including residuals
+// as wide as two full products. There is no quotient budget in a replay.
+// A zero divisor is rejected even if the dividend also vanishes.
+pub fn audit_multiple(a: &mut [u32], b: &[u32]) -> bool
+    ensures valid {
+        result ≡ true ↔ (0 < specs.value b.now × specs.value a.old % specs.value b.now ≡ 0)
+    }
+{
+    let m = trim(b,b.len());
+    if m == 0 { return false; }
+    let r = ordered_mod(a,a.len(),b,m);
+    r == 0
+}
+
+// Mutating alternate buffers avoids copying either wide remainder.
+// The counter returned is zero exactly when the terminal test did not fit.
+pub fn ordered_credit(a: &mut [u32], b: &mut [u32], fuel: usize) -> (usize,u32,usize)
+    ensures correct {
+        fuel ≤ 4095 → result.0 ≡ specs.credit fuel (specs.value a.old) (specs.value b.old)
+    }
+    ensures bound { result.0 ≤ 4096 }
+    ensures chosen { fuel ≤ 4095 → 1 ≤ result.1 × result.1 ≤ 2 }
+    ensures left {
+        result.1 ≡ 1 → result.2 ≤ length a.new ×
+        specs.low a.new result.2 ≡ specs.probe fuel (specs.value a.old) (specs.value b.old)
+    }
+    ensures right {
+        result.1 ≡ 2 → result.2 ≤ length b.new ×
+        specs.low b.new result.2 ≡ specs.probe fuel (specs.value a.old) (specs.value b.old)
+    }
+{
+    if fuel > 4095 { return (0,0,0); }
+    let mut left = fuel;
+    let mut n = a.len();
+    let mut m = trim(b,b.len());
+    'pairs: loop {
+        if m == 0 { return (left + 1,1,n); }
+        if left == 0 { return (0,2,m); }
+        n = ordered_mod(a,n,b,m);
+        left -= 1;
+        if n == 0 { return (left + 1,2,m); }
+        if left == 0 { return (0,1,n); }
+        m = ordered_mod(b,m,a,n);
+        left -= 1;
+    }
+}
+
+// Check exactly the claimed number of ordered divisions without relying
+// on the accelerated quotient plan, the ordinary division adapter or GCD.
+pub fn audit_span(a: &mut [u32], b: &mut [u32], fuel: usize) -> (u32,usize,usize)
+    ensures dims { result.1 ≤ length a.new × result.2 ≤ length b.new }
+    ensures even {
+        result.0 ≡ 1 → specs.span fuel (specs.value a.old) (specs.value b.old) ≡
+            (specs.low a.new result.1, specs.low b.new result.2)
+    }
+    ensures odd {
+        result.0 ≡ 2 → specs.span fuel (specs.value a.old) (specs.value b.old) ≡
+            (specs.low b.new result.2, specs.low a.new result.1)
+    }
+    ensures even_credit {
+        result.0 ≡ 1 → specs.Remaining fuel (specs.value a.old) (specs.value b.old)
+            (specs.low a.new result.1) (specs.low b.new result.2)
+    }
+    ensures odd_credit {
+        result.0 ≡ 2 → specs.Remaining fuel (specs.value a.old) (specs.value b.old)
+            (specs.low b.new result.2) (specs.low a.new result.1)
+    }
+{
+    if fuel > 20576 { return (0,0,0); }
+    let mut left = fuel;
+    let mut n = a.len();
+    let mut m = trim(b,b.len());
+    'pairs: loop {
+        if left == 0 { return (1,n,m); }
+        if m == 0 { return (0,0,0); }
+        n = ordered_mod(a,n,b,m);
+        left -= 1;
+        if left == 0 { return (2,n,m); }
+        if n == 0 { return (0,0,0); }
+        m = ordered_mod(b,m,a,n);
+        left -= 1;
+    }
+}
+
+fn main() -> u8 {
+    if audit_span(&mut [8], &mut [5], 3).0 != 2 { return 71; }
+    if audit_span(&mut [8], &mut [5], 4).0 != 1 { return 72; }
+    if audit_span(&mut [8], &mut [5], 5).0 != 0 { return 73; }
+    if !audit_multiple(&mut [18u32, 0], &[6, 0]) { return 58; }
+    if audit_multiple(&mut [19u32], &[6]) || audit_multiple(&mut [0], &[0]) { return 59; }
+    if ordered_credit(&mut [8u32],&mut [5u32],4).0 != 1 { return 56; }
+    if ordered_credit(&mut [5u32],&mut [8u32],4).0 != 0 { return 57; }
+    let mut w = [0u32;2];
+    if audit_gcd(&[18,0], &[48,0], &[6,0], &[3], &mut w, true) != 1 { return 60; }
+    if audit_gcd(&[18,0], &[48,0], &[6,0], &[5], &mut w, false) != 1 { return 61; }
+    if audit_gcd(&[18,0], &[48,0], &[2,0], &[3], &mut w, true) != 3 { return 62; }
+    if audit_gcd(&[18,0], &[48,0], &[5,0], &[3], &mut w, true) != 2 { return 63; }
+    let (x, carry) = digit(0, 4294967295, 4294967295, 4294967295);
+    assert!(x == 0 && carry == 4294967295);
+    let mut a = [0u32, 6];
+    let mut b = [0u32, 9];
+    let (side, n) = limb_gcd(&mut a, &mut b);
+    assert!(side > 0 && n == 2);
+    if side == 1 { assert!(a[0] == 0 && a[1] == 3); }
+    else { assert!(b[0] == 0 && b[1] == 3); }
+    assert!(limb_gcd(&mut [0], &mut [0]).1 == 0);
+    assert!(limb_gcd(&mut [1, 0], &mut [2]).0 == 0);
+    let mut g = [30u32, 0];
+    let mut tmp = [49u32, 99];
+    if limb_content(&[18,0,10,0,3,0,0,0], &mut g, &mut tmp, 4) != 3 { return 1; }
+    if g[0] != 1 || g[1] != 0 { return 2; }
+    g[0] = 30;
+    if limb_content(&[18,0,10,0], &mut g, &mut tmp, 2) != 0 { return 3; }
+    let mut ds = [0u32;69];
+    ds[0] = 6; ds[23] = 10; ds[46] = 15;
+    let mut out = [17u32;23];
+    if !limb_grid(&ds,&mut out,3) { return 4; }
+    if out[0] != 30 || out[22] != 0 { return 5; }
+    if !audit_grid(&ds,&out,3) { return 6; }
+    out[0] = 60;
+    if audit_grid(&ds,&out,3) { return 7; }
+    out[0] = 15;
+    if audit_grid(&ds,&out,3) { return 8; }
+    0
+}
+
+// Only the first k words of the result side belong to g.
+// Clear any old high words before the next full-width pair.
+fn clear_tail(a: &mut [u32], k: usize)
+    requires { k ≤ length a.old }
+    ensures { specs.value a.new ≡ specs.low a.old k }
+{
+    let mut i = k;
+    while i < a.len() {
+        a[i] = 0;
+        i += 1;
+    }
+}
+
+// Single-word divisor sweep for the tuple fold. Its quotient digits
+// are not used in an extended-gcd transformation.
+fn remainder(a: &mut [u32], n: usize, b: &[u32])
+    requires shape { 1 < n × n ≤ length a.old × 1 ≤ length b.now }
+    requires top { 0 < get_or a.old (n - 1) 0 × 0 < get_or b.now 0 0 }
+    ensures decrease { specs.low a.new 1 < specs.low a.old n }
+    ensures same {
+        specs.common (specs.low a.new 1) (specs.low b.now 1)
+        ≡ specs.common (specs.low a.old n) (specs.low b.now 1)
+    }
+{
+    let y = b[0] as u64;
+    let mut i = n;
+    let mut r = 0u64;
+    while i > 0 {
+        i -= 1;
+        let x = r * 4294967296 + (a[i] as u64);
+        r = x % y;
+    }
+    a[0] = r as u32;
+}
+
+fn incorporate(g: &mut [u32], tmp: &mut [u32], x: &[u32])
+    requires {
+        0 < length g.old × length g.old ≤ 40 × length g.old ≡ length tmp.old
+        × length g.old ≡ length x.now
+    }
+    ensures { specs.value g.new ≡ specs.common (specs.value g.old) (specs.value x.now) }
+{
+    witness(tmp,x);
+    // The tuple receipt needs only the gcd. Use the same certified
+    // descent as limb_gcd without materializing a Bézout column.
+    let mut n = g.len();
+    let mut m = tmp.len();
+    'fold: loop {
+        n = trim(g,n);
+        m = trim(tmp,m);
+        if m == 0 { clear_tail(g,n); return; }
+        if n == 0 {
+            clear_tail(tmp,m);
+            witness(g,tmp);
+            return;
+        }
+        if m == 1 && n > 1 {
+            remainder(g,n,tmp);
+            n = 1;
+        } else if n == 1 && m > 1 {
+            remainder(tmp,m,g);
+            m = 1;
+        } else if n == m {
+            pair(g,tmp,n);
+        } else if n > m {
+            reduce(g,n,tmp,m);
+        } else {
+            reduce(tmp,m,g,n);
+        }
+    }
+}
+
+// g initially holds the common denominator. The first prefix whose
+// gcd is one certifies the entire tuple, independently of all suffixes.
+// Zero is never an accepting receipt.
+pub fn limb_content(xs: &[u32], g: &mut [u32], tmp: &mut [u32], n: usize) -> usize
+    ensures {
+        result ≢ 0 → specs.Primitive xs.now g.old tmp.old n result g.new
+    }
+{
+    let w = g.len();
+    if w == 0 || w > 40 || tmp.len() != w || n == 0 || n > 96 || xs.len() != n*w { return 0; }
+    let mut i = 0usize;
+    while i < n {
+        let x = xs.split_at(i*w).1.split_at(w).0;
+        incorporate(g,tmp,x);
+        i += 1;
+        if trim(g,w) == 1 && g[0] == 1 { return i; }
+    }
+    0
+}
+
+// Accumulate one positive quotient digit directly into the next common
+// denominator. Nothing may be silently truncated at the top of a slot.
+fn grid_add(c: &mut [u32], d: &[u32], shift: usize, q: u32) -> bool
+    requires { length c.old ≡ length d.now × shift < length c.old × 0 < q }
+    ensures sum { result ≡ true → specs.value c.new ≡ specs.value c.old + specs.power shift * q * specs.value d.now }
+    ensures overflow { result ≡ false → specs.power (length c.old) ≤ specs.value c.old + specs.power shift * q * specs.value d.now }
+{
+    let n = c.len() - shift;
+    if trim(d, d.len()) > n { return false; }
+    let mut carry = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        let j = i + shift;
+        let t = (d[i] as u64) * (q as u64) + (c[j] as u64) + carry;
+        c[j] = (t % 4294967296) as u32;
+        carry = t / 4294967296;
+        i += 1;
+    }
+    carry == 0
+}
+
+// Divide x by g using certified lower bounds on shifted quotient
+// digits. Each subtraction adds the same multiple of d to the answer.
+fn grid_scale(out: &mut [u32], d: &[u32], x: &[u32], g: &[u32]) -> bool
+    requires width { length out.old ≡ 23 × length d.now ≡ 23 × length x.now ≡ 23 × length g.now ≡ 23 }
+    requires factor { 0 < specs.value d.now × 0 < specs.value x.now × specs.value g.now ≡ specs.common (specs.value d.now) (specs.value x.now) }
+    ensures sum { result ≡ true → specs.value out.new ≡ specs.merge (specs.value d.now) (specs.value x.now) }
+    ensures overflow { result ≡ false → specs.power 23 ≤ specs.merge (specs.value d.now) (specs.value x.now) }
+{
+    clear_tail(out,0);
+    let mut r = [0u32;23];
+    witness(&mut r,x);
+    let m = trim(g,g.len());
+    if m == 0 { return false; }
+    bounded(g,m);
+    let mut n = 23usize;
+    'divide: loop {
+        n = trim(&r,n);
+        if n == 0 { return true; }
+        bounded(&r,n);
+        if n < m { return false; }
+        if n == m && !ge(&r,g,n) { return false; }
+        let (shift,q) = reduce(&mut r,n,g,m);
+        if !grid_add(out,d,shift,q) { return false; }
+    }
+}
+
+fn grid_step(d: &mut [u32], x: &[u32]) -> bool
+    requires width { length d.old ≡ 23 × length x.now ≡ 23 }
+    requires prior { 0 < specs.value d.old }
+    ensures sum { result ≡ true → (0 < specs.value x.now) × (specs.value d.new ≡ specs.merge (specs.value d.old) (specs.value x.now)) }
+    ensures overflow { result ≡ false → (specs.value x.now ≡ 0) ⊎ (specs.power 23 ≤ specs.merge (specs.value d.old) (specs.value x.now)) }
+{
+    let n = trim(x,x.len());
+    if n == 0 { return false; }
+    if n == 1 && x[0] == 1 { return true; }
+    let mut g = [0u32;23];
+    let mut tmp = [0u32;23];
+    witness(&mut g,d);
+    incorporate(&mut g,&mut tmp,x);
+    if ge(&g,x,23) { return true; }
+    if ge(&g,d,23) { witness(d,x); return true; }
+    witness(&mut tmp,d);
+    grid_scale(d,&tmp,x,&g)
+}
+
+pub fn limb_grid(xs: &[u32], out: &mut [u32], n: usize) -> bool
+    ensures valid { result ≡ true ↔ specs.Admissible xs.now out.old n }
+    ensures exact { result ≡ true → specs.value out.new ≡ specs.grid xs.now n }
+{
+    if n == 0 || n > 192 || xs.len() != n*23 || out.len() != 23 { return false; }
+    clear_tail(out,0);
+    out[0] = 1;
+    let mut i = 0usize;
+    while i < n {
+        let x = xs.split_at(i*23).1.split_at(23).0;
+        if !grid_step(out,x) { return false; }
+        bounded(out,23);
+        i += 1;
+    }
+    true
+}
+
+// A one-word divisor permits a single exact high-to-low sweep. The
+// prefix invariant ignores every not-yet-written low output word.
+fn quotient_word(out: &mut [u32], d: &[u32], b: u32) -> bool
+    requires shape { length out.old ≡ length d.now × 0 < b }
+    ensures exact { result ≡ true → specs.value d.now ≡ b * specs.value out.new }
+{
+    let y = b as u64;
+    let mut i = d.len();
+    let mut r = 0u64;
+    while i > 0 {
+        i -= 1;
+        let x = r * 4294967296 + (d[i] as u64);
+        let digit = x / y;
+        out[i] = digit as u32;
+        r = x % y;
+    }
+    r == 0
+}
+
+// Long division adds a single coefficient at the chosen radix
+// position. Stop at the first zero carry, including a carry chain
+// through the top word. On overflow there is no accepted receipt.
+fn quotient_digit(c: &mut [u32], shift: usize, q: u32) -> bool
+    requires { shift < length c.old }
+    ensures sum { result ≡ true → specs.value c.new ≡ specs.value c.old + specs.power shift * q }
+{
+    let mut j = shift;
+    let mut carry = q as u64;
+    while carry > 0 {
+        if j == c.len() { return false; }
+        let t = (c[j] as u64) + carry;
+        c[j] = (t % 4294967296) as u32;
+        carry = t / 4294967296;
+        j += 1;
+    }
+    true
+}
+
+// Check the proposed grid by exact division and primitive content, not
+// by recomputing the generating LCM. The quotient loop carries the
+// conservation law d = b*q + r, with strictly decreasing remainder.
+fn audit_quotient(out: &mut [u32], d: &[u32], b: &[u32]) -> bool
+    requires width { length out.old ≡ 23 × length d.now ≡ 23 × length b.now ≡ 23 }
+    ensures exact {
+        result ≡ true → (0 < specs.value b.now × specs.value d.now ≡ specs.value b.now * specs.value out.new)
+    }
+{
+    let m = trim(b,b.len());
+    if m == 0 { return false; }
+    // The unit divisor is common in scaled LP rows. Keep it in the
+    // reverse content proof, but its exact quotient is just d.
+    if m == 1 && b[0] == 1 {
+        witness(out,d);
+        return true;
+    }
+    if m == 1 { return quotient_word(out,d,b[0]); }
+    clear_tail(out,0);
+    let mut r = [0u32;23];
+    witness(&mut r,d);
+    let mut n = 23usize;
+    'quotient: loop {
+        n = trim(&r,n);
+        if n == 0 { return true; }
+        if n < m { return false; }
+        if n == m && !ge(&r,b,n) { return false; }
+        let (shift,q) = reduce(&mut r,n,b,m);
+        if q == 0 || !quotient_digit(out,shift,q) { return false; }
+    }
+}
+
+// Entries are submitted in reverse order, including duplicates and ones.
+// Do not stop at content one: each remaining divisor still has to divide.
+fn confirm_grid(xs: &[u32], d: &[u32], n: usize) -> bool
+    ensures accepted {
+        result ≡ true → specs.VerifiedGrid xs.now d.now n
+    }
+{
+    if n == 0 || n > 192 || xs.len() != n*23 || d.len() != 23 { return false; }
+    if trim(d,d.len()) == 0 { return false; }
+    let mut g = [0u32;23];
+    let mut tmp = [0u32;23];
+    let mut q = [0u32;23];
+    let mut i = 0usize;
+    while i < n {
+        let b = xs.split_at(i*23).1.split_at(23).0;
+        if !audit_quotient(&mut q,d,b) { return false; }
+        incorporate(&mut g,&mut tmp,&q);
+        i += 1;
+    }
+    trim(&g,23) == 1 && g[0] == 1
+}
+
+// For equal length padded inputs this comparison is independent of
+// leading zeros, which are part of the transport and not of the value.
+fn equal_padded(a: &[u32], b: &[u32]) -> bool
+    requires { length a.now ≡ length b.now }
+    ensures { result ≡ true ↔ specs.value a.now ≡ specs.value b.now }
+{
+    ge(a,b,a.len()) && ge(b,a,a.len())
+}
+
+fn audit_divisor(x: &[u32], g: &[u32], work: &mut [u32]) -> bool
+    requires { length work.old ≡ length x.now }
+    ensures { result ≡ true → specs.Divides (specs.value g.now) (specs.value x.now) }
+{
+    if trim(g,g.len()) == 1 && g[0] == 1 { return true; }
+    witness(work,x);
+    audit_multiple(work,g)
+}
+
+// An independent schoolbook multiply-add. Each nonzero digit adds to
+// a checked, already initialized accumulator. No high digit is lost.
+fn audit_product(work: &mut [u32], x: &[u32], t: &[u32]) -> bool
+    requires shape { length work.old ≡ length x.now × length t.now ≤ length x.now }
+    ensures exact {
+        result ≡ true → specs.value work.new ≡ specs.value work.old + specs.value t.now * specs.value x.now
+    }
+{
+    let mut i = 0usize;
+    while i < t.len() {
+        let q = t[i];
+        if q != 0 && !grid_add(work,x,i,q) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The candidate divides both inputs. Maximality still needs the other
+// direction. A common divisor divides x*t, and divides y, hence divides
+// g if x*t mod y = g (positive), or (x*t+g) mod y = 0 (negative).
+fn audit_bezout(x: &[u32], y: &[u32], g: &[u32], t: &[u32], work: &mut [u32], positive: bool) -> bool
+    requires shape {
+        length x.now ≡ length g.now × length work.old ≡ length x.now × length t.now ≤ length x.now
+    }
+    ensures sound {
+        result ≡ true → specs.Divides (specs.common (specs.value x.now) (specs.value y.now)) (specs.value g.now)
+    }
+{
+    if positive {
+        clear_tail(work,0);
+        if !audit_product(work,x,t) { return false; }
+        let m = trim(y,y.len());
+        if m == 0 { return false; }
+        let k = ordered_mod(work,work.len(),y,m);
+        clear_tail(work,k);
+        return equal_padded(work,g);
+    }
+    witness(work,g);
+    if !audit_product(work,x,t) { return false; }
+    audit_multiple(work,y)
+}
+
+// 1 accepts a greatest common divisor, 2 rejects divisibility or shape,
+// 3 rejects maximality. The scratch has room for the full product plus g.
+pub fn audit_gcd(x: &[u32], y: &[u32], g: &[u32], t: &[u32], work: &mut [u32], positive: bool) -> u32
+    ensures sound {
+        result ≡ 1 → specs.value g.now ≡ specs.common (specs.value x.now) (specs.value y.now)
+    }
+    ensures status { 1 ≤ result × result ≤ 3 }
+{
+    if work.len() != x.len() || x.len() != y.len() || x.len() != g.len() || t.len() > x.len() { return 2; }
+    if trim(g,g.len()) == 0 {
+        if trim(x,x.len()) != 0 || trim(y,y.len()) != 0 { return 2; }
+        return 1;
+    }
+    if !audit_divisor(x,g,work) || !audit_divisor(y,g,work) { return 2; }
+    if equal_padded(x,g) { return 1; }
+    if equal_padded(y,g) { return 1; }
+    if audit_bezout(x,y,g,t,work,positive) { return 1; }
+    3
+}
+
+pub fn audit_grid(xs: &[u32], d: &[u32], n: usize) -> bool
+    ensures least { result ≡ true → specs.Minimum xs.now d.now n }
+    ensures accepted { result ≡ true → specs.VerifiedGrid xs.now d.now n }
+{
+    confirm_grid(xs,d,n)
+}

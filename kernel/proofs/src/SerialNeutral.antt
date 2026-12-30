@@ -1,0 +1,151 @@
+-- A serial converter is only proposed on the current optimal face.
+-- This is a binary64 test on the actual LP rows, including earlier locks.
+-- It does not assert feasibility of a simultaneous set of zero equations.
+use StageControlSpec.Vectors as V
+use StageControlSpec.Control as C
+use ReductionSpec as R
+from RattleIeee.Float use Float, binary64, canonicalize, inf, neg, nan
+from RattleIeee.Compare use eq, lt, ne
+from RattleIeee.Arithmetic use add, mul, div
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌
+from native.Decide use ℕ_discrete
+from native.List use length, get_or
+from std.Bool use Bool, false, true, cond, ◌&&◌, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, refl
+from std.Logic use ◌↔◌, ◌≢◌
+
+-- Membership rather than multiplicity determines the auxiliary direction.
+abbrev pub Position : ℕ → List ℕ → Type 0
+Position axis js = (i : ℕ) × (i < length js) × (get_or js i 0 ≡ axis)
+
+pub locate : (axis : ℕ) (js : List ℕ) → V.attached axis js ≡ true → Position axis js
+locate axis [] h = absurd (false≢true h)
+locate axis (j ∷ js) h = elim (ℕ_discrete j axis) [
+  | yes hit ↦ (0,omega,hit)
+  | no miss ↦
+      let rest = locate axis js (grind only (h,miss)) in
+      (suc rest.0,omega only rest.1,rest.2)
+  ]
+
+pub covers : (axis : ℕ) (js : List ℕ) (i : ℕ) → i < length js →
+    get_or js i 0 ≡ axis → V.attached axis js ≡ true
+covers axis [] i h _ = grind only h
+covers axis (j ∷ js) zero _ same = grind only same
+covers axis (j ∷ js) (suc i) h same =
+    let rest = covers axis js i (omega only h) same in grind only rest
+
+pub copied : (axis : ℕ) (js : List ℕ) (scale : Float) → Position axis js →
+    V.serialCopy axis js scale ≡ div binary64 V.one scale
+copied axis js scale p = rw (covers axis js p.0 p.1 p.2) refl
+
+pub unattached : (axis : ℕ) (js : List ℕ) →
+    ((i : ℕ) → i < length js → get_or js i 0 ≢ axis) → V.attached axis js ≡ false
+unattached axis [] miss = refl
+unattached axis (j ∷ js) miss =
+    let head = miss 0 omega in
+    let rest = unattached axis js (λ i hi. miss (suc i) (omega only hi)) in
+    grind only (head,rest)
+
+pub absent : (axis : ℕ) (js : List ℕ) (scale : Float) →
+    ((i : ℕ) → i < length js → get_or js i 0 ≢ axis) → V.serialCopy axis js scale ≡ V.z
+absent axis js scale miss = rw (unattached axis js miss) refl
+
+abbrev pub Row : Type 0
+Row = List Float
+
+abbrev pub dot : Row → Row → Float
+dot r d = R.summed r d 0 (length r)
+
+-- The signed fee is folded from positive zero in the same order as the
+-- reduction kernel. Neither a fused operation nor a real-number rewrite
+-- is justified when the two products nearly cancel.
+abbrev pub price : Float → Float → Float → Float → Float
+price input output up down = dot ((V.serialDebits input up).1 ∷ down ∷ []) (input ∷ output ∷ [])
+
+pub fee-order : (input output up down : Float) →
+    price input output up down ≡
+    add binary64 (add binary64 V.z (mul binary64 (canonicalize (neg up)) input))
+        (mul binary64 down output)
+fee-order input output up down = refl
+
+abbrev pub clear : Row → List Row → Bool
+clear d [] = true
+clear d (r ∷ rs) = cond (V.serialStop false (dot r d)) false (clear d rs)
+
+abbrev pub Neutral : Row → List Row → Type 0
+Neutral d rs = (i : ℕ) → i < length rs → eq (dot (get_or rs i []) d) V.z ≡ true
+
+pub every : (d : Row) (rs : List Row) → clear d rs ≡ true → Neutral d rs
+every d [] ok i hi = grind only hi
+every d (r ∷ rs) ok zero _ = grind only ok
+every d (r ∷ rs) ok (suc i) hi = every d rs (grind only ok) i (omega only hi)
+
+pub complete : (d : Row) (rs : List Row) → Neutral d rs → clear d rs ≡ true
+complete d [] all = refl
+complete d (r ∷ rs) all =
+    let first = all 0 omega in
+    let rest = complete d rs (λ i hi. all (suc i) (omega only hi)) in
+    grind only (first,rest)
+
+pub append : (d : Row) (xs ys : List Row) →
+    clear d (xs ++ ys) ≡ (clear d xs && clear d ys)
+append d [] ys = refl
+append d (x ∷ xs) ys =
+    let rest = append d xs ys in grind only rest
+
+pub veto : (d r : Row) (before after : List Row) → ne (dot r d) V.z ≡ true →
+    clear d (before ++ (r ∷ after)) ≡ false
+veto d r before after bad = rw (append d before (r ∷ after)) (grind only bad)
+
+-- Count reduction.dot requests for a present candidate. A clean scan
+-- ends with exactly one fee request. The first nonzero result ends
+-- the scan immediately and spends nothing on the remaining rows.
+abbrev pub requests : Row → List Row → ℕ
+requests d [] = 1
+requests d (r ∷ rs) = cond (V.serialStop false (dot r d)) 1 (suc (requests d rs))
+
+pub bound : (d : Row) (rs : List Row) → requests d rs ≤ suc (length rs)
+bound d [] = omega
+bound d (r ∷ rs) = let tail = bound d rs in grind only tail
+
+pub charged : (d : Row) (rs : List Row) → clear d rs ≡ true →
+    requests d rs ≡ suc (length rs)
+charged d [] ok = refl
+charged d (r ∷ rs) ok =
+    let tail = charged d rs (grind only ok) in grind only (ok,tail)
+
+pub early : (d r : Row) (before after : List Row) → clear d before ≡ true →
+    ne (dot r d) V.z ≡ true →
+    requests d (before ++ (r ∷ after)) ≡ suc (length before)
+early d r [] after ok bad = grind only bad
+early d r (x ∷ xs) after ok bad =
+    let tail = early d r xs after (grind only ok) bad in grind only (ok,tail)
+
+abbrev pub propose : Bool → Row → List Row → Float → Bool
+propose present d rows delta =
+    let clean = clear d rows in C.serial present clean (clean && V.serialStop true delta)
+
+-- Strictly positive is a different predicate from nonzero. Keeping
+-- 'not strictly positive' explicit also specifies the unordered case.
+pub eligible : (present : Bool) (d : Row) (rs : List Row) (delta : Float) →
+    propose present d rs delta ≡ true ↔
+    ((present ≡ true) × Neutral d rs × (lt V.z delta ≡ false))
+eligible p d rs delta =
+    (λ h. (grind only h,every d rs (grind only h),grind only h),
+     λ h. let neutral = complete d rs h.1 in grind only (h.0,neutral,h.2))
+
+pub signed-zero :
+    (V.serialStop false V.z ≡ false) × (V.serialStop false (neg V.z) ≡ false) ×
+    (V.serialStop true V.z ≡ false) × (V.serialStop true (neg V.z) ≡ false) ×
+    ((V.serialDebits V.z (neg V.z)).0 ≡ neg V.z) × ((V.serialDebits V.z (neg V.z)).1 ≡ V.z)
+signed-zero = (refl,refl,refl,refl,refl,refl)
+
+pub unordered : (s q : Bool) (p : ℕ) →
+    (V.serialStop false (nan s q p) ≡ true) × (V.serialStop true (nan s q p) ≡ false)
+unordered s q p = (refl,refl)
+
+pub infinities :
+    (V.serialStop false (inf true) ≡ true) × (V.serialStop false (inf false) ≡ true) ×
+    (V.serialStop true (inf true) ≡ false) × (V.serialStop true (inf false) ≡ true)
+infinities = (refl,refl,refl,refl)

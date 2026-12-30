@@ -1,0 +1,472 @@
+-- Little-endian base-2^32 arithmetic shared by limbdiv and limbgcd.
+-- Natural subtraction is used only with an explicit no-underflow proof.
+from Flow.MultiDivision use B, Words, value, space, Fits, room
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.Decide use dec_lt
+from native.List use get_or-set_same, take-set_of_le, length-set, length, get_or, set, take, drop, length-append, take-append-drop,
+    length-take_of_le, length-drop, take_left, drop_left, take-suc, get_or-drop
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Path use ap, ap₂, refl, sym, subst, subst₂, ◌≡◌, ◌∙◌
+
+abbrev pub joined : ℕ → List ℕ → ℕ
+joined c xs = value xs + space xs * c
+
+pub same-space : (xs ys : List ℕ) → length xs ≡ length ys → space xs ≡ space ys
+same-space [] [] h = refl
+same-space [] (y ∷ ys) h = absurd (omega only h)
+same-space (x ∷ xs) [] h = absurd (omega only h)
+same-space (x ∷ xs) (y ∷ ys) h =
+    ap (λ t. B * t) (same-space xs ys (omega only h))
+
+-- push inserts the incoming word at the low end and returns the
+-- displaced highest word. The empty slice returns the input unchanged.
+abbrev pub push : List ℕ → ℕ → List ℕ × ℕ
+push [] word = ([], word)
+push (x ∷ xs) word = let t = push xs x in (word ∷ t.0, t.1)
+
+pub push-correct : (xs : List ℕ) (word : ℕ) → Words xs → word < B →
+    let z = push xs word in
+    Fits xs z.0 × (z.1 < B) × (joined z.1 z.0 ≡ B * value xs + word)
+push-correct [] word h w = ((tt, refl), w, omega only (N.one-mul word))
+push-correct (x ∷ xs) word h w =
+    let t = push xs x in
+    let k = push-correct xs x h.1 h.0 in
+    (((w, k.0.0), ap suc k.0.1), k.1, omega only (k.2, N.mul_assoc B (space t.0) t.1))
+
+abbrev pub bias : ℕ
+bias = 18446744069414584320
+
+abbrev pub wide : ℕ
+wide = 18446744073709551616
+
+abbrev pub raw : ℕ → ℕ → ℕ → ℕ → ℕ
+raw x y q borrow = x + bias - y * q - borrow
+
+abbrev pub digit : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+digit x y q borrow =
+    let z = raw x y q borrow in
+    (z % B, 4294967295 - z / B)
+
+-- Every operation of the u64 expression is in range, in source order.
+-- The final quotient is at most B-1, so its complement and both casts
+-- to u32 are exact even at the two extremal inputs.
+abbrev pub Safe : ℕ → ℕ → ℕ → ℕ → Type 0
+Safe x y q c =
+    let p = y * q in
+    let z = raw x y q c in
+    (p < wide) × (x + bias < wide) × (p ≤ x + bias) ×
+    (x + bias - p < wide) × (c ≤ x + bias - p) × (z < wide) ×
+    (z % B < B) × (z / B ≤ 4294967295) × (4294967295 - z / B < B)
+
+pub digit-safe : (x y q c : ℕ) → x < B → y < B → q < B → c < B → Safe x y q c
+digit-safe x y q c hx hy hq hc =
+    let yl : y ≤ 4294967295 = omega only hy in
+    let ql : q ≤ 4294967295 = omega only hq in
+    let p = N.mul-le-mul yl ql in
+    let z = raw x y q c in
+    let k = N.div-add-mod z B in
+    (omega only p, omega only hx, omega only p, omega only hx, omega only (p, hc),
+     omega only hx, N.mod-lt z omega, omega only (k, hx), omega)
+
+pub digit-correct : (x y q c : ℕ) → x < B → y < B → q < B → c < B →
+    let t = digit x y q c in
+    (t.0 < B) × (t.1 < B) × (x + B * t.1 ≡ y * q + c + t.0)
+digit-correct x y q c hx hy hq hc =
+    let s = digit-safe x y q c hx hy hq hc in
+    (s.6, s.8, omega only (N.div-add-mod (raw x y q c) B, s.2, s.4, s.7))
+
+-- One call per divisor word, from low to high. The functional result
+-- keeps the last borrow separate, as in sub_mul and block.
+abbrev pub sweep : List ℕ → List ℕ → ℕ → ℕ → List ℕ × ℕ
+sweep [] ds q c = ([], c)
+sweep (x ∷ xs) [] q c = ([], c)
+sweep (x ∷ xs) (d ∷ ds) q c =
+    let w = digit x d q c in
+    let t = sweep xs ds q w.1 in
+    (w.0 ∷ t.0, t.1)
+
+abbrev pub Trace : List ℕ → List ℕ → ℕ → ℕ → Type 0
+Trace [] [] q c = c < B
+Trace [] (_ ∷ _) q c = ⊥
+Trace (_ ∷ _) [] q c = ⊥
+Trace (x ∷ xs) (d ∷ ds) q c =
+    (c < B) × Safe x d q c × Trace xs ds q (digit x d q c).1
+
+pub sweep-correct : (xs ds : List ℕ) (q c : ℕ) → Fits ds xs → Words ds →
+    q < B → c < B →
+    let z = sweep xs ds q c in
+    Fits ds z.0 × (z.1 < B) × Trace xs ds q c ×
+    (joined z.1 xs ≡ value z.0 + q * value ds + c)
+sweep-correct [] [] q c hx hd hq hc =
+    ((tt, refl), hc, hc, omega only (N.one-mul c, N.mul-zero q))
+sweep-correct [] (d ∷ ds) q c hx hd hq hc = absurd (omega only hx.1)
+sweep-correct (x ∷ xs) [] q c hx hd hq hc = absurd (omega only hx.1)
+sweep-correct (x ∷ xs) (d ∷ ds) q c hx hd hq hc =
+    let w = digit x d q c in
+    let s = digit-correct x d q c hx.0.0 hd.0 hq hc in
+    let t = sweep xs ds q w.1 in
+    let k = sweep-correct xs ds q w.1 (hx.0.1, omega only hx.1) hd.1 hq s.1 in
+    (((s.0, k.0.0), ap suc k.0.1), k.1, (hc, digit-safe x d q c hx.0.0 hd.0 hq hc, k.2),
+     omega only (k.3, s.2, N.mul_assoc B (space xs) t.1, N.mul_comm d q,
+        N.mul-add q d (B * value ds), N.mul_comm q (B * value ds),
+        N.mul_assoc B (value ds) q, N.mul_comm (value ds) q))
+
+abbrev pub sub_mul : List ℕ → List ℕ → ℕ → List ℕ × ℕ
+sub_mul xs ds q = sweep xs ds q 0
+
+pub sub-mul : (xs ds : List ℕ) (q : ℕ) → Fits ds xs → Words ds → q < B →
+    let z = sub_mul xs ds q in
+    Fits ds z.0 × (z.1 < B) × Trace xs ds q 0 ×
+    (joined z.1 xs ≡ value z.0 + q * value ds)
+sub-mul xs ds q hx hd hq =
+    let h = sweep-correct xs ds q 0 hx hd hq omega in
+    (h.0, h.1, h.2, omega only h.3)
+
+-- A safe estimate is exactly what prevents underflow in c - borrow.
+-- If borrow were at least c+1, the old low words would have to
+-- contain another complete power of the radix.
+pub recompose : (xs ys : List ℕ) (c debt amount : ℕ) →
+    Words ys → length ys ≡ length xs → c < B →
+    joined debt xs ≡ value ys + amount → amount ≤ joined c xs →
+    (debt ≤ c) × (c - debt < B) × (joined c xs ≡ joined (c - debt) ys + amount)
+recompose xs ys c debt amount hy size hc eq fits =
+    let p = space xs in
+    let k = same-space ys xs size in
+    let small = room ys hy in
+    let impossible : ¬ (c < debt) = λ bad.
+          omega only (eq, fits, small, k, N.mul-le-mul_left p bad, N.mul-suc p c) in
+    let safe : debt ≤ c = omega only impossible in
+    let sub = ap (◌* (c - debt)) k ∙ N.mul-sub p c debt in
+    (safe, omega only hc, omega only (eq, sub, N.mul-le-mul_left p safe))
+
+pub subtract : (xs ds : List ℕ) (q c : ℕ) → Fits ds xs → Words ds → q < B → c < B →
+    q * value ds ≤ joined c xs →
+    let z = sub_mul xs ds q in
+    Fits ds z.0 × (z.1 ≤ c) × (c - z.1 < B) ×
+    (joined c xs ≡ joined (c - z.1) z.0 + q * value ds)
+subtract xs ds q c hx hd hq hc fits =
+    let z = sub_mul xs ds q in
+    let h = sub-mul xs ds q hx hd hq in
+    let k = recompose xs z.0 c z.1 (q * value ds) h.0.0 (h.0.1 ∙ sym hx.1) hc h.3 fits in
+    (h.0, k.0, k.1, k.2)
+
+pub words-append : (xs ys : List ℕ) → Words xs → Words ys → Words (xs ++ ys)
+words-append [] ys a b = b
+words-append (x ∷ xs) ys a b = (a.0, words-append xs ys a.1 b)
+
+pub space-append : (xs ys : List ℕ) → space (xs ++ ys) ≡ space xs * space ys
+space-append [] ys = sym (N.one-mul _)
+space-append (x ∷ xs) ys =
+    ap (B *◌) (space-append xs ys) ∙ sym (N.mul_assoc _ _ _)
+
+pub value-append : (xs ys : List ℕ) → value (xs ++ ys) ≡ value xs + space xs * value ys
+value-append [] ys = omega only (N.one-mul (value ys))
+value-append (x ∷ xs) ys =
+    omega only (value-append xs ys, N.mul_assoc B (space xs) (value ys))
+
+-- The untouched low prefix determines the whole-limb shift. The
+-- high word at its far end is consumed separately by block-subtract.
+pub block : (lo xs ds : List ℕ) (q : ℕ) → Fits ds xs → Words ds → q < B →
+    let z = sub_mul xs ds q in
+    joined z.1 (lo ++ xs) ≡ value (lo ++ z.0) + space lo * q * value ds
+block lo xs ds q hx hd hq =
+    let z = sub_mul xs ds q in
+    let l = space lo in
+    let h = ap (l *◌) (sub-mul xs ds q hx hd hq).3 in
+    let v = ap (◌* z.1) (space-append lo xs) ∙ N.mul_assoc l (space xs) z.1 in
+    omega only (value-append lo xs, value-append lo z.0, h, v,
+       N.mul-add l (value xs) (space xs * z.1), N.mul-add l (value z.0) (q * value ds),
+       N.mul_assoc l q (value ds))
+
+pub block-subtract : (lo xs ds : List ℕ) (q c : ℕ) → Words lo → Fits ds xs → Words ds →
+    q < B → c < B → space lo * q * value ds ≤ joined c (lo ++ xs) →
+    let z = sub_mul xs ds q in
+    Fits ds z.0 × (z.1 ≤ c) × (c - z.1 < B) ×
+    (joined c (lo ++ xs) ≡ joined (c - z.1) (lo ++ z.0) + space lo * q * value ds)
+block-subtract lo xs ds q c hl hx hd hq hc fits =
+    let z = sub_mul xs ds q in
+    let h = sub-mul xs ds q hx hd hq in
+    let same = length-append lo z.0 ∙ ap (length lo +◌) (h.0.1 ∙ sym hx.1)
+             ∙ sym (length-append lo xs) in
+    let k = recompose (lo ++ xs) (lo ++ z.0) c z.1 (space lo * q * value ds)
+       (words-append lo z.0 hl h.0.0) same hc (block lo xs ds q hx hd hq) fits in
+    (h.0, k.0, k.1, k.2)
+
+-- If the active length ends exactly at the block boundary limbgcd
+-- does not touch a higher digit. The outgoing borrow must then vanish.
+pub no-high-word : (lo xs ds : List ℕ) (q : ℕ) → Words lo → Fits ds xs → Words ds →
+    q < B → space lo * q * value ds ≤ value (lo ++ xs) →
+    let z = sub_mul xs ds q in
+    (z.1 ≡ 0) × (value (lo ++ xs) ≡ value (lo ++ z.0) + space lo * q * value ds)
+no-high-word lo xs ds q hl hx hd hq fits =
+    let z = sub_mul xs ds q in
+    let k = block-subtract lo xs ds q 0 hl hx hd hq omega (omega only fits) in
+    let zero-borrow : z.1 ≡ 0 = omega only k.1 in
+    let empty = ap (space (lo ++ xs) *◌) zero-borrow ∙ N.mul-zero _ in
+    (zero-borrow, omega only (block lo xs ds q hx hd hq, empty))
+
+-- Indexed model of the actual in-place loop. i is the divisor index;
+-- j = i + shift is the only address updated. fuel counts remaining calls.
+abbrev pub indexed : ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ × ℕ
+indexed zero i shift a b q c = (a, c)
+indexed (suc fuel) i shift a b q c =
+    let j = i + shift in
+    let w = digit (get_or a j 0) (get_or b i 0) q c in
+    indexed fuel (suc i) shift (set a j w.0) b q w.1
+
+pub indices : (m shift na nb i : ℕ) → m + shift ≤ na → m ≤ nb →
+    na < wide → i < m →
+    (i < nb) × (i + shift < na) × (i + shift < wide) × (i + 1 < wide)
+indices m shift na nb i a b c d = (omega, omega, omega, omega)
+
+fetch : (xs ys : List ℕ) (x : ℕ) → get_or (xs ++ (x ∷ ys)) (length xs) 0 ≡ x
+fetch [] ys x = refl
+fetch (a ∷ xs) ys x = fetch xs ys x
+
+write : (xs ys : List ℕ) (x w : ℕ) →
+    set (xs ++ (x ∷ ys)) (length xs) w ≡ xs ++ (w ∷ ys)
+write [] ys x w = refl
+write (a ∷ xs) ys x w = ap (a ∷◌) (write xs ys x w)
+
+-- The low and high slices on both sides may be nonempty. The proof
+-- transports the offset and both arrays across a single indexed write.
+pub slice-loop : (lo xs hi before ds rest : List ℕ) (shift q c : ℕ) →
+    length lo ≡ length before + shift → length xs ≡ length ds →
+    let z = sweep xs ds q c in
+    indexed (length xs) (length before) shift (lo ++ (xs ++ hi))
+        (before ++ (ds ++ rest)) q c ≡ (lo ++ (z.0 ++ hi), z.1)
+slice-loop lo [] hi before [] rest shift q c pos size = refl
+slice-loop lo [] hi before (d ∷ ds) rest shift q c pos size = absurd (omega only size)
+slice-loop lo (x ∷ xs) hi before [] rest shift q c pos size = absurd (omega only size)
+slice-loop lo (x ∷ xs) hi before (d ∷ ds) rest shift q c pos size =
+    let k = length before in
+    let a = lo ++ (x ∷ (xs ++ hi)) in
+    let b = before ++ (d ∷ (ds ++ rest)) in
+    let w = digit x d q c in
+    let rec = sweep xs ds q w.1 in
+    let lhs = ap (λ j. get_or a j 0) (sym pos) ∙ fetch lo (xs ++ hi) x in
+    let rhs = fetch before (ds ++ rest) d in
+    let word = ap₂ (λ l r. digit l r q c) lhs rhs in
+    let out = ap (λ j. set a j w.0) (sym pos) ∙ write lo (xs ++ hi) x w.0 ∙
+                sym (append_assoc lo [ w.0 ] (xs ++ hi)) in
+    let next : suc k ≡ length (before ++ [ d ]) = omega only (length-append before [ d ]) in
+    let step = slice-loop (lo ++ [ w.0 ]) xs hi (before ++ [ d ]) ds rest shift q w.1
+       (omega only (length-append lo [ w.0 ], next, pos)) (omega only size) in
+    ap (λ t. indexed (length xs) (suc k) shift (set a (k + shift) t.0) b q t.1) word ∙
+    ap (λ s. indexed (length xs) (suc k) shift s b q w.1) out ∙
+    ap₂ (λ i v. indexed (length xs) i shift ((lo ++ [ w.0 ]) ++ (xs ++ hi)) v q w.1)
+       next (sym (append_assoc before [ d ] (ds ++ rest))) ∙
+    step ∙ ap (λ t. (t, rec.1)) (append_assoc lo [ w.0 ] (rec.0 ++ hi))
+
+pub indexed-sub-mul : (xs ds : List ℕ) (q : ℕ) → length xs ≡ length ds →
+    indexed (length ds) 0 0 xs ds q 0 ≡ sub_mul xs ds q
+indexed-sub-mul xs ds q size =
+    let z = sub_mul xs ds q in
+    ap (λ n. indexed n 0 0 xs ds q 0) (sym size) ∙
+    ap₂ (λ a b. indexed (length xs) 0 0 a b q 0) (sym (append-nil xs)) (sym (append-nil ds)) ∙
+    slice-loop [] xs [] [] ds [] 0 q 0 refl size ∙
+    ap (λ us. (us, z.1)) (append-nil z.0)
+
+-- The same indexed prefix decoders as the Rattle contracts.
+abbrev pub power : ℕ → ℕ
+power zero = 1
+power (suc n) = power n * B
+
+abbrev pub low : List ℕ → ℕ → ℕ
+low xs zero = 0
+low xs (suc i) = low xs i + power i * get_or xs i 0
+
+pub width : (xs : List ℕ) → power (length xs) ≡ space xs
+width [] = refl
+width (x ∷ xs) = ap (◌* B) (width xs) ∙ N.mul_comm _ _
+
+pub low-take : (xs : List ℕ) (i : ℕ) → i ≤ length xs → low xs i ≡ value (take i xs)
+low-take xs zero h = refl
+low-take xs (suc i) h =
+    let k : i ≤ length xs = omega only h in
+    let t = take i xs in
+    let w = get_or xs i 0 in
+    let p = sym (ap power (length-take_of_le i xs k)) ∙ width t in
+    let one : w ≡ value [ w ] = omega in
+    ap₂ ◌+◌ (low-take xs i k) (ap₂ ◌*◌ p one) ∙
+       sym (value-append t [ w ]) ∙ ap value (sym (take-suc xs i 0 h))
+
+prefix : (xs ys : List ℕ) (i : ℕ) → length xs ≡ i → low (xs ++ ys) i ≡ value xs
+prefix xs ys i size =
+    let h : i ≤ length (xs ++ ys) = omega only (size, length-append xs ys) in
+    low-take (xs ++ ys) i h ∙ ap value (ap (λ n. take n (xs ++ ys)) (sym size) ∙ take_left xs ys)
+
+higher : (xs ys : List ℕ) (i : ℕ) → length xs ≡ i → drop i (xs ++ ys) ≡ ys
+higher xs ys i size = ap (λ n. drop n (xs ++ ys)) (sym size) ∙ drop_left xs ys
+
+cut : (xs ys : List ℕ) → Words (xs ++ ys) → Words xs × Words ys
+cut [] ys h = (tt, h)
+cut (x ∷ xs) ys h =
+    let k = cut xs ys h.1 in ((h.0, k.0), k.1)
+
+abbrev pub BlockResult : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ → Type 0
+BlockResult a b m shift q z =
+    let end = m + shift in
+    Words z.0 × (length z.0 ≡ length a) × (z.1 < B) ×
+    (low a end + power end * z.1 ≡ low z.0 end + power shift * q * low b m) ×
+    (drop end z.0 ≡ drop end a) × (get_or z.0 end 0 ≡ get_or a end 0)
+
+append-block : (lo xs hi ds rest : List ℕ) (m shift q : ℕ) →
+    length lo ≡ shift → length xs ≡ m → length ds ≡ m →
+    Words (lo ++ (xs ++ hi)) → Words (ds ++ rest) → q < B →
+    let a = lo ++ (xs ++ hi) in
+    let b = ds ++ rest in
+    BlockResult a b m shift q (indexed m 0 shift a b q 0)
+append-block lo xs hi ds rest m shift q kl kx kd ha hb hq =
+    let a = lo ++ (xs ++ hi) in
+    let b = ds ++ rest in
+    let z = sub_mul xs ds q in
+    let end = m + shift in
+    let u = lo ++ xs in
+    let v = lo ++ z.0 in
+    let out = lo ++ (z.0 ++ hi) in
+    let initial = append_assoc lo xs hi in
+    let final = append_assoc lo z.0 hi in
+    let h = cut lo (xs ++ hi) ha in
+    let k = cut xs hi h.1 in
+    let d = (cut ds rest hb).0 in
+    let size = kx ∙ sym kd in
+    let info = sub-mul xs ds q (k.0, size) d hq in
+    let ku : length u ≡ end = omega only (length-append lo xs, kl, kx) in
+    let kv : length v ≡ end = omega only (length-append lo z.0, kl, kd, info.0.1) in
+    let same : length out ≡ length a = omega only
+          (length-append lo (z.0 ++ hi), length-append z.0 hi, length-append lo (xs ++ hi),
+           length-append xs hi, info.0.1, kx, kd) in
+    let after = ap (drop end) (sym final) ∙ higher v hi end kv ∙
+                sym (higher u hi end ku) ∙ ap (drop end) initial in
+    let next = sym (get_or-drop end out 0 0) ∙ ap (λ t. get_or t 0 0) after ∙ get_or-drop end a 0 0 in
+    let before = ap (λ t. low t end) (sym initial) ∙ prefix u hi end ku in
+    let changed = ap (λ t. low t end) (sym final) ∙ prefix v hi end kv in
+    let p = ap power (sym ku) ∙ width u in
+    let factor = ap power (sym kl) ∙ width lo in
+    let identity = ap₂ ◌+◌ before (ap (◌* z.1) p) ∙ block lo xs ds q (k.0, size) d hq ∙
+       sym (ap₂ ◌+◌ changed (ap₂ ◌*◌ (ap (◌* q) factor) (prefix ds rest m kd))) in
+    let exact = ap (λ j. indexed j 0 shift a b q 0) (sym kx) ∙
+        slice-loop lo xs hi [] ds rest shift q 0 (omega only kl) size in
+    subst (BlockResult a b m shift q) (sym exact)
+       (words-append lo (z.0 ++ hi) h.0 (words-append z.0 hi info.0.0 k.1),
+        same, info.1, identity, after,
+        subst (λ j. get_or out j 0 ≡ get_or a j 0) (N.add-zero end) next)
+
+-- No assumptions on the padding above either active prefix. The result
+-- includes preservation of the entire suffix, hence also its next word.
+pub indexed-block : (a b : List ℕ) (m shift q : ℕ) →
+    m + shift ≤ length a → m ≤ length b → Words a → Words b → q < B →
+    BlockResult a b m shift q (indexed m 0 shift a b q 0)
+indexed-block a b m shift q fit enough ha hb hq =
+    let lo = take shift a in
+    let tail = drop shift a in
+    let xs = take m tail in
+    let hi = drop m tail in
+    let ds = take m b in
+    let rest = drop m b in
+    let ea = ap (lo ++◌) (take-append-drop m tail) ∙ take-append-drop shift a in
+    let eb = take-append-drop m b in
+    let k = append-block lo xs hi ds rest m shift q
+       (length-take_of_le shift a (omega only fit))
+       (length-take_of_le m tail (omega only (length-drop shift a, fit)))
+       (length-take_of_le m b enough)
+       (subst Words (sym ea) ha) (subst Words (sym eb) hb) hq in
+    subst₂ (λ x y. BlockResult x y m shift q (indexed m 0 shift x y q 0)) ea eb k
+
+-- Boundary cases attain both limits of the biased intermediate.
+pub endpoints :
+    (raw 0 4294967295 4294967295 4294967295 ≡ 0) ×
+    (digit 0 4294967295 4294967295 4294967295 ≡ (0, 4294967295)) ×
+    (raw 4294967295 0 4294967295 0 ≡ 18446744073709551615) ×
+    (digit 4294967295 0 4294967295 0 ≡ (4294967295, 0))
+endpoints = (refl, refl, refl, refl)
+
+words-set : (xs : List ℕ) (i w : ℕ) → Words xs → w < B → Words (set xs i w)
+words-set [] i w h k = tt
+words-set (x ∷ xs) zero w h k = (k, h.1)
+words-set (x ∷ xs) (suc i) w h k = (h.0, words-set xs i w h.1 k)
+
+word-at : (xs : List ℕ) (i : ℕ) → Words xs → get_or xs i 0 < B
+word-at [] i h = omega
+word-at (x ∷ xs) zero h = h.0
+word-at (x ∷ xs) (suc i) h = word-at xs i h.1
+
+pub bounded : (xs : List ℕ) (n : ℕ) → Words xs → n ≤ length xs → low xs n < power n
+bounded xs n h size =
+    let eq = take-append-drop n xs in
+    let ok = (cut (take n xs) (drop n xs) (subst Words (sym eq) h)).0 in
+    let cap = ap power (sym (length-take_of_le n xs size)) ∙ width (take n xs) in
+    omega only (low-take xs n size, cap, room (take n xs) ok)
+
+write-high : (xs : List ℕ) (i w : ℕ) → i < length xs →
+    low (set xs i w) (suc i) ≡ low xs i + power i * w
+write-high xs i w size =
+    let l = length-set xs i w in
+    let h = low-take (set xs i w) i (omega only (size, l))
+          ∙ ap value (take-set_of_le i xs i w omega)
+          ∙ sym (low-take xs i (omega only size)) in
+    ap₂ ◌+◌ h (ap (power i *◌) (get_or-set_same xs i w 0 size))
+
+-- limbgcd.subtract consumes the borrow only when the active range
+-- contains the high digit. For equal lengths no write is performed.
+abbrev pub settle : List ℕ → ℕ → ℕ → ℕ → List ℕ
+settle xs n end debt = elim (dec_lt end n) [
+    yes h ↦ set xs end (get_or xs end 0 - debt)
+  | no h ↦ xs ]
+
+pub settlement : (xs ys : List ℕ) (n end debt amount : ℕ) →
+    Words ys → end ≤ n → n ≤ end + 1 → n ≤ length ys →
+    low xs end + power end * debt ≡ low ys end + amount →
+    get_or ys end 0 ≡ get_or xs end 0 → amount ≤ low xs n →
+    let out = settle ys n end debt in
+    (debt ≤ get_or ys end 0) × (n ≡ end → debt ≡ 0) ×
+    Words out × (length out ≡ length ys) × (low xs n ≡ low out n + amount)
+settlement xs ys n end debt amount hy le hi valid eq same fits =
+    let p = power end in
+    let c = get_or ys end 0 in
+    let small = bounded ys end hy (omega only (le, valid)) in
+    elim (dec_lt end n) as (λ d.
+       let out : List ℕ = elim d [ yes h ↦ set ys end (c - debt) | no h ↦ ys ] in
+       (debt ≤ c) × (n ≡ end → debt ≡ 0) ×
+       Words out × (length out ≡ length ys) × (low xs n ≡ low out n + amount)) [
+      no stop ↦
+         let size : n ≡ end = omega only (le, stop) in
+         let enough = subst (λ t. amount ≤ low xs t) size fits in
+         let nz : ¬ (0 < debt) = λ bad.
+            omega only (eq, small, enough, N.mul-le-mul_left p bad, N.mul-one p) in
+         let zero-debt : debt ≡ 0 = omega only nz in
+         let empty = ap (p *◌) zero-debt ∙ N.mul-zero p in
+         (omega only zero-debt, (λ _. zero-debt), hy, refl,
+           subst (λ k. low xs k ≡ low ys k + amount) (sym size) (omega only (eq, empty)))
+    | yes more ↦
+         let size : n ≡ suc end = omega only (more, hi) in
+         let enough = subst (λ t. amount ≤ low xs t) size fits in
+         let up = ap (p *◌) same in
+         let nz : ¬ (c < debt) = λ bad.
+            omega only (eq, small, enough, up, N.mul-le-mul_left p bad, N.mul-suc p c) in
+         let safe : debt ≤ c = omega only nz in
+         let w = c - debt in
+         let ok : w < B = omega only (word-at ys end hy) in
+         let done = write-high ys end w (omega only (more, valid)) in
+         (safe, (λ e. absurd (omega only (more, e))), words-set ys end w hy ok,
+           length-set ys end w,
+           subst (λ k. low xs k ≡ low (set ys end w) k + amount) (sym size)
+             (omega only (eq, up, done, N.mul-sub p c debt, N.mul-le-mul_left p safe))) ]
+
+pub indexed-subtract : (a b : List ℕ) (n m shift q : ℕ) → Words a → Words b →
+    m + shift ≤ n → n ≤ m + shift + 1 → n ≤ length a → m ≤ length b → q < B →
+    power shift * q * low b m ≤ low a n →
+    let end = m + shift in
+    let z = indexed m 0 shift a b q 0 in
+    let out = settle z.0 n end z.1 in
+    (z.1 ≤ get_or z.0 end 0) × (n ≡ end → z.1 ≡ 0) ×
+    Words out × (length out ≡ length a) ×
+    (low a n ≡ low out n + power shift * q * low b m)
+indexed-subtract a b n m shift q ha hb le hi valid size hq fits =
+    let z = indexed m 0 shift a b q 0 in
+    let h = indexed-block a b m shift q (omega only (le, valid)) size ha hb hq in
+    let k = settlement a z.0 n (m + shift) z.1 (power shift * q * low b m) h.0
+          le hi (omega only (valid, h.1)) h.3 h.5 fits in
+    (k.0, k.1, k.2, k.3 ∙ h.1, k.4)

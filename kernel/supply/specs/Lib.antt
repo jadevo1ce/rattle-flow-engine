@@ -1,0 +1,201 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌^◌
+from RattleIeee.Arithmetic use add, sub, mul
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Float use Float, binary64, canonicalize, fin, inf, neg, with_sign
+from RattleIntegers.Integer use pos
+from native.Bool use eqb, ltb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+
+abbrev pub zero64 : Float
+zero64 = fin false 0 (pos 0)
+
+abbrev pub one64 : Float
+one64 = fin false 1 (pos 0)
+
+-- Preserve an explicit gross rate, including signed zero. For a net-only
+-- recipe take the positive part in the requested direction (+0 at a tie).
+abbrev pub directional : Bool → Float → Float
+directional input net =
+    let x = cond input (canonicalize (neg net)) net in
+    cond (le x zero64) zero64 x
+
+-- Validate the direction before assigning the verified net formula
+-- to a gross ceiling or a measured port. No tolerance is involved.
+abbrev pub single_side : Float → Float → Float → Bool
+single_side input output net =
+    lt (with_sign false net) (inf false) &&
+      ((lt zero64 input && eq output zero64 && eq input (canonicalize (neg net))) ||
+       (lt zero64 output && eq input zero64 && eq output net))
+
+-- A consumer may prefer the lower integer branch even when no amount
+-- can be targeted. Only the strict threshold test changes the root.
+abbrev pub explicit_supply : Bool → Bool → Float → Bool
+explicit_supply hold maximize penalty =
+    not hold && (maximize || lt penalty zero64)
+
+abbrev pub supply_class : Bool → Bool → Float → Bool → Float → Float → ℕ
+supply_class hold maximize penalty bounded limit tol =
+    cond (explicit_supply hold maximize penalty)
+      (cond (bounded && lt tol limit) 2 1) 0
+
+abbrev pub role : Float → Float → Bool → Bool → ℕ
+role limit penalty maximize demand =
+    cond (le zero64 limit && (maximize || lt penalty zero64)) 1
+      (cond (demand || lt limit zero64) 2 0)
+
+-- A pin describes its origin even when the pinned count is zero. A boundary
+-- contributes only a strictly positive measured gross rate in its direction.
+-- Events for the same driver need not be adjacent. Unwritten bytes are free.
+abbrev pub positive : Float → Bool
+positive rate = lt zero64 rate
+
+abbrev pub source-mark : ℕ → ℕ → Float → ℕ
+source-mark old tag rate =
+    cond (eqb old 3 || (eqb tag 3 && positive rate)) 3
+      (cond (eqb old 1 || eqb tag 1) 1 (cond (eqb old 2 || eqb tag 2) 2 0))
+
+abbrev pub source-step : List ℕ → ℕ → ℕ → Float → List ℕ
+source-step marks slot tag rate =
+    cond (ltb slot (length marks))
+      (set marks slot (source-mark (get_or marks slot 0) tag rate)) marks
+
+abbrev pub source-marks : List ℕ → List ℕ → List ℕ → List Float → ℕ → List ℕ
+source-marks initial _ _ _ zero = initial
+source-marks initial slots tags rates (suc i) =
+    source-step (source-marks initial slots tags rates i)
+      (get_or slots i 0) (get_or tags i 0) (get_or rates i zero64)
+
+abbrev pub budget : ℕ → ℕ
+budget n = cond (ltb n 16) 64 (cond (ltb n 64) (n * 4) 256)
+
+-- A mandatory export precludes positive minimum utilization. With no
+-- undecided port, use the ordinary solve unless an export is mandatory.
+abbrev pub fair-first : ℕ → Bool → Bool → Bool
+fair-first n forced multiple = not forced && (multiple || eqb n 0)
+
+-- 0 exhausted, 1 ordinary fair solve, 2 zero-floor subset, 3 over budget.
+-- The fair solve, when present, takes the place of the full subset.
+abbrev pub branch : ℕ → Bool → Bool → ℕ → ℕ × ℕ
+branch n forced multiple step =
+    cond (ltb 12 n) (3,0)
+      (cond (ltb step (2 ^ n))
+        (cond (fair-first n forced multiple)
+          (cond (eqb step 0) (1,2 ^ n - 1) (2,step - 1))
+          (2,step))
+        (0,0))
+
+-- Admission distinguishes a rejected projection, an ignorable small value,
+-- and a usable budget. Preserve fallback status even on a small value.
+abbrev pub admit : Float → Float → Bool → Bool → ℕ
+admit amount tol upper fallback =
+    cond (lt (with_sign false amount) (inf false))
+      (cond (le amount tol) (cond fallback 2 1)
+        (cond upper (cond fallback 6 4) (cond fallback 5 3))) 0
+
+abbrev pub decision : Bool → Bool → Bool → Bool → Bool → Float → Float → Float → ℕ
+decision available numeric verified fixed ranged value hi tol =
+    cond (available && (not numeric || verified))
+      (cond fixed (admit value tol false numeric)
+        (cond ranged (admit hi tol true numeric)
+          (cond numeric (admit value tol false true) 0))) 0
+
+-- Ordered sparse writes. Projection adds the signed net rate and previously
+-- allocated inputs. Production and consumption debit the gross quantity.
+abbrev pub write : ℕ → Float → Float → Float
+write kind old x =
+    cond (eqb kind 0) (add binary64 old x)
+      (cond (eqb kind 1) (add binary64 old one64)
+        (cond (eqb kind 2) (sub binary64 old (directional true x))
+          (cond (eqb kind 3) (sub binary64 old (directional false x))
+            (cond (eqb kind 4) (sub binary64 old x) one64))))
+
+abbrev pub apply : List Float → ℕ → ℕ → Float → List Float
+apply row col kind value =
+    cond (ltb col (length row))
+      (set row col (write kind (get_or row col zero64) value)) row
+
+abbrev pub assembled : List Float → List ℕ → List ℕ → List Float → ℕ → List Float
+assembled initial _ _ _ zero = initial
+assembled initial slots kinds rates (suc i) =
+    apply (assembled initial slots kinds rates i) (get_or slots i 0)
+      (get_or kinds i 0) (get_or rates i zero64)
+
+-- Column roles: 0 unused, 1 import or allocation, 2 export, 3 slack,
+-- 4 minimum utilization, 5 factored auxiliary. Encoding is 0 numeric,
+-- 1 direct exact, 2 factored exact, 3 numeric external import cap.
+
+abbrev pub flip : Float → Float
+flip x = canonicalize (neg x)
+
+abbrev pub slack : Bool → Float → Float
+slack fair x = cond fair (flip x) x
+
+abbrev pub external : ℕ → ℕ → Bool → Float → Float → Float → Float → Float → Float → Float
+external role encoding fair target a b c rhs sign =
+    cond (eqb encoding 1)
+      (cond (eqb role 1) a (cond (eqb role 2) b (cond (eqb role 3) (slack fair c)
+        (cond (eqb role 4) (flip rhs) zero64))))
+      (cond (eqb encoding 2)
+        (cond (eqb role 1) a (cond (eqb role 2) (flip a) (cond (eqb role 3) (slack fair a)
+          (cond (eqb role 5) (flip sign) zero64))))
+        (cond (eqb role 1) one64 (cond (eqb role 2) (flip one64)
+          (cond (eqb role 3) (slack fair one64)
+            (cond (eqb role 4) (sub binary64 zero64 target) zero64)))))
+
+abbrev pub raw-cut : ℕ → Bool → Float → Float
+raw-cut role fair target =
+    cond (eqb role 1) one64 (cond (eqb role 3) (slack fair one64)
+      (cond (eqb role 4) (flip target) zero64))
+
+abbrev pub cut-cell : ℕ → ℕ → Bool → Float → Float → Float → Float → Float
+cut-cell role encoding fair target factor rhs sign =
+    let raw = raw-cut role fair target in
+    cond (eqb encoding 0) raw
+      (cond (eqb role 4) (cond (eqb encoding 1) (flip rhs) zero64)
+        (cond (eqb encoding 2 && eqb role 5) (flip sign) (mul binary64 raw factor)))
+
+abbrev pub cell : ℕ → ℕ → Bool → Bool → Float → Float → Float → Float → Float → Float → Float
+cell role encoding fair cut target a b c rhs sign =
+    cond cut (cut-cell role encoding fair target a rhs sign)
+      (external role encoding fair target a b c rhs sign)
+
+abbrev pub right : ℕ → Bool → Float → Float → Float
+right encoding fair target rhs =
+    cond (fair || eqb encoding 2) zero64
+      (cond (eqb encoding 1) rhs (cond (eqb encoding 3) (directional false target) target))
+
+abbrev pub build : List Float → List ℕ → (ℕ → Float) → ℕ → List Float
+build row _ _ zero = row
+build row roles coeff (suc i) = set (build row roles coeff i) i (coeff (get_or roles i 0))
+
+abbrev pub sparse : List Float → ℕ → Float → List Float
+sparse row col value = cond (ltb col (length row)) (set row col value) row
+
+abbrev pub auxiliary : List Float → ℕ → ℕ → Bool → Float → List Float
+auxiliary row col util fair value =
+    let init = sparse row col one64 in
+    cond fair (sparse init util (flip value)) init
+
+abbrev pub cleared : List Float → ℕ → ℕ → Bool → Float → List Float
+cleared row normal demand pinned limit =
+    sparse row (cond (pinned && lt limit zero64) demand normal) one64
+
+abbrev pub straddles : Float → Float → Bool
+straddles lo hi = le lo zero64 && le zero64 hi
+
+-- Absolute value image of a closed interval on the optimal continuous
+-- face. A source and sink with opposite signs include zero in their image.
+abbrev pub magnitude : Float → Float → Float × Float
+magnitude lo hi =
+    let left = with_sign false lo in
+    let right = with_sign false hi in
+    (cond (le lo zero64 && le zero64 hi) zero64 (cond (lt left right) left right),
+      cond (lt left right) right left)
+
+-- One-way ports have fixed signs. For a free direction, a consuming
+-- recipe permits import, while a producing recipe permits export.
+abbrev pub port_face : Bool → Bool → Bool → Bool → ℕ
+port_face into out produces consumes =
+    cond into 0 (cond (out || not consumes) 1 (cond produces 2 0))

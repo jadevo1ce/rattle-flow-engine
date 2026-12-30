@@ -1,0 +1,743 @@
+-- The post-refinement price audit. All rounding below unfolds the
+-- actual binary64 multiplication in the Rattle operational semantics.
+use LpReviewSpec as S
+use Flow.PostSolve as P
+use Flow.RecoveryReceipt as R
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌, Ordering, compare
+use native.Nat as N
+use native.Int as Z
+from native.Int use ◌*◌ as ◌*ᶻ◌, ◌+◌ as ◌+ᶻ◌, ◌<◌ as ◌<ᶻ◌, ◌≤◌ as ◌≤ᶻ◌
+from native.List use get_or, length
+from native.Bits use lt-two-pow_self, two-pow-pos, two-pow-le-two-pow
+from native.Bool use eqb, leb, ltb, is_le, ltb-eq-true_iff
+from RattleIeee.Float use Float, binary64, fin, inf, nan, up, down
+from RattleIeee.Arithmetic use mul, unlike
+from RattleIeee.Round use round, units, odd, nearest, count_trailing_zeros, span, size, climb
+from RattleIeee.Compare use lt, eq
+use RattleIntegers.Integer as I
+from RattleIntegers.Integer use pos, negsuc
+from std.Bool use Bool, true, false, beq, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+from std.Logic use ◌↔◌, ◌≢◌, inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+abbrev pub z : Float
+z = fin false 0 (pos 0)
+
+-- Enough digits are inspected before the precision cap. For a
+-- nonzero integer, its leading bit remains after the right shift.
+climbs : (d j n : ℕ) → n < 2 ^ (2 ^ (d + j)) →
+    n < 2 ^ (2 ^ (climb d (ltb n (2 ^ (2 ^ j))) j n))
+climbs zero j n h = subst (λ k. n < 2 ^ (2 ^ k)) (N.zero-add j) h
+climbs (suc d) j n h =
+    let a : suc d + j ≡ d + suc j = omega in
+    let next = climbs d (suc j) n (subst (λ k. n < 2 ^ (2 ^ k)) a h) in
+    go (ltb n (2 ^ (2 ^ j))) refl next
+  where
+    go : (b : Bool) → ltb n (2 ^ (2 ^ j)) ≡ b →
+        n < 2 ^ (2 ^ (climb d (ltb n (2 ^ (2 ^ suc j))) (suc j) n)) →
+        n < 2 ^ (2 ^ (climb (suc d) b j n))
+    go true e next = (ltb-eq-true_iff n (2 ^ (2 ^ j))).0 e
+    go false e next = next
+
+divide : (n k : ℕ) → 0 < k → k ≤ n → 0 < n / k
+divide n k hp bound =
+    (N.le-div_iff_mul-le {k = k} {x = 1} {y = n} hp).1 (rw (N.one-mul k) bound)
+
+leading : (k n : ℕ) → 0 < n → n < 2 ^ (2 ^ k) →
+    (0 < span k n) × (2 ^ (span k n - 1) ≤ n)
+leading zero n nz h = let e : n - 1 ≡ 0 = omega in (nz,rw e nz)
+leading (suc k) n nz h =
+    let b = cond (ltb n (2 ^ (2 ^ k))) 0 (2 ^ k) in
+    let base = two-pow-pos b in
+    let lo : 2 ^ b ≤ n = grind_qf only nz in
+    let hi : n < 2 ^ (2 ^ k) * 2 ^ b = grind_qf only
+      (h,N.two-pow-succ k,N.pow-add 2 (2 ^ k) (2 ^ k),N.mul-one (2 ^ (2 ^ k))) in
+    let r = leading k (n / 2 ^ b) (divide n _ base lo) ((N.div-lt_iff_lt-mul base).1 hi) in
+    let e : b + span k (n / 2 ^ b) - 1 ≡ (span k (n / 2 ^ b) - 1) + b =
+        omega only r.0 in
+    let res : (0 < b + span k (n / 2 ^ b)) × (2 ^ (b + span k (n / 2 ^ b) - 1) ≤ n) =
+        (omega only r.0,rw (e,N.pow-add 2 (span k (n / 2 ^ b) - 1) b)
+           ((N.le-div_iff_mul-le base).0 r.1)) in res
+
+shifted : (n : ℕ) → 0 < n → 2 ^ (size n - 53) ≤ n
+shifted n nz =
+    let depth = climb n (ltb n 2) 0 n in
+    let h = climbs n 0 n (rw (N.add-zero n) (N.lt_trans (lt-two-pow_self n) (lt-two-pow_self (2 ^ n)))) in
+    let p = leading depth n nz h in
+    N.le_trans (two-pow-le-two-pow (size n - 53) (size n - 1) omega) p.1
+
+-- Stripping trailing zeros in the last normalization cannot turn a
+-- positive significand into a zero, even at the subnormal boundary.
+normal : (d n : ℕ) → 0 < n → 2 ^ (count_trailing_zeros d n) ≤ n
+normal zero n h = h
+normal (suc d) n h =
+    let cases : (n % 2 ≡ 0) ⊎ (n % 2 ≡ 1) = omega in
+    elim cases [
+      inl even ↦
+        let nz : 0 < n / 2 = omega only (h,even) in
+        let p = normal d (n / 2) nz in
+        rw (even,N.pow-suc 2 (count_trailing_zeros d (n / 2))) (N.le_trans (N.mul-le-mul_right 2 p) (N.div-mul-le_self n 2))
+    | inr odd-rem ↦ rw odd-rem h ]
+
+up-pos : (e : I.ℤ) → 0 < up e
+up-pos (pos k) = two-pow-pos k
+up-pos (negsuc k) = omega
+
+down-pos : (e : I.ℤ) → 0 < down e
+down-pos (pos k) = omega
+down-pos (negsuc k) = two-pow-pos (suc k)
+
+zeros : (s : Bool) (n : ℕ) (e : I.ℤ) → eq (fin s n e) z ≡ true ↔ n ≡ 0
+zeros s n e =
+    let no : n ≢ 0 → n * up e ≢ 0 = λ h. omega only (N.mul-pos {m = n} (omega only h) (up-pos e)) in
+    grind_qf only (no,N.zero-mul (down e),N.mul-one (n * up e),N.zero-mul (up e))
+
+kept : (d : ℕ) (s : Bool) (n k l : ℕ) → eq (odd d s n k l) z ≡ true → n ≡ 0
+kept d s zero k l h = refl
+kept d s (suc n) k l h =
+    let t = count_trailing_zeros d (suc n) in
+    let nd = divide (suc n) _ (two-pow-pos t) (normal d (suc n) omega) in
+    let e = (zeros s _ _).0 h in omega only (nd,e)
+
+units-zero : (s : Bool) (q k : ℕ) → eq (units binary64 s q k) z ≡ true ↔ q ≡ 0
+units-zero s q k = (go (ltb (q * 2 ^ k) (2 ^ 2098)),λ e. rw (e,N.zero-mul (2 ^ k)) ((zeros s 0 (pos 0)).1 refl))
+  where
+    go : (b : Bool) → eq (cond b (odd 54 s q k 1074) (inf s)) z ≡ true → q ≡ 0
+    go false h = absurd (grind_qf only h)
+    go true h = kept 54 s q k 1074 h
+
+even-zero : (q : ℕ) (c : Ordering) → nearest q c ≡ 0 ↔ (q ≡ 0 × is_le c ≡ true)
+even-zero q Ordering.eq = grind_qf
+even-zero q Ordering.lt = grind_qf
+even-zero q Ordering.gt = grind_qf
+
+-- n counts numerator units of the least positive subnormal.
+-- If n/d >= 1, shifting still leaves at least a whole unit.
+-- Otherwise k=0 and the only zero case is the closed half-unit.
+abbrev scaled : Bool → ℕ → ℕ → Float
+scaled s n d =
+    let k = size (n / d) - 53 in
+    let u = d * 2 ^ k in
+    units binary64 s (nearest (n / u) (compare (n % u * 2) u)) k
+
+boundary : (s : Bool) (n d : ℕ) → 0 < d →
+    (eq (scaled s n d) z ≡ true ↔ n * 2 ≤ d)
+boundary s n d posD =
+    let k = size (n / d) - 53 in
+    let u = d * 2 ^ k in
+    let c = compare (n % u * 2) u in
+    let a = units-zero s (nearest (n / u) c) k in
+    let b = even-zero (n / u) c in
+    let e : eq (scaled s n d) z ≡ true ↔
+        ((n / u ≡ 0) × (leb (n % u * 2) u ≡ true)) =
+        (λ h. b.0 (a.0 h),λ h. a.1 (b.1 h)) in
+    let cases : (n < d) ⊎ (d ≤ n) = omega in
+    elim cases [
+      inl small ↦
+        let q = N.div-eq_of_lt small in
+        let r = N.mod-eq_of_lt small in
+        let shift : u ≡ d = rw q (N.mul-one d) in
+        grind_qf only (e,q,r,shift)
+    | inr big ↦
+        let cut = shifted (n / d) (divide n d posD big) in
+        let lo = (N.le-div_iff_mul-le posD).0 cut in
+        let ok : u ≤ n = rw (N.mul_comm d (2 ^ k)) lo in
+        let p = divide n u (N.mul-pos posD (two-pow-pos k)) ok in
+        (λ h. absurd (omega only (p,(e.0 h).0)),λ h. absurd (omega only (posD,big,h))) ]
+
+pub underflow : (s : Bool) (n d : ℕ) → 0 < d →
+    (eq (round binary64 s n d) z ≡ true ↔ n * 2 ^ 1075 ≤ d)
+underflow s n d h =
+    let e : n * 2 ^ 1074 * 2 ≡ n * 2 ^ 1075 = N.mul_assoc n (2 ^ 1074) 2 in
+    let gap = boundary s (n * 2 ^ 1074) d h in
+    (λ p. rw (sym e) (gap.0 p),λ p. gap.1 (rw e p))
+
+-- Both signs of zero compare equal. This characterizes all finite
+-- products, including factors whose exact product is zero.
+pub product : (s t : Bool) (m n : ℕ) (e d : I.ℤ) →
+    (eq (mul binary64 (fin s m e) (fin t n d)) z ≡ true ↔
+        m * up e * (n * up d) * 2 ^ 1075 ≤ down e * down d)
+product s t m n e d =
+    underflow (unlike s t) (m * up e * (n * up d)) (down e * down d)
+      (N.mul-pos (down-pos e) (down-pos d))
+
+-- Exact signs and magnitudes of the pair in a lost term. A zero
+-- operand, or an opposite-sign product, never certifies a lost gain.
+abbrev pub Small : Bool → Bool → ℕ → ℕ → I.ℤ → I.ℤ → Type 0
+Small s t m n e d = (s ≡ t) × (0 < m) × (0 < n) ×
+    (m * up e * (n * up d) * 2 ^ 1075 ≤ down e * down d)
+
+signs : (s : Bool) (m : ℕ) (e : I.ℤ) →
+    (lt z (fin s m e) ≡ true ↔ (s ≡ false × 0 < m)) ×
+    (lt (fin s m e) z ≡ true ↔ (s ≡ true × 0 < m))
+signs false m e =
+    let p : 0 < m * up e ↔ 0 < m =
+        (λ h. N.lt_of_mul-lt-mul_right (up e) (rw (N.zero-mul (up e)) h), λ h. N.mul-pos h (up-pos e)) in
+    grind_qf only (p,N.zero-mul (down e),N.mul-one (m * up e))
+signs true m e =
+    let p : 0 < m * up e ↔ 0 < m =
+        (λ h. N.lt_of_mul-lt-mul_right (up e) (rw (N.zero-mul (up e)) h), λ h. N.mul-pos h (up-pos e)) in
+    grind_qf only (p,N.zero-mul (down e),N.mul-one (m * up e))
+
+pub loss : (s t : Bool) (m n : ℕ) (e d : I.ℤ) →
+    S.lost (fin s m e) (fin t n d) ≡ true ↔ Small s t m n e d
+loss s t m n e d =
+    let a = signs s m e in
+    let b = signs t n d in
+    let p = product s t m n e d in
+    grind_qf only (a,b,p)
+
+-- Minimum nonzero magnitude on the binary64 grid. A finite packet
+-- in this representation can use an odd significand or a denormalized
+-- one. Every nonzero magnitude must be at least one unit of 2^-1074.
+abbrev pub Grid : Float → Type 0
+Grid x = (s : Bool) × (m : ℕ) × (e : I.ℤ) × (x ≡ fin s m e) ×
+    (0 < m → down e ≤ m * up e * 2 ^ 1074)
+
+pub grid : (s : Bool) (m : ℕ) (e : I.ℤ) → down e ≤ 2 ^ 1074 → Grid (fin s m e)
+grid s m e h =
+    (s,m,e,refl,λ hn.
+      let p = N.mul-pos hn (up-pos e) in
+      let k = N.mul-le-mul_right (2 ^ 1074) p in
+      N.le_trans h (subst (◌≤ m * up e * 2 ^ 1074) (N.one-mul (2 ^ 1074)) k))
+
+smaller : (p q r d : ℕ) → 0 < r → 0 < p → d ≤ r * 2 ^ 1074 →
+    p * r * 2 ^ 1075 ≤ q * d → p < q
+smaller p q r d hr hp grid-x tiny =
+    let base = N.mul-pos hr (two-pow-pos 1074) in
+    let step : p * (r * 2 ^ 1074) * 2 ≡ p * r * 2 ^ 1075 =
+        ap (◌* 2) (sym (N.mul_assoc p r (2 ^ 1074))) ∙ N.mul_assoc (p * r) (2 ^ 1074) 2 in
+    let both = N.le_trans tiny (N.mul-le-mul_left q grid-x) in
+    let gap : p * (r * 2 ^ 1074) < q * (r * 2 ^ 1074) =
+        omega only (step,both,N.mul-pos hp base) in
+    N.lt_of_mul-lt-mul_right (r * 2 ^ 1074) gap
+
+pub fractional : (p x : Float) → Grid p → Grid x → S.lost p x ≡ true →
+    S.fractional p ≡ true
+fractional p x (s,m,e,v,hp) (t,n,d,w,hx) h =
+    let small = (loss s t m n e d).0
+        (subst (λ q. S.lost q (fin t n d) ≡ true) v
+          (subst (λ y. S.lost p y ≡ true) w h)) in
+    let hlt = smaller (m * up e) (down e) (n * up d) (down d)
+         (N.mul-pos small.2 (up-pos d)) (N.mul-pos small.1 (up-pos e)) (hx small.2) small.3 in
+    rw v (grind_qf only (hlt,small.1,zeros s m e,N.mul-one (m * up e),N.one-mul (down e)))
+
+abbrev pub Some : (ℕ → Bool) → ℕ → Type 0
+Some f n = (i : ℕ) × (i < n) × (f i ≡ true)
+
+fold : (n : ℕ) (f g : ℕ → Bool) → g 0 ≡ false →
+    ((i : ℕ) → g (suc i) ≡ g i || f i) → (g n ≡ true ↔ Some f n)
+fold zero f g base step =
+    (λ h. absurd (grind_qf only (h,base)),λ h. absurd (omega only h.1))
+fold (suc n) f g base step =
+    let ih = fold n f g base step in
+    (λ h.
+        let cases : (g n ≡ true) ⊎ (f n ≡ true) = grind_qf only (h,step n) in
+        elim cases [
+          inl old ↦ let w = ih.0 old in (w.0,omega only w.1,w.2)
+        | inr last ↦ (n,omega,last) ],
+     λ h.
+        let cases : (h.0 < n) ⊎ (h.0 ≡ n) = omega only h.1 in
+        elim cases [
+          inl old ↦ grind_qf only (ih.1 (h.0,old,h.2),step n)
+        | inr last ↦ grind_qf only (last,h.2,step n) ])
+
+abbrev pub Values : Type 0
+Values = List Float
+
+mod _ (t c w : Values) (b : List ℕ) (k : ℕ) where
+  abbrev cell : ℕ → ℕ → Float
+  cell i j = S.at t (i * length c + j)
+
+  abbrev pub Domain : Type 0
+  Domain = (i j : ℕ) → i < length w → j < length c →
+     Grid (S.at w i) × Grid (cell i j)
+
+  -- The same column must contain the vanished contribution and
+  -- have no opposite product. A loss in one column cannot authorize
+  -- the review of another one.
+  abbrev pub Hazard : ℕ → Type 0
+  Hazard j =
+     ((k ≡ j + 1) × Some (λ i. S.tiny (cell i j)) (length w)) ⊎
+     ((S.free c b j ≡ true) ×
+       Some (λ i. S.lost (S.at w i) (cell i j)) (length w) ×
+       ¬ Some (λ i. S.opposes (S.at w i) (cell i j)) (length w))
+
+  pub column : (j : ℕ) → S.danger t c w b k j ≡ true ↔ Hazard j
+  column j =
+     let f = S.facts t w (length c) j in
+     let a = fold (length w) (λ i. S.tiny (cell i j)) (λ d. (f d).0) refl (λ _. refl) in
+     let p = fold (length w) (λ i. S.lost (S.at w i) (cell i j)) (λ d. (f d).1) refl (λ _. refl) in
+     let q = fold (length w) (λ i. S.opposes (S.at w i) (cell i j)) (λ d. (f d).2) refl (λ _. refl) in
+     (λ h.
+        let cases : ((k ≡ j + 1) × ((f (length w)).0 ≡ true)) ⊎
+            ((S.free c b j ≡ true) × ((f (length w)).1 ≡ true) × ((f (length w)).2 ≡ false)) =
+                grind_qf only h in
+        elim cases [
+          inl stuck ↦ inl (stuck.0,a.0 stuck.1)
+        | inr gain ↦ inr (gain.0,p.0 gain.1,λ bad. grind_qf only (gain.2,q.1 bad)) ],
+      λ h. elim h [
+          inl stuck ↦ grind_qf only (stuck.0,a.1 stuck.1)
+        | inr gain ↦
+            let no : (f (length w)).2 ≢ true = λ h. gain.2 (q.0 h) in
+            grind_qf only (gain.0,p.1 gain.1,no) ])
+
+  abbrev pub Risk : Type 0
+  Risk = (j : ℕ) × (j < length c) × Hazard j
+
+  pub scan : S.found t c w b k (length c) ≡ true ↔ Risk
+  scan =
+     let result = fold (length c) (S.danger t c w b k) (S.found t c w b k) refl (λ _. refl) in
+     (λ h. let p = result.0 h in (p.0,p.1,(column p.0).0 p.2),
+      λ h. result.1 (h.0,h.1,(column h.0).1 h.2))
+
+  -- Zero-size preflight can omit an input table only when no column
+  -- in its entire binary64 completion can satisfy either trigger.
+  pub necessary : Domain → Risk → S.needed c w b k ≡ true
+  necessary grid-fits (j,ltj,inl blocked) =
+      let row = blocked.1 in grind_qf only (blocked.0,row.1,ltj)
+  necessary grid-fits (j,ltj,inr loss-hit) =
+      let v = loss-hit.1 in
+      let g = grid-fits v.0 j v.1 ltj in
+      let x = fractional (S.at w v.0) (cell v.0 j) g.0 g.1 v.2 in
+      let act = fold (length w) (λ i. S.fractional (S.at w i)) (S.active w) refl (λ _. refl) in
+      let open-slot = fold (length c) (S.free c b) (S.vacant c b) refl (λ _. refl) in
+      grind_qf only (v.1,ltj,act.1 (v.0,v.1,x),open-slot.1 (j,ltj,loss-hit.0))
+
+  abbrev pub Layout : Type 0
+  Layout = (length b ≡ length c) × (length t ≡ length w * length c) ×
+     (k ≤ length c) × (length w < 2147483648) × (length c < 2147483648)
+
+  pub preflight : Layout →
+      S.review [] c w b k ≡ cond (S.needed c w b k) 4 1
+  preflight shape =
+      let valid : S.valid (length w) (length c) 0 (length b) k ≡ true =
+          grind_qf only (shape.0,shape.2,shape.3,shape.4) in
+      rw valid refl
+
+  pub full : Layout → Domain →
+      S.review t c w b k ≡ S.status (length w) (length c) (S.found t c w b k (length c))
+  full shape fits =
+      let valid : S.valid (length w) (length c) (length t) (length b) k ≡ true =
+          grind_qf only (shape.0,shape.1,shape.2,shape.3,shape.4) in
+      let on : S.needed c w b k ≡ true → length t ≢ 0 =
+          λ h. let rows : 0 < length w = grind_qf only h in
+            let cols : 0 < length c = grind_qf only h in
+            omega only (shape.1,N.mul-pos rows cols) in
+      let risk : S.found t c w b k (length c) ≡ true → S.needed c w b k ≡ true =
+          λ h. necessary fits (scan.0 h) in
+      grind_qf only (valid,on,risk)
+
+  pub classify : Layout → Domain →
+      let result = S.review t c w b k in
+      (result ≡ 1 ↔ ¬ Risk) ×
+      (result ≡ 2 ↔ (Risk × (length w ≤ 12) × (length c ≤ 20))) ×
+      (result ≡ 3 ↔ (Risk × ((12 < length w) ⊎ (20 < length c))))
+  classify shape fits =
+      let hit = S.found t c w b k (length c) in
+      let code = full shape fits in
+      ((λ h risk. grind_qf only (code,h,scan.1 risk),
+        λ no. let quiet : hit ≢ true = λ h. no (scan.0 h) in grind_qf only (code,quiet)),
+       (λ h. (scan.0 (grind_qf only (code,h)),grind_qf only (code,h),grind_qf only (code,h)),
+        λ r. grind_qf only (code,scan.1 r.0,r.1,r.2)),
+       (λ h. (scan.0 (grind_qf only (code,h)),grind_qf only (code,h)),
+        λ r. grind_qf only (code,scan.1 r.0,r.1)))
+
+-- Host replay checks sign mismatch only after excluding both signed
+-- zeros. This equivalence needs finite operands, not an assumption on
+-- the sign of either price. In particular two negatives can contribute.
+abbrev opposed : Float → Float → Bool
+opposed p x = not (eq p z) && not (eq x z) && not (beq (lt z p) (lt z x))
+
+abbrev vanished : Float → Float → Bool
+vanished p x = not (eq p z) && not (eq x z) && beq (lt z p) (lt z x) &&
+    eq (mul binary64 p x) z
+
+pub same-test : (p x : Float) → Grid p → Grid x →
+    (opposed p x ≡ S.opposes p x) × (vanished p x ≡ S.lost p x)
+same-test p x (s,m,e,v,hp) (t,n,d,w,hx) =
+    rw (v,w) (grind_qf only (signs s m e,signs t n d,zeros s m e,zeros t n d))
+
+-- Separate host scans in row order for each original column.
+abbrev any : (ℕ → Bool) → ℕ → Bool
+any f zero = false
+any f (suc i) = any f i || f i
+
+agree : (f g : ℕ → Bool) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ g i) →
+    any f n ≡ any g n
+agree f g zero h = refl
+agree f g (suc i) h = let rest = agree f g i (λ j ltj. h j omega) in rw (rest,h i omega) refl
+
+mod _ (t c w : Values) (b : List ℕ) (k : ℕ) where
+  abbrev address : ℕ → ℕ → Float
+  address i j = S.at t (i * length c + j)
+
+  abbrev pub replay : ℕ → Bool
+  replay j =
+      let read = λ (pick : Float → Float → Bool). any (λ i. pick (S.at w i) (address i j)) (length w) in
+      any (λ i. eqb k (j + 1) && S.tiny (address i j)) (length w) ||
+       (S.free c b j && read vanished && not (read opposed))
+
+  slices : (j m : ℕ) →
+      (any (λ i. eqb k (j + 1) && S.tiny (address i j)) m ≡
+          (eqb k (j + 1) && (S.facts t w (length c) j m).0)) ×
+      (any (λ i. S.lost (S.at w i) (address i j)) m ≡ (S.facts t w (length c) j m).1) ×
+      (any (λ i. S.opposes (S.at w i) (address i j)) m ≡ (S.facts t w (length c) j m).2)
+  slices j zero = (grind_qf,refl,refl)
+  slices j (suc m) = let s = slices j m in
+      (grind_qf only s.0,rw s.1 refl,rw s.2 refl)
+
+  pub replayed : Domain t c w b k → (j : ℕ) → j < length c →
+      replay j ≡ S.danger t c w b k j
+  replayed fits j hj =
+      let read = λ (pick : Float → Float → Bool) (i : ℕ). pick (S.at w i) (address i j) in
+      let terms = λ (i : ℕ) (hi : i < length w).
+           let g = fits i j hi hj in same-test (S.at w i) (address i j) g.0 g.1 in
+      let a = agree (read vanished) (read S.lost) (length w) (λ i h. (terms i h).1) in
+      let b0 = agree (read opposed) (read S.opposes) (length w) (λ i h. (terms i h).0) in
+      let s = slices j (length w) in
+      rw (a,b0,s.0,s.1,s.2) refl
+
+  original : (m : ℕ) → any (S.danger t c w b k) m ≡ S.found t c w b k m
+  original zero = refl
+  original (suc i) = rw (original i) refl
+
+  abbrev pub expected : ℕ
+  expected = cond (any replay (length c))
+       (cond (leb (length w) 12 && leb (length c) 20) 2 3) 1
+
+  pub checked : Layout t c w b k → Domain t c w b k →
+      expected ≡ S.review t c w b k
+  checked shape fits =
+      let a = agree replay (S.danger t c w b k) (length c) (replayed fits) in
+      rw (a,original (length c),full t c w b k shape fits) refl
+
+-- Evaluate the basic part of a reduced cost exactly on the represented
+-- tableau. No assertion that these rounded rows are an inverse of the
+-- *source* matrix is needed or made. An exact recovery still checks it.
+abbrev pub Part : Type 0
+Part = Z.ℤ × Z.ℤ
+
+abbrev pub term : Float → Float → Part
+term (fin s m e) (fin t n d) =
+    let a = Z.of_nat (m * up e * (n * up d)) in
+    (cond (beq s t) a (Z.neg a),Z.of_nat (down e * down d))
+term (fin s m e) (nan a q p) = (Z.𝟘,Z.𝟘)
+term (fin s m e) (inf a) = (Z.𝟘,Z.𝟘)
+term (nan a q p) x = (Z.𝟘,Z.𝟘)
+term (inf a) x = (Z.𝟘,Z.𝟘)
+
+abbrev contribution : Float → Float → Type 0
+contribution p x =
+    let v = term p x in
+    (Z.𝟘 <ᶻ v.1) × (Z.𝟘 ≤ᶻ v.0) × (S.lost p x ≡ true → Z.𝟘 <ᶻ v.0)
+
+nonnegative : (s t : Bool) (m n : ℕ) (e d : I.ℤ) →
+    S.opposes (fin s m e) (fin t n d) ≢ true →
+    contribution (fin s m e) (fin t n d)
+nonnegative s t m n e d clear =
+    let a = m * up e * (n * up d) in
+    let ok : (beq s t ≡ true) ⊎ ((m ≡ 0) ⊎ (n ≡ 0)) =
+        grind_qf only (clear,signs s m e,signs t n d) in
+    let nn : Z.𝟘 ≤ᶻ cond (beq s t) (Z.of_nat a) (Z.neg (Z.of_nat a)) =
+        elim ok [
+           inl same-sign ↦ rw same-sign (Z.of_nat_nonneg a)
+         | inr absent ↦
+            let nil : a ≡ 0 = grind_qf only
+                (absent,N.zero-mul (up e),N.zero-mul (up d),N.zero-mul (n * up d),
+                 N.mul-zero (m * up e)) in
+            rw nil (grind_qf only (Z.of_nat_nonneg 0,Z.neg-zero)) ] in
+    (Z.of_nat-<.1 (N.mul-pos (down-pos e) (down-pos d)),nn,
+     λ vanished.
+         let h = (loss s t m n e d).0 vanished in
+         let same-sign : beq s t ≡ true = grind_qf only h.0 in
+         rw same-sign (Z.of_nat-<.1
+            (N.mul-pos (N.mul-pos h.1 (up-pos e)) (N.mul-pos h.2 (up-pos d)))))
+
+abbrev pub sum : (ℕ → Float) → (ℕ → Float) → ℕ → Part
+sum p x zero = (Z.𝟘,Z.𝟙)
+sum p x (suc i) =
+    let a = sum p x i in let b = term (p i) (x i) in
+    (a.0 *ᶻ b.1 +ᶻ b.0 *ᶻ a.1,a.1 *ᶻ b.1)
+
+summed : (p x : ℕ → Float) (m : ℕ) →
+    ((i : ℕ) → i < m → contribution (p i) (x i)) →
+    let v = sum p x m in
+    (Z.𝟘 <ᶻ v.1) × (Z.𝟘 ≤ᶻ v.0) ×
+    (Some (λ i. S.lost (p i) (x i)) m → Z.𝟘 <ᶻ v.0)
+summed p x zero good = (omega Z.linear,omega Z.linear,λ h. absurd (omega only h.1))
+summed p x (suc i) good =
+    let a = summed p x i (λ j hj. good j omega) in
+    let b = good i omega in
+    let l = Z.mul_nonneg a.1 (Z.≤_of_< b.0) in
+    let r = Z.mul_nonneg b.1 (Z.≤_of_< a.0) in
+    (Z.mul-pos a.0 b.0,omega only (Z.linear,l,r),λ w.
+       let cases : (w.0 < i) ⊎ (w.0 ≡ i) = omega only w.1 in
+       elim cases [
+          inl prev ↦ omega only (Z.linear,Z.mul-pos (a.2 (w.0,prev,w.2)) b.0,r)
+        | inr last ↦
+            let gone : S.lost (p i) (x i) ≡ true = rw (sym last) w.2 in
+            omega only (Z.linear,l,Z.mul-pos (b.2 gone) a.0) ])
+
+-- A free zero-cost column with the second trigger has strictly
+-- negative exact reduced cost c_j - sum_i p_i T_ij on the stored
+-- data. The blocked trigger is independent.
+pub gain : (t c w : Values) (b : List ℕ) (k j : ℕ) →
+    Domain t c w b k → j < length c → Hazard t c w b k j → k ≢ j + 1 →
+    let v = sum (S.at w) (λ i. S.at t (i * length c + j)) (length w) in
+    (get_or b j 0 ≡ 0) × (eq (S.at c j) z ≡ true) ×
+    (Z.𝟘 <ᶻ v.1) × (Z.neg v.0 <ᶻ Z.𝟘)
+gain t c w b k j g hj (inl blocked) other = absurd (other blocked.0)
+gain t c w b k j g hj (inr source) other =
+    let x = λ (i : ℕ). S.at t (i * length c + j) in
+    let p = summed (S.at w) x (length w) (λ i hi.
+        let valid = g i j hi hj in
+        every (S.at w i) (x i) valid.0 valid.1 (λ h. source.2 (i,hi,h))) in
+    (grind_qf only source.0,grind_qf only source.0,p.0,omega only (Z.linear,p.2 source.1))
+  where
+    every : (p x : Float) → Grid p → Grid x → S.opposes p x ≢ true → contribution p x
+    every p x (s,m,e,a,u) (t,n,d,b0,v) =
+        rw (a,b0) (nonnegative s t m n e d)
+
+-- Raw words include the workspace identity and all immutable packed
+-- slots, including weights and the complete cost/basis mask. Missing,
+-- malformed and trapped replies are none before numeric validation.
+abbrev pub Words : Type 0
+Words = List ℕ
+
+abbrev pub Raw : Type 0
+Raw = Option (ℕ × Words)
+
+abbrev same : Words → Words → Bool
+same [] [] = true
+same [] (b ∷ ys) = false
+same (a ∷ xs) [] = false
+same (a ∷ xs) (b ∷ ys) = eqb a b && same xs ys
+
+intact : (xs ys : Words) → same xs ys ≡ true ↔ xs ≡ ys
+intact [] [] = (λ _. refl,λ _. refl)
+intact [] (y ∷ ys) = grind
+intact (x ∷ xs) [] = grind
+intact (x ∷ xs) (y ∷ ys) = grind only (intact xs ys)
+
+abbrev pub audit : Words → ℕ → Raw → Bool
+audit before want none = false
+audit before want (some p) = same before p.1 && eqb p.0 want
+
+pub exact : (before : Words) (want : ℕ) (r : Raw) →
+    audit before want r ≡ true ↔ r ≡ some (want,before)
+exact before want none = grind
+exact before want (some (code,after)) = grind only (intact before after)
+
+mod _ (t c w : Values) (b : List ℕ) (k : ℕ) where
+  abbrev pub pre : ℕ
+  pre = S.review [] c w b k
+  abbrev pub answer : ℕ
+  answer = S.review t c w b k
+
+  -- Validation of the second reply is conditional on the first one.
+  -- No second read is needed when the first decision is conclusive.
+  abbrev pub check : Words → Raw → Words → Raw → Option ℕ
+  check xs r ys u =
+      cond (audit xs pre r)
+        (cond (eqb pre 1) (some 1)
+          (cond (eqb pre 4 && audit ys (expected t c w b k) u) (some answer) none)) none
+
+  pub receipt : Layout t c w b k → Domain t c w b k →
+      (xs : Words) (r : Raw) (ys : Words) (u : Raw) (code : ℕ) →
+      (check xs r ys u ≡ some code ↔
+          ((r ≡ some (pre,xs)) ×
+           (S.needed c w b k ≡ true → u ≡ some (answer,ys)) ×
+           (code ≡ answer)))
+  receipt shape fits xs r ys u code =
+      let p = preflight t c w b k shape in
+      let a : S.needed c w b k ≡ false → answer ≡ 1 = λ h.
+          let valid : S.valid (length w) (length c) (length t) (length b) k ≡ true =
+              grind_qf only (shape.0,shape.1,shape.2,shape.3,shape.4) in
+          rw (valid,h) refl in
+      let q = exact xs pre r in
+      let v = exact ys answer u in
+      let agreement = checked t c w b k shape fits in
+      grind only (p,q,v,a,agreement)
+
+  pub interrupted : Layout t c w b k → Domain t c w b k →
+      (xs : Words) (r : Raw) (ys : Words) (u : Raw) →
+      (check xs r ys u ≡ none ↔
+        ((r ≢ some (pre,xs)) ⊎ ((pre ≡ 4) × (u ≢ some (answer,ys)))))
+  interrupted shape fits xs r ys u =
+      let p = preflight t c w b k shape in
+      let q = exact xs pre r in
+      let v = exact ys answer u in
+      let agreement = checked t c w b k shape fits in
+      let steps : (pre ≡ 1) ⊎ (pre ≡ 4) = grind_qf only p in
+      let first : (audit xs pre r ≡ true) ⊎ (audit xs pre r ≡ false) = grind_qf in
+      elim first [
+        inl passed ↦ grind_qf only (passed,steps,q,v,agreement)
+      | inr failed ↦ grind_qf only (failed,q) ]
+
+-- lpMinReduced has returned an uncertified numerical optimum. The
+-- wrapper uses an optional flag: a missing marker on a numerical
+-- answer differs from an explicit false. Codes 2 and 3 both keep
+-- the value for display, but only 2 requests narrow exact recovery.
+abbrev pub budget : P.Budget → ℕ → P.Budget
+budget old code = record {
+   spent = old.spent; pivots = old.pivots; exhausted = old.exhausted;
+   ambiguous = old.ambiguous || eqb code 2; }
+
+abbrev pub marker : P.Budget → ℕ → Option Bool
+marker old code = cond ((budget old code).ambiguous || eqb code 3) (some false) none
+
+abbrev pub numerical : {X : Type 0} → X → P.Result X
+numerical value = record {
+   status = P.optimal; complete = false; proved = false; partial = false; value = value; }
+
+-- No operation grant is increased, including when an earlier pivot
+-- exhausted it. Dimensions of the reviewing block and retry domain
+-- need not coincide; the latter has its own 24 x 32 eligibility test.
+pub policy : (o : P.Options) (old : P.Budget) (code : ℕ) →
+    o.face ≡ false → old.ambiguous ≡ false →
+    let b = budget old code in
+    (b.spent ≡ old.spent) × (b.pivots ≡ old.pivots) × (b.exhausted ≡ old.exhausted) ×
+    (P.running o b false ≡ true ↔ code ≡ 2) ×
+    (P.kernel-retry o b false 0 ≡ 2 ↔ ((code ≡ 2) × (o.m ≤ 24) × (o.n ≤ 32))) ×
+    (P.kernel-retry o b false 0 ≢ 1) ×
+    (marker old code ≡ some false ↔ ((code ≡ 2) ⊎ (code ≡ 3)))
+policy o old code face quiet =
+    (refl,refl,refl,grind_qf,grind_qf,grind_qf,grind)
+
+pub checked-risk : (t c w : Values) (b : List ℕ) (k : ℕ)
+    (xs : Words) (r : Raw) (ys : Words) (u : Raw) (code : ℕ)
+    (o : P.Options) (old : P.Budget) →
+    Layout t c w b k → Domain t c w b k → o.face ≡ false → old.ambiguous ≡ false →
+    check t c w b k xs r ys u ≡ some code →
+    (marker old code ≡ some false ↔ Risk t c w b k) ×
+    (P.running o (budget old code) false ≡ true ↔
+        (Risk t c w b k × (length w ≤ 12) × (length c ≤ 20)))
+checked-risk t c w b k xs r ys u code o old shape fits off clean hit =
+    let e = ((receipt t c w b k shape fits xs r ys u code).0 hit).2 in
+    let q = classify t c w b k shape fits in
+    let p = policy o old code off clean in
+    ((λ marked. elim (p.6.0 marked) [
+        inl small ↦ (q.1.0 (sym e ∙ small)).0
+      | inr large ↦ (q.2.0 (sym e ∙ large)).0 ],
+      λ risk. p.6.1 (elim (limits (length w) (length c)) [
+        inl small ↦ inl (e ∙ q.1.1 (risk,small.0,small.1))
+      | inr large ↦ inr (e ∙ q.2.1 (risk,large)) ])),
+     (λ active. q.1.0 (sym e ∙ p.3.0 active),λ h. p.3.1 (e ∙ q.1.1 h)))
+  where
+    limits : (m n : ℕ) → ((m ≤ 12) × (n ≤ 20)) ⊎ ((12 < m) ⊎ (20 < n))
+    limits m n = omega
+
+pub oversized : {X : Type 0} (o : P.Options) (h : P.Host X) (raw : P.Replies X)
+    (old : P.Budget) (value : X) → o.face ≡ false → old.ambiguous ≡ false →
+    let s = P.initial (budget old 3) (numerical value) in
+    (marker old 3 ≡ some false) × (R.attempts o h raw s ≡ s) ×
+    (s.result.complete ≡ false) × (s.result.value ≡ value)
+oversized o h raw old value off clean =
+    let p = policy o old 3 off clean in
+    let quiet : P.running o (budget old 3) false ≡ false = grind_qf only p.3 in
+    (p.6.1 (inr refl),rw quiet refl,refl,refl)
+
+-- Full postsolve accounting, even on corrupt, disabled or unsuccessful
+-- follow-up calls. In particular the audit itself cannot reset the
+-- ledger or turn a failed repair into an independently proved answer.
+pub ledger : {X : Type 0} (o : P.Options) (h : P.Host X) (raw : P.Replies X)
+    (old : P.Budget) (value : X) (code : ℕ) →
+    let base = budget old code in let s = P.initial base (numerical value) in
+    let t = R.run o h raw s in
+    (t.budget.spent ≡ old.spent + P.bill t.log) ×
+    (t.budget.pivots ≡ old.pivots + P.moves t.log) ×
+    ((i : ℕ) → P.Count i t.log ≤ 1) ×
+    (R.acceptance o h raw s ≢ some (P.primary o s.result (h.recover s.budget s.result).1) →
+       h.rhsLength ≡ true →
+       R.pivot o h raw s ≡ P.commit s 2 (h.recover s.budget s.result).0 s.result false)
+ledger o h raw old value code =
+    let x = R.ledger (budget old code) o h raw (numerical value) in
+    (x.0.1,x.0.2,x.2,λ missing rhs. R.held o h raw (P.initial (budget old code) (numerical value)) rhs missing)
+
+pub breaker : {X : Type 0} (o : P.Options) (old : P.Budget) (value : X) (balance : Bool) →
+    let b = budget old 2 in let r = numerical value in
+    R.hold (R.gate o b false balance false false r) r ≡ none
+breaker o old value balance =
+    R.refuse o (budget old 2) false balance false false (numerical value) (grind_qf) refl
+
+-- One half times the minimum positive subnormal is an exact tie.
+-- Both negative operands give the same lost positive product.
+abbrev least : Bool → Float
+least s = fin s 1 (negsuc 1073)
+
+abbrev half : Bool → Float
+half s = fin s 1 (negsuc 0)
+
+pub examples :
+    (S.review [] [ z ] [ half false ] [ 0 ] 0 ≡ 4) ×
+    (S.review [ least false ] [ z ] [ half false ] [ 0 ] 0 ≡ 2) ×
+    (S.review [ least true ] [ z ] [ half true ] [ 0 ] 0 ≡ 2) ×
+    (S.review [ least false ] [ z ] [ fin false 3 (negsuc 1) ] [ 0 ] 0 ≡ 1) ×
+    (S.review [ least false,least true ] [ z ] [ half false,half false ] [ 0 ] 0 ≡ 1) ×
+    (S.review [ least false ] [ z ] [ half false ] [ 1 ] 0 ≡ 1) ×
+    (S.review [ least false ] [ S.one ] [ z ] [ 0 ] 1 ≡ 2) ×
+    (S.review [ least false,z,z,z,z,z,z,z,z,z,z,z,z ] [ S.one ]
+        [ z,z,z,z,z,z,z,z,z,z,z,z,z ] [ 0 ] 1 ≡ 3)
+examples = (refl,refl,refl,refl,refl,refl,refl,refl)
+
+-- Original coefficients, before removing forced columns or changing
+-- scale. The scan includes the current objective even on a cache hit.
+-- A missing slot fails the shape check before this numerical path.
+abbrev pub nonfinite : Float → Bool
+nonfinite (fin s m e) = false
+nonfinite (inf s) = true
+nonfinite (nan s q p) = true
+
+abbrev pub finite-input : Values → Bool
+finite-input src = not (any (λ i. nonfinite (S.at src i)) (length src))
+
+pub source-scan : (src : Values) → finite-input src ≡ false ↔
+    Some (λ i. nonfinite (S.at src i)) (length src)
+source-scan src =
+    let f : ℕ → Bool = λ i. nonfinite (S.at src i) in
+    let e = fold (length src) f (any f) refl (λ _. refl) in
+    (λ h. e.0 (grind_qf only h), λ w. rw (e.1 w) refl)
+
+-- Strict numerical optimum without a requested face certificate.
+-- The outer option denotes permission to continue. The inner marker
+-- records incomplete certification and never asserts a certificate.
+abbrev apply-review : P.Budget → Option ℕ → Option (P.Budget × Option Bool)
+apply-review old none = none
+apply-review old (some code) = some (budget old code,marker old code)
+
+abbrev pub gate : Values → P.Budget → Option ℕ → Option (P.Budget × Option Bool)
+gate src old reviewed = cond (finite-input src) (apply-review old reviewed) (some (old,none))
+
+-- The source check never depends on a later tableau or a reply.
+-- Even without layout or format hypotheses, no failed audit can
+-- authorize a numerical answer to a finite problem.
+pub mandatory : (src : Values) (old : P.Budget) (reviewed : Option ℕ) →
+    (gate src old reviewed ≡ none ↔ ((finite-input src ≡ true) × (reviewed ≡ none)))
+mandatory src old none = grind
+mandatory src old (some k) = grind
+
+pub source-receipt : (src : Values) (old : P.Budget)
+    (t c w : Values) (b : List ℕ) (k : ℕ)
+    (xs : Words) (r : Raw) (ys : Words) (u : Raw) →
+    finite-input src ≡ true → Layout t c w b k → Domain t c w b k →
+    (gate src old (check t c w b k xs r ys u) ≡ none ↔
+      ((r ≢ some (pre t c w b k,xs)) ⊎
+       ((pre t c w b k ≡ 4) × (u ≢ some (answer t c w b k,ys)))))
+source-receipt src old t c w b k xs r ys u ok shape fits =
+    let m = mandatory src old (check t c w b k xs r ys u) in
+    let stopped = interrupted t c w b k shape fits xs r ys u in
+    (λ h. stopped.0 (m.0 h).1, λ h. m.1 (ok,stopped.1 h))
+
+pub nonfinite-input : {X : Type 0} (src : Values) (o : P.Options)
+    (h : P.Host X) (raw : P.Replies X) (old : P.Budget) (value : X)
+    (reviewed : Option ℕ) → o.face ≡ false → old.ambiguous ≡ false →
+    Some (λ i. nonfinite (S.at src i)) (length src) →
+    let s = P.initial old (numerical value) in
+    (gate src old reviewed ≡ some (old,none)) × (R.attempts o h raw s ≡ s) ×
+    (s.result.complete ≡ false) × (s.result.proved ≡ false) × (s.result.value ≡ value)
+nonfinite-input src o h raw old value reviewed off clean witness =
+    let quiet : P.running o old false ≡ false = rw (off,clean) refl in
+    (rw ((source-scan src).1 witness) refl,rw quiet refl,refl,refl,refl)

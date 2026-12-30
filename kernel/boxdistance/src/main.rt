@@ -1,0 +1,598 @@
+#![total]
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+
+type Row = (u32,u32,u32,u32);
+type Acc = (u32,u32,u32,u32,u32,u32);
+
+fn add(s: Acc, r: Row) -> Option<Acc>
+    ensures { (v : specs.Acc) → result ≡ Some v → v ≡ specs.add s r × specs.Valid r }
+{
+    if r.0 == 0 || r.0 > r.1 || r.1 > 4096 || r.2 > 4096 || r.3 > 4096 { return None; }
+    if r.1 > r.0 + 1 || (r.3 != 0 && r.0 != r.1) { return None; }
+    let Some(low) = s.0.checked_add(r.0 * r.2) else { return None; };
+    let Some(high) = s.1.checked_add(r.1 * r.2) else { return None; };
+    let Some(required) = s.2.checked_add(r.2) else { return None; };
+    let Some(count) = s.3.checked_add(r.3) else { return None; };
+    let Some(amount) = s.4.checked_add(r.0 * r.3) else { return None; };
+    let peak = if s.5 < r.1 { r.1 } else { s.5 };
+    Some((low,high,required,count,amount,peak))
+}
+
+fn scan(rows: &[Row]) -> Option<Acc>
+    ensures {
+        (v : specs.Acc) → result ≡ Some v →
+        v ≡ specs.scan rows.now (length rows.now) × specs.Rows rows.now (length rows.now)
+    }
+{
+    let mut s = (0u32,0u32,0u32,0u32,0u32,0u32);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let Some(next) = add(s,rows[i]) else { return None; };
+        s = next;
+        i += 1;
+    }
+    Some(s)
+}
+
+// A returned zero never rules out a node. A positive receipt gives
+// the reference count ceiling plus one and establishes a strict cut.
+pub fn lower(rows: &[Row], lead: u32, pinned: u32, cap: u32) -> u32
+    ensures { result ≢ 0 → specs.Accepted rows.now lead pinned cap result }
+{
+    if rows.len() == 0 || rows.len() > 32 || lead == 0 || lead > 4096 ||
+            pinned > 4096 || cap == 0 || cap > 4096 { return 0; }
+    let Some(s) = scan(rows) else { return 0; };
+    if s.0 > cap || s.4 > cap || lead * pinned + s.4 != cap { return 0; }
+    let q = (cap - s.0) / lead;
+    if q > cap || s.2 > 131072 || s.3 > 131072 { return 0; }
+    if q + s.3 < pinned + s.2 { return q + 1; }
+    let allowance = q + s.3 - (pinned + s.2);
+    if s.1 > cap || s.5 > 4096 { return 0; }
+    if q * lead + s.1 + s.5 * allowance < cap { return q + 1; }
+    0
+}
+
+type Bounds = (u32,u32);
+
+// Enclose a reference in [L,L+1] ticks. Outside the integer box, use
+// its nearest endpoint. Inside, use the nearer of the adjacent integers.
+// An omitted upper bound is encoded as 4096, never below any reference.
+fn gap(s: Bounds, r: Row) -> Option<Bounds>
+    ensures { (v : specs.Bounds) → result ≡ Some v → v ≡ specs.extend s r × specs.Axis r }
+{
+    if r.0 > 4194304 || r.1 > r.2 || r.2 > 4096 || r.3 > 4096 { return None; }
+    let min = r.1 * 1024;
+    let max = r.2 * 1024;
+    let point = r.3 * 1024;
+    let lo = if r.0 < min {
+        min - r.0 - 1
+    } else if r.0 < max {
+        let rest = r.0 % 1024;
+        if rest < 512 { rest } else { 1023 - rest }
+    } else {
+        r.0 - max
+    };
+    let hi = if r.0 < point { point - r.0 } else { r.0 - point };
+    let Some(a) = s.0.checked_add(lo) else { return None; };
+    let Some(b) = s.1.checked_add(hi + 1) else { return None; };
+    Some((a,b))
+}
+
+// A strict gap of more than one tick leaves room for the objective
+// comparator's tolerance. Keep the incumbent and its suffix out of ties.
+pub fn lattice(rows: &[Row]) -> u32
+    ensures { result ≢ 0 → specs.Lattice rows.now result }
+{
+    if rows.len() == 0 || rows.len() > 32 { return 0; }
+    let mut s = (0u32,0u32);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let Some(next) = gap(s,rows[i]) else { return 0; };
+        s = next;
+        i += 1;
+    }
+    if s.0 > 134217728 || s.1 > 134217760 || s.0 <= s.1 + 1 { return 0; }
+    s.0 + 1
+}
+
+// Dual bound for a non-importable material and a closed material.
+// The two sums stay separate to make the signs and every overflow explicit.
+type PriceRow = (u32,u32,u32,u32,u32,u32,u32);
+type Totals = (u64,u64);
+
+// Clamp the exact quotient before narrowing to a u32.
+fn tighten(v: u32, n: u64, d: u32) -> u32
+    requires { 0 < d }
+    ensures { result ≡ specs.lowerCap v (n / d) × result ≤ v }
+{
+    let q = n / (d as u64);
+    if q < (v as u64) { q as u32 } else { v }
+}
+
+fn first_step(v: u32, r: PriceRow) -> u32
+    ensures { result ≡ specs.firstStep v r × result ≤ v }
+{
+    if r.0 > 16777216 || r.1 > 16777216 || r.2 > 16777216 || r.3 > 16777216 ||
+       r.4 > 16777216 || r.5 > 4096 || r.6 > 1 { return 0; }
+    if r.6 == 0 && r.1 > 0 { return tighten(v,(r.4 as u64) * 16384,r.1); }
+    v
+}
+
+fn second_step(v: u32, l: u32, r: PriceRow) -> u32
+    requires { l ≤ 1048576 }
+    ensures { result ≡ specs.secondStep v l r × result ≤ v }
+{
+    if r.6 == 0 && r.3 > 0 {
+        let credit = (r.4 as u64) * 16384 + (l as u64) * (r.0 as u64);
+        let debit = (l as u64) * (r.1 as u64);
+        if credit < debit { return 0; }
+        return tighten(v,credit - debit,r.3);
+    }
+    v
+}
+
+// A proposal only. Even a positive pair must pass source_cut.
+pub fn source_multipliers(rows: &[PriceRow]) -> Bounds
+    ensures { result ≡ specs.multipliers rows.now }
+{
+    if rows.len() == 0 || rows.len() > 192 { return (0,0); }
+    let mut i = 0usize;
+    let mut l = 1048576u32;
+    while i < rows.len() {
+        l = first_step(l,rows[i]);
+        i += 1;
+    }
+    if l == 0 { return (0,0); }
+    let mut j = 0usize;
+    let mut h = 1048576u32;
+    while j < rows.len() {
+        h = second_step(h,l,rows[j]);
+        j += 1;
+    }
+    if h == 0 { return (0,0); }
+    (l,h)
+}
+
+fn price_add(s: Totals, r: PriceRow, l: u32, h: u32) -> Option<Totals>
+    ensures {
+        (v : specs.Bounds) → result ≡ Some v →
+        v ≡ specs.charge s r l h × specs.PriceOK r l h
+    }
+{
+    if r.0 > 16777216 || r.1 > 16777216 || r.2 > 16777216 || r.3 > 16777216 ||
+       r.4 > 16777216 || r.5 > 4096 || r.6 > 1 { return None; }
+    let p = (r.0 as u64) * (l as u64) + (r.2 as u64) * (h as u64) + (r.4 as u64) * 16384;
+    let q = (r.1 as u64) * (l as u64) + (r.3 as u64) * (h as u64);
+    if r.6 == 0 && p < q { return None; }
+    let Some(x) = p.checked_mul(r.5 as u64) else { return None; };
+    let Some(y) = q.checked_mul(r.5 as u64) else { return None; };
+    let Some(a) = s.0.checked_add(x) else { return None; };
+    let Some(b) = s.1.checked_add(y) else { return None; };
+    Some((a,b))
+}
+
+pub fn source_cut(rows: &[PriceRow], l: u32, h: u32, upper: u32) -> u32
+    ensures { result ≢ 0 → specs.SourceCut rows.now l h upper result }
+{
+    if rows.len() == 0 || rows.len() > 192 || l == 0 || l > 1048576 ||
+       h == 0 || h > 1048576 || upper > 67108864 { return 0; }
+    let mut s = (0u64,0u64);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let Some(next) = price_add(s,rows[i],l,h) else { return 0; };
+        s = next;
+        i += 1;
+    }
+    if s.0 > 4503599627370496 || s.1 > 4503599627370496 || s.0 < s.1 { return 0; }
+    let low = (s.0 - s.1) / 16384;
+    if low > 67108864 || low <= (upper as u64) + 1 { return 0; }
+    (low as u32) + 1
+}
+
+// 0 split normally, 1 paid source, 2 single material, 3 single then
+// lattice on a miss, 4 lattice only. No route is itself a lower bound.
+pub fn cut_route(exact: bool, constrained: bool, spills: bool, paid: bool, zero_fee: bool,
+                 bp: Scalar, demand: Scalar, residual: Scalar, fair: Scalar, total: Scalar,
+                 source: Scalar, entities: Scalar, activity: Scalar) -> u32
+    ensures { result ≡ specs.cutRoute exact constrained spills paid zero_fee bp demand residual fair total source entities activity }
+{
+    if !(exact & !constrained & (bp == 0.0) & (demand == 0.0) & (residual == 0.0) & (fair == total)) { return 0; }
+    if source > 0.0 {
+        if (fair == 0.0) & paid { return 1; }
+        return 0;
+    }
+    if !((source == 0.0) & (entities == 0.0) & (activity == 0.0)) { return 0; }
+    let retry = (fair == 0.0) & zero_fee;
+    if spills {
+        if retry { return 4; }
+        return 0;
+    }
+    if retry { 3 } else { 2 }
+}
+
+// 0 decline, 1 keep the first certificate, 2 request the lattice.
+pub fn cut_after(route: u32, hit: bool) -> u32
+    ensures { result ≡ specs.cutAfter route hit }
+{
+    if !(0 < route && route < 5) { return 0; }
+    if hit { return 1; }
+    if route == 3 { 2 } else { 0 }
+}
+
+// Verify proposed integer witnesses in a fresh call. Each implication
+// references the packet actually replayed, never a host subtotal.
+pub fn audit_lower(rows: &[Row], lead: u32, pinned: u32, cap: u32, claim: u32) -> bool
+    ensures { result ≡ true → specs.Accepted rows.now lead pinned cap claim }
+{
+    claim != 0 && lower(rows,lead,pinned,cap) == claim
+}
+
+// Publish the independently recomputed upper distance in ticks only
+// alongside a matching strict lower bound. Zero means no certificate.
+pub fn audit_lattice(rows: &[Row], claim: u32) -> u32
+    ensures { result ≢ 0 → specs.Lattice rows.now claim × result ≡ (specs.gaps rows.now (length rows.now)).1 }
+{
+    if rows.len() == 0 || rows.len() > 32 { return 0; }
+    let mut s = (0u32,0u32);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let Some(next) = gap(s,rows[i]) else { return 0; };
+        s = next;
+        i += 1;
+    }
+    if s.0 > 134217728 || s.1 > 134217760 || s.0 <= s.1 + 1 || claim != s.0 + 1 { return 0; }
+    s.1
+}
+
+pub fn audit_source(rows: &[PriceRow], l: u32, h: u32, upper: u32, claim: u32) -> bool
+    ensures { result ≡ true → specs.SourceCut rows.now l h upper claim }
+{
+    claim != 0 && source_cut(rows,l,h,upper) == claim
+}
+
+pub fn audit_multipliers(rows: &[PriceRow], l: u32, h: u32) -> bool
+    ensures { result ≡ true ↔ (l,h) ≡ specs.multipliers rows.now }
+{
+    let a = source_multipliers(rows);
+    (a.0 == l) & (a.1 == h)
+}
+
+pub fn audit_residual(rows: &[PriceRow], p: u32, q: u32) -> bool
+    ensures { result ≡ true → specs.ResidualCut rows.now (p,q) }
+{
+    let w = residual_cut(rows);
+    (w.0 == p) & (w.1 == q) & (q != 0)
+}
+
+// The displayed score must agree with the *incumbent* column. It is
+// unrelated to the subtree lower bound in column four.
+pub fn residual_ticks(rows: &[PriceRow]) -> u32
+    ensures { result ≢ 0 → specs.PositiveNet rows.now result }
+{
+    if rows.len() == 0 || rows.len() > 64 { return 0; }
+    let mut s = (0u64,0u64);
+    let mut i = 0usize;
+    while i < rows.len() {
+        let r = rows[i];
+        if r.2 > 65536 || r.3 > 65536 || r.6 > 4096 { return 0; }
+        let Some(a) = s.0.checked_add((r.2 as u64) * (r.6 as u64)) else { return 0; };
+        let Some(b) = s.1.checked_add((r.3 as u64) * (r.6 as u64)) else { return 0; };
+        s = (a,b);
+        i += 1;
+    }
+    if s.0 <= s.1 || s.0 - s.1 > 67108864 { return 0; }
+    (s.0 - s.1) as u32
+}
+
+// The ABI duplicates a bounded integer as a binary64 value so the
+// checker never needs an unchecked float-to-integer conversion.
+pub fn audit_distance(rows: &[Row], claim: u32, limit: u32, represented: Scalar, distance: Scalar) -> bool
+    ensures { result ≡ true → specs.Lattice rows.now claim × limit ≡ (specs.gaps rows.now (length rows.now)).1 × specs.within distance represented ≡ true }
+{
+    let replay = audit_lattice(rows,claim);
+    (replay != 0) & (limit == replay) & (distance * 1024.0 <= represented)
+}
+
+pub fn audit_ticks(rows: &[PriceRow], t: u32, represented: Scalar, score: Scalar, external: Scalar) -> bool
+    ensures { result ≡ true → specs.PositiveNet rows.now t × specs.matches represented score external ≡ true }
+{
+    (t != 0) & (t == residual_ticks(rows)) & (score == -(represented * 156.25))
+        & (external == -(represented * 0.015625))
+}
+
+pub fn audit_cap(price: Scalar, upper: Scalar) -> bool
+    ensures { result ≡ specs.ceilingOK price upper }
+{
+    let x = price * 16384.0;
+    (upper - 2.0 < x) & (x <= upper - 1.0)
+}
+
+pub fn audit_terms(rows: &[Recipe], a: Scalar, b: Scalar, c: Scalar, d: Scalar, fee: Scalar) -> bool
+    ensures { result ≡ specs.sameTerms (specs.terms (specs.rates rows.now (length rows.now))) a b c d fee }
+{
+    let s = source_terms(rows);
+    (s.0 == a) & (s.1 == b) & (s.2 == c) & (s.3 == d) & (s.4 == fee)
+}
+
+pub fn audit_pair(rows: &[Port], ticket: usize, e: usize, d: usize) -> bool
+    ensures { result ≡ true ↔ (e,d) ≡ specs.pair rows.now ticket }
+{
+    let p = source_pair(rows,ticket);
+    (p.0 == e) & (p.1 == d)
+}
+
+pub fn audit_route(exact: bool, constrained: bool, spills: bool, paid: bool, zero_fee: bool,
+                 bp: Scalar, demand: Scalar, residual: Scalar, fair: Scalar, total: Scalar,
+                 source: Scalar, entities: Scalar, activity: Scalar, claim: u32) -> bool
+    ensures { result ≡ true ↔ claim ≡ specs.cutRoute exact constrained spills paid zero_fee bp demand residual fair total source entities activity }
+{
+    claim == cut_route(exact,constrained,spills,paid,zero_fee,bp,demand,residual,fair,total,source,entities,activity)
+}
+
+pub fn audit_after(route: u32, hit: bool, claim: u32) -> bool
+    ensures { result ≡ true ↔ claim ≡ specs.cutAfter route hit }
+{
+    claim == cut_after(route,hit)
+}
+
+pub fn request_residual(certified: bool, present: bool, bp: Scalar, demand: Scalar) -> bool
+    ensures { result ≡ specs.requestResidual certified present bp demand }
+{
+    certified & present & (bp == 0.0) & (demand == 0.0)
+}
+
+pub fn audit_request(certified: bool, present: bool, bp: Scalar, demand: Scalar) -> bool
+    ensures { result ≡ specs.requestResidual certified present bp demand }
+{
+    request_residual(certified,present,bp,demand)
+}
+
+fn main() -> u8 {
+    let both = residual_axis(1,4,2,2,4294967232,32);
+    if both.1 != 64 || both.2 != 32 || both.4 != 2 || both.5 != 2 { return 40; }
+    if !audit_residual_axis(1,4,2,2,4294967232,32,0,64,32,0,2,2) { return 41; }
+    if audit_residual_axis(1,4,2,3,4294967232,32,0,64,32,0,2,2) { return 42; }
+    if residual_axis(2,2,3,4,0,0).5 != 0 { return 43; }
+    if residual_axis(0,9007199254740992,4096,4097,0,0).5 != 1 { return 44; }
+
+    if !audit_distance(&[(512,2,4096,1)],1536,513,513.0,0.5) { return 31; }
+    if !audit_ticks(&[(0,0,64,0,1,0,1)],64,64.0,-10000.0,-1.0) { return 32; }
+    if !audit_cap(0.5,8193.0) || audit_cap(0.5,8194.0) { return 33; }
+    if !audit_terms(&[(1.0,-0.5,2.0,0,0)],0.0,16384.0,0.0,8192.0,32768.0) { return 34; }
+    if !audit_pair(&[(1.0,1.0,1,2),(-2.0,1.0,1,1)],0,1,2) { return 35; }
+    if !audit_route(true,false,false,false,true,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,3) { return 36; }
+    if !audit_after(3,false,2) || !audit_request(true,true,0.0,0.0) { return 37; }
+
+    if !audit_lower(&[(3,3,0,3),(5,5,0,0),(7,7,2,0)],11,2,31,2) { return 25; }
+    if audit_lattice(&[(512,2,4096,1)],1536) != 513 { return 26; }
+    if !audit_source(&[(16384,0,0,0,0,3,0)],16384,1,16384,49153) { return 27; }
+    if !audit_multipliers(&[(0,5,0,6,0,1,1)],1048576,1048576) { return 28; }
+    let witness: &[PriceRow] = &[(6,0,0,0,1,1,1),(0,2,4,0,0,1,3),(0,3,3,0,0,0,0)];
+    if !audit_residual(witness,3,3) || audit_residual(witness,3,4) { return 29; }
+    if residual_ticks(witness) != 12 || residual_ticks(&[(1,1,1,2,0,0,3)]) != 0 { return 30; }
+    let bound = residual_cut(&[(6,0,0,0,1,1,1),(0,2,4,0,0,1,3),(0,3,3,0,0,0,0)]);
+    if bound.0 != 3 || bound.1 != 3 { return 22; }
+    if residual_cut(&[(6,0,0,0,1,1,1),(0,2,4,0,0,0,3)]).1 != 0 { return 23; }
+    if residual_cut(&[(0,0,1,0,0,0,1)]).1 != 0 { return 24; }
+    if source_cap(0.5) != 8193.0 { return 19; }
+    let r = source_terms(&[(-1.0,3.0,2.0,1,0),(-2.0,-0.5,1.0,0,1)]);
+    if r.0 != 16383.0 || r.3 != 8193.0 || r.4 != 16384.0 { return 20; }
+    let ports: &[Port] = &[(-2.0,1.0,1,1),(1.0,1.0,1,2),(-1.0,1.0,1,1)];
+    if source_pair(ports,1).1 != 3 || source_pair(ports,8).0 != 0 { return 21; }
+    let plan = source_multipliers(&[(0,4,0,0,1,0,0),(2,0,0,3,1,2,0)]);
+    if plan.0 != 4096 || plan.1 != 8192 { return 15; }
+    let fixed = source_multipliers(&[(0,5,0,6,0,1,1)]);
+    if fixed.0 != 1048576 || fixed.1 != 1048576 { return 16; }
+    if source_multipliers(&[(0,1,0,1,1,0,0)]).0 != 0 { return 17; }
+    if source_multipliers(&[(0,0,0,0,0,4097,1)]).1 != 0 { return 18; }
+    if cut_route(true,false,false,false,true,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0) != 3 { return 12; }
+    if cut_route(true,false,true,true,false,0.0,0.0,0.0,0.0,0.0,2.0,1.0,1.0) != 1 { return 13; }
+    if cut_after(3,false) != 2 || cut_after(5,true) != 0 || cut_after(1,true) != 1 { return 14; }
+    if source_cut(&[(16384,0,0,0,0,3,0)],16384,1,16384) != 49153 { return 9; }
+    if source_cut(&[(16384,0,0,0,0,3,0)],16384,1,49151) != 0 { return 10; }
+    if source_cut(&[(16384,0,0,0,0,3,0),(0,1,0,0,0,0,0)],16384,1,0) != 0 { return 11; }
+    if lower(&[(3,3,0,3),(5,5,0,0),(7,7,2,0)],11,2,31) != 2 { return 1; }
+    if lower(&[(3,4,1,0),(2,2,1,2)],6,1,10) != 1 { return 2; }
+    if lower(&[(3,4,0,0),(2,2,0,2)],6,1,10) != 0 { return 3; }
+    if lower(&[(3,4,1,1)],6,1,9) != 0 { return 4; }
+    if lattice(&[(512,2,4096,1)]) != 1536 { return 5; }
+    if lattice(&[(1024,0,0,1)]) != 1025 { return 6; }
+    if lattice(&[(1024,0,4096,1)]) != 0 { return 7; }
+    if lattice(&[(1024,3,2,1)]) != 0 { return 8; }
+    0
+}
+
+// The incumbent and the two signed material prices use 2^-14 ticks.
+pub fn source_cap(price: Scalar) -> Scalar
+    ensures { result ≡ specs.cap price }
+{
+    (price * 16384.0).ceil() + 1.0
+}
+
+type Recipe = (Scalar,Scalar,Scalar,u32,u32);
+type Values = (Scalar,Scalar,Scalar);
+
+fn include_rate(s: Values, r: Recipe, i: usize) -> Values
+    ensures { result ≡ specs.includeRate s r i }
+{
+    let high = (r.0 * 16384.0).ceil();
+    let low = (r.1 * 16384.0).floor();
+    let d = if r.3 == 0 { high } else { high + 1.0 };
+    let e = if r.4 == 0 { low } else { low - 1.0 };
+    let a = if (i == 0) | (s.0 < d) { d } else { s.0 };
+    let b = if (i == 0) | (e < s.1) { e } else { s.1 };
+    let c = if (i == 0) | (r.2 < s.2) { r.2 } else { s.2 };
+    (a,b,c)
+}
+
+// Minimize the fee independently of the two rate witnesses.
+pub fn source_terms(rows: &[Recipe]) -> (Scalar,Scalar,Scalar,Scalar,Scalar)
+    ensures { result ≡ specs.terms (specs.rates rows.now (length rows.now)) }
+{
+    let mut s: Values = (0.0,0.0,0.0);
+    let mut i = 0usize;
+    while i < rows.len() {
+        s = include_rate(s, rows[i], i);
+        i += 1;
+    }
+    let di: Scalar = if s.0 < 0.0 { -s.0 } else { 0.0 };
+    let do_: Scalar = if s.0 > 0.0 { s.0 } else { 0.0 };
+    let eo: Scalar = if s.1 > 0.0 { s.1 } else { 0.0 };
+    let ei: Scalar = if s.1 < 0.0 { -s.1 } else { 0.0 };
+    (di,do_,eo,ei,(s.2 * 16384.0).floor())
+}
+
+type Port = (Scalar,Scalar,u32,u32);
+type Cursor = (usize,usize,usize);
+
+fn take_d(s: Cursor, e: usize, d: usize, a: Port, b: Port) -> Cursor
+    ensures { result ≡ specs.takeD s e d a b }
+{
+    if s.1 == 0 && a.2 == b.2 && b.3 > 0 && b.0 < 0.0 {
+        if s.0 == 0 { return (0,e,d); }
+        return (s.0 - 1,0,0);
+    }
+    s
+}
+
+fn take_e(rows: &[Port], s: Cursor, e: usize, a: Port) -> Cursor
+    ensures { result ≡ specs.takeE rows.now s e a }
+{
+    if s.1 != 0 || a.3 != 2 || !((a.1 > 0.0) & (a.0 > 0.0)) { return s; }
+    let mut v = s;
+    let mut j = 0usize;
+    while j < rows.len() {
+        v = take_d(v, e, j + 1, a, rows[j]);
+        j += 1;
+    }
+    v
+}
+
+// Accept only the first eight E-major proposals, retaining repeated pairs.
+pub fn source_pair(rows: &[Port], ticket: usize) -> (usize,usize)
+    ensures { result ≡ specs.pair rows.now ticket }
+{
+    if ticket >= 8 { return (0,0); }
+    let mut s = (ticket,0usize,0usize);
+    let mut i = 0usize;
+    while i < rows.len() {
+        s = take_e(rows, s, i + 1, rows[i]);
+        i += 1;
+    }
+    (s.1,s.2)
+}
+
+// Nonnegative resource price per unit of terminal output. Selection
+// is only a proposal: the second pass checks even rows that did not
+// contribute to the price, including any positive resource production.
+fn ratio_step(a: Bounds, r: PriceRow) -> Bounds
+    ensures { result ≡ specs.ratioStep a r }
+{
+    if r.5 == 0 && r.1 > 0 && (a.0 as u64) * (r.1 as u64) < (r.2 as u64) * (a.1 as u64) {
+        return (r.2,r.1);
+    }
+    a
+}
+
+fn reserve_output(a: Totals, r: PriceRow, w: Bounds) -> Option<Totals>
+    requires { w.0 ≤ 65536 × w.1 ≤ 65536 }
+    ensures { (v : specs.Bounds) → result ≡ Some v → v ≡ specs.reserve a r w × specs.ResidualOK r w }
+{
+    if r.0 > 65536 || r.1 > 65536 || r.2 > 65536 || r.3 > 65536 ||
+       r.4 > 4096 || r.5 > 1 || r.6 > 4096 { return None; }
+    let make = (r.2 as u64) * (w.1 as u64);
+    let loss = (r.3 as u64) * (w.1 as u64);
+    let c = (r.0 as u64) * (w.0 as u64) + make;
+    let d = (r.1 as u64) * (w.0 as u64) + loss;
+    if r.5 == 0 && c > d { return None; }
+    let Some(cx) = c.checked_mul(r.4 as u64) else { return None; };
+    let Some(dx) = d.checked_mul(r.4 as u64) else { return None; };
+    let Some(l) = loss.checked_mul(r.6 as u64) else { return None; };
+    let Some(m) = make.checked_mul(r.6 as u64) else { return None; };
+    let Some(left) = cx.checked_add(l) else { return None; };
+    let Some(right) = dx.checked_add(m) else { return None; };
+    let Some(x) = a.0.checked_add(left) else { return None; };
+    let Some(y) = a.1.checked_add(right) else { return None; };
+    Some((x,y))
+}
+
+// A positive denominator certifies a strictly worse terminal export.
+// Equality must keep the branch for the remaining lexicographic goals.
+pub fn residual_cut(rows: &[PriceRow]) -> Bounds
+    ensures { result.1 ≢ 0 → specs.ResidualCut rows.now result }
+{
+    if rows.len() == 0 || rows.len() > 64 { return (0,0); }
+    let mut w = (0u32,1u32);
+    let mut i = 0usize;
+    while i < rows.len() {
+        w = ratio_step(w,rows[i]);
+        i += 1;
+    }
+    if w.0 > 65536 || w.1 == 0 || w.1 > 65536 { return (0,0); }
+    let mut s = (0u64,0u64);
+    let mut j = 0usize;
+    while j < rows.len() {
+        let Some(next) = reserve_output(s,rows[j],w) else { return (0,0); };
+        s = next;
+        j += 1;
+    }
+    if s.0 < s.1 { w } else { (0,0) }
+}
+
+// One residual driver. The incumbent is deliberately absent: bounds
+// describe the current subtree and need not contain the incumbent.
+fn overlap(a: u64, b: u64, c: u64, d: u64) -> Bounds
+    ensures { result.1 ≢ 0 → specs.Joint a b c d result.0 result.1 }
+{
+    if b > 9007199254740992 || d > 9007199254740992 { return (0,0); }
+    let lo = if a > c { a } else { c };
+    let hi = if b < d { b } else { d };
+    if lo > hi || lo > 4096 { return (0,0); }
+    (lo as u32, if lo == hi { 2 } else { 1 })
+}
+
+fn parts(raw: u32) -> Option<Bounds>
+    ensures { (v : specs.Bounds) → result ≡ Some v → specs.Parts raw v.0 v.1 }
+{
+    if raw <= 65536 { return Some((raw,0)); }
+    if raw < 4294901760 { return None; }
+    Some((0,4294967295 - raw + 1))
+}
+
+pub fn residual_axis(a: u64, b: u64, c: u64, d: u64, s: u32, t: u32) -> Acc
+    ensures { result.5 ≢ 0 → specs.ResidualAxis a b c d s t result }
+{
+    let bounds = overlap(a,b,c,d);
+    if bounds.1 == 0 { return (0,0,0,0,0,0); }
+    let Some(source) = parts(s) else { return (0,0,0,0,0,0); };
+    let Some(target) = parts(t) else { return (0,0,0,0,0,0); };
+    (source.0,source.1,target.0,target.1,bounds.0,bounds.1)
+}
+
+// A fresh endpoint test, without calling overlap or trusting a host
+// equality. Both upper bounds must leave room for one more unit on a
+// free axis. A fixed axis must touch at least one finite upper bound.
+fn audit_overlap(a: u64, b: u64, c: u64, d: u64, low: u32, tag: u32) -> bool
+    ensures { result ≡ true ↔ specs.Joint a b c d low tag }
+{
+    let x = low as u64;
+    (a <= x) & (c <= x) & ((x == a) | (x == c)) & (x <= b) & (x <= d) &
+    (x <= 4096) & (b <= 9007199254740992) & (d <= 9007199254740992) &
+    (((tag == 1) & (x < b) & (x < d)) | ((tag == 2) & ((x == b) | (x == d))))
+}
+
+fn audit_parts(raw: u32, plus: u32, minus: u32) -> bool
+    ensures { result ≡ true ↔ specs.Parts raw plus minus }
+{
+    if minus == 0 { return plus <= 65536 && raw == plus; }
+    minus <= 65536 && plus == 0 && (raw as u64) + (minus as u64) == 4294967296
+}
+
+pub fn audit_residual_axis(a: u64, b: u64, c: u64, d: u64, s: u32, t: u32,
+                          supply: u32, used: u32, made: u32, loss: u32, low: u32, tag: u32) -> bool
+    ensures { result ≡ true ↔ specs.ResidualAxis a b c d s t (supply,used,made,loss,low,tag) }
+{
+    audit_overlap(a,b,c,d,low,tag) & audit_parts(s,supply,used) & audit_parts(t,made,loss)
+}

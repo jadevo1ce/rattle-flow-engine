@@ -1,0 +1,324 @@
+-- A failed numeric probe has no exclusion power. Rechecks on one node
+-- retain its original rows, count restrictions and budget slot. In
+-- particular, an infeasibility after adding an objective lock is not
+-- evidence against the original node. A new spill domain needs a new check.
+use Flow.BranchPolicy as B
+use Flow.LexStages as L
+use Flow.MixedSearch as M
+use Flow.Simplex as S
+from Flow.ExactRetry use Verdict, unresolved, winner, empty
+from Flow.Certificates use dot, dot_zero, transpose_rows, check_on, check_le, check_nonnegative
+from Prim.Native.Nat use ℕ, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
+from native.Bool use eqb
+from native.List use get_or
+from native.Gcd use gcd
+from native.Rat use ℚ, 𝟘, 𝟙, nat, neg, ◌+◌, ◌*◌, ◌//◌, ◌≤◌, ◌<◌, computes, sound, ≤_refl
+from std.Bool use Bool, true, false, cond, decide, decide_iff
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.Logic.Dec use and, not
+from std.Path use ◌≡◌, refl, subst, sym
+
+-- The booleans on a main result are requiredNumericStageFailed and
+-- verification.complete, respectively. A missing proof includes a bare
+-- "infeasible" flag as well as solver failures and exhausted repairs.
+pub data Attempt (R C : Type 0) : Type 0 where
+  miss : Attempt R C
+  negative : (R → ℚ) → Attempt R C
+  main : Bool → Bool → (C → ℚ) → Attempt R C
+
+-- A missing witness is mapped to Remember, not to the controller's
+-- absent-candidate code, which would exclude the entire count vector.
+abbrev pub leaf : {X : Type 0} → Verdict X → Bool → B.Leaf
+leaf unresolved better = record { found = true; checked = false; violates = false; improves = better }
+leaf empty better = record { found = false; checked = false; violates = true; improves = better }
+leaf (winner x) better = record { found = true; checked = true; violates = false; improves = better }
+
+pub excluded : {X : Type 0} (v : Verdict X) (best better : Bool) →
+    B.leaf-action best (leaf v better) ≡ 9 → v ≡ empty
+excluded unresolved best better h = grind_qf
+excluded empty best better h = refl
+excluded (winner x) best better h = grind_qf
+
+remember : (later earlier : List B.Leaf) (target : B.Leaf) → B.Unresolved target →
+    B.Seen B.Unresolved (later ++ (target ∷ earlier))
+remember [] earlier target h = inl h
+remember (x ∷ later) earlier target h = inr (remember later earlier target h)
+
+mod _ {R C : Type 0} (rs : List R) (js : List C) (A : R → C → ℚ) (b : R → ℚ) where
+  abbrev pub Domain : (C → ℚ) → Type 0
+  Domain = S.Equalities rs js A b
+
+  -- Equality rows have free multipliers. Check Aᵀy ≤ 0 and bᵀy > 0.
+  abbrev pub Refutes : (R → ℚ) → Type 0
+  Refutes y = S.Reduced rs js A b (λ _. 𝟘) y × (𝟘 < dot rs y b)
+
+  abbrev pub check : (y : R → ℚ) → Dec (Refutes y)
+  check y = and (check_on js (λ j. transpose_rows rs A y j ≤ 𝟘)
+      (λ j. check_le (transpose_rows rs A y j) 𝟘)) (not (check_le (dot rs y b) 𝟘))
+
+  pub contradiction : (y : R → ℚ) → Refutes y → (x : C → ℚ) → ¬ Domain x
+  contradiction y h x dx = h.1 (subst (λ z. dot rs y b ≤ z) (dot_zero js x)
+      (S.relaxation-bound rs js A b (λ _. 𝟘) y h.0 x dx))
+
+  abbrev pub retry : List (Attempt R C) → Verdict (C → ℚ)
+  retry [] = unresolved
+  retry (miss ∷ ts) = retry ts
+  retry (negative y ∷ ts) = cond (decide (check y)) empty (retry ts)
+  retry (main failed checked x ∷ ts) = cond failed (retry ts) (cond checked (winner x) (retry ts))
+
+  -- Exclusion is possible only with a multiplier from the actual log.
+  pub close : (ts : List (Attempt R C)) → retry ts ≡ empty →
+      (y : R → ℚ) × B.Seen (λ t. t ≡ negative y) ts × Refutes y
+  close [] e = absurd (grind_qf)
+  close (miss ∷ ts) e = let h = close ts e in (h.0,inr h.1,h.2)
+  close (main true c x ∷ ts) e = let h = close ts e in (h.0,inr h.1,h.2)
+  close (main false false x ∷ ts) e = let h = close ts e in (h.0,inr h.1,h.2)
+  close (main false true x ∷ ts) e = absurd (grind_qf)
+  close (negative y ∷ ts) e = go (decide (check y)) refl e (close ts)
+    where
+      go : (v : Bool) → decide (check y) ≡ v → cond v empty (retry ts) ≡ empty →
+          (retry ts ≡ empty → (z : R → ℚ) × B.Seen (λ t. t ≡ negative z) ts × Refutes z) →
+          (z : R → ℚ) × B.Seen (λ t. t ≡ negative z) (negative y ∷ ts) × Refutes z
+      go true h _ _ = (y,inl refl,(decide_iff (check y)).0 h)
+      go false _ t ih = let k = ih t in (k.0,inr k.1,k.2)
+
+  pub prune : (ts : List (Attempt R C)) (best better : Bool) →
+      B.leaf-action best (leaf (retry ts) better) ≡ 9 →
+      (y : R → ℚ) × Refutes y × ((x : C → ℚ) → ¬ Domain x)
+  prune ts best better e =
+      let k = close ts (excluded (retry ts) best better e) in
+      (k.0,k.2,contradiction k.0 k.2)
+
+  pub protect : (x : C → ℚ) → Domain x → (ts : List (Attempt R C)) → retry ts ≢ empty
+  protect x dx ts e = let h = close ts e in contradiction h.0 h.2 x dx
+
+  abbrev pub Failed : List (Attempt R C) → Type 0
+  Failed [] = Unit
+  Failed (miss ∷ ts) = Failed ts
+  Failed (negative y ∷ ts) = (decide (check y) ≡ false) × Failed ts
+  Failed (main failed checked x ∷ ts) = ((failed ≡ true) ⊎ (checked ≡ false)) × Failed ts
+
+  pub resume : (ts more : List (Attempt R C)) → Failed ts → retry (ts ++ more) ≡ retry more
+  resume [] more h = refl
+  resume (miss ∷ ts) more h = resume ts more h
+  resume (negative y ∷ ts) more h =
+      subst (λ v. cond v empty (retry (ts ++ more)) ≡ retry more) (sym h.0) (resume ts more h.1)
+  resume (main true c x ∷ ts) more h = resume ts more h.1
+  resume (main false false x ∷ ts) more h = resume ts more h.1
+  resume (main false true x ∷ ts) more h = grind_qf h.0
+
+  pub pending : (ts : List (Attempt R C)) → Failed ts → retry ts ≡ unresolved
+  pending ts h = subst (λ us. retry us ≡ unresolved) (append-nil ts) (resume ts [] h)
+
+  pub selected : (ts : List (Attempt R C)) (x : C → ℚ) → retry ts ≡ winner x →
+      B.Seen (λ t. t ≡ main false true x) ts
+  selected [] x e = grind_qf
+  selected (miss ∷ ts) x e = inr (selected ts x e)
+  selected (main true c z ∷ ts) x e = inr (selected ts x e)
+  selected (main false false z ∷ ts) x e = inr (selected ts x e)
+  selected (main false true z ∷ ts) x e = inl (grind_qf)
+  selected (negative y ∷ ts) x e = inr (selected ts x (aux (decide (check y)) e))
+    where
+      aux : (v : Bool) → cond v empty (retry ts) ≡ winner x → retry ts ≡ winner x
+      aux false h = h
+      aux true h = grind_qf
+
+  abbrev pub Node : ((C → ℚ) → Type 0) → (C → ℚ) → Type 0
+  Node extra x = Domain x × extra x
+
+  mod _ (extra : (C → ℚ) → Type 0) (active : ℕ → Bool) (cost : ℕ → (C → ℚ) → ℚ)
+      (keep : ℕ → (C → ℚ) → (C → ℚ) → Type 0) (last : (C → ℚ) → ℚ) where
+
+    -- Only the successful retry must supply its lock transcript. The
+    -- transcript starts again at the unmodified node, with all ten
+    -- enabled-slot checks and the final (eleventh) cost.
+    abbrev pub Replay : (C → ℚ) → Type 0
+    Replay x = (log : List (ℕ × (C → ℚ))) ×
+        (L.labels log ≡ L.enabled active L.pre) × L.Verified cost keep log (Node extra) ×
+        M.Best last (L.Locked keep log (Node extra)) x
+
+    abbrev pub Audit : List (Attempt R C) → Type 0
+    Audit ts = (x : C → ℚ) → B.Seen (λ t. t ≡ main false true x) ts → Replay x
+
+    pub optimal : (ts : List (Attempt R C)) (x : C → ℚ) → Audit ts → retry ts ≡ winner x →
+        L.Optimal (L.scores (L.masked active cost) L.pre ++ [ last ]) (Node extra) x
+    optimal ts x checked hit =
+        let h = checked x (selected ts x hit) in
+        (L.final-stage active L.pre cost keep h.0 (Node extra) h.1 h.2 last x).1 h.3
+
+  pub same-counts : {D : Type 0} (recipes : D → List C) (k : D → ℕ) (active : ℕ → Bool)
+      (cost : ℕ → (C → ℚ) → ℚ) (keep : ℕ → (C → ℚ) → (C → ℚ) → Type 0)
+      (last : (C → ℚ) → ℚ) (ts : List (Attempt R C)) (x : C → ℚ) →
+      Audit (λ z. M.Integral recipes z k) active cost keep last ts → retry ts ≡ winner x →
+      Domain x × M.Integral recipes x k ×
+        ((l : D → ℕ) → M.Integral recipes x l → (d : D) → l d ≡ k d)
+  same-counts recipes k active cost keep last ts x checked hit =
+      let h = (optimal (λ z. M.Integral recipes z k) active cost keep last ts x checked hit).0 in
+      (h.0,h.1,λ l hl. M.uniqueCount recipes x l k hl h.1)
+
+  -- A paid child is enqueued once. Restarting a failed probe does not
+  -- create a child, spend a new node or change the branch bounds.
+  abbrev pub node : ℕ → B.Ledger → List (Attempt R C) → B.Ledger × Verdict (C → ℚ)
+  node budget old ts =
+      let after = B.enqueue budget true old in
+      (after,cond after.1 unresolved (retry ts))
+
+  pub one-charge : (budget : ℕ) (vs : List Bool) (ts more : List (Attempt R C)) →
+      Failed ts →
+      let q = node budget (B.replay budget vs) (ts ++ more) in
+      (q ≡ node budget (B.replay budget vs) more) ×
+      B.Accounted budget (B.demand (true ∷ vs)) q.0 ×
+      (q.0.1 ≡ true → q.1 ≡ unresolved)
+  unfolding B.demand B.replay
+  one-charge budget vs ts more h =
+      let after = B.enqueue budget true (B.replay budget vs) in
+      (subst (λ r. (after,cond after.1 unresolved r) ≡ node budget (B.replay budget vs) more)
+          (sym (resume ts more h)) refl,
+       B.ordinary-ledger budget (true ∷ vs),λ stop. rw stop refl)
+
+  -- An unresolved leaf must be remembered by the ordinary queue.
+  -- Neither a previously certified incumbent nor an empty frontier
+  -- permits finishPlan (18) or integer conflict (20) in this case.
+  pub withheld : (ts : List (Attempt R C)) → Failed ts →
+      (budget : ℕ) (vs : List Bool) (later earlier : List B.Leaf) (cuts : List B.Split)
+      (work uncertain better : Bool) →
+      let t = leaf (retry ts) better in
+      let action = B.poll budget vs (later ++ (t ∷ earlier)) cuts work uncertain in
+      (B.leaf-action (B.elect earlier).0 t ≡ 7) × (action ≢ 18) × (action ≢ 20)
+  withheld ts h budget vs later earlier cuts work uncertain better =
+      let t = leaf (retry ts) better in
+      let unknown : B.Unresolved t = subst (λ v. B.Unresolved (leaf v better))
+            (sym (pending ts h)) (refl,refl,refl) in
+      let xs = later ++ (t ∷ earlier) in
+      let kept = remember later earlier t unknown in
+      ((B.leaf-commit (B.elect earlier).0 t).1.1 unknown,
+       λ e. ((B.ordinary-finish budget vs xs cuts work uncertain).0 e).2 kept,
+       λ e. ((B.ordinary-conflict budget vs xs cuts work uncertain).0 e).2 kept)
+
+  pub required : (cursor : ℕ) (failed checked : Bool) (x : C → ℚ) (ts : List (Attempt R C)) →
+      0 <ₙ cursor → cursor ≤ₙ 10 →
+      retry (main (eqb (L.failure cursor failed false) 16) checked x ∷ ts) ≡ retry ts
+  required cursor failed checked x ts lo hi = rw (L.required-failed cursor failed lo hi) refl
+
+-- Regression from the integer relaxation with two sources of 10^9 P,
+-- only the second discrete. Columns are A, B, in, out, slack, d+, d−.
+-- The last row measures distance to the root recommendation B = 0.
+-- The main coefficient is the exact binary64 value used for EPS.
+mod _ where
+  unfolding computes gcd dot check_nonnegative check_on check_le and decide M.activity
+
+  abbrev rows : List ℕ
+  rows = [ 0,1,2 ]
+
+  abbrev cols : List ℕ
+  cols = [ 0,1,2,3,4,5,6 ]
+
+  abbrev vec : List ℚ → ℕ → ℚ
+  vec vs i = get_or vs i 𝟘
+
+  abbrev v : ℚ
+  v = nat 1000000000
+
+  abbrev matrix : ℕ → ℕ → ℚ
+  matrix i = vec (get_or [ [ v,v,𝟙,neg 𝟙 ], [ 𝟘,𝟘,𝟙,neg 𝟙,𝟙 ], [ 𝟘,𝟙,𝟘,𝟘,𝟘,neg 𝟙,𝟙 ] ] i [])
+
+  abbrev rhs : ℕ → ℚ
+  rhs = vec [ 𝟘,neg v,𝟘 ]
+
+  abbrev point : ℕ → ℚ
+  point = vec [ 𝟙,𝟘,𝟘,v ]
+
+  abbrev eps : ℚ
+  eps = 4722366482869645 // 4722366482869645213696
+
+  abbrev c : ℕ → ℚ
+  c = vec [ eps,𝟙,eps,eps ]
+
+  abbrev reference : ℕ → ℚ
+  reference = vec [ 𝟘,𝟘,𝟘,𝟘,𝟘,𝟙,𝟙 ]
+
+  abbrev dual : ℕ → ℚ
+  dual = let u = eps * (1 // 1000000000) in vec [ u,neg (eps + u) ]
+
+  abbrev count : (ℕ → ℚ) → Type 0
+  count x = M.Integral (λ (_ : Unit). [ 1 ]) x (λ _. 0)
+
+  pub feasible : Domain rows cols matrix rhs point × count point
+  feasible = (((decide_iff (check_nonnegative cols point)).0 refl,
+              (sound refl,(sound refl,(sound refl,tt)))),λ _. sound refl)
+
+  pub integer-unit : (ts : List (Attempt ℕ ℕ)) → retry rows cols matrix rhs ts ≢ empty
+  integer-unit = protect rows cols matrix rhs point feasible.0
+
+  pub exact : S.Best rows cols matrix rhs reference point × S.Best rows cols matrix rhs c point
+  exact =
+      (S.phase-two-cert rows cols matrix rhs reference point (λ _. 𝟘) feasible.0
+         ((decide_iff (check_on cols (λ j. transpose_rows rows matrix (λ _. 𝟘) j ≤ reference j)
+           (λ j. check_le (transpose_rows rows matrix (λ _. 𝟘) j) (reference j)))).0 refl) (sound refl),
+       S.phase-two-cert rows cols matrix rhs c point dual feasible.0
+         ((decide_iff (check_on cols (λ j. transpose_rows rows matrix dual j ≤ c j)
+           (λ j. check_le (transpose_rows rows matrix dual j) (c j)))).0 refl) (sound refl))
+
+  abbrev price : ℕ → (ℕ → ℚ) → ℚ
+  price i x = dot cols x reference
+
+  abbrev stages : ℕ → Bool
+  stages i = eqb i 8
+
+  abbrev final : (ℕ → ℚ) → ℚ
+  final x = dot cols x c
+
+  abbrev tries : List (Attempt ℕ ℕ)
+  tries = [ miss,main true true (λ _. 𝟘),main false false (λ _. 𝟘),main false true point ]
+
+  pub returned : retry rows cols matrix rhs tries ≡ winner point
+  returned = refl
+
+  pub replayed : Audit rows cols matrix rhs count stages price (L.equal-score price) final tries
+  replayed x hit =
+      let e : x ≡ point = grind_qf in
+      subst (Replay rows cols matrix rhs count stages price (L.equal-score price) final)
+         (sym e) ([ (8,point) ],refl,
+           (((feasible,λ y h. exact.0.1 y h.0),λ y h. ((λ a. a),λ a. a)),tt),
+           ((feasible,refl),λ y h. exact.1.1 y h.0.0))
+
+  pub recovered : L.Optimal (L.scores (L.masked stages price) L.pre ++ [ final ])
+      (Node rows cols matrix rhs count) point
+  recovered = optimal rows cols matrix rhs count stages price (L.equal-score price) final tries point
+      replayed returned
+
+-- A valid minimum for the last price can fail the preceding priority.
+-- Paying 1 for one low-priority 500-unit producer beats paying 10 for
+-- ten 50-unit producers, but costs 40 instead of 0 in source priority.
+mod _ where
+  abbrev machines : Bool → ℚ
+  machines a = cond a 𝟙 (nat 10)
+
+  abbrev supply : ℕ → Bool → ℚ
+  supply i a = cond a (nat 40) 𝟘
+
+  abbrev source : ℕ → Bool
+  source i = eqb i 5
+
+  pub skipped : M.Best machines (λ _. Unit) true ×
+      ¬ L.Optimal (L.scores (L.masked source supply) L.pre ++ [ machines ]) (λ _. Unit) true
+  unfolding computes
+  skipped = ((tt,best),λ h. bad ((((((h.1 false tt).1 refl).1 refl).1 refl).1 refl).1 refl).0)
+    where
+      best : (a : Bool) → Unit {0} → machines true ≤ machines a
+      best true _ = ≤_refl 𝟙
+      best false _ = tt
+      bad : ¬ (nat 40 ≤ 𝟘)
+      bad t = t
+
+-- The same negative witness succeeds on −x = 1 and is rejected on
+-- the original −x = 0. Repeated unverified attempts still have no vote.
+pub original-only :
+    let a = λ (_ _ : ℕ). neg 𝟙 in
+    let y = λ (_ : ℕ). 𝟙 in
+    let z = λ (_ : ℕ). 𝟘 in
+    let ts = [ miss,negative y,main true true z,main false false z ] in
+    (retry [ 0 ] [ 0 ] a y ts ≡ empty) × (retry [ 0 ] [ 0 ] a z ts ≡ unresolved)
+unfolding computes dot check_on check_le and decide not
+original-only = (refl,refl)

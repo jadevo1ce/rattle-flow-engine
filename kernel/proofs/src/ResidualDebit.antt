@@ -1,0 +1,294 @@
+-- scalarResidual checks operation capacity before asking for a multiply-add.
+-- This gate does not test the magnitude of the uncombined product. Magnitude
+-- is still tested by advance, after the arithmetic or a zero-product skip.
+use Flow.ScalarResidualReceipt as R
+use Flow.ResidualColumns as C
+use Flow.SingleResidual as S
+use Flow.CertBatch as V
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌≤◌, ◌<◌
+from native.Decide use dec_le, dec_lt
+from native.Int use ℤ, ◌-◌ as ◌-ᶻ◌
+from native.List use length
+from std.Bool use Bool, true, false, false≢true
+from std.List use [], ◌∷◌
+from std.Path use refl, sym, ap, ap₂, ◌≡◌, ◌∙◌
+from std.Option use Option, some, none
+from std.Logic use ite, if_pos, if_neg
+
+abbrev pub loop : R.Oracle → Bool → ℕ → ℤ → ℕ → ℤ → ℤ → C.Terms → R.State
+loop f first cap bound used x d [] = (used,R.done x)
+loop f first cap bound used x d (p ∷ ps) =
+    ite (dec_le (suc used) cap)
+        (R.advance cap bound used (λ y. loop f false cap bound (suc used) y d ps)
+            (R.request first x d p (f used)))
+        (suc used,R.exhausted)
+
+abbrev pub trace : R.Oracle → ℕ → ℤ → ℕ → C.Job → R.State
+trace f cap bound now j = loop f true cap bound now j.0.0 j.0.1 j.1
+
+abbrev pub scalar : R.Oracle → ℕ → ℤ → ℕ → ℕ → Bool → C.Job → Option ℤ → R.State
+scalar f cap bound start now live j packed =
+    let fast = S.read cap start now live bound j packed in
+    R.select fast (trace f cap bound fast.0 j)
+
+pub empty : (f : R.Oracle) (first : Bool) (cap : ℕ) (bound : ℤ) (used : ℕ)
+    (x d : ℤ) (p : V.Pair) (ps : C.Terms) → cap ≤ used →
+    loop f first cap bound used x d (p ∷ ps) ≡ (suc used,R.exhausted)
+empty f first cap bound used x d p ps h =
+    if_neg (dec_le (suc used) cap) (λ room. omega only (room,h)) _ _
+
+pub funded : (f : R.Oracle) (first : Bool) (cap : ℕ) (bound : ℤ) (used : ℕ)
+    (x d : ℤ) (p : V.Pair) (ps : C.Terms) → suc used ≤ cap →
+    loop f first cap bound used x d (p ∷ ps) ≡
+      R.advance cap bound used (λ y. loop f false cap bound (suc used) y d ps)
+        (R.request first x d p (f used))
+funded f first cap bound used x d p ps h = if_pos (dec_le (suc used) cap) h _ _
+
+-- A discrepancy with the old implementation is possible only when
+-- the old arithmetic was unavailable on a step already out of budget.
+abbrev pub adjust : ℕ → R.State → R.State
+adjust cap (m,R.unavailable) =
+    ite (dec_le (suc m) cap) (m,R.unavailable) (suc m,R.exhausted)
+adjust cap (m,R.exhausted) = (m,R.exhausted)
+adjust cap (m,R.done z) = (m,R.done z)
+
+step : (cap : ℕ) (bound : ℤ) (used : ℕ) (k h : ℤ → R.State) (r : Option ℤ) →
+    ((z : ℤ) → k z ≡ adjust cap (h z)) →
+    ite (dec_le (suc used) cap) (R.advance cap bound used k r) (suc used,R.exhausted) ≡
+        adjust cap (R.advance cap bound used h r)
+step cap bound used k h none same = refl
+step cap bound used k h (some z) same =
+    elim (C.debit cap bound used z) [
+      yes ok ↦ rw (if_pos (dec_le (suc used) cap) ok.0 _ _,
+                   if_pos (C.debit cap bound used z) ok _ _,
+                   if_pos (C.debit cap bound used z) ok _ _) (same z)
+    | no bad ↦ rw (if_neg (C.debit cap bound used z) bad _ _,
+                   if_neg (C.debit cap bound used z) bad _ _)
+        elim (dec_le (suc used) cap) [
+          yes room ↦ if_pos (dec_le (suc used) cap) room _ _
+        | no full ↦ if_neg (dec_le (suc used) cap) full _ _ ] ]
+
+pub simulation : (f : R.Oracle) (first : Bool) (cap : ℕ) (bound : ℤ) (used : ℕ)
+    (x d : ℤ) (ps : C.Terms) →
+    loop f first cap bound used x d ps ≡ adjust cap (R.loop f first cap bound used x d ps)
+simulation f first cap bound used x d [] = refl
+simulation f first cap bound used x d (p ∷ ps) =
+    step cap bound used (λ y. loop f false cap bound (suc used) y d ps)
+        (λ y. R.loop f false cap bound (suc used) y d ps)
+        (R.request first x d p (f used))
+        (λ y. simulation f false cap bound (suc used) y d ps)
+
+pub change : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) →
+    scalar f cap bound start now live j packed ≡
+    adjust cap (R.scalar f cap bound start now live j packed)
+change f cap bound start now live j packed =
+    select (S.read cap start now live bound j packed)
+  where
+    select : (v : C.Result) → R.select v (trace f cap bound v.0 j) ≡
+        adjust cap (R.select v (R.trace f cap bound v.0 j))
+    select (m,none) = simulation f true cap bound m j.0.0 j.0.1 j.1
+    select (m,some z) = refl
+
+-- The fast attempt cannot pay for a nonempty job here. The result
+-- holds for any proposal and any oracle, even a completely absent tape.
+pub exhausted : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) → 0 < length j.1 → cap ≤ now →
+    scalar f cap bound start now live j packed ≡ (suc now,R.exhausted)
+exhausted f cap bound start now live j packed pos full =
+    let reject = S.blocked cap start now (length j.1) live (S.single bound j packed)
+        (λ h. omega only (h.1.1,pos,full)) in
+    rw reject (go j.1 pos)
+  where
+    go : (ps : C.Terms) → 0 < length ps →
+        loop f true cap bound now j.0.0 j.0.1 ps ≡ (suc now,R.exhausted)
+    go [] pos = absurd (omega only pos)
+    go (p ∷ ps) pos = empty f true cap bound now j.0.0 j.0.1 p ps full
+
+pub same : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) →
+    let old = R.scalar f cap bound start now live j packed in
+    R.Missing old.1 ≡ false → scalar f cap bound start now live j packed ≡ old
+same f cap bound start now live j packed ok =
+    change f cap bound start now live j packed ∙
+    unchanged (R.scalar f cap bound start now live j packed) ok
+  where
+    unchanged : (s : R.State) → R.Missing s.1 ≡ false → adjust cap s ≡ s
+    unchanged (m,R.unavailable) ok = absurd (false≢true (sym ok))
+    unchanged (m,R.exhausted) ok = refl
+    unchanged (m,R.done z) ok = refl
+
+-- Even on a missing reply the new guard can never create a scalar answer.
+pub answers : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) →
+    R.Answer (scalar f cap bound start now live j packed).1 ≡
+    R.Answer (R.scalar f cap bound start now live j packed).1
+answers f cap bound start now live j packed =
+    rw (change f cap bound start now live j packed)
+      (unchanged (R.scalar f cap bound start now live j packed))
+  where
+    unchanged : (s : R.State) → R.Answer (adjust cap s).1 ≡ R.Answer s.1
+    unchanged (m,R.unavailable) = elim (dec_le (suc m) cap) [
+        yes h ↦ rw (if_pos (dec_le (suc m) cap) h _ _) refl
+      | no h ↦ rw (if_neg (dec_le (suc m) cap) h _ _) refl ]
+    unchanged (m,R.exhausted) = refl
+    unchanged (m,R.done z) = refl
+
+pub audit : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) → 0 < length j.1 →
+    R.Audit cap bound now j (scalar f cap bound start now live j packed)
+audit f cap bound start now live j packed pos =
+    rw (change f cap bound start now live j packed)
+       (lift _ (R.audit f cap bound start now live j packed pos))
+  where
+    lift : (s : R.State) → R.Audit cap bound now j s → R.Audit cap bound now j (adjust cap s)
+    lift (m,R.unavailable) e = elim (dec_le (suc m) cap) [
+        yes h ↦ rw (if_pos (dec_le (suc m) cap) h _ _) e
+      | no h ↦ rw (if_neg (dec_le (suc m) cap) h _ _)
+          (e.0,e.1,ap suc e.2,e.3,λ paid. h (omega only (e.2,paid.0))) ]
+    lift (m,R.exhausted) e = e
+    lift (m,R.done z) e = e
+
+-- An unavailable answer is still unpaid and occurs strictly before
+-- the limit. Broken fixes the cost exactly at the paid prefix length.
+pub unavailable : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) → 0 < length j.1 →
+    let s = scalar f cap bound start now live j packed in
+    R.Missing s.1 ≡ true → (s.0 < cap) × R.Broken cap bound now (C.product j.0) j.1 s.0
+unavailable f cap bound start now live j packed pos =
+    rw (change f cap bound start now live j packed)
+        (before _ (R.audit f cap bound start now live j packed pos))
+  where
+    before : (v : R.State) → R.Audit cap bound now j v →
+        let s = adjust cap v in R.Missing s.1 ≡ true →
+        (s.0 < cap) × R.Broken cap bound now (C.product j.0) j.1 s.0
+    before (m,R.unavailable) e = elim (dec_le (suc m) cap) [
+        yes h ↦ rw (if_pos (dec_le (suc m) cap) h _ _) (λ _. (h,e))
+      | no h ↦ rw (if_neg (dec_le (suc m) cap) h _ _) (λ k. absurd (false≢true k)) ]
+    before (m,R.exhausted) e = λ h. absurd (false≢true h)
+    before (m,R.done z) e = λ h. absurd (false≢true h)
+
+-- A ledger determines the precise cost even on failure. Two different
+-- stopping indices would both charge and reject the earlier index.
+unique : (cap : ℕ) (bound : ℤ) (used : ℕ) (x : ℤ) (ps : C.Terms) (a b : C.Result) →
+    R.Ledger cap bound used x ps a → R.Ledger cap bound used x ps b → a ≡ b
+unique cap bound used x ps (m,none) (n,none) h k =
+    elim (dec_lt h.0 k.0) [
+      yes lt ↦ absurd (h.4 (k.3 h.0 lt))
+    | no ge ↦ elim (dec_lt k.0 h.0) [
+        yes lt ↦ absurd (k.4 (h.3 k.0 lt))
+      | no le ↦ ap (λ q. (q,none)) (omega only (h.2,k.2,ge,le)) ] ]
+unique cap bound used x ps (m,none) (n,some z) h k = absurd (h.4 (k.2 h.0 h.1))
+unique cap bound used x ps (m,some z) (n,none) h k = absurd (k.4 (h.2 k.0 k.1))
+unique cap bound used x ps (m,some z) (n,some u) h k =
+    ap₂ (λ q v. (q,some v)) (h.0 ∙ sym k.0) (h.1 ∙ sym k.1)
+
+pub equivalent : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) → 0 < length j.1 →
+    let s = scalar f cap bound start now live j packed in
+    R.Missing s.1 ≡ false → R.observe s ≡ C.dense false cap bound now j
+equivalent f cap bound start now live j packed pos ok =
+    unique cap bound now (C.product j.0) j.1 _ _
+        (ledger _ (audit f cap bound start now live j packed pos) ok)
+        (R.accounting cap bound now (C.product j.0) j.1)
+  where
+    ledger : (s : R.State) → R.Audit cap bound now j s → R.Missing s.1 ≡ false →
+        R.Ledger cap bound now (C.product j.0) j.1 (R.observe s)
+    ledger (m,R.unavailable) e h = absurd (false≢true (sym h))
+    ledger (m,R.exhausted) e h = e
+    ledger (m,R.done z) e h = e
+
+-- Only actually visited and funded steps need arithmetic receipts.
+-- Dispatch already exempts every zero product after the first step.
+-- In particular, the first failed magnitude test needs no suffix.
+abbrev pub Needed : R.Oracle → Bool → ℕ → ℤ → ℕ → ℤ → ℤ → C.Terms → Type 0
+Needed f first cap bound used x d [] = Unit
+Needed f first cap bound used x d (p ∷ ps) =
+    let y = R.initial first x d -ᶻ C.product p in
+    suc used ≤ cap → R.Dispatch first x d p (f used) ×
+        (C.Payable cap bound used y → Needed f false cap bound (suc used) y d ps)
+
+pub enough : (f : R.Oracle) (first : Bool) (cap : ℕ) (bound : ℤ) (used : ℕ)
+    (x d : ℤ) (ps : C.Terms) → Needed f first cap bound used x d ps →
+    R.Missing (loop f first cap bound used x d ps).1 ≡ false
+enough f first cap bound used x d [] have = refl
+enough f first cap bound used x d (p ∷ ps) have =
+    let y = R.initial first x d -ᶻ C.product p in
+    elim (dec_le (suc used) cap) [
+      no full ↦ rw (if_neg (dec_le (suc used) cap) full _ _) refl
+    | yes room ↦
+        let known = have room in
+        rw (if_pos (dec_le (suc used) cap) room _ _,
+            R.dispatch first x d p (f used) known.0)
+        elim (C.debit cap bound used y) [
+          no bad ↦ rw (if_neg (C.debit cap bound used y) bad _ _) refl
+        | yes pay ↦ rw (if_pos (C.debit cap bound used y) pay _ _)
+            (enough f false cap bound (suc used) y d ps (known.1 pay)) ] ]
+
+pub completed : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) → 0 < length j.1 →
+    ((S.read cap start now live bound j packed).1 ≡ none →
+        Needed f true cap bound now j.0.0 j.0.1 j.1) →
+    let s = scalar f cap bound start now live j packed in
+    (R.Missing s.1 ≡ false) × (R.observe s ≡ C.dense false cap bound now j)
+completed f cap bound start now live j packed pos have =
+    let ok = branch (S.read cap start now live bound j packed) have
+        (S.unpaid cap start now (length j.1) live (S.single bound j packed)) in
+    (ok,equivalent f cap bound start now live j packed pos ok)
+  where
+    branch : (v : C.Result) → (v.1 ≡ none → Needed f true cap bound now j.0.0 j.0.1 j.1) →
+        (v.1 ≡ none → v.0 ≡ now) →
+        R.Missing (R.select v (trace f cap bound v.0 j)).1 ≡ false
+    branch (m,none) h e = rw (e refl) (enough f true cap bound now j.0.0 j.0.1 j.1 (h refl))
+    branch (m,some z) h e = refl
+
+-- When all steps fit, even an unavailable receipt leaves exactly the
+-- old state. No whole-job prepayment is made on a short prefix.
+pub affordable : (f : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) → 0 < length j.1 → now + length j.1 ≤ cap →
+    scalar f cap bound start now live j packed ≡ R.scalar f cap bound start now live j packed
+affordable f cap bound start now live j packed pos room =
+    change f cap bound start now live j packed ∙
+        old _ (R.audit f cap bound start now live j packed pos)
+  where
+    old : (s : R.State) → R.Audit cap bound now j s → adjust cap s ≡ s
+    old (m,R.unavailable) e = if_pos (dec_le (suc m) cap) (omega only (e.1,e.2,room)) _ _
+    old (m,R.exhausted) e = refl
+    old (m,R.done z) e = refl
+
+-- Arbitrarily changing the oracle at or after the cap cannot change
+-- the resulting status or count, even with invalid earlier replies.
+private-step : (cap : ℕ) (bound : ℤ) (used : ℕ) (k h : ℤ → R.State) (r : Option ℤ) →
+    ((z : ℤ) → k z ≡ h z) →
+    R.advance cap bound used k r ≡ R.advance cap bound used h r
+private-step cap bound used k h none ih = refl
+private-step cap bound used k h (some z) ih = rw (ih z) refl
+
+private-loop : (f g : R.Oracle) (first : Bool) (cap : ℕ) (bound : ℤ) (used : ℕ)
+    (x d : ℤ) (ps : C.Terms) → ((i : ℕ) → used ≤ i → i < cap → f i ≡ g i) →
+    loop f first cap bound used x d ps ≡ loop g first cap bound used x d ps
+private-loop f g first cap bound used x d [] oracle = refl
+private-loop f g first cap bound used x d (p ∷ ps) oracle = elim (dec_le (suc used) cap) [
+    no full ↦ rw (if_neg (dec_le (suc used) cap) full _ _,
+                  if_neg (dec_le (suc used) cap) full _ _) refl
+  | yes room ↦
+      rw (if_pos (dec_le (suc used) cap) room _ _,
+          if_pos (dec_le (suc used) cap) room _ _,oracle used omega room)
+      (private-step cap bound used (λ y. loop f false cap bound (suc used) y d ps)
+          (λ y. loop g false cap bound (suc used) y d ps)
+          (R.request first x d p (g used))
+          (λ y. private-loop f g false cap bound (suc used) y d ps
+              (λ i ge lt. oracle i (omega only ge) lt))) ]
+
+pub independent : (f g : R.Oracle) (cap : ℕ) (bound : ℤ) (start now : ℕ) (live : Bool)
+    (j : C.Job) (packed : Option ℤ) → ((i : ℕ) → now ≤ i → i < cap → f i ≡ g i) →
+    scalar f cap bound start now live j packed ≡ scalar g cap bound start now live j packed
+independent f g cap bound start now live j packed oracle =
+    branch (S.read cap start now live bound j packed)
+        (S.unpaid cap start now (length j.1) live (S.single bound j packed))
+  where
+    branch : (v : C.Result) → (v.1 ≡ none → v.0 ≡ now) →
+        R.select v (trace f cap bound v.0 j) ≡ R.select v (trace g cap bound v.0 j)
+    branch (m,none) e = rw (e refl)
+        (private-loop f g true cap bound now j.0.0 j.0.1 j.1 oracle)
+    branch (m,some z) e = refl

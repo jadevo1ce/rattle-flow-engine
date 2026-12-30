@@ -1,0 +1,802 @@
+-- The presolver works on the original, finite binary64 coefficients.
+-- Decode their exact values, including subnormals, before relating a
+-- signed support to an equality of nonnegative rational variables.
+use Flow.CertificateRoots as R
+use Flow.ForcedTrace as T
+use PresolveSpec.Forced as P
+use Flow.DyadicWords as W
+use Flow.Simplex as S
+use Flow.SpillOptimalFace as O
+use native.Rat as Q
+use native.Int as Z
+use native.Nat as N
+from Flow.Certificates use On, dot, dot_zero
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Rat use ℚ, 𝟘, ◌+◌ as ◌+q◌, ◌≤◌ as ◌≤q◌, ◌<◌ as ◌<q◌
+from native.List use length, length-append
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, false≢true, decide, decide_iff
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, sym, subst, subst₂, ap, ap₂, ◌∙◌
+
+abbrev pub Word : Type 0
+Word = ℕ → ℕ
+
+abbrev pub Source : Type 0
+Source = ℕ → Word
+
+abbrev pub Mask : Type 0
+Mask = ℕ → Bool
+
+abbrev pub Ids : Type 0
+Ids = List ℕ
+
+abbrev pub Point : Type 0
+Point = ℕ → ℚ
+
+abbrev pub value : Word → Point
+value a j = W.word (a j)
+
+abbrev pub table : Source → ℕ → Point
+table a i = value (a i)
+
+abbrev pub Finite : ℕ → Type 0
+Finite x = (x < 2 ^ 64) × (W.field x < 2047)
+
+abbrev pub positive : ℕ → Bool
+positive x = not (R.Empty x) && eqb (W.sign x) 0
+
+abbrev pub negative : ℕ → Bool
+negative x = not (R.Empty x) && not (eqb (W.sign x) 0)
+
+nonneg : (n : ℕ) → 𝟘 ≤q Q.fraction (Z.of_nat n) (2 ^ 1074)
+nonneg n =
+    subst (𝟘 ≤q◌) (sym (Q.fraction-of_nat n (2 ^ 1074))) (Q.//_nonneg n (2 ^ 1074))
+
+nonpos : (n : ℕ) → Q.fraction (Z.neg (Z.of_nat n)) (2 ^ 1074) ≤q 𝟘
+nonpos n =
+    let x = Q.fraction (Z.of_nat n) (2 ^ 1074) in
+    let lhs = Q.add_comm 𝟘 (Q.neg x) ∙ Q.add-zero (Q.neg x)
+              ∙ Q.neg-fraction (Z.of_nat n) (2 ^ 1074) in
+    subst₂ ◌≤q◌ lhs (Q.add-neg x) (Q.add_mono 𝟘 x (Q.neg x) (nonneg n))
+
+magnitude : (x : ℕ) →
+    ((W.sign x ≡ 0 → 𝟘 ≤q W.word x) × (W.sign x ≢ 0 → W.word x ≤q 𝟘))
+magnitude x =
+    pair (W.sign x) (W.magnitude x * 2 ^ (W.field x - 1))
+  where
+    pair : (s n : ℕ) →
+      ((s ≡ 0 → 𝟘 ≤q Q.fraction (W.orient s n) (2 ^ 1074)) ×
+       (s ≢ 0 → Q.fraction (W.orient s n) (2 ^ 1074) ≤q 𝟘))
+    pair zero n = (λ _. nonneg n,λ h. absurd (h refl))
+    pair (suc s) n = (λ h. absurd (omega only h),λ _. nonpos n)
+
+pub signs : (x : ℕ) → Finite x →
+    (positive x ≡ true → 𝟘 <q W.word x) ×
+    (negative x ≡ true → W.word x <q 𝟘) ×
+    (positive x ≡ false → W.word x ≤q 𝟘) ×
+    (negative x ≡ false → 𝟘 ≤q W.word x)
+signs x valid =
+    let q = W.word x in let zero-test = R.signed-zero x valid.0 in
+    let basic = magnitude x in
+    ((λ yesP le.
+        let h = Q.≤_antisymm q 𝟘 le (basic.0 (grind only yesP)) in
+        false≢true (sym (grind only yesP) ∙ zero-test.1 h)),
+     (λ yesN le.
+        let h = Q.≤_antisymm q 𝟘 (basic.1 (grind only yesN)) le in
+        false≢true (sym (grind only yesN) ∙ zero-test.1 h)),
+     (λ noP.
+        let e : (R.Empty x ≡ true) ⊎ (W.sign x ≢ 0) = grind only noP in
+        elim e [ inl h ↦ Q.≤_of_≡ q 𝟘 (zero-test.0 h) | inr h ↦ basic.1 h ]),
+     (λ noN.
+        let e : (R.Empty x ≡ true) ⊎ (W.sign x ≡ 0) = grind only noN in
+        elim e [ inl h ↦ Q.≤_of_≡ 𝟘 q (sym (zero-test.0 h)) | inr h ↦ basic.0 h ]))
+
+
+-- Ascending zero-based columns. A separator or a sentinel is never
+-- introduced by this part of the encoding.
+abbrev pub pos : Word → Mask
+pos a j = positive (a j)
+
+abbrev pub neg : Word → Mask
+neg a j = negative (a j)
+
+abbrev pub Parts : Type 0
+Parts = Ids × Ids
+
+abbrev pub row : Ids → Word → Parts
+row js a = (O.pending (pos a) js,O.pending (neg a) js)
+
+abbrev pub zeros : Point → Mask
+zeros x i = decide (Q.ℚ_discrete (x i) 𝟘)
+
+zero-law : (x : Point) (j : ℕ) → (zeros x j ≡ true) ↔ (x j ≡ 𝟘)
+zero-law x j = decide_iff (Q.ℚ_discrete (x j) 𝟘)
+
+abbrev pub All : Ids → Mask → Type 0
+All js z = T.All js z
+
+abbrev pub Two : Parts → Mask → Type 0
+Two sides z = All sides.0 z ↔ All sides.1 z
+
+filtered : (js : Ids) (f : Mask) (P : ℕ → Type 0) →
+    ((j : ℕ) → S.Present j js → f j ≡ true → P j) → On (O.pending f js) P
+filtered [] f P h = tt
+filtered (j ∷ js) f P h = step (f j) refl
+    (filtered js f P (λ k hit. h k (inr hit)))
+  where
+    step : (b : Bool) → f j ≡ b → On (O.pending f js) P →
+       On (cond b (j ∷ O.pending f js) (O.pending f js)) P
+    step true eq rest = (h j (inl refl) eq,rest)
+    step false eq rest = rest
+
+off : (js : Ids) (f : Mask) (x : Point) →
+    All (O.pending f js) (zeros x) → O.Hidden (λ j. not (f j)) js x
+off [] f x h = tt
+off (j ∷ js) f x h =
+    let skip : All (O.pending f js) (zeros x) = grind only h in
+    ((λ no-live. (zero-law x j).0 (O.member j (O.pending f (j ∷ js))
+       (λ i. zeros x i ≡ true) (O.selected f j (j ∷ js) (inl refl)
+         (grind only no-live)) h)), off js f x skip)
+
+-- If the premise side contributes nothing, all remaining terms have
+-- a common weak sign. The existing exact zero-sum rule then applies to
+-- each strict term of the other side, independently of magnitudes.
+pub force : (js : Ids) (a : Word) (x : Point) → On js (λ j. Finite (a j)) →
+    On js (λ j. 𝟘 ≤q x j) → dot js x (value a) ≡ 𝟘 → Two (row js a) (zeros x)
+force js a x valid nn eq =
+    let exact = λ (j : ℕ) (hit : S.Present j js).
+         signs (a j) (O.member j js (λ i. Finite (a i)) hit valid) in
+    let plus = λ (j : ℕ). not (neg a j) in
+    let minus = λ (j : ℕ). not (pos a j) in
+    let nonneg = filtered js plus (λ j. 𝟘 ≤q value a j)
+         (λ j hit h. (exact j hit).3 (grind only h)) in
+    let nonpos = filtered js minus (λ j. value a j ≤q 𝟘)
+         (λ j hit h. (exact j hit).2 (grind only h)) in
+    ((λ premise. filtered js (neg a) (λ j. zeros x j ≡ true) (λ j hit h.
+       let lt = (exact j hit).1 h in
+       let free : minus j ≡ true = grind only h in
+       (zero-law x j).1 (O.hard minus js (value a) j hit free (inr (nonpos,lt))
+                            x (off js (pos a) x premise) nn eq))),
+     λ premise. filtered js (pos a) (λ j. zeros x j ≡ true) (λ j hit h.
+       let gt = (exact j hit).0 h in
+       let free : plus j ≡ true = grind only h in
+       (zero-law x j).1 (O.hard plus js (value a) j hit free (inl (nonneg,gt))
+                            x (off js (neg a) x premise) nn eq)))
+
+
+abbrev pub issue : Ids → Ids → T.Rules → T.Rules
+issue before [] tail = tail
+issue before (j ∷ js) tail = (before,j ∷ js) ∷ tail
+
+abbrev pub bundle : Parts → T.Rules → T.Rules
+bundle u tail = issue u.0 u.1 (issue u.1 u.0 tail)
+
+abbrev pub rules : Ids → Ids → Source → Word → T.Rules
+rules [] js a b = []
+rules (i ∷ rs) js a b =
+    let tail = rules rs js a b in
+    cond (R.Empty (b i)) (bundle (row js (a i)) tail) tail
+
+abbrev pub Ready : Ids → Ids → Source → Word → Type 0
+Ready rs js a b = On rs (λ i. Finite (b i) × On js (λ j. Finite (a i j)))
+
+abbrev pub source : Ids → Ids → Source → Word → Point → Type 0
+source rs js a b = S.Equalities rs js (table a) (value b)
+
+abbrev pub indices : ℕ → Ids
+indices n = R.ids 0 n
+
+in-range : (start count n : ℕ) → start + count ≤ n → T.Within n (R.ids start count)
+in-range start zero n h = tt
+in-range start (suc count) n h =
+    (omega only h,in-range (suc start) count n (omega only h))
+
+shaped : (n : ℕ) (us vs : Ids) (tail : T.Rules) →
+    T.Within n us → T.Within n vs → T.Shape n tail → T.Shape n (issue us vs tail)
+shaped n us [] tail a b t = t
+shaped n us (j ∷ js) tail a b t = (a,b,omega,t)
+
+formed : (rs : Ids) (n : ℕ) (a : Source) (b : Word) → T.Shape n (rules rs (indices n) a b)
+formed [] n a b = tt
+formed (i ∷ rs) n a b =
+    let js = indices n in let p = row js (a i) in
+    let tail = rules rs js a b in let rest = formed rs n a b in
+    let width = in-range 0 n n omega in
+    let left = O.filtered (pos (a i)) js (λ j. j < n) width in
+    let right = O.filtered (neg (a i)) js (λ j. j < n) width in
+    elim (R.Empty (b i)) as (λ v. T.Shape n (cond v (bundle p tail) tail)) [
+       true ↦ shaped n p.0 p.1 (issue p.1 p.0 tail) left right
+            (shaped n p.1 p.0 tail right left rest)
+     | false ↦ rest ]
+
+pub shape : (m n : ℕ) (a : Source) (b : Word) →
+    T.Shape n (rules (indices m) (indices n) a b)
+shape m n a b = formed (indices m) n a b
+
+issue-iff : (us vs : Ids) (tail : T.Rules) (z : Mask) →
+    T.Closed (issue us vs tail) z ↔ ((All us z → All vs z) × T.Closed tail z)
+issue-iff us [] tail z = (λ h. ((λ _. tt),h),λ h. h.1)
+issue-iff us (j ∷ js) tail z = (λ h. h,λ h. h)
+
+bundle-iff : (p : Parts) (tail : T.Rules) (z : Mask) →
+    T.Closed (bundle p tail) z ↔ (Two p z × T.Closed tail z)
+bundle-iff p tail z =
+    let first = issue-iff p.0 p.1 (issue p.1 p.0 tail) z in
+    let second = issue-iff p.1 p.0 tail z in
+    ((λ h. let l = first.0 h in let r = second.0 l.1 in ((l.0,r.0),r.1)),
+      λ h. first.1 (h.0.0,second.1 (h.0.1,h.1)))
+
+line-iff : (empty : Bool) (p : Parts) (tail : T.Rules) (z : Mask) →
+    T.Closed (cond empty (bundle p tail) tail) z ↔
+    ((empty ≡ true → Two p z) × T.Closed tail z)
+line-iff true p tail z =
+    let eq = bundle-iff p tail z in
+    (λ h. ((λ _. (eq.0 h).0),(eq.0 h).1),λ h. eq.1 (h.0 refl,h.1))
+line-iff false p tail z = (λ h. ((λ e. absurd (false≢true e)),h),λ h. h.1)
+
+pub closure : (rs js : Ids) (a : Source) (b : Word) (x : Point) →
+    Ready rs js a b → source rs js a b x → T.Closed (rules rs js a b) (zeros x)
+closure [] js a b x good solved = tt
+closure (i ∷ rs) js a b x good solved =
+    let tie = R.signed-zero (b i) good.0.0.0 in
+    let ok = λ (empty : R.Empty (b i) ≡ true).
+       force js (a i) x good.0.1 solved.0 (solved.1.0 ∙ tie.0 empty) in
+    (line-iff (R.Empty (b i)) (row js (a i)) (rules rs js a b) (zeros x)).1
+         (ok,closure rs js a b x good.1 (solved.0,solved.1.1))
+
+
+-- The host needs only the first emitted rule for a row. If it is the
+-- negative-to-positive direction the two lists are reversed. If neither
+-- rule is emitted both lists are empty and both live bits are false.
+abbrev pub first : Parts → Parts
+first (us,[]) = ([],us)
+first (us,v ∷ vs) = (us,v ∷ vs)
+
+abbrev pub live : Ids → Mask → Bool
+live [] z = false
+live (j ∷ js) z = not (z j) || live js z
+
+abbrev pub Balanced : Parts → Mask → Type 0
+Balanced p z = live (first p).0 z ≡ live (first p).1 z
+
+abbrev pub Audit : Ids → Ids → Source → Word → Mask → Type 0
+Audit rs js a b z = On rs (λ i. R.Empty (b i) ≡ true → Balanced (row js (a i)) z)
+
+pub exhausted : (js : Ids) (z : Mask) → (live js z ≡ false) ↔ All js z
+exhausted [] z = (λ _. tt,λ _. refl)
+exhausted (j ∷ js) z =
+    let ih = exhausted js z in
+    ((λ h. (grind only h,ih.0 (grind only h))),
+     λ h. grind only (h.0,ih.1 h.1))
+
+oriented : (p : Parts) (z : Mask) → Balanced p z ↔ (live p.0 z ≡ live p.1 z)
+oriented (us,[]) z = (λ h. sym h,λ h. sym h)
+oriented (us,v ∷ vs) z = (λ h. h,λ h. h)
+
+pub balanced : (p : Parts) (z : Mask) → Balanced p z ↔ Two p z
+balanced p z =
+    let l = exhausted p.0 z in let r = exhausted p.1 z in
+    let same = oriented p z in
+    ((λ h. ((λ hyp. r.0 (sym (same.0 h) ∙ l.1 hyp)),
+              λ hyp. l.0 (same.0 h ∙ r.1 hyp))),
+     λ h.
+       let toR = λ (q : live p.0 z ≡ false). r.1 (h.0 (l.0 q)) in
+       let toL = λ (q : live p.1 z ≡ false). l.1 (h.1 (r.0 q)) in
+       same.1 (grind only (toR,toL)))
+
+pub audited : (rs js : Ids) (a : Source) (b : Word) (z : Mask) →
+    Audit rs js a b z ↔ T.Closed (rules rs js a b) z
+audited [] js a b z = (λ _. tt,λ _. tt)
+audited (i ∷ rs) js a b z =
+    let p = row js (a i) in let two = balanced p z in
+    let both = line-iff (R.Empty (b i)) p (rules rs js a b) z in
+    let ih = audited rs js a b z in
+    ((λ h. both.1 ((λ e. two.0 (h.0 e)),ih.0 h.1)),
+     λ h. let ok = both.0 h in ((λ e. two.1 (ok.0 e)),ih.1 ok.1))
+
+pub tape : (m n : ℕ) (a : Source) (b : Word) (z : Mask) →
+    let rs = indices m in let js = indices n in
+    Audit rs js a b z ↔ P.Valid n (T.tape n (rules rs js a b)) z false true
+tape m n a b z =
+    let eq = audited (indices m) (indices n) a b z in
+    let scan = T.valid n (rules (indices m) (indices n) a b) z (shape m n a b) in
+    (λ h. scan.0 (eq.0 h),λ h. eq.1 (scan.1 h))
+
+abbrev pub keep : Ids → Source → Word → Mask → Mask
+keep js a b z i = cond (R.Empty (b i)) (live (first (row js (a i))).0 z) true
+
+abbrev pub shown : Mask → Mask
+shown z j = not (z j)
+
+abbrev pub rows : Ids → Ids → Source → Word → Mask → Ids
+rows rs js a b z = O.pending (keep js a b z) rs
+
+abbrev pub variables : Ids → Mask → Ids
+variables js z = O.pending (shown z) js
+
+abbrev pub dropped : Ids → Mask → Ids
+dropped js z = O.pending z js
+
+-- This selection test is structural. A surviving coefficient of either
+-- sign counts, irrespective of its value at a particular feasible point.
+active : (js : Ids) (a : Word) (z : Mask) →
+    (live (row js a).0 z ≡ false) × (live (row js a).1 z ≡ false) ↔
+      On (variables js z) (λ j. R.Empty (a j) ≡ true)
+active [] a z = (λ _. tt,λ _. (refl,refl))
+active (j ∷ js) a z =
+    let ih = active js a z in
+    let aux : ((positive (a j) ≡ false) × (negative (a j) ≡ false)) ↔
+             (R.Empty (a j) ≡ true) = (λ h. grind only h,λ h. grind only h) in
+    (λ h. grind only (h,ih,aux),λ h. grind only (h,ih,aux))
+
+
+blank : (p : Parts) (z : Mask) → Balanced p z →
+    (live (first p).0 z ≡ false) ↔ ((live p.0 z ≡ false) × (live p.1 z ≡ false))
+blank (us,[]) z h = (λ _. (sym h,refl),λ _. refl)
+blank (us,v ∷ vs) z h = (λ off. (off,sym h ∙ off),λ all. all.0)
+
+pub omitted : (js : Ids) (a : Source) (b : Word) (z : Mask) (i : ℕ) →
+    (R.Empty (b i) ≡ true → Balanced (row js (a i)) z) →
+    (keep js a b z i ≡ false) ↔
+       ((R.Empty (b i) ≡ true) × On (variables js z) (λ j. R.Empty (a i j) ≡ true))
+omitted js a b z i h =
+    let match = active js (a i) z in
+    let p = row js (a i) in
+    ((λ gone.
+        let is-zero : R.Empty (b i) ≡ true = grind only gone in
+        let none : live (first p).0 z ≡ false = grind only (is-zero,gone) in
+        (is-zero,match.0 ((blank p z (h is-zero)).0 none))),
+     λ both.
+       let none = (blank p z (h both.0)).1 (match.1 both.1) in
+       rw (both.0,none) refl)
+
+pub retain : (js : Ids) (a : Source) (b : Word) (z : Mask) (i : ℕ) →
+    Finite (b i) → value b i ≢ 𝟘 → keep js a b z i ≡ true
+retain js a b z i finite nz =
+    let not-zero : R.Empty (b i) ≢ true = λ h. nz ((R.signed-zero _ finite.0).0 h) in
+    grind only not-zero
+
+annihilate : (js : Ids) (a : Word) (x : Point) →
+    On js (λ i. Finite (a i)) → On js (λ j. R.Empty (a j) ≡ true) →
+    dot js x (value a) ≡ dot js x (λ _. 𝟘)
+unfolding dot
+annihilate [] a x valid clear = refl
+annihilate (j ∷ js) a x valid clear =
+    ap₂ ◌+q◌ (ap (λ v. Q.◌*◌ (x j) v) ((R.signed-zero _ valid.0.0).0 clear.0))
+                (annihilate js a x valid.1 clear.1)
+
+abbrev pub reduced : Ids → Ids → Source → Word → Mask → Point → Type 0
+reduced rs js a b z = source (rows rs js a b z) (variables js z) a b
+
+-- A dropped equation is literally 0=0 after projecting the columns.
+-- This direction uses only the final balance audit, not minimality.
+restore-rows : (rs js : Ids) (a : Source) (b : Word) (z : Mask) (x : Point) →
+    Ready rs js a b → Audit rs js a b z → reduced rs js a b z x →
+    source rs (variables js z) a b x
+restore-rows [] js a b z x good closed sol = sol
+restore-rows (i ∷ rs) js a b z x good closed sol =
+    let cs = variables js z in let tail = rows rs js a b z in
+    let dropped = (omitted js a b z i closed.0).0 in
+    let missing = λ (gone : keep js a b z i ≡ false).
+        let all = dropped gone in
+        let valid = O.filtered (shown z) js (λ j. Finite (a i j)) good.0.1 in
+        annihilate cs (a i) x valid all.1 ∙ dot_zero cs x ∙
+           sym ((R.signed-zero (b i) good.0.0.0).0 all.0) in
+    let row-sol : dot cs x (value (a i)) ≡ value b i =
+        grind only (sol.1,missing) in
+    let rest : reduced rs js a b z x = (sol.0,grind only sol.1) in
+    (sol.0,(row-sol,(restore-rows rs js a b z x good.1 closed.1 rest).1))
+
+pub rebuild : (rs js : Ids) (a : Source) (b : Word) (z : Mask) (x : Point) →
+    Ready rs js a b → Audit rs js a b z → reduced rs js a b z x →
+    source rs js a b (O.restore (shown z) x)
+rebuild rs js a b z x good closed sol =
+    O.rebuild (shown z) js (table a) (value b) rs x (restore-rows rs js a b z x good closed sol)
+
+pub project : (rs js : Ids) (a : Source) (b : Word) (z : Mask) (x : Point) →
+    O.Hidden (shown z) js x → source rs js a b x → reduced rs js a b z x
+project rs js a b z x hidden sol =
+    let all = O.project (shown z) js (table a) (value b) rs x hidden sol in
+    (all.0,O.filtered (keep js a b z) rs
+         (λ i. dot (variables js z) x (value (a i)) ≡ value b i) all.1)
+
+-- No existence hypothesis: the exact set of attainable objective
+-- values can be empty. Restoring with explicit zeros is a right inverse
+-- for projecting feasible points on all original coordinates.
+abbrev pub Sound : Ids → Ids → Source → Word → Mask → Type 0
+Sound rs js a b z = (x : Point) → source rs js a b x → O.Hidden (shown z) js x
+
+hide : (js : Ids) (x : Point) (z : Mask) →
+    ((j : ℕ) → z j ≡ true → zeros x j ≡ true) → O.Hidden (shown z) js x
+hide [] x z law = tt
+hide (j ∷ js) x z law = ((λ h. (zero-law x j).0 (law j (grind only h))),hide js x z law)
+
+mod _ (rs js : Ids) (a : Source) (b : Word) (z : Mask)
+    (good : Ready rs js a b) (closed : Audit rs js a b z) (safe : Sound rs js a b z) where
+  pub feasible : ((x : Point) × source rs js a b x) ↔ ((x : Point) × reduced rs js a b z x)
+  feasible =
+      ((λ h. (h.0,project rs js a b z h.0 (safe h.0 h.1) h.1)),
+       λ h. (O.restore (shown z) h.0,rebuild rs js a b z h.0 good closed h.1))
+
+  pub values : (c : Point) (q : ℚ) →
+      O.Values (source rs js a b) (λ x. dot js x c) q ↔
+      O.Values (reduced rs js a b z) (λ x. dot (variables js z) x c) q
+  values c q =
+      ((λ h. let off = safe h.0 h.1 in
+          (h.0,project rs js a b z h.0 off h.1,
+             sym (O.compress (shown z) js h.0 c off) ∙ h.2)),
+       λ h. (O.restore (shown z) h.0,rebuild rs js a b z h.0 good closed h.1,
+             O.expand (shown z) js h.0 c ∙ h.2))
+
+  pub solution : (c y : Point) →
+      S.Best (rows rs js a b z) (variables js z) (table a) (value b) c y →
+      S.Best rs js (table a) (value b) c (O.restore (shown z) y)
+  solution c y best =
+      (rebuild rs js a b z y good closed best.0,
+       λ x valid.
+          let off = safe x valid in
+          let lower = best.1 x (project rs js a b z x off valid) in
+          subst₂ ◌≤q◌ (sym (O.expand (shown z) js y c)) (sym (O.compress (shown z) js x c off)) lower)
+
+  pub optimum : (c x : Point) → S.Best rs js (table a) (value b) c x →
+      S.Best (rows rs js a b z) (variables js z) (table a) (value b) c x
+  optimum c x best =
+      let off = safe x best.0 in
+      (project rs js a b z x off best.0,
+       λ y valid.
+          let lower = best.1 (O.restore (shown z) y) (rebuild rs js a b z y good closed valid) in
+          subst₂ ◌≤q◌ (O.compress (shown z) js x c off) (O.expand (shown z) js y c) lower)
+
+  pub restored : (x : Point) → source rs js a b x →
+      (j : ℕ) → S.Present j js → O.restore (shown z) x j ≡ x j
+  restored x sol = O.restored (shown z) js x (safe x sol)
+
+-- These examples test structural corner cases that must not
+-- silently change when signed comparisons or the empty-case policy change.
+pub corners :
+    (row [ 0,1,2,3 ] (R.at [ 0,9223372036854775808,1,9223372036854775809 ]) ≡
+        ([ 2 ],[ 3 ])) ×
+    (bundle ([],[]) [] ≡ []) ×
+    (bundle ([ 0 ],[]) [] ≡ [ ([],[ 0 ]) ]) ×
+    (bundle ([],[ 1 ]) [] ≡ [ ([],[ 1 ]) ]) ×
+    (bundle ([ 0 ],[ 1 ]) [] ≡ [ ([ 0 ],[ 1 ]),([ 1 ],[ 0 ]) ]) ×
+    (keep [] (λ _ _. 0) (λ _. 1) (λ _. true) 0 ≡ true) ×
+    (keep [] (λ _ _. 0) (λ _. 9223372036854775808) (λ _. false) 0 ≡ false)
+corners = (refl,refl,refl,refl,refl,refl,refl)
+
+
+-- Recover the two host live bits directly from the flattened stream,
+-- at the saved first-rule offset. Neither the incoming proof's offsets
+-- nor the module's mutable memory are used to identify this rule.
+abbrev pub bits : Ids → Ids → Ids → ℕ → ℕ → Bool × Bool
+bits ts es marks base i =
+    let lo = T.begin base es i in let mid = T.middle es i in
+    let last = T.end es i in
+    (not (T.ready ts marks lo (mid - lo)),
+     not (T.ready ts marks (suc mid) (last - suc mid)))
+
+abbrev pub pair : Parts → Mask → Bool × Bool
+pair p z = (live p.0 z,live p.1 z)
+
+bit : (ts marks : Ids) (base : ℕ) (js : Ids) → T.Segment ts base js →
+    not (T.ready ts marks base ((base + length js) - base)) ≡ live js (P.marked marks)
+bit ts marks base js seg =
+    let z = P.marked marks in
+    let eq : base + length js - base ≡ length js = omega in
+    let scan = T.scanned ts marks base (length js) in
+    let logic = T.segment ts base js z seg in
+    let flag = exhausted js z in
+    let lhs = λ (h : T.ready ts marks base (length js) ≡ true). flag.1 (logic.1 (scan.0 h)) in
+    let rhs = λ (h : live js z ≡ false). scan.1 (logic.0 (flag.0 h)) in
+    rw eq (grind only (lhs,rhs))
+
+read : (n : ℕ) (pre : T.Rules) (p : Parts) (post : T.Rules)
+    (ts marks : Ids) (base : ℕ) →
+    let ps = pre ++ (p ∷ post) in
+    T.Segment ts base (T.tape n ps) →
+       bits ts (T.ends base ps) marks base (length pre) ≡ pair p (P.marked marks)
+read n [] p post ts marks base seg =
+    let mid = base + length p.0 in
+    let suffix = n ∷ T.tape n post in
+    let front = T.split ts base p.0 (n ∷ (p.1 ++ suffix)) seg in
+    let back = T.split ts (suc mid) p.1 suffix (T.skip ts mid n (p.1 ++ suffix) front.1) in
+    ap₂ (λ l r. (l,r)) (bit ts marks base p.0 front.0)
+                         (bit ts marks (suc mid) p.1 back.0)
+read n (q ∷ pre) p post ts marks base seg =
+    let ps = pre ++ (p ∷ post) in
+    let mid = base + length q.0 in let last = suc mid + length q.1 in
+    let suffix = n ∷ T.tape n ps in
+    let front = T.split ts base q.0 (n ∷ (q.1 ++ suffix)) seg in
+    let back = T.split ts (suc mid) q.1 suffix (T.skip ts mid n (q.1 ++ suffix) front.1) in
+    let rest = T.skip ts last n (T.tape n ps) back.1 in
+    let ih = read n pre p post ts marks (suc last) rest in
+    let loc = T.successor base mid last (T.ends (suc last) ps) (length pre) in
+    rw (loc.0,loc.1,loc.2) ih
+
+-- pre is the sequence emitted before this row. The JS saved offset is
+-- length (T.ends 0 pre) = 2 * length pre, including both separators.
+pub offset : (n : ℕ) (pre : T.Rules) (p : Parts) (post : T.Rules) (marks : Ids) →
+    let ps = pre ++ (p ∷ post) in
+    bits (T.tape n ps) (T.ends 0 ps) marks 0 (length (T.ends 0 pre) / 2) ≡
+       pair p (P.marked marks)
+offset n pre p post marks =
+    let ts = T.tape n (pre ++ (p ∷ post)) in
+    let index : length (T.ends 0 pre) / 2 ≡ length pre = omega only (T.size 0 pre) in
+    rw index (read n pre p post ts marks 0 (λ i _. ap (T.at ts) (N.zero-add i)))
+
+abbrev pub physical : ℕ → T.Rules → Parts → T.Rules → Ids → Bool × Bool
+physical n pre ([],[]) post marks = (false,false)
+physical n pre ([],v ∷ vs) post marks =
+    let ps = pre ++ bundle ([],v ∷ vs) post in
+    bits (T.tape n ps) (T.ends 0 ps) marks 0 (length (T.ends 0 pre) / 2)
+physical n pre (u ∷ us,vs) post marks =
+    let ps = pre ++ bundle (u ∷ us,vs) post in
+    bits (T.tape n ps) (T.ends 0 ps) marks 0 (length (T.ends 0 pre) / 2)
+
+pub first-bits : (n : ℕ) (pre : T.Rules) (p : Parts) (post : T.Rules) (marks : Ids) →
+    physical n pre p post marks ≡ pair (first p) (P.marked marks)
+first-bits n pre ([],[]) post marks = refl
+first-bits n pre ([],v ∷ vs) post marks = offset n pre ([],v ∷ vs) post marks
+first-bits n pre (u ∷ us,[]) post marks = offset n pre ([],u ∷ us) post marks
+first-bits n pre (u ∷ us,v ∷ vs) post marks =
+    offset n pre (u ∷ us,v ∷ vs) ((v ∷ vs,u ∷ us) ∷ post) marks
+
+-- For every possible saved row offset the adapter's single comparison
+-- is equivalent to accepting both directed implications. The first bit
+-- is exactly its keep decision on a zero right-hand side.
+pub one-rule : (n : ℕ) (pre : T.Rules) (p : Parts) (post : T.Rules) (marks : Ids) →
+    let bits = physical n pre p post marks in let z = P.marked marks in
+    ((bits.0 ≡ bits.1) ↔ Two p z) × (bits.0 ≡ live (first p).0 z)
+one-rule n pre p post marks =
+    rw (first-bits n pre p post marks) (balanced p (P.marked marks),refl)
+
+-- The only row-local acceptance assumption is the adapter's check on
+-- unmarked support. Its equivalence to the trace's Closed premise is
+-- independent of any earlier Horn inference.
+abbrev pub Input : ℕ → ℕ → Source → Word → Type 0
+Input m n a b = Ready (indices m) (indices n) a b
+
+abbrev pub Accepted : ℕ → ℕ → Source → Word → Ids → Ids → ℕ → Type 0
+Accepted m n a b marks proof used =
+    let rs = indices m in let js = indices n in
+    let log = T.run n (rules rs js a b) proof used in
+    (used ≤ n) × (used ≤ length proof) × (log.1 ≡ true) × (marks ≡ log.0) ×
+    Audit rs js a b (P.marked marks)
+
+pub verified : (m n : ℕ) (a : Source) (b : Word) (marks proof : Ids) (used : ℕ) →
+    Accepted m n a b marks proof used ↔
+    T.Verified n (rules (indices m) (indices n) a b) marks proof used
+verified m n a b marks proof used =
+    let same = audited (indices m) (indices n) a b (P.marked marks) in
+    ((λ ok. (ok.0,ok.1,ok.2,ok.3,same.0 ok.4)),
+     λ hit. (hit.0,hit.1,hit.2,hit.3,same.1 hit.4))
+
+pub accepted : (m n : ℕ) (a : Source) (b : Word) (marks proof : Ids) (used : ℕ) →
+    Input m n a b → Accepted m n a b marks proof used →
+    let rs = indices m in let js = indices n in let tape = T.tape n (rules rs js a b) in
+    P.Least n tape (T.empty n) marks × Sound rs js a b (P.marked marks)
+accepted m n a b marks proof used valid hit =
+    let rs = indices m in let js = indices n in let clauses = rules rs js a b in
+    let trace = (verified m n a b marks proof used).0 hit in
+    let spec = shape m n a b in
+    (T.least n clauses marks proof used spec trace,
+     λ x feasible.
+       let closed = closure rs js a b x valid feasible in
+       hide js x (P.marked marks) (T.implied n clauses marks proof used spec trace (zeros x) closed))
+
+pub preserves : (m n : ℕ) (a : Source) (b : Word) (marks proof : Ids) (used : ℕ) →
+    Input m n a b → Accepted m n a b marks proof used →
+    let rs = indices m in let js = indices n in let z = P.marked marks in
+    (((x : Point) × source rs js a b x) ↔ ((y : Point) × reduced rs js a b z y)) ×
+    ((c : Point) (q : ℚ) → O.Values (source rs js a b) (λ x. dot js x c) q ↔
+                          O.Values (reduced rs js a b z) (λ x. dot (variables js z) x c) q) ×
+    ((c y : Point) → S.Best (rows rs js a b z) (variables js z) (table a) (value b) c y →
+                     S.Best rs js (table a) (value b) c (O.restore (shown z) y))
+preserves m n a b marks proof used good hit =
+    let rs = indices m in let js = indices n in let z = P.marked marks in
+    let safe = (accepted m n a b marks proof used good hit).1 in
+    (feasible rs js a b z good hit.4 safe,
+     values rs js a b z good hit.4 safe,
+     solution rs js a b z good hit.4 safe)
+
+
+-- Read one fixed pair of immutable buffers, with the first-rule cursor
+-- measured in entries of the separator array. Rows with no sign groups
+-- have no cursor. Nonzero RHS rows bypass the rule stream entirely.
+abbrev pub inspect : Ids → Ids → ℕ → Ids → Bool → Parts → Bool × Bool
+inspect ts es cursor marks false p = (true,true)
+inspect ts es cursor marks true ([],[]) = (false,false)
+inspect ts es cursor marks true ([],v ∷ vs) = bits ts es marks 0 (cursor / 2)
+inspect ts es cursor marks true (u ∷ us,vs) = bits ts es marks 0 (cursor / 2)
+
+abbrev same : Bool → Bool → Bool
+same l r = cond l r (not r)
+
+abbrev advance : Bool → Parts → ℕ
+advance zero-rhs p = cond zero-rhs (2 * length (bundle p [])) 0
+
+abbrev pub scan : Ids → Ids → ℕ → Ids → Ids → Ids → Source → Word → Bool × Ids
+scan ts es cursor marks [] js a b = (true,[])
+scan ts es cursor marks (i ∷ rs) js a b =
+    let p = row js (a i) in let empty = R.Empty (b i) in
+    let obs = inspect ts es cursor marks empty p in
+    let rest = scan ts es (cursor + advance empty p) marks rs js a b in
+    (same obs.0 obs.1 && rest.0,cond obs.0 (i ∷ rest.1) rest.1)
+
+abbrev spec : Bool → Parts → Mask → Bool × Bool
+spec empty p z = cond empty (pair (first p) z) (true,true)
+
+head-law : (n : ℕ) (pre : T.Rules) (p : Parts) (post : T.Rules)
+    (marks : Ids) (empty : Bool) →
+    let ps = pre ++ cond empty (bundle p post) post in
+    inspect (T.tape n ps) (T.ends 0 ps) (length (T.ends 0 pre)) marks empty p ≡
+    spec empty p (P.marked marks)
+head-law n pre p post marks false = refl
+head-law n pre ([],[]) post marks true = refl
+head-law n pre ([],v ∷ vs) post marks true =
+    first-bits n pre ([],v ∷ vs) post marks
+head-law n pre (u ∷ us,vs) post marks true =
+    first-bits n pre (u ∷ us,vs) post marks
+
+cursor-step : (pre : T.Rules) (p : Parts) (post : T.Rules) (empty : Bool) →
+    let next = pre ++ cond empty (bundle p []) [] in
+    ((pre ++ cond empty (bundle p post) post) ≡ (next ++ post)) ×
+    (length (T.ends 0 pre) + advance empty p ≡ length (T.ends 0 next))
+cursor-step pre p post empty =
+    let added = cond empty (bundle p []) [] in
+    let adv : advance empty p ≡ 2 * length added = grind in
+    (concat pre p post empty,omega only (adv,T.size 0 pre,
+        T.size 0 (pre ++ added),length-append pre added))
+  where
+    concat : (xs : T.Rules) (q : Parts) (ys : T.Rules) (b : Bool) →
+        (xs ++ cond b (bundle q ys) ys) ≡ ((xs ++ cond b (bundle q []) []) ++ ys)
+    concat [] q ys false = refl
+    concat [] ([],[]) ys true = refl
+    concat [] ([],v ∷ vs) ys true = refl
+    concat [] (u ∷ us,[]) ys true = refl
+    concat [] (u ∷ us,v ∷ vs) ys true = refl
+    concat (x ∷ xs) q ys b = ap (x ∷◌) (concat xs q ys b)
+
+passes : (empty : Bool) (p : Parts) (z : Mask) →
+    let obs = spec empty p z in
+    (same obs.0 obs.1 ≡ true) ↔ (empty ≡ true → Balanced p z)
+passes false p z = (λ _ e. absurd (false≢true e),λ _. refl)
+passes true p z =
+    let rule : (l r : Bool) → same l r ≡ true → l ≡ r = λ l r h. grind only h in
+    let test : (l r : Bool) → l ≡ r → same l r ≡ true = λ l r h. grind only h in
+    ((λ h _. rule _ _ h),λ h. test _ _ (h refl))
+
+walk : (n : ℕ) (pre : T.Rules) (marks rs js : Ids) (a : Source) (b : Word) →
+    let ps = pre ++ rules rs js a b in let z = P.marked marks in
+    let out = scan (T.tape n ps) (T.ends 0 ps) (length (T.ends 0 pre)) marks rs js a b in
+    ((out.0 ≡ true) ↔ Audit rs js a b z) × (out.1 ≡ rows rs js a b z)
+walk n pre marks [] js a b = ((λ _. tt,λ _. refl),refl)
+walk n pre marks (i ∷ rs) js a b =
+    let p = row js (a i) in let empty = R.Empty (b i) in
+    let z = P.marked marks in let tail = rules rs js a b in
+    let ps = pre ++ rules (i ∷ rs) js a b in
+    let next = pre ++ cond empty (bundle p []) [] in
+    let advance-ok = cursor-step pre p tail empty in
+    let seen = inspect (T.tape n ps) (T.ends 0 ps) (length (T.ends 0 pre)) marks empty p in
+    let rest = scan (T.tape n ps) (T.ends 0 ps) (length (T.ends 0 pre) + advance empty p)
+                    marks rs js a b in
+    let later : ((rest.0 ≡ true) ↔ Audit rs js a b z) × (rest.1 ≡ rows rs js a b z) =
+        rw (advance-ok.0,advance-ok.1) (walk n next marks rs js a b) in
+    let good = head-law n pre p tail marks empty in
+    let match : (same seen.0 seen.1 ≡ true) ↔ (empty ≡ true → Balanced p z) =
+        rw good (passes empty p z) in
+    let hit : seen.0 ≡ keep js a b z i = grind only good in
+    (((λ h. (match.0 (grind only h),later.0.0 (grind only h))),
+       λ h. grind only (match.1 h.0,later.0.1 h.1)),
+      ap₂ (λ x ys. cond x (i ∷ ys) ys) hit later.1)
+
+pub ordered : (m n : ℕ) (a : Source) (b : Word) (marks : Ids) →
+    let rs = indices m in let js = indices n in let ps = rules rs js a b in
+    let out = scan (T.tape n ps) (T.ends 0 ps) 0 marks rs js a b in
+    ((out.0 ≡ true) ↔ Audit rs js a b (P.marked marks)) ×
+    (out.1 ≡ rows rs js a b (P.marked marks))
+ordered m n a b marks = walk n [] marks (indices m) (indices n) a b
+
+abbrev pub dense-empty : Ids → Word → Bool
+dense-empty [] a = true
+dense-empty (j ∷ js) a = R.Empty (a j) && dense-empty js a
+
+dense : (js : Ids) (a : Word) →
+    (dense-empty js a ≡ true) ↔ On js (λ j. R.Empty (a j) ≡ true)
+dense [] a = (λ _. tt,λ _. refl)
+dense (j ∷ js) a =
+    let law = dense js a in
+    ((λ h. (grind only h,law.0 (grind only h))),λ h. grind only (h.0,law.1 h.1))
+
+-- Agreement with the dense row-filtering criterion once the resulting
+-- forced set is known, including rows made empty by propagation.
+abbrev pub retain-row : Ids → Source → Word → Mask → Mask
+retain-row js a b z i = not (R.Empty (b i) && dense-empty (variables js z) (a i))
+
+pub row-order : (rs js : Ids) (a : Source) (b : Word) (z : Mask) → Audit rs js a b z →
+    rows rs js a b z ≡ O.pending (retain-row js a b z) rs
+row-order [] js a b z audit = refl
+row-order (i ∷ rs) js a b z audit =
+    let zero = dense (variables js z) (a i) in
+    let test = omitted js a b z i audit.0 in
+    let gone : keep js a b z i ≡ false → retain-row js a b z i ≡ false =
+        λ h. grind only ((test.0 h).0,zero.1 (test.0 h).1) in
+    let skip : retain-row js a b z i ≡ false → keep js a b z i ≡ false =
+        λ h. test.1 (grind only h,zero.0 (grind only h)) in
+    let flags : keep js a b z i ≡ retain-row js a b z i = grind only (gone,skip) in
+    ap₂ (λ f tail. cond f (i ∷ tail) tail) flags (row-order rs js a b z audit.1)
+
+abbrev pub readback : ℕ → ℕ → Source → Word → Ids → Bool × Ids
+readback m n a b marks =
+    let rs = indices m in let js = indices n in let ps = rules rs js a b in
+    scan (T.tape n ps) (T.ends 0 ps) 0 marks rs js a b
+
+abbrev pub Receipt : ℕ → ℕ → Source → Word → Ids → Ids → ℕ → Type 0
+Receipt m n a b marks proof used =
+    let log = T.run n (rules (indices m) (indices n) a b) proof used in
+    (used ≤ n) × (used ≤ length proof) × (log.1 ≡ true) × (marks ≡ log.0) ×
+    ((readback m n a b marks).0 ≡ true)
+
+-- No closure or solution oracle is supplied. Both the scalar value set
+-- and the optimal lift apply to the actual row IDs read from scan.
+pub exact : (m n : ℕ) (a : Source) (b : Word) (marks proof : Ids) (used : ℕ) →
+    Input m n a b → Receipt m n a b marks proof used →
+    let rs = indices m in let js = indices n in let z = P.marked marks in
+    let kept = (readback m n a b marks).1 in let vars = variables js z in
+    let A = table a in let rhs = value b in
+    P.Least n (T.tape n (rules rs js a b)) (T.empty n) marks ×
+    (kept ≡ O.pending (retain-row js a b z) rs) ×
+    (((x : Point) × source rs js a b x) ↔ ((y : Point) × source kept vars a b y)) ×
+    ((c : Point) (q : ℚ) → O.Values (source rs js a b) (λ x. dot js x c) q ↔
+                          O.Values (source kept vars a b) (λ y. dot vars y c) q) ×
+    ((c y : Point) → S.Best kept vars A rhs c y →
+                     S.Best rs js A rhs c (O.restore (shown z) y))
+exact m n a b marks proof used good recd =
+    let rs = indices m in let js = indices n in let z = P.marked marks in
+    let check = ordered m n a b marks in
+    let pass : Accepted m n a b marks proof used =
+          (recd.0,recd.1,recd.2,recd.3,check.0.0 recd.4) in
+    let least = (accepted m n a b marks proof used good pass).0 in
+    let model = preserves m n a b marks proof used good pass in
+    rw check.1 (least,row-order rs js a b z pass.4,model.0,model.1,model.2)
+
+-- A real one-step receipt can remove the only variable and still leave
+-- a contradiction. The second row has the smallest positive subnormal
+-- as RHS. A successful presolve never certifies existence.
+abbrev tiny : Source
+tiny i j = cond (eqb i 0) 1 0
+
+abbrev demand : Word
+demand i = cond (eqb i 0) 9223372036854775808 1
+
+pub contradiction :
+    Input 2 1 tiny demand × Receipt 2 1 tiny demand [ 1 ] [ 1 ] 1 ×
+    ((readback 2 1 tiny demand [ 1 ]).1 ≡ [ 1 ]) ×
+    (variables [ 0 ] (P.marked [ 1 ]) ≡ []) ×
+    (((y : Point) × source [ 1 ] [] tiny demand y) → ⊥) ×
+    (((x : Point) × source [ 0,1 ] [ 0 ] tiny demand x) → ⊥)
+unfolding dot native.List.replicate
+contradiction =
+    let zero : Finite 0 = (omega,omega) in
+    let min : Finite 1 = (omega,omega) in
+    let sign : Finite 9223372036854775808 = (omega,omega) in
+    let good : Input 2 1 tiny demand = ((sign,(min,tt)),((min,(zero,tt)),tt)) in
+    let trace : Receipt 2 1 tiny demand [ 1 ] [ 1 ] 1 = (omega,omega,refl,refl,refl) in
+    let reject : ((y : Point) × source [ 1 ] [] tiny demand y) → ⊥ = λ h.
+           false≢true ((R.signed-zero 1 min.0).1 (sym h.1.1.0)) in
+    let iff = (exact 2 1 tiny demand [ 1 ] [ 1 ] 1 good trace).2 in
+    (good,trace,refl,refl,reject,λ h. reject (iff.0 h))
+
+-- A circular claim can pass the final balance test yet have no first
+-- justified inference. The two stages of the check are both necessary.
+abbrev loop : Source
+loop i j = cond (eqb j 0) 1 9223372036854775809
+
+pub circular :
+    ((readback 1 2 loop (λ _. 0) [ 1,1 ]).0 ≡ true) ×
+    (Receipt 1 2 loop (λ _. 0) [ 1,1 ] [ 2,6 ] 2 → ⊥) ×
+    Receipt 1 2 loop (λ _. 0) [ 0,0 ] [ 2,6 ] 0
+unfolding native.List.replicate
+circular = (refl,(λ bad. false≢true bad.2),(omega,omega,refl,refl,refl))

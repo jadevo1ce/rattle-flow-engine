@@ -1,0 +1,230 @@
+#![total]
+
+use std::num::MaybeNan;
+type Scalar = MaybeNan<f64>;
+mod inverse;
+mod ledger;
+mod feedback;
+
+// Input order is significant. Reassociating the additions can change both
+// the temperature equation and whether later checks resolve its output.
+fn sum(amounts: &[Scalar]) -> Scalar
+    ensures { result ≡ specs.total amounts.now }
+{
+    let mut value: Scalar = 0.0;
+    for &amount in amounts {
+        value = value + amount;
+    }
+    value
+}
+
+fn positive(value: Scalar) -> bool
+    ensures { result ≡ specs.positive value }
+{
+    (value > 0.0) & (value < MaybeNan::new(f64::INFINITY))
+}
+
+// Same material and phase. An overflowing total would otherwise assign
+// every inlet zero weight and manufacture an outlet temperature of 0 C.
+pub fn weights(amounts: &[Scalar], out: &mut [Scalar]) -> bool
+    requires { length amounts.now ≡ length out.old }
+    ensures gate { result ≡ specs.positive (specs.total amounts.now) }
+    ensures terms {
+        result ≡ true → (j : ℕ) → j < length amounts.now →
+            specs.entry out.new j ≡ specs.fraction amounts.now j
+    }
+    ensures skipped { result ≡ false → out.new ≡ out.old }
+{
+    let total = sum(amounts);
+    if !positive(total) { return false; }
+    let mut i = 0;
+    while i < amounts.len() {
+        out[i] = amounts[i] / total;
+        i += 1;
+    }
+    true
+}
+
+// Distinct materials contribute their actual heat capacity rates m * c.
+// Normalize either signed zero mass to +0 and admit it only with valid c.
+fn capacity(m: Scalar, c: Scalar) -> Scalar
+    ensures { result ≡ specs.capacity m c }
+{
+    if m == 0.0 { 0.0 } else { m * c }
+}
+
+type Heat = (Scalar, bool);
+
+fn advance(previous: Heat, m: Scalar, c: Scalar) -> Heat
+    ensures { result ≡ specs.advance previous m c }
+{
+    let term = capacity(m, c);
+    let mass_ok = (m >= 0.0) & (m < MaybeNan::new(f64::INFINITY));
+    let valid = mass_ok & positive(c) & ((m == 0.0) | positive(term));
+    (previous.0 + term, previous.1 & valid)
+}
+
+fn heat_sum(mass: &[Scalar], specific: &[Scalar]) -> Heat
+    requires { length mass.now ≡ length specific.now }
+    ensures { result ≡ specs.heat_total mass.now specific.now }
+{
+    let mut state: Heat = (0.0, true);
+    let mut i = 0;
+    while i < mass.len() {
+        state = advance(state, mass[i], specific[i]);
+        i += 1;
+    }
+    state
+}
+
+// A positive inlet must remain visible in the normalized equation.
+// On failure the caller discards the entire scratch output.
+pub fn heat_weights(mass: &[Scalar], specific: &[Scalar], out: &mut [Scalar]) -> bool
+    requires { length mass.now ≡ length specific.now }
+    requires { length mass.now ≡ length out.old }
+    ensures gate { result ≡ specs.admitted mass.now specific.now }
+    ensures terms {
+        result ≡ true → (j : ℕ) → j < length mass.now →
+            specs.entry out.new j ≡ specs.share mass.now specific.now j
+    }
+{
+    let state = heat_sum(mass, specific);
+    if !(state.1 & positive(state.0)) { return false; }
+    let mut supported = true;
+    let mut i = 0;
+    while i < mass.len() {
+        let m = mass[i];
+        let part = capacity(m, specific[i]) / state.0;
+        supported = supported & ((m == 0.0) | (part > 0.0));
+        out[i] = part;
+        i += 1;
+    }
+    supported
+}
+
+// Unknown throughput: use the first source only if every inlet has the
+// same key or the same known temperature. Ask for another reading lazily.
+// 0 = unresolved, 1 = accept this inlet, 2 = compare temperatures.
+pub fn probe(same_key: bool, has_first: bool) -> u32
+    ensures { result ≡ cond same_key 1 (cond has_first 2 0) }
+{
+    if same_key { return 1; }
+    if has_first { return 2; }
+    0
+}
+
+pub fn same_temperature(first: Scalar, other: Scalar, present: bool) -> bool
+    ensures { result ≡ specs.matches first other present }
+{
+    present & (first == other)
+}
+
+// Classify output = max(minimum, input). A known input always generates
+// a forward equation. Any inconsistency is then visible to the solver.
+// 0 pending, 1 forward, 2 inverse, 3 capped, 4 conflict.
+pub fn floor_mode(has_input: bool, has_output: bool, output: Scalar,
+                  minimum: Scalar, eps: Scalar) -> u32
+    ensures exact { result ≡ specs.floor_mode has_input has_output output minimum eps }
+    ensures forward { has_input ≡ true → result ≡ 1 }
+    ensures pending { has_input ≡ false → has_output ≡ false → result ≡ 0 }
+{
+    if has_input { return 1; }
+    if !has_output { return 0; }
+    if output < minimum - eps { return 4; }
+    if output > minimum + eps { return 2; }
+    3
+}
+
+fn main() -> u8 {
+    if feedback::feedback_row(&[(0.0, 0), (1.0, 1), (-0.25, 4)]) != 2 { return 38; }
+    if feedback::review_feedback_row(&[(1.0, 3), (-1e-9, 2)]) != 0 { return 39; }
+    if feedback::feedback_row(&[(-1.0, 2), (0.0, 0)]) != 1 { return 40; }
+    if feedback::review_feedback_row(&[(0.0, 4), (1.0, 3)]) != 0 { return 41; }
+    if feedback::feedback_row(&[(-1.0, 3)]) != 0 { return 42; }
+    if inverse::review_heat_cursor(3,0,4,2.0,1.0,-1.0).1 != 1 { return 36; }
+    if inverse::heat_cursor(4,6,4,2.0,1.0,-1.0).1 != 0 { return 37; }
+    let mut out: [Scalar; 2] = [0.0, 0.0];
+    if !review_weights(&[1.0, 3.0], &mut out) { return 1; }
+    if (out[0] != 0.25) | (out[1] != 0.75) { return 2; }
+    if weights(&[0.0, 0.0], &mut out) { return 3; }
+    if review_probe(false, false) != 0 { return 4; }
+    if probe(true, false) != 1 { return 5; }
+    if probe(false, true) != 2 { return 6; }
+    if !review_same_temperature(5.0, 5.0, true) { return 7; }
+    if same_temperature(5.0, 5.0, false) { return 8; }
+    if review_floor_mode(false, false, 0.0, 70.0, 0.25) != 0 { return 9; }
+    if floor_mode(true, true, 20.0, 70.0, 0.25) != 1 { return 10; }
+    if floor_mode(false, true, 71.0, 70.0, 0.25) != 2 { return 11; }
+    if floor_mode(false, true, 70.25, 70.0, 0.25) != 3 { return 12; }
+    if floor_mode(false, true, 69.75, 70.0, 0.25) != 3 { return 13; }
+    if floor_mode(false, true, 69.0, 70.0, 0.25) != 4 { return 14; }
+    if !review_heat_weights(&[2.0, 3.0], &[1.0, 2.0], &mut out) { return 15; }
+    if (out[0] != 0.25) | (out[1] != 0.75) { return 16; }
+    if heat_weights(&[0.0, 0.0], &[1.0, 1.0], &mut out) { return 17; }
+    if heat_weights(&[1.0, 2.0], &[0.0, 1.0], &mut out) { return 18; }
+    if heat_weights(&[-1.0, 2.0], &[1.0, 1.0], &mut out) { return 19; }
+    if weights(&[1e308, 1e308], &mut out) { return 20; }
+    let mut state: [Scalar; 14] = [0.0; 14];
+    state[0] = 42.0;
+    state[1] = 0.5;
+    state[2] = -273.15;
+    if inverse::review_heat_step(&mut state, 0, 0, true, 0.0) != 1 { return 21; }
+    if inverse::heat_step(&mut state, 1, 0, true, 0.0) != 2 || state[7] != 41.0 { return 22; }
+    if inverse::heat_step(&mut state, 2, 0, true, 1.0) != 3 { return 23; }
+    if inverse::heat_step(&mut state, 3, 0, true, 1.0) != 4 || state[7] != 41.5 { return 24; }
+    if inverse::heat_step(&mut state, 4, 0, true, 0.5) != 5 || state[12] != 41.5 { return 25; }
+    let a = ledger::review_heat_term(&[(2.0, 5.0), (-1.0, 4.0)], -2.0, 7.0, true, 2.0, 1e-6);
+    if a.0 != 2 || a.1 != 4.0 || a.2 != 9.0 { return 26; }
+    let q = ledger::review_heat_net(&[-10.0, 4.0], false, 1e-6);
+    if q.0 != 2 || q.1 != 6.0 { return 27; }
+    if ledger::review_heat_changed(0.0, 1e-6, 1e-6) { return 28; }
+    if ledger::review_heat_schedule(true, 2, 2).0 != 2 { return 29; }
+    0
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_weights(amounts: &[Scalar], out: &mut [Scalar]) -> bool
+    requires { length amounts.now ≡ length out.old }
+    ensures gate { result ≡ specs.positive (specs.total amounts.now) }
+    ensures terms {
+        result ≡ true → (j : ℕ) → j < length amounts.now →
+            specs.entry out.new j ≡ specs.fraction amounts.now j
+    }
+    ensures skipped { result ≡ false → out.new ≡ out.old }
+{
+    weights(amounts,out)
+}
+
+pub fn review_heat_weights(mass: &[Scalar], specific: &[Scalar], out: &mut [Scalar]) -> bool
+    requires { length mass.now ≡ length specific.now }
+    requires { length mass.now ≡ length out.old }
+    ensures gate { result ≡ specs.admitted mass.now specific.now }
+    ensures terms {
+        result ≡ true → (j : ℕ) → j < length mass.now →
+            specs.entry out.new j ≡ specs.share mass.now specific.now j
+    }
+{
+    heat_weights(mass,specific,out)
+}
+
+pub fn review_probe(same_key: bool, has_first: bool) -> u32
+    ensures { result ≡ cond same_key 1 (cond has_first 2 0) }
+{
+    probe(same_key,has_first)
+}
+
+pub fn review_same_temperature(first: Scalar, other: Scalar, present: bool) -> bool
+    ensures { result ≡ specs.matches first other present }
+{
+    same_temperature(first,other,present)
+}
+
+pub fn review_floor_mode(has_input: bool, has_output: bool, output: Scalar,
+                  minimum: Scalar, eps: Scalar) -> u32
+    ensures exact { result ≡ specs.floor_mode has_input has_output output minimum eps }
+    ensures forward { has_input ≡ true → result ≡ 1 }
+    ensures pending { has_input ≡ false → has_output ≡ false → result ≡ 0 }
+{
+    floor_mode(has_input,has_output,output,minimum,eps)
+}

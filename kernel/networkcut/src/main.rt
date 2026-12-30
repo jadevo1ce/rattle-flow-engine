@@ -1,0 +1,509 @@
+#![total]
+#![targets("x86_64-linux")]
+
+type Term = (u64, i64);
+
+fn positive(ws: &[u64]) -> bool
+    ensures { result ≡ true ↔ specs.Positive ws.now (length ws.now) }
+{
+    let mut i = 0usize;
+    while i < ws.len() {
+        if ws[i] == 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Each signed coefficient times an unsigned weight fits in i128.
+// Check the running sum separately, before any later cancellation.
+fn dot(ws: &[u64], ts: &[Term], base: usize, n: usize) -> (bool, i128)
+    requires { base + n ≤ length ts.now }
+    ensures shape { result.0 ≡ true ↔ specs.Valid ws.now ts.now base n }
+    ensures exact { result.0 ≡ true → result.1 ≡ specs.dot ws.now ts.now base n }
+{
+    let mut sum = 0i128;
+    let mut j = 0usize;
+    while j < n {
+        let (idx, x) = ts[base + j];
+        let k = idx as usize;
+        if k >= ws.len() { return (false,0); }
+        let term = x as i128 * ws[k] as i128;
+        let Some(next) = sum.checked_add(term) else { return (false,0); };
+        sum = next;
+        j += 1;
+    }
+    (true,sum)
+}
+
+fn combine(ws: &[u64], ts: &[Term], ends: &[u32], out: &mut [i128]) -> bool
+    requires { length out.old ≡ length ends.now }
+    ensures shape {
+        result ≡ true ↔ (specs.Rows ws.now ts.now ends.now (length ends.now)
+            × specs.start ends.now (length ends.now) ≡ length ts.now)
+    }
+    ensures exact { result ≡ true → specs.Planned ws.now ts.now ends.now out.new }
+{
+    let mut base = 0usize;
+    let mut i = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end < base || end > ts.len() { return false; }
+        let (ok, value) = dot(ws,ts,base,end - base);
+        if !ok { return false; }
+        out[i] = value;
+        base = end;
+        i += 1;
+    }
+    base == ts.len()
+}
+
+// Positive multipliers combine material rows after clearing denominators.
+// A segment can be empty and multiple terms may refer to the same row.
+// The result is a vector of weighted coefficients, not an infeasibility
+// verdict. Discard the entire vector on a shape or arithmetic failure.
+pub fn network_cut(weights: &[u64], terms: &[Term], ends: &[u32], out: &mut [i128]) -> bool
+    ensures shape { result ≡ true ↔ specs.Shape weights.now terms.now ends.now out.old }
+    ensures exact { result ≡ true → specs.Planned weights.now terms.now ends.now out.new }
+{
+    if weights.len() == 0 || weights.len() > 65536 || terms.len() > 262144 { return false; }
+    if ends.len() == 0 || ends.len() > 65536 || ends.len() != out.len() { return false; }
+    if !positive(weights) { return false; }
+    combine(weights,terms,ends,out)
+}
+
+// Column tags are 0 zero, 1 negative, 2 positive, 3 bounded. All
+// alternatives in a bounded process are ignored when finding a blocker.
+pub fn network_first(tags:&[u32]) -> (u32,u32)
+    ensures {
+        result.0 ≡ 1 → result.1 ≡ specs.first tags.now (length tags.now)
+    }
+    ensures valid {
+        length tags.now ≤ 65536 × ((i : ℕ) → i < length tags.now → specs.at tags.now i ≤ 3) →
+        result.0 ≡ 1
+    }
+{
+    if tags.len() > 65536 { return (0,0); }
+    let mut i = 0usize;
+    let mut hit = 0u32;
+    while i < tags.len() {
+        let tag = tags[i];
+        if tag > 3 { return (0,0); }
+        if hit == 0 && tag == 2 { hit = (i+1) as u32; }
+        i += 1;
+    }
+    (1,hit)
+}
+
+type Action = (u32,u32,u32,u32);
+
+fn front(cursor:u32,count:u32,work:u32,width:u32,best:u32) -> Action
+    ensures { result ≡ specs.front cursor count work width best }
+{
+    if cursor >= count || cursor >= 512 || work == 0 { return (1,0,0,0); }
+    let action = if width > best { 2u32 } else if width > 1 { 4u32 } else { 3u32 };
+    (action,cursor+1,0,0)
+}
+
+// Compare exact margins only on a size tie for the same delivery.
+// tie=1 requests comparison, tie=2 records a strict improvement.
+fn offer(width:u32,costs:u32,best:u32,collect:u32,improve:u32,tie:u32) -> Action
+    ensures { result ≡ specs.offer width costs best collect improve tie }
+{
+    if width > 96 || costs > 65536 { return (0,0,0,0); }
+    if collect == 1 {
+        let action = if improve == 0 && costs == 0 { 5u32 } else { 4u32 };
+        return (action,0,0,0);
+    }
+    let n = width + costs;
+    if n == best && tie == 1 { return (6,0,0,0); }
+    if n < best || (n == best && tie == 2) {
+        let action = if n == 2 { 3u32 } else { 2u32 };
+        return (action,n,0,0);
+    }
+    (1,0,0,0)
+}
+
+fn expand(width:u32,best:u32,count:u32,improve:u32,target:u32,seen:u32) -> Action
+    ensures { result ≡ specs.expand width best count improve target seen }
+{
+    if width >= best || count >= 512 || seen == 1 || (improve == 0 && target != 2) {
+        return (1,0,0,0);
+    }
+    (2,0,0,0)
+}
+
+fn push(width:u32,best:u32,count:u32,seen:u32) -> Action
+    ensures { result ≡ specs.push width best count seen }
+{
+    if width > 96 || width >= best || count >= 512 || seen == 1 { return (1,0,0,0); }
+    let action = if count == 511 { 3u32 } else { 2u32 };
+    (action,0,0,0)
+}
+
+fn debit(a:u32,b:u32) -> Action
+    ensures { result ≡ specs.debit a b }
+{
+    if a < b { return (1,0,b-a,0); }
+    (2,0,a-b,0)
+}
+
+fn single(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32) -> Action
+    ensures { result ≡ specs.single a b c d e f }
+{
+    if a == 0 { return (1,0,1,0); }
+    if d == 1 || (b == 2 && c == 2) || (b != 2 && c != 2) { return (2,0,a-1,0); }
+    let action = if e == 1 && f > 0 { 4u32 } else { 3u32 };
+    (action,0,a-1,0)
+}
+
+fn double(a:u32,b:u32,c:u32,d:u32) -> Action
+    ensures { result ≡ specs.double a b c d }
+{
+    if a == 0 { return (1,0,1,0); }
+    let action = if c == 1 || d == 1 || b != 1 { 2u32 } else { 3u32 };
+    (action,0,a-1,0)
+}
+
+// Visit (1,0),(2,0),(2,1),... . Only a new outer row checks its
+// credit before debiting, even when the last debit left exactly zero.
+fn cross(a:u32,i:u32,j:u32,count:u32) -> Action
+    ensures { result ≡ specs.cross a i j count }
+{
+    if i >= count || j >= i || (j == 0 && a == 0) { return (1,0,a,0); }
+    if a == 0 { return (2,0,1,0); }
+    if j+1 == i { return (3,i+1,a-1,0); }
+    (3,i,a-1,j+1)
+}
+
+fn gate(mode:u32,a:u32,b:u32) -> Action
+    ensures { result ≡ specs.gate mode a b }
+{
+    if mode == 0 {
+        let action = if a == 0 { 1u32 } else { 2u32 };
+        return (action,0,0,0);
+    }
+    if mode == 1 {
+        let action = if a == 2 && b == 2 { 2u32 } else { 1u32 };
+        return (action,0,0,0);
+    }
+    if mode == 2 {
+        if a == 0 { return (1,0,0,0); }
+        let action = if b == 1 { 2u32 } else { 3u32 };
+        return (action,0,0,0);
+    }
+    if mode == 3 {
+        if a == 0 { return (1,0,1,0); }
+        let action = if b == 1 { 2u32 } else { 3u32 };
+        return (action,0,a-1,0);
+    }
+    (0,0,0,0)
+}
+
+pub fn network_search(phase:u32,a:u32,b:u32,c:u32,d:u32,e:u32,f:u32) -> Action
+    ensures { result ≡ specs.search phase a b c d e f }
+{
+    if phase == 0 { return front(a,b,c,d,e); }
+    if phase == 1 { return offer(a,b,c,d,e,f); }
+    if phase == 2 { return expand(a,b,c,d,e,f); }
+    if phase == 3 { return push(a,b,c,d); }
+    if phase == 4 { return debit(a,b); }
+    if phase == 5 { return single(a,b,c,d,e,f); }
+    if phase == 6 { return double(a,b,c,d); }
+    if phase == 7 { return cross(a,b,c,d); }
+    if phase == 8 { return gate(a,b,c); }
+    (0,0,0,0)
+}
+
+fn main() -> u8 {
+    let mut out = [99i128;4];
+    // Two cancelling links, an absent coefficient, and a positive RHS.
+    let xs = [(0u64,6i64),(1,-3),(1,3),(2,-2),(0,9),(2,-2),(0,-1)];
+    if !network_cut(&[1,2,3],&xs,&[2,4,4,7],&mut out) { return 1; }
+    if out[0] != 0 || out[1] != 0 || out[2] != 0 || out[3] != 2 { return 2; }
+    let mut one = [0i128;1];
+    let z = u64::MAX;
+    let p = (0u64,i64::MAX);
+    let m = (0u64,i64::MIN);
+    if !network_cut(&[z,1],&[m,(1,i64::MIN)],&[2],&mut one) { return 3; }
+    if one[0] != i128::MIN { return 4; }
+    if !network_cut(&[z,1],&[p,(1,i64::MAX),(1,i64::MAX),(1,i64::MAX),(1,1)],&[5],&mut one) { return 5; }
+    if one[0] != i128::MAX { return 6; }
+    if network_cut(&[z],&[p,p,m],&[3],&mut one) { return 7; }
+    if network_cut(&[z],&[m,m,p],&[3],&mut one) { return 8; }
+    if network_cut(&[1,0],&[p],&[1],&mut one) { return 9; }
+    if network_cut(&[1],&[(1,0)],&[1],&mut one) { return 10; }
+    if network_cut(&[1],&[m],&[0],&mut one) { return 11; }
+    if network_cut(&[1],&[p],&[2],&mut one) { return 12; }
+    let (ok,hit) = network_first(&[3,0,1,2,2]);
+    if ok != 1 || hit != 4 { return 13; }
+    let (action,i,left,j) = network_search(7,3,2,0,3,0,0);
+    if action != 3 || i != 2 || left != 2 || j != 1 { return 14; }
+    if !review_network_cut(&[1,2,3],&xs,&[2,4,4,7],&out) { return 15; }
+    if review_network_cut(&[z],&[p,p,m],&[3],&one) { return 16; }
+    if !review_network_first(&[3,0,1,2,2],hit) { return 17; }
+    let (v,x,y,w) = review_network_search(7,3,2,0,3,0,0);
+    if v != action || x != i || y != left || w != j { return 18; }
+    let (p0,p1,p2,p3) = network_scale(3,0,0,0,0);
+    let (r0,r1,r2,r3) = review_network_scale(3,0,0,0,0);
+    if p0 != r0 || p1 != r1 || p2 != r2 || p3 != r3 { return 19; }
+    if network_scale(5,96,0,1,0).0 != 2 || network_scale(5,96,0,1,1).0 != 1 { return 20; }
+    0
+}
+
+// Independent forward replay: the order of the prefixes must not change,
+// including when a later term would bring an overflowing prefix back in range.
+// The candidate is read-only. No prefix from the producer is trusted.
+fn review_column(ws: &[u64], ts: &[Term], base: usize, n: usize, claim: i128) -> bool
+    requires { base + n ≤ length ts.now }
+    ensures { result ≡ true → specs.Valid ws.now ts.now base n × claim ≡ specs.dot ws.now ts.now base n }
+{
+    let mut j = 0usize;
+    let mut sum = 0i128;
+    while j < n {
+        let (row, value) = ts[base + j];
+        if row >= ws.len() as u64 { return false; }
+        let product = ws[row as usize] as i128 * value as i128;
+        let Some(total) = product.checked_add(sum) else { return false; };
+        sum = total;
+        j += 1;
+    }
+    claim == sum
+}
+
+pub fn review_network_cut(ws: &[u64], ts: &[Term], ends: &[u32], out: &[i128]) -> bool
+    ensures shape { result ≡ true → specs.Shape ws.now ts.now ends.now out.now }
+    ensures exact { result ≡ true → specs.Matched ws.now ts.now ends.now out.now (length ends.now) }
+{
+    if ws.len() == 0 || ws.len() > 65536 || ts.len() > 262144 { return false; }
+    if ends.len() == 0 || ends.len() > 65536 || ends.len() != out.len() { return false; }
+    if !positive(ws) { return false; }
+    let mut i = 0usize;
+    let mut base = 0usize;
+    while i < ends.len() {
+        let end = ends[i] as usize;
+        if end > ts.len() || end < base { return false; }
+        if !review_column(ws, ts, base, end - base, out[i]) { return false; }
+        base = end;
+        i += 1;
+    }
+    base == ts.len()
+}
+
+// Check the first unbounded positive occurrence in the supplied order.
+// In particular an index of zero must demonstrate complete absence.
+pub fn review_network_first(tags: &[u32], claim: u32) -> bool
+    ensures { result ≡ true → claim ≡ specs.first tags.now (length tags.now) }
+{
+    if tags.len() > 65536 { return false; }
+    let mut i = 0usize;
+    let mut hit = 0u32;
+    while i < tags.len() {
+        let value = tags[i];
+        if value > 3 { return false; }
+        if value == 2 && hit == 0 {
+            if claim != (i+1) as u32 { return false; }
+            hit = claim;
+        }
+        i += 1;
+    }
+    hit == claim
+}
+
+// The reviewer uses the admissible cases and produces all four fields.
+// In particular checking only the verb would let an incorrect debit or
+// a skipped pair change the remainder of the search.
+fn review_front(i:u32,n:u32,work:u32,w:u32,best:u32) -> Action
+    ensures { result ≡ specs.front i n work w best }
+{
+    if work > 0 && i < 512 && i < n {
+        if w <= best {
+            let verb = if w <= 1 { 3u32 } else { 4u32 };
+            return (verb,i+1,0,0);
+        }
+        return (2,i+1,0,0);
+    }
+    (1,0,0,0)
+}
+
+fn review_offer(w:u32,cost:u32,best:u32,all:u32,better:u32,tie:u32) -> Action
+    ensures { result ≡ specs.offer w cost best all better tie }
+{
+    if cost > 65536 || w > 96 { return (0,0,0,0); }
+    if all == 1 {
+        if cost != 0 || better != 0 { return (4,0,0,0); }
+        return (5,0,0,0);
+    }
+    let n = cost + w;
+    if n > best { return (1,0,0,0); }
+    if n == best {
+        if tie == 1 { return (6,0,0,0); }
+        if tie != 2 { return (1,0,0,0); }
+    }
+    if n != 2 { return (2,n,0,0); }
+    (3,2,0,0)
+}
+
+fn review_expand(w:u32,best:u32,n:u32,improve:u32,t:u32,seen:u32) -> Action
+    ensures { result ≡ specs.expand w best n improve t seen }
+{
+    if w < best && n < 512 && (improve != 0 || t == 2) && seen != 1 { return (2,0,0,0); }
+    (1,0,0,0)
+}
+
+fn review_push(w:u32,best:u32,n:u32,seen:u32) -> Action
+    ensures { result ≡ specs.push w best n seen }
+{
+    if seen != 1 && w <= 96 && w < best && n <= 511 {
+        if n < 511 { return (2,0,0,0); }
+        return (3,0,0,0);
+    }
+    (1,0,0,0)
+}
+
+fn review_debit(a:u32,b:u32) -> Action
+    ensures { result ≡ specs.debit a b }
+{
+    if a >= b { return (2,0,a-b,0); }
+    (1,0,b-a,0)
+}
+
+fn review_single(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32) -> Action
+    ensures { result ≡ specs.single a b c d e f }
+{
+    if a == 0 { return (1,0,1,0); }
+    if d != 1 && ((b == 2 && c != 2) || (b != 2 && c == 2)) {
+        if f == 0 || e != 1 { return (3,0,a-1,0); }
+        return (4,0,a-1,0);
+    }
+    (2,0,a-1,0)
+}
+
+fn review_double(a:u32,b:u32,c:u32,d:u32) -> Action
+    ensures { result ≡ specs.double a b c d }
+{
+    if a == 0 { return (1,0,1,0); }
+    if b == 1 && d != 1 && c != 1 { return (3,0,a-1,0); }
+    (2,0,a-1,0)
+}
+
+fn review_cross(a:u32,i:u32,j:u32,n:u32) -> Action
+    ensures { result ≡ specs.cross a i j n }
+{
+    if j < i && i < n {
+        if a > 0 {
+            if j+1 < i { return (3,i,a-1,j+1); }
+            return (3,i+1,a-1,0);
+        }
+        if j != 0 { return (2,0,1,0); }
+    }
+    (1,0,a,0)
+}
+
+fn review_gate(mode:u32,a:u32,b:u32) -> Action
+    ensures { result ≡ specs.gate mode a b }
+{
+    if mode == 3 {
+        if a == 0 { return (1,0,1,0); }
+        if b != 1 { return (3,0,a-1,0); }
+        return (2,0,a-1,0);
+    }
+    if mode == 2 {
+        if a != 0 {
+            if b != 1 { return (3,0,0,0); }
+            return (2,0,0,0);
+        }
+        return (1,0,0,0);
+    }
+    if mode == 1 {
+        if b != 2 || a != 2 { return (1,0,0,0); }
+        return (2,0,0,0);
+    }
+    if mode == 0 {
+        if a != 0 { return (2,0,0,0); }
+        return (1,0,0,0);
+    }
+    (0,0,0,0)
+}
+
+pub fn review_network_search(phase:u32,a:u32,b:u32,c:u32,d:u32,e:u32,f:u32) -> Action
+    ensures { result ≡ specs.search phase a b c d e f }
+{
+    if phase == 0 { return review_front(a,b,c,d,e); }
+    if phase == 1 { return review_offer(a,b,c,d,e,f); }
+    if phase == 2 { return review_expand(a,b,c,d,e,f); }
+    if phase == 3 { return review_push(a,b,c,d); }
+    if phase == 4 { return review_debit(a,b); }
+    if phase == 5 { return review_single(a,b,c,d,e,f); }
+    if phase == 6 { return review_double(a,b,c,d); }
+    if phase == 7 { return review_cross(a,b,c,d); }
+    if phase == 8 { return review_gate(a,b,c); }
+    (0,0,0,0)
+}
+
+// The only width bit describes *inputs*, never a failed narrow receipt.
+fn layout(rows:u32,terms:u32,cols:u32,narrow:u32) -> Action
+    ensures { result ≡ specs.layout rows terms cols narrow }
+{
+    if rows == 0 || rows > 65536 || terms > 262144 || cols == 0 || cols > 65536 { return (0,0,0,0); }
+    if narrow == 1 { return (1,0,0,0); }
+    if narrow == 0 && rows <= 96 { return (2,0,0,0); }
+    (0,0,0,0)
+}
+
+// The four arithmetic programs start with [d,q], [n,q,d], [d,weightScale]
+// and [sum,den]. Skip zero terms before computing the common denominator.
+// A combined denominator and a numerator may exceed the source width;
+// reduce both before checking admission to the source representation.
+pub fn network_scale(kind:u32,a:u32,b:u32,c:u32,d:u32) -> Action
+    ensures { result ≡ specs.scale kind a b c d }
+{
+    if kind == 0 {
+        if a != 1 { return (0,0,0,0); }
+        return (0x101,0x202,0x331,0);
+    }
+    if kind == 1 { return (0x221,0x303,0,0); }
+    if kind == 2 { return (0x301,0,0,0); }
+    if kind == 3 { return (0x101,0x202,0x212,0x434); }
+    if kind == 4 {
+        if a > 0 && a <= 4096 { return (1,0,0,0); }
+        return (0,0,0,0);
+    }
+    if kind == 5 { return layout(a,b,c,d); }
+    // limbDot subtracts every product after the first. Return the
+    // polarity change index and the magnitude limit in bits.
+    if kind == 6 {
+        if a == 0 { return (1,0,0,0); }
+        if a <= 193 { return (2,1,16384,0); }
+    }
+    (0,0,0,0)
+}
+
+fn review_layout(rows:u32,terms:u32,cols:u32,narrow:u32) -> Action
+    ensures { result ≡ specs.layout rows terms cols narrow }
+{
+    if rows > 0 && rows <= 65536 && cols > 0 && cols <= 65536 && terms <= 262144 {
+        if rows < 97 && narrow == 0 { return (2,0,0,0); }
+        if narrow == 1 { return (1,0,0,0); }
+    }
+    (0,0,0,0)
+}
+
+pub fn review_network_scale(kind:u32,a:u32,b:u32,c:u32,d:u32) -> Action
+    ensures { result ≡ specs.scale kind a b c d }
+{
+    if kind == 6 {
+        if a > 193 { return (0,0,0,0); }
+        if a > 0 { return (2,1,16384,0); }
+        return (1,0,0,0);
+    }
+    if kind == 5 { return review_layout(a,b,c,d); }
+    if kind == 4 {
+        if a == 0 || a > 4096 { return (0,0,0,0); }
+        return (1,0,0,0);
+    }
+    if kind == 3 { return (257,514,530,1076); }
+    if kind == 2 { return (769,0,0,0); }
+    if kind == 1 { return (545,771,0,0); }
+    if kind == 0 && a == 1 { return (257,514,817,0); }
+    (0,0,0,0)
+}

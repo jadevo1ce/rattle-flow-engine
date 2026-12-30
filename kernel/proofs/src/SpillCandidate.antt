@@ -1,0 +1,589 @@
+-- Integer leaf controller. The numerical LP and the independent
+-- verifier supply observations. Replay the actual candidate and branch
+-- instructions, keeping the domain of every final LP call in the trace.
+use BranchingSpec as S
+use Flow.BranchPolicy as B
+use Flow.LexStages as L
+use Flow.SpillOptimalFace as O
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌<◌
+from native.Bool use eqb, ltb
+from native.List use length
+use native.Rat as Q
+from native.Rat use ℚ
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌↔◌, ◌≢◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+
+-- Phase 6 is cleanup, 8 is verification, 11 and 12 are return and
+-- reject. The retired 7, 9 and 10 can neither be emitted nor used as
+-- transitions. An invalid input action reports 13, a separate status.
+pub cleanup : (c gate restrict fast : Bool) → S.candidate 6 c gate restrict fast ≡ 8
+cleanup c gate restrict fast = refl
+
+pub verify : (c gate restrict fast : Bool) →
+    S.candidate 8 c gate restrict fast ≡ cond c 12 11
+verify c gate restrict fast = refl
+
+pub retired : (p : ℕ) (c g r f : Bool) →
+    let a = S.candidate p c g r f in
+    (a ≢ 7) × (a ≢ 9) × (a ≢ 10) ×
+    ((a ≡ 13) ↔ ((p ≢ 0) × (p ≢ 1) × (p ≢ 2) × (p ≢ 3) × (p ≢ 6) × (p ≢ 8)))
+retired p c g r f = grind_qf
+
+pub probe : (failed gate restrict fast : Bool) →
+    let next = S.candidate 0 failed gate restrict fast in
+    ((next ≡ 1) ↔ ((failed ≡ true) × (gate ≡ true))) ×
+    ((next ≡ 12) ↔ ((failed ≡ true) × (gate ≡ false))) ×
+    ((next ≡ 2) ↔ ((failed ≡ false) × (restrict ≡ true))) ×
+    ((next ≡ 6) ↔ ((failed ≡ false) × (restrict ≡ false) × (fast ≡ false))) ×
+    ((next ≡ 11) ↔ ((failed ≡ false) × (restrict ≡ false) × (fast ≡ true)))
+probe failed gate restrict fast = grind_qf
+
+pub once : (failed gate fast : Bool) →
+    S.candidate 1 failed gate false fast ≡ cond failed 12 (cond fast 11 6)
+once failed gate fast = grind_qf
+
+pub restrict : (failed gate r fast : Bool) →
+    S.candidate 2 failed gate r fast ≡ cond fast 11 6
+restrict failed gate r fast = refl
+
+pub trial : (failed gate r fast : Bool) →
+    S.candidate 3 failed gate r fast ≡ cond failed 4 5
+trial failed gate r fast = refl
+
+-- Reconstruct the ordinary leaf action from the two actual node calls.
+-- An unverified result undergoes a fixed-balance audit. Its success is
+-- remembered as unresolved, while its failure only excludes the vector.
+abbrev pub leaf : Bool → B.Leaf → ℕ
+leaf best x =
+    let first = S.node 4 x.found x.checked false in
+    cond (eqb first 5) (S.node 5 x.violates false false)
+        (cond (eqb first 6) (S.node 6 best (best && x.improves) false) first)
+
+pub leaf-law : (best : Bool) (x : B.Leaf) → leaf best x ≡ B.leaf-action best x
+leaf-law best x = grind_qf
+
+pub compare : (best : Bool) (x : B.Leaf) →
+    ((S.node 4 x.found x.checked false ≡ 6) ↔ B.Certified x) ×
+    ((leaf best x ≡ 8) ↔ (B.Certified x × ((best ≡ false) ⊎ (x.improves ≡ true)))) ×
+    ((leaf best x ≡ 7) ↔ B.Unresolved x) ×
+    ((leaf best x ≡ 9) ↔ ((x.found ≡ false) ⊎
+         ((x.checked ≡ false) × (x.violates ≡ true))))
+compare best x =
+    let prior = B.leaf-commit best x in
+    (grind_qf,rw (leaf-law best x) prior.0,rw (leaf-law best x) prior.1,grind_qf)
+
+pub bound : (incumbent stable worse : Bool) →
+    (S.node 2 incumbent stable (stable && worse) ≡ 0) ↔
+    ((incumbent ≡ true) × (stable ≡ true) × (worse ≡ true))
+bound incumbent stable worse = grind_qf
+
+
+-- A domain contains both the active temporary outlet set and the import
+-- ceilings. The integer vector, the authored boundaries and the eleven
+-- objectives are fixed in the two solver callbacks.
+abbrev pub Set : Type 0
+Set = ℕ → Bool
+
+abbrev pub Values : Type 0
+Values = ℕ → Option ℚ
+
+abbrev pub Domain : Type 0
+Domain = Set × Values
+
+pub record Response : Type 0 where
+  pub conflict : Bool
+  pub complete : Bool
+  pub external : Values
+  pub objective : List ℚ
+  pub counts : List ℕ
+
+abbrev pub Solve : Type 0
+Solve = Domain → Response
+
+abbrev pub State : Type 0
+State = Domain × Response
+
+-- A trial is offered only for an active downstream outlet other than
+-- the designated supply outlet. The incoming order is the one chosen
+-- by the host. The preservation theorem holds for any such order.
+pub record Supply : Type 0 where
+  pub selected : Set
+  pub downstream : Set
+  pub importable : Set
+  pub target : Set
+
+abbrev pub eligible : Supply → ℕ → Bool
+eligible g i = not (g.selected i) && g.downstream i
+
+abbrev pub cap : Option ℚ → Option ℚ
+cap none = none
+cap (some v) = some (Q.max Q.𝟘 v)
+
+abbrev pub caps : Supply → Response → Values
+caps g r j = cond (g.importable j && not (g.target j)) (cap (r.external j)) none
+
+abbrev pub remove : Domain → ℕ → Set
+remove d i j = d.0 j && not (eqb i j)
+
+abbrev pub attempt : Supply → State → ℕ → Domain
+attempt g s i = (remove s.0 i,caps g s.1)
+
+pub target-free : (g : Supply) (s : State) (i j : ℕ) →
+    (g.target j ≡ true) ⊎ (g.importable j ≡ false) → (attempt g s i).1 j ≡ none
+target-free g s i j h =
+    let e : g.importable j && not (g.target j) ≡ false = grind_qf in
+    rw e refl
+
+pub capped : (g : Supply) (s : State) (i j : ℕ) (v : ℚ) →
+    g.importable j ≡ true → g.target j ≡ false → s.1.external j ≡ some v →
+    (attempt g s i).1 j ≡ some (Q.max Q.𝟘 v)
+capped g s i j v incoming outside present = rw (incoming,outside,present) refl
+
+-- The result, active set and caps commit atomically. In particular a
+-- rejected trial never leaks its tentative import limits to later LPs.
+abbrev pub decide : State → State → State
+decide old proposed =
+    let code = S.candidate 3 proposed.1.conflict false false false in
+    cond (eqb code 5) proposed old
+
+pub rollback : (old proposed : State) → proposed.1.conflict ≡ true →
+    decide old proposed ≡ old
+rollback old proposed failed = rw failed refl
+
+pub take : (old proposed : State) → proposed.1.conflict ≡ false →
+    decide old proposed ≡ proposed
+take old proposed ok = rw ok refl
+
+abbrev pub test : Solve → Supply → State → ℕ → State
+test lp g s i =
+    let d = attempt g s i in
+    cond (s.0.0 i && eligible g i) (decide s (d,lp d)) s
+
+abbrev pub trials : Solve → Supply → State → List ℕ → State
+trials lp g s [] = s
+trials lp g s (i ∷ is) = trials lp g (test lp g s i) is
+
+pub point : (lp : Solve) (g : Supply) (s : State) (i j : ℕ) →
+    let x = test lp g s i in
+    let failed = (lp (attempt g s i)).conflict in
+    x.0.0 j ≡ s.0.0 j && not (s.0.0 i && eligible g i && not failed && eqb i j)
+point lp g s i j = grind_qf
+
+pub skipped : (lp : Solve) (g : Supply) (s : State) (i : ℕ) →
+    ((lp (attempt g s i)).conflict ≡ true) ⊎ (eligible g i ≡ false) → test lp g s i ≡ s
+skipped lp g s i h =
+    elim h [ inl f ↦ let d = attempt g s i in
+        rw (rollback s (d,lp d) f) (idle (s.0.0 i && eligible g i))
+       | inr e ↦ let skip : s.0.0 i && eligible g i ≡ false = grind_qf in rw skip refl ]
+  where
+    idle : (b : Bool) → cond b s s ≡ s
+    idle true = refl
+    idle false = refl
+
+pub retained : (lp : Solve) (g : Supply) (s : State) (is : List ℕ) (j : ℕ) →
+    let x = trials lp g s is in
+    ((x.0.0 j ≡ true) → s.0.0 j ≡ true) ×
+    (((g.selected j ≡ true) ⊎ (g.downstream j ≡ false)) → x.0.0 j ≡ s.0.0 j)
+retained lp g s [] j = (λ h. h,λ _. refl)
+retained lp g s (i ∷ is) j =
+    let ih = retained lp g (test lp g s i) is j in
+    let h = point lp g s i j in
+    (λ k. grind_qf (h,ih.0 k),λ safe. ih.1 safe ∙ grind_qf (h,safe))
+
+
+-- The initial controller may retry once with all permitted outlets.
+-- Reopening retains inherited caps. Only a first probe that succeeds
+-- under fixed supply may enter the ordered closure loop.
+pub record Request : Type 0 where
+  pub start : Domain
+  pub pool : Set
+  pub shared : Bool
+  pub active-count : ℕ
+  pub pool-count : ℕ
+  pub supply : Supply
+  pub order : List ℕ
+
+abbrev pub room : Request → Bool
+room r = r.shared && ltb r.active-count r.pool-count
+
+abbrev pub fixed : Request → Bool
+fixed r = not r.shared && ltb 0 r.active-count
+
+abbrev pub initial : Solve → Request → State
+initial lp r = (r.start,lp r.start)
+
+abbrev pub reopened : Solve → Request → State
+reopened lp r =
+    let d : Domain = (r.pool,r.start.1) in (d,lp d)
+
+abbrev pub restricted : Solve → Request → State
+restricted lp r = trials lp r.supply (initial lp r) r.order
+
+abbrev pub enter : State → State → State → Bool → Bool → Bool → Bool → Bool → ℕ × State
+enter old expanded closed failed retry-failed may-retry may-test fast =
+    let phase = S.candidate 0 failed (failed && may-retry) may-test fast in
+    cond (eqb phase 1) (S.candidate 1 retry-failed false false fast,expanded)
+        (cond (eqb phase 2) (S.candidate 2 false false false fast,closed) (phase,old))
+
+-- Independent case split on observations. This description has no
+-- phase numbers and uses neither the verifier nor any display test.
+abbrev pub legal : State → State → State → Bool → Bool → Bool → Bool → Option State
+legal old expanded closed failed retry-failed may-retry may-test =
+    cond failed (cond (may-retry && not retry-failed) (some expanded) none)
+                (some (cond may-test closed old))
+
+abbrev pub agrees : Bool → ℕ × State → Option State → Type 0
+agrees fast entry none = entry.0 ≡ 12
+agrees fast entry (some s) = entry ≡ (cond fast 11 6,s)
+
+pub enter-law : (old expanded closed : State) (f g a b fast : Bool) →
+    agrees fast (enter old expanded closed f g a b fast) (legal old expanded closed f g a b)
+enter-law old expanded closed true g false b fast = refl
+enter-law old expanded closed true true true b fast = refl
+enter-law old expanded closed true false true b fast = refl
+enter-law old expanded closed false g a true fast = refl
+enter-law old expanded closed false g a false true = refl
+enter-law old expanded closed false g a false false = refl
+
+abbrev pub request : Solve → Request → Bool → ℕ × State
+request lp r fast =
+    let old = initial lp r in let expanded = reopened lp r in
+    enter old expanded (restricted lp r) old.1.conflict expanded.1.conflict (room r) (fixed r) fast
+
+abbrev pub accepted : Solve → Request → Option State
+accepted lp r =
+    let old = initial lp r in let expanded = reopened lp r in
+    legal old expanded (restricted lp r) old.1.conflict expanded.1.conflict (room r) (fixed r)
+
+pub agree : (lp : Solve) (r : Request) (fast : Bool) →
+    agrees fast (request lp r fast) (accepted lp r)
+agree lp r fast =
+    enter-law (initial lp r) (reopened lp r) (restricted lp r)
+        (initial lp r).1.conflict (reopened lp r).1.conflict (room r) (fixed r) fast
+
+pub shared-domain : (lp : Solve) (r : Request) → r.shared ≡ true →
+    (initial lp r).1.conflict ≡ false → accepted lp r ≡ some (initial lp r)
+shared-domain lp r shared ok = rw (ok,shared) refl
+
+pub fixed-domain : (lp : Solve) (r : Request) → r.shared ≡ false →
+    0 < r.active-count → (initial lp r).1.conflict ≡ false →
+    accepted lp r ≡ some (restricted lp r)
+fixed-domain lp r supply positive ok =
+    let e : fixed r ≡ true = grind_qf in rw (ok,e) refl
+
+pub fixed-reject : (lp : Solve) (r : Request) → r.shared ≡ false →
+    (initial lp r).1.conflict ≡ true → accepted lp r ≡ none
+fixed-reject lp r supply failed = rw (failed,supply) refl
+
+pub retry : (lp : Solve) (r : Request) → r.shared ≡ true →
+    r.active-count < r.pool-count → (initial lp r).1.conflict ≡ true →
+    (reopened lp r).1.conflict ≡ false →
+    accepted lp r ≡ some ((r.pool,r.start.1),(reopened lp r).1)
+retry lp r shared size failed ok =
+    let e : room r ≡ true = grind_qf in rw (failed,e,ok) refl
+
+
+-- The triple stores the terminal action, the LP state and the list of domains
+-- actually submitted for final verification (excluding fast probes).
+abbrev pub Run : Type 0
+Run = ℕ × State × List Domain
+
+abbrev pub verdict : Response → ℕ
+verdict v = cond v.conflict 12 11
+
+-- These two arbitrary bits may even be chosen by looking at the point.
+-- Neither is allowed to alter the request, reopen, or final action.
+abbrev pub materialize : Solve → Bool → Bool → ℕ × State → Run
+materialize solve tiny rollback-bit entry =
+    let phase = entry.0 in let s = entry.1 in
+    let next = S.candidate phase false tiny false false in
+    let final = solve s.0 in
+    cond (eqb phase 6 && eqb next 8)
+         (S.candidate next final.conflict rollback-bit false false,(s.0,final),[ s.0 ])
+         (phase,s,[])
+
+pub dispatch : (solve : Solve) (tiny rollback-bit : Bool) (s : State) →
+    materialize solve tiny rollback-bit (6,s) ≡ (verdict (solve s.0),(s.0,solve s.0),[ s.0 ])
+dispatch solve tiny rollback-bit s = refl
+
+pub unchanged : (solve : Solve) (s t : State) → s.0 ≡ t.0 →
+    (a b c d : Bool) → materialize solve a b (6,s) ≡ materialize solve c d (6,t)
+unchanged solve s t same a b c d =
+    ap (λ domain. (verdict (solve domain),(domain,solve domain),[ domain ])) same
+
+abbrev pub run : Solve → Solve → Request → Bool → Bool → Bool → Run
+run lp solve r fast tiny rollback-bit =
+    materialize solve tiny rollback-bit (request lp r fast)
+
+pub exact : (lp solve : Solve) (r : Request) (s : State) →
+    accepted lp r ≡ some s → (tiny rollback-bit : Bool) →
+    run lp solve r false tiny rollback-bit ≡ (verdict (solve s.0),(s.0,solve s.0),[ s.0 ])
+exact lp solve r s h tiny rollback-bit =
+    let e : request lp r false ≡ (6,s) =
+          subst (agrees false (request lp r false)) h (agree lp r false) in
+    ap (materialize solve tiny rollback-bit) e ∙ dispatch solve tiny rollback-bit s
+
+pub fast-only : (lp solve : Solve) (r : Request) (s : State) →
+    accepted lp r ≡ some s → (tiny rollback-bit : Bool) →
+    run lp solve r true tiny rollback-bit ≡ (11,s,[])
+fast-only lp solve r s h tiny rollback-bit =
+    let e : request lp r true ≡ (11,s) =
+          subst (agrees true (request lp r true)) h (agree lp r true) in
+    ap (materialize solve tiny rollback-bit) e
+
+pub rejected : (lp solve : Solve) (r : Request) → accepted lp r ≡ none →
+    (fast tiny rollback-bit : Bool) →
+    let tr = run lp solve r fast tiny rollback-bit in (tr.0 ≡ 12) × (tr.2 ≡ [])
+rejected lp solve r h fast tiny rollback-bit =
+    let e : (request lp r fast).0 ≡ 12 =
+          subst (agrees fast (request lp r fast)) h (agree lp r fast) in
+    rw e (refl,refl)
+
+-- Size and exact argument of the verification ledger. The successful
+-- branch includes a conflicting or incomplete final answer: the lookup
+-- was still made and is never retried on a smaller outlet set.
+pub ledger : (lp solve : Solve) (r : Request) (s : State) →
+    accepted lp r ≡ some s → (tiny rollback-bit : Bool) →
+    let tr = run lp solve r false tiny rollback-bit in
+    (length tr.2 ≡ 1) × (tr.2 ≡ [ s.0 ]) × (tr.1.0 ≡ s.0) × (tr.1.1 ≡ solve s.0) ×
+    ((tr.0 ≡ 12) ↔ ((solve s.0).conflict ≡ true)) ×
+    ((tr.0 ≡ 11) ↔ ((solve s.0).conflict ≡ false))
+ledger lp solve r s h tiny rollback-bit =
+    rw (exact lp solve r s h tiny rollback-bit) (refl,refl,refl,refl,grind_qf,grind_qf)
+
+
+-- The audit sees the retained outlets. The comparison callback is
+-- parameterized by the previous incumbent, with the same objective
+-- order, tolerances and count tie-break as the host.
+abbrev pub Better : Type 0
+Better = List ℚ → List ℕ → Bool
+
+abbrev pub observe : (Set → Bool) → Better → Run → B.Leaf
+observe audit better tr =
+    let found = eqb tr.0 11 in
+    let result = tr.1.1 in record {
+       found = found;
+       checked = found && result.complete;
+       violates = audit tr.1.0.0;
+       improves = better result.objective result.counts
+    }
+
+abbrev pub election : Solve → Solve → Request → (Set → Bool) → Better → B.Leaf
+election lp solve r audit better = observe audit better (run lp solve r false false false)
+
+pub excluded : (lp solve : Solve) (r : Request) (audit : Set → Bool) (better : Better)
+    (best : Bool) → accepted lp r ≡ none → leaf best (election lp solve r audit better) ≡ 9
+excluded lp solve r audit better best h =
+    let e = (rejected lp solve r h false false false).0 in
+    rw e refl
+
+pub integer : (lp solve : Solve) (r : Request) (s : State) → accepted lp r ≡ some s →
+    (audit : Set → Bool) (better : Better) (best : Bool) →
+    let candidate = election lp solve r audit better in
+    let y = solve s.0 in
+    ((S.node 4 candidate.found candidate.checked false ≡ 6) ↔
+        ((y.conflict ≡ false) × (y.complete ≡ true))) ×
+    ((leaf best candidate ≡ 8) ↔
+        ((y.conflict ≡ false) × (y.complete ≡ true) ×
+         ((best ≡ false) ⊎ (better y.objective y.counts ≡ true)))) ×
+    ((leaf best candidate ≡ 7) ↔
+        ((y.conflict ≡ false) × (y.complete ≡ false) × (audit s.0.0 ≡ false))) ×
+    ((leaf best candidate ≡ 9) ↔
+        ((y.conflict ≡ true) ⊎ ((y.complete ≡ false) × (audit s.0.0 ≡ true))))
+integer lp solve r s h audit better best =
+    rw (exact lp solve r s h false false) (grind_qf,grind_qf,grind_qf,grind_qf)
+
+-- If the comparison does not commit, both the point and its associated
+-- domain stay untouched. In particular, a tied proposal does not win
+-- merely by being reached later.
+abbrev pub update : (Set → Bool) → Better → Run → Option State → Option State
+update audit better tr none =
+    cond (eqb (leaf false (observe audit better tr)) 8) (some tr.1) none
+update audit better tr (some old) =
+    cond (eqb (leaf true (observe audit better tr)) 8) (some tr.1) (some old)
+
+pub keep : (audit : Set → Bool) (better : Better) (tr : Run) (old : State) →
+    (¬ B.Certified (observe audit better tr)) ⊎
+    (better tr.1.1.objective tr.1.1.counts ≡ false) →
+    update audit better tr (some old) ≡ some old
+keep audit better tr old h =
+    let k = compare true (observe audit better tr) in
+    let e : eqb (leaf true (observe audit better tr)) 8 ≡ false = grind_qf (h,k.1) in
+    rw e refl
+
+pub commit : (lp solve : Solve) (r : Request) (s : State) → accepted lp r ≡ some s →
+    (audit : Set → Bool) (better : Better) (old : State) →
+    let y = solve s.0 in
+    y.conflict ≡ false → y.complete ≡ true → better y.objective y.counts ≡ true →
+    update audit better (run lp solve r false false false) (some old) ≡ some (s.0,y)
+commit lp solve r s h audit better old ok certified improves =
+    let e = (integer lp solve r s h audit better true).1.1 (ok,certified,inr improves) in
+    rw e (ap some (ap (λ (z : Run). z.1) (exact lp solve r s h false false)))
+
+-- Feed the leaf decisions back into the actual polling instruction.
+-- Any unresolved leaf takes precedence over a normal finish. A cutoff
+-- can display an incumbent but cannot invoke the normal finish path.
+abbrev pub elect : List B.Leaf → Bool × Bool
+elect [] = (false,false)
+elect (x ∷ xs) =
+    let old = elect xs in let action = leaf old.0 x in
+    (old.0 || eqb action 8,old.1 || eqb action 7)
+
+pub recorded : (xs : List B.Leaf) → elect xs ≡ B.elect xs
+recorded [] = refl
+recorded (x ∷ xs) = rw (recorded xs,leaf-law (B.elect xs).0 x) refl
+
+abbrev pub poll : ℕ → List Bool → List B.Leaf → List B.Split → Bool → Bool → ℕ
+poll b vs xs cuts pending uncertain =
+    S.queue (B.replay b vs).1 pending (elect xs).1 (elect xs).0 uncertain (B.partitioned cuts)
+
+pub finish : (b : ℕ) (vs : List Bool) (xs : List B.Leaf) (cuts : List B.Split)
+    (pending uncertain : Bool) →
+    (poll b vs xs cuts pending uncertain ≡ 18) ↔
+    ((B.demand vs ≤ b) × (pending ≡ false) × ¬ B.Seen B.Unresolved xs × B.Seen B.Certified xs)
+finish b vs xs cuts pending uncertain =
+    rw (recorded xs) (B.ordinary-finish b vs xs cuts pending uncertain)
+
+
+-- Link the controller to the eleven optimization stages. The feasible
+-- set may depend on every outlet and every inherited import ceiling.
+-- The equality used here follows from the singleton call ledger.
+mod _ {A : Type 0} (P : Domain → A → Type 0)
+    (lp solve : Solve) (r : Request) (s : State) (ok : accepted lp r ≡ some s)
+    (tiny rollback-bit : Bool) where
+  abbrev pub submitted : Domain
+  submitted = (run lp solve r false tiny rollback-bit).1.0
+
+  pub domain : O.Same (P s.0) (P submitted)
+  domain x =
+      let e = (ledger lp solve r s ok tiny rollback-bit).2 in
+      (subst (λ d. P d x) (sym e),subst (λ d. P d x) e)
+
+  pub face : (g : L.Features) (cost : ℕ → A → ℚ) →
+      O.Same (O.Face g cost (P s.0)) (O.Face g cost (P submitted))
+  face g cost = O.optimal-same (L.eleven g cost) _ _ domain
+
+  pub scores : (g : L.Features) (cost : ℕ → A → ℚ) (x y : A) →
+      O.Face g cost (P s.0) x → O.Face g cost (P submitted) y →
+      O.vector (L.eleven g cost) x ≡ O.vector (L.eleven g cost) y
+  scores g cost = O.preserved-values (L.eleven g cost) _ _ domain
+
+  pub projection : (g : L.Features) (cost : ℕ → A → ℚ) (f : A → ℚ) (l u : ℚ) →
+      let before = O.Face g cost (P s.0) in let checked = O.Face g cost (P submitted) in
+      (O.Range before f l u ↔ O.Range checked f l u) ×
+      (O.Multiple before f ↔ O.Multiple checked f) ×
+      (O.Zero before f ↔ O.Zero checked f)
+  projection g cost f l u =
+      let same = face g cost in
+      (O.range _ _ same f l u,O.multiple _ _ same f,O.determined _ _ same f Q.𝟘)
+
+  -- A nonzero value at any tied optimum forbids narrowing, even if the
+  -- particular solution inspected during the fast probe had value zero.
+  pub cannot-narrow : (g : L.Features) (cost : ℕ → A → ℚ) (f : A → ℚ) (x : A) →
+      O.Face g cost (P s.0) x → f x ≢ Q.𝟘 →
+      ¬ O.Same (O.Face g cost (P submitted))
+                (O.Face g cost (O.close (P submitted) f))
+  cannot-narrow g cost f x opt nz same =
+      let h = (face g cost x).0 opt in
+      nz ((O.deletion (L.eleven g cost) (P submitted) f x h).1 same x h)
+
+
+-- A disappearance in the fixed-supply loop has a concrete witness.
+-- It must be an eligible trial in the supplied order which succeeded
+-- with that iteration's hard import caps already installed.
+abbrev pub Closed : Solve → Supply → State → List ℕ → ℕ → Type 0
+Closed lp g s [] j = ⊥
+Closed lp g s (i ∷ is) j =
+    ((i ≡ j) × (s.0.0 i ≡ true) × (eligible g i ≡ true) × ((lp (attempt g s i)).conflict ≡ false)) ⊎
+    Closed lp g (test lp g s i) is j
+
+pub lost : (lp : Solve) (g : Supply) (s : State) (is : List ℕ) (j : ℕ) →
+    ((trials lp g s is).0.0 j ≡ false) ↔
+       ((s.0.0 j ≡ false) ⊎ Closed lp g s is j)
+lost lp g s [] j = grind_qf
+lost lp g s (i ∷ is) j =
+    grind_qf (lost lp g (test lp g s i) is j,point lp g s i j)
+
+pub full-domain : (lp solve : Solve) (r : Request) (j : ℕ) →
+    r.shared ≡ false → 0 < r.active-count → (initial lp r).1.conflict ≡ false →
+    r.start.0 j ≡ true →
+    let tr = run lp solve r false false false in
+    ((tr.1.0.0 j ≡ false) ↔ Closed lp r.supply (initial lp r) r.order j) ×
+    (tr.2 ≡ [ (restricted lp r).0 ]) × (tr.1.0.1 ≡ (restricted lp r).0.1)
+full-domain lp solve r j supply positive ok active =
+    let law = exact lp solve r (restricted lp r) (fixed-domain lp r supply positive ok) false false in
+    rw law (grind_qf (active,lost lp r.supply (initial lp r) r.order j),refl,refl)
+
+-- Native proposals reach the same verifier. Absence of a final
+-- certificate rolls the speculative allowance back to the untouched
+-- ordinary root ledger, regardless of the quality of the fast point.
+abbrev pub speculative : Run → B.Trial → B.Trial
+speculative tr t =
+    let found = eqb tr.0 11 in record {
+       numerical = t.numerical; shared = t.shared; proposed = t.proposed;
+       nonconflict = t.nonconflict; candidate = found;
+       certified = found && tr.1.1.complete; spent = t.spent;
+       searched = t.searched; verified = t.verified
+    }
+
+pub native-rollback : (lp solve : Solve) (r : Request) (s : State) → accepted lp r ≡ some s →
+    (t : B.Trial) (budget : ℕ) → budget ≤ B.disabled →
+    ((solve s.0).conflict ≡ true) ⊎ ((solve s.0).complete ≡ false) →
+    let trial = speculative (run lp solve r false false false) t in
+    (B.attempt budget trial ≡ 0) × (B.initial-cost budget trial ≡ (B.root budget).0)
+native-rollback lp solve r s h t budget bound bad =
+    let tr = speculative (run lp solve r false false false) t in
+    let no : ¬ B.Admissible budget tr =
+           rw (exact lp solve r s h false false) (λ w. grind_qf (bad,w.4,w.5)) in
+    let law = B.native-fallback budget tr bound in
+    (law.0.1 no,law.1 no)
+
+
+-- Independent switch for the TypeScript fallback. The inactive holes
+-- are distinct from a valid solver conflict, even after a failed call.
+abbrev pub fallback : ℕ → Bool → Bool → Bool → Bool → ℕ
+fallback p conflict gate test-needed fast =
+    let next = cond fast 11 6 in
+    let success = cond test-needed 2 next in
+    cond (eqb p 0) (cond conflict (cond gate 1 12) success)
+       (cond (eqb p 1) (cond conflict 12 success)
+         (cond (eqb p 2) next
+           (cond (eqb p 3) (cond conflict 4 5)
+             (cond (eqb p 6) 8 (cond (eqb p 8) (cond conflict 12 11) 13)))))
+
+pub fallback-law : (p : ℕ) (c gate restrict fast : Bool) →
+    fallback p c gate restrict fast ≡ S.candidate p c gate restrict fast
+fallback-law p c gate restrict fast = grind_qf
+
+-- The host's checked adapter may replace a machine proposal only by
+-- the transition justified by these observations.
+abbrev pub checked : ℕ → Bool → Bool → Bool → Bool → Option ℕ → ℕ
+checked p c g r f none = fallback p c g r f
+checked p c g r f (some n) =
+    let expected = fallback p c g r f in cond (eqb n expected) n expected
+
+pub adapter : (p : ℕ) (c g r f : Bool) (reply : Option ℕ) →
+    checked p c g r f reply ≡ S.candidate p c g r f
+adapter p c g r f none = fallback-law p c g r f
+adapter p c g r f (some n) = grind_qf (fallback-law p c g r f)
+
+
+-- The whole trace, including both failure paths, is independent of
+-- the retired display test and rollback bit. This also covers fast
+-- probes, which do not enter the final verification phase.
+pub independent : (lp solve : Solve) (r : Request) (fast a b c d : Bool) →
+    run lp solve r fast a b ≡ run lp solve r fast c d
+independent lp solve r fast a b c d = same (request lp r fast)
+  where
+    same : (entry : ℕ × State) →
+        materialize solve a b entry ≡ materialize solve c d entry
+    same (phase,s) =
+        elim (decide-phase phase) [
+           inl hit ↦ rw hit refl
+         | inr miss ↦ rw miss refl ]
+      where
+        decide-phase : (p : ℕ) → (p ≡ 6) ⊎ (eqb p 6 ≡ false)
+        decide-phase p = grind_qf

@@ -1,0 +1,452 @@
+use Flow.RegionReceipt as R
+use Flow.PartialPublication as P
+use Flow.SidecarReceipt as H
+use Flow.BreakpointPartition as B
+use Flow.SccValue as V
+use Flow.Partition as G
+use Flow.ConstraintSignReceipt as S
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+use native.Rat as Q
+use native.Int as Z
+from native.Rat use ℚ, 𝟙, ◌*◌, ◌+◌, ◌//◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, false≢true
+use std.List.Permᴰ
+from std.List use List, Permᴰ, [], ◌∷◌, ◌++◌, map
+from std.List.Memᴰ use Memᴰ, head, tail, not-nil, append_left, append_right, append_cases
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+
+-- Strict missingSource, after a failure on the original graph. Vertex
+-- numbers are the ones used by tryPartitionLinearGraph. The region
+-- receipt checks the enlarged undirected graph. Faults are the original
+-- driver or boundary ids whose local source checks failed.
+pub record Checked (n : ℕ) (g : R.Graph) : Type 0 where
+  pub valid : R.Valid n g
+  pub undirected : R.Undirected g
+  pub size : ℕ
+  pub lo : R.Vec
+  pub hi : R.Vec
+  pub words : R.Vec
+  pub trace : R.Trace
+  pub receipt : R.Accepted n g size lo hi words trace
+
+abbrev pub Mask : Type 0
+Mask = ℕ → Bool
+
+abbrev hit : R.Vec → List ℕ → Mask
+hit key [] k = false
+hit key (f ∷ fs) k = eqb k (key f) || hit key fs k
+
+flag : (key : R.Vec) (fs : List ℕ) (k : ℕ) →
+    hit key fs k ≡ true ↔ ((f : ℕ) × Memᴰ f fs × (k ≡ key f))
+flag key [] k = (λ h. absurd (false≢true h),λ h. absurd (not-nil h.1))
+flag key (x ∷ fs) k = go (eqb k (key x)) refl (flag key fs k)
+  where
+    go : (b : Bool) → eqb k (key x) ≡ b →
+        (hit key fs k ≡ true ↔ ((f : ℕ) × Memᴰ f fs × (k ≡ key f))) →
+        (b || hit key fs k ≡ true ↔ ((f : ℕ) × Memᴰ f (x ∷ fs) × (k ≡ key f)))
+    go true e sub = (λ h. (x,head refl,(eqb-eq-true_iff k _).0 e),λ h. refl)
+    go false e sub =
+        (λ h. let t = sub.0 h in (t.0,tail t.1,t.2),
+         λ h. elim h.1 [
+             head q ↦ absurd ((eqb-eq-false_iff k _).0 e (h.2 ∙ ap key q))
+           | tail m ↦ sub.1 (h.0,m,h.2) ])
+
+abbrev pub blocked : {n : ℕ} {g : R.Graph} → Checked n g → List ℕ → Mask
+blocked c fs v = hit (R.owner c.trace) fs (R.owner c.trace v)
+
+abbrev pub Tainted : R.Graph → List ℕ → ℕ → Type 0
+Tainted g fs v = (f : ℕ) × Memᴰ f fs × R.Path g v f
+
+abbrev pub InRange : ℕ → List ℕ → Type 0
+InRange n fs = (v : ℕ) → Memᴰ v fs → v < n
+
+-- The actual packed component and reachability agree. An isolated
+-- boundary participates even if no recipe has a nonzero net for it.
+pub exact : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    (v : ℕ) → InRange n fs → v < n →
+    (blocked c fs v ≡ true ↔ Tainted g fs v) ×
+    (Tainted g fs v ↔ ((f : ℕ) × Memᴰ f fs × R.Together n c.trace v f))
+exact c fs v safe hv =
+    let by-key = flag (R.owner c.trace) fs (R.owner c.trace v) in
+    let path = R.component c.valid c.undirected (R.checked c.receipt) in
+    let group = (R.publication c.valid c.undirected c.receipt).2 in
+    ((λ bad. let t = by-key.0 bad in (t.0,t.1,(path v t.0 hv (safe t.0 t.1)).0 t.2),
+      λ t. by-key.1 (t.0,t.1,(path v t.0 hv (safe t.0 t.1)).1 t.2)),
+     (λ t. (t.0,t.1,(group v t.0 hv (safe t.0 t.1)).1 t.2),
+      λ t. (t.0,t.1,(group v t.0 hv (safe t.0 t.1)).0 t.2)))
+
+pub connected : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    {u v : ℕ} → u < n → R.Path g u v → blocked c fs u ≡ blocked c fs v
+connected c fs hu path = ap (hit (R.owner c.trace) fs)
+    (R.consistent c.valid c.undirected (R.checked c.receipt) hu path).1
+
+-- 'old' includes nonzero net and positive gross incidence. 'extra'
+-- includes original nonzero/invalid sources hidden by numeric zeros,
+-- and material links to every named participant in each supply group,
+-- query, failure and numeric fallback. The graph builder must insert
+-- those edges. Neither orientation can pass from pending to healthy.
+pub incidence : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    (old extra : ℕ → ℕ → Type 0)
+    (base : (i j : ℕ) → old i j → R.Edge g i j)
+    (added : (i j : ℕ) → extra i j → R.Edge g i j)
+    (u v : ℕ) → u < n → G.Walk (P.enlarged old extra) u v → blocked c fs u ≡ blocked c fs v
+incidence {g = g} c fs old extra base added u v hu walk = connected c fs hu (lift v walk)
+  where
+    lift : (v : ℕ) → G.Walk (P.enlarged old extra) u v → R.Path g u v
+    lift v (G.stay eq) = G.stay eq
+    lift v (G.follow {x} prev (inl a)) = G.follow (lift x prev) (base x v a)
+    lift v (G.follow {x} prev (inr (inl a))) = G.follow (lift x prev) (added x v a)
+    lift v (G.follow {x} prev (inr (inr a))) =
+        G.follow (lift x prev) (c.undirected v x (added v x a))
+
+-- The directed breakpoint SCCs are not the source partition. Each
+-- directed dependency joins its two named regions through the material.
+-- Thus no checked SCC is split by the source filter, even when different
+-- SCCs belong to a single undirected component.
+pub supplies : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs ns : List ℕ)
+    (arcs : V.Graph) (label located : R.Vec) → B.Components ns arcs label →
+    ((i j : ℕ) → V.Edge arcs i j → R.Path g (located i) (located j)) →
+    (u v : ℕ) → V.Has u ns → V.Has v ns → located u < n → label u ≡ label v →
+    blocked c fs (located u) ≡ blocked c fs (located v)
+supplies {n} c fs ns arcs label located components link u v hu hv small eq =
+    walk u v small ((components u v hu hv).0 eq).0
+  where
+    walk : (i j : ℕ) → located i < n → V.Path arcs i j →
+        blocked c fs (located i) ≡ blocked c fs (located j)
+    walk i j h V.stay = refl
+    walk i j h (V.hop {v = k} e rest) =
+        let path = link i k e in
+        let next = R.consistent c.valid c.undirected (R.checked c.receipt) h path in
+        connected c fs h path ∙ walk k j next.0 rest
+
+-- A key carries the owner, the original row id, and whether the edge
+-- needs gross ports. Each driver owns its scales and edges. A material
+-- owns its boundary and queries. The same stable filter is applied to
+-- each array, never to a concatenation in component discovery order.
+abbrev pub Key : Type 0
+Key = ℕ × ℕ × Bool
+
+abbrev pub pick : Mask → List Key → List Key
+pick p [] = []
+pick p (x ∷ xs) = cond (p x.0) (x ∷ pick p xs) (pick p xs)
+
+pub selected : (p : Mask) (k : Key) (xs : List Key) →
+    Memᴰ k (pick p xs) ↔ (Memᴰ k xs × (p k.0 ≡ true))
+selected p k [] = (λ m. absurd (not-nil m),λ t. absurd (not-nil t.0))
+selected p k (x ∷ xs) = go (p x.0) refl (selected p k xs)
+  where
+    go : (b : Bool) → p x.0 ≡ b →
+        (Memᴰ k (pick p xs) ↔ (Memᴰ k xs × (p k.0 ≡ true))) →
+        (Memᴰ k (cond b (x ∷ pick p xs) (pick p xs)) ↔ (Memᴰ k (x ∷ xs) × (p k.0 ≡ true)))
+    go true h sub =
+        (λ m. elim m [
+            head e ↦ (head e,ap (λ (a : Key). p a.0) e ∙ h)
+          | tail m ↦ (tail (sub.0 m).0,(sub.0 m).1) ],
+         λ t. elim t.0 [ head e ↦ head e | tail m ↦ tail (sub.1 (m,t.1)) ])
+    go false h sub =
+        (λ m. (tail (sub.0 m).0,(sub.0 m).1),
+         λ t. elim t.0 [
+            head e ↦ absurd (false≢true (sym h ∙ ap (λ (a : Key). p a.0) (sym e) ∙ t.1))
+          | tail m ↦ sub.1 (m,t.1) ])
+
+split : (p : Mask) (xs ys : List Key) → pick p (xs ++ ys) ≡ pick p xs ++ pick p ys
+split p [] ys = refl
+split p (k ∷ xs) ys = go (p k.0) (split p xs ys)
+  where
+    go : (b : Bool) → pick p (xs ++ ys) ≡ pick p xs ++ pick p ys →
+        cond b (k ∷ pick p (xs ++ ys)) (pick p (xs ++ ys)) ≡
+        cond b (k ∷ pick p xs) (pick p xs) ++ pick p ys
+    go false h = h
+    go true h = ap (λ l. k ∷ l) h
+
+pub stable : (p : Mask) (l r : List Key) (k : Key) → p k.0 ≡ true →
+    pick p (l ++ (k ∷ r)) ≡ pick p l ++ (k ∷ pick p r)
+stable p l r k ok = split p l (k ∷ r) ∙ rw ok refl
+
+abbrev pub healthy : Mask → Mask
+healthy hold v = not (hold v)
+
+-- Represent each output array separately. Its contents are actual
+-- observations, not a total function promising a result for every key.
+-- Trace stores determined, exact value, and range. A missing port is
+-- distinct from a present undetermined port.
+abbrev pub Cell : Type 0
+Cell = Key × S.Trace × Option (S.Trace × S.Trace)
+
+abbrev pub pending : S.Trace
+pending = (false,none,none)
+
+abbrev pub blank : Key → Cell
+blank k = (k,pending,cond k.2 (some (pending,pending)) none)
+
+blanks : (x : Cell) (ks : List Key) →
+    Memᴰ x (map blank ks) ↔ (Memᴰ x.0 ks × (x ≡ blank x.0))
+blanks x [] = (λ m. absurd (not-nil m),λ t. absurd (not-nil t.0))
+blanks x (k ∷ ks) =
+    let sub = blanks x ks in
+    (λ m. elim m [
+        head e ↦ let key = ap (λ (x : Cell). x.0) e in (head key,e ∙ ap blank (sym key))
+      | tail m ↦ (tail (sub.0 m).0,(sub.0 m).1) ],
+     λ t. elim t.0 [
+        head e ↦ head (t.1 ∙ ap blank e)
+      | tail m ↦ tail (sub.1 (m,t.1)) ])
+
+abbrev pub Rows : Mask → List Key → List Cell → List Cell
+Rows hold keys known = known ++ map blank (pick hold keys)
+
+-- The arbitrary healthy solve may return no row, an interval, or
+-- another unresolved value. It may only return rows it was asked for.
+abbrev pub Scoped : Mask → List Key → List Cell → Type 0
+Scoped hold keys known = (x : Cell) → Memᴰ x known → Memᴰ x.0 (pick (healthy hold) keys)
+
+pub rejected : (hold : Mask) (keys : List Key) (known : List Cell) (x : Cell) →
+    Scoped hold keys known → hold x.0.0 ≡ true →
+    Memᴰ x (Rows hold keys known) ↔ (Memᴰ x.0 keys × (x ≡ blank x.0))
+rejected hold keys known x scoped bad =
+    let test = selected hold x.0 keys in
+    let shape = blanks x (pick hold keys) in
+    (λ m. elim (append_cases known m) [
+        inl seen ↦ let yes = ((selected (healthy hold) x.0 keys).0 (scoped x seen)).1 in
+          absurd (false≢true (sym (ap not bad) ∙ yes))
+      | inr miss ↦ let pair = shape.0 miss in ((test.0 pair.0).0,pair.1) ],
+     λ t. append_right known (shape.1 (test.1 (t.0,bad),t.1)))
+
+pub preserved : (hold : Mask) (keys : List Key) (known : List Cell) (x : Cell) →
+    hold x.0.0 ≡ false → Memᴰ x (Rows hold keys known) ↔ Memᴰ x known
+preserved hold keys known x clean =
+    (λ m. elim (append_cases known m) [
+        inl seen ↦ seen
+      | inr miss ↦ let key = ((blanks x (pick hold keys)).0 miss).0 in
+          absurd (false≢true (sym clean ∙ ((selected hold x.0 keys).0 key).1)) ],
+     λ m. append_left _ m)
+
+-- The final stable sort by the original driver, material, or query
+-- order only needs to be a permutation for the following statements.
+move : {xs ys : List Cell} → Permᴰ xs ys → (x : Cell) → Memᴰ x xs → Memᴰ x ys
+move Permᴰ.nil x m = m
+move (Permᴰ.cons e p) x (head h) = head (h ∙ e)
+move (Permᴰ.cons e p) x (tail m) = tail (move p x m)
+move (Permᴰ.swap e f) x (head h) = tail (head (h ∙ e))
+move (Permᴰ.swap e f) x (tail (head h)) = head (h ∙ f)
+move (Permᴰ.swap e f) x (tail (tail m)) = tail (tail m)
+move (Permᴰ.trans p q) x m = move q x (move p x m)
+
+pub publication : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    (keys : List Key) (known out : List Cell) (x : Cell) →
+    InRange n fs → x.0.0 < n → Scoped (blocked c fs) keys known →
+    Permᴰ (Rows (blocked c fs) keys known) out →
+    (Tainted g fs x.0.0 → Memᴰ x out ↔ (Memᴰ x.0 keys × (x ≡ blank x.0))) ×
+    (¬ Tainted g fs x.0.0 → Memᴰ x out ↔ Memᴰ x known)
+publication c fs keys known out x safe small scoped sorted =
+    let test = (exact c fs x.0.0 safe small).0 in
+    ((λ t.
+        let r = rejected _ keys known x scoped (test.1 t) in
+        (λ m. r.0 (move (Permᴰ.symm sorted) x m),λ pair. move sorted x (r.1 pair))),
+     λ no.
+        let free : ¬ (blocked c fs x.0.0 ≡ true) = λ bad. no (test.0 bad) in
+        let clear : blocked c fs x.0.0 ≡ false = grind_qf only free in
+        let r = preserved (blocked c fs) keys known x clear in
+        (λ m. r.0 (move (Permᴰ.symm sorted) x m),λ h. move sorted x (r.1 h)))
+
+-- Apply this independently to the two reason lists. A component
+-- containing both reasons has both witnesses, even without a healthy
+-- solve. No first-match rule discards the second witness.
+pub reasons : {n : ℕ} {g : R.Graph} (c : Checked n g) (balance boundary : List ℕ)
+    (v : ℕ) → InRange n (balance ++ boundary) → v < n →
+    (blocked c (balance ++ boundary) v ≡ true) ↔
+      (Tainted g balance v ⊎ Tainted g boundary v)
+reasons c a b v safe small =
+    let test = (exact c (a ++ b) v safe small).0 in
+    (λ bad. let t = test.0 bad in elim (append_cases a t.1) [
+        inl m ↦ inl (t.0,m,t.2)
+      | inr m ↦ inr (t.0,m,t.2) ],
+     λ why. elim why [
+        inl x ↦ test.1 (x.0,append_left b x.1,x.2)
+      | inr x ↦ test.1 (x.0,append_right a x.1,x.2) ])
+
+-- Both per-group tests can fire at once for a bad driver and a bad
+-- authored boundary, even when the edge carries zero net flow.
+pub simultaneous : {n : ℕ} {g : R.Graph} (c : Checked n g) (a b : List ℕ)
+    (d m : ℕ) → InRange n a → InRange n b → Memᴰ d a → Memᴰ m b → R.Path g d m →
+    (blocked c a d ≡ true) × (blocked c b d ≡ true) ×
+    (blocked c a m ≡ true) × (blocked c b m ≡ true)
+simultaneous c a b d m sa sb da mb path =
+    let x = (exact c a d sa (sa d da)).0.1 (d,da,G.stay refl) in
+    let y = (exact c b d sb (sa d da)).0.1 (m,mb,path) in
+    let u = sym (connected c a (sa d da) path) ∙ x in
+    let v = sym (connected c b (sa d da) path) ∙ y in
+    (x,y,u,v)
+
+-- The binary64 value of 1 / 49 in exactFaceQuantities.check.ts.
+abbrev pub hint : ℚ
+hint = 5882252574524729 // 288230376151711744
+
+-- A fixed count of 49 and a required missing rate (nominal 1/49)
+-- cannot publish a unit flow. The nonzero test also applies to the
+-- actual dyadic hint, independently of how it rounds. The query belongs
+-- to the material and the gross edge to the driver.
+pub breakpoint : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    (d m edge query : ℕ) (keys : List Key) (known out : List Cell) →
+    InRange n fs → Memᴰ d fs → m < n → R.Path g m d →
+    Memᴰ (d,edge,true) keys → Memᴰ (m,query,false) keys →
+    Scoped (blocked c fs) keys known → Permᴰ (Rows (blocked c fs) keys known) out →
+    (Q.nat 49 * hint + (23 // 288230376151711744) ≡ 𝟙) ×
+    (S.admissible false true hint S.absent ≡ false) ×
+    Memᴰ ((d,edge,true),pending,some (pending,pending)) out ×
+    Memᴰ ((m,query,false),pending,none) out ×
+    (¬ Memᴰ ((m,query,false),S.visible 𝟙,none) out)
+unfolding Q.computes Z.computes native.Decide.dec_lt
+breakpoint c fs d m e q keys known out safe bad small path edge query scoped sorted =
+    let a = publication c fs keys known out (blank (d,e,true)) safe (safe d bad) scoped sorted in
+    let b = publication c fs keys known out (blank (m,q,false)) safe small scoped sorted in
+    let x : Cell = ((m,q,false),S.visible 𝟙,none) in
+    let denied = (publication c fs keys known out x safe small scoped sorted).0 (d,bad,path) in
+    (Q.sound refl,refl,(a.0 (d,bad,G.stay refl)).1 (edge,refl),
+     (b.0 (d,bad,path)).1 (query,refl),
+     λ mem. false≢true (sym (ap (λ (r : Cell). r.1.0) (denied.0 mem).1)))
+
+-- The remaining arrays index strict closed and must-process materials,
+-- supplies, queries, failures and numeric fallbacks. Keys stand for
+-- original rows, so filtering a driver retains all its recipes.
+pub record Batch : Type 0 where
+  pub drivers : List Key
+  pub boundaries : List Key
+  pub other : ℕ → List Key
+  pub keys : List Key
+
+abbrev pub project : Mask → Batch → Batch
+project p b = record {
+    drivers = pick p b.drivers; boundaries = pick p b.boundaries;
+    other = λ i. pick p (b.other i); keys = pick p b.keys }
+
+-- Issue = reason code, affected driver ids and material ids. The caller
+-- records a separate issue per applicable reason per failed group.
+abbrev pub Issue : Type 0
+Issue = ℕ × List ℕ × List ℕ
+
+pub record Reply : Type 0 where
+  pub state : P.Observation
+  pub issues : List Issue
+  pub rows : List Cell
+  pub used : ℕ
+  pub details : List ℕ
+
+abbrev pub Solve : Type 0
+Solve = Batch → ℕ → Reply
+
+abbrev pub Sort : Type 0
+Sort = List Cell → List Cell
+
+abbrev pub Run : Type 0
+Run = List (Batch × ℕ) × Reply
+
+abbrev pub defer : List Key → List Issue → Run
+defer ks issues = ([],record {
+    state = H.report true (false,none); rows = map blank ks;
+    issues = issues; used = 0; details = [] })
+
+abbrev pub combine : Sort → Mask → List Key → List Issue → Reply → Reply
+combine order hold keys issues known = record known {
+    state = (P.conflict known.state,some false);
+    issues = known.issues ++ issues;
+    rows = order (Rows hold keys known.rows) }
+
+abbrev pub empty : {A : Type 0} → List A → Bool
+empty [] = true
+empty (x ∷ xs) = false
+
+abbrev pub idle : Batch → Bool
+idle b = empty b.drivers && empty b.boundaries
+
+-- 'parts' contains a checked partition with at least two groups,
+-- or none for an absent, failed or unsplit partition. 'again' is the
+-- independent missingSourceReasons recheck on the filtered graph.
+abbrev pub direct : {n : ℕ} {g : R.Graph} → Option (Checked n g) → List ℕ →
+    List Issue → List Issue → (Batch → Bool) → Batch → ℕ → Solve → Sort → Run
+direct none fs whole local again b budget solve order = defer b.keys whole
+direct (some c) fs whole local again b budget solve order =
+    let hold = blocked c fs in
+    let h = project (healthy hold) b in
+    cond (empty local || again h) (defer b.keys whole)
+      (cond (idle h) (defer (pick hold b.keys) local)
+        ([ (h,budget) ],combine order hold b.keys local (solve h budget)))
+
+pub fallback : {n : ℕ} {g : R.Graph} (parts : Option (Checked n g)) (fs : List ℕ)
+    (whole local : List Issue) (again : Batch → Bool) (b : Batch) (budget : ℕ)
+    (solve : Solve) (order : Sort) →
+    (parts ≡ none ⊎ (empty local ≡ true) ⊎
+      ((c : Checked n g) × (parts ≡ some c) × (again (project (healthy (blocked c fs)) b) ≡ true))) →
+    let run = direct parts fs whole local again b budget solve order in
+    (run.0 ≡ []) × (run.1.used ≡ 0) × (run.1.state ≡ (false,some false)) ×
+    (run.1.issues ≡ whole) ×
+    ((x : Cell) → Memᴰ x run.1.rows ↔ (Memᴰ x.0 b.keys × (x ≡ blank x.0)))
+fallback {n} {g} parts fs whole local again b budget solve order failed =
+    let h : direct parts fs whole local again b budget solve order ≡ defer b.keys whole =
+        elim failed [
+            inl none' ↦ rw none' refl
+          | inr more ↦ elim more [
+              inl none' ↦ absent parts none'
+            | inr t ↦ rw (t.1,t.2,std.Bool.or-true (empty local)) refl ] ] in
+    rw h (refl,refl,refl,refl,λ x. blanks x b.keys)
+  where
+    absent : (p : Option (Checked n g)) → empty local ≡ true →
+        direct p fs whole local again b budget solve order ≡ defer b.keys whole
+    absent none h = refl
+    absent (some c) h = rw h refl
+
+-- With every group held, there is no fresh call and the affected ids
+-- and reasons stay separate. The whole-graph issue is not substituted.
+pub all-pending : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    (whole local : List Issue) (again : Batch → Bool) (b : Batch) (budget : ℕ)
+    (solve : Solve) (order : Sort) →
+    let h = project (healthy (blocked c fs)) b in
+    empty local ≡ false → again h ≡ false → idle h ≡ true →
+    direct (some c) fs whole local again b budget solve order ≡ defer (pick (blocked c fs) b.keys) local
+all-pending c fs whole local again b budget solve order found ok idle' = rw (found,ok,idle') refl
+
+-- All surviving components are submitted once, with the original
+-- allowance. No success assumption: a verified conflict, its witnesses,
+-- and even a partial result's own issues and charges must all survive.
+pub once : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    (whole local : List Issue) (again : Batch → Bool) (b : Batch) (budget : ℕ)
+    (solve : Solve) (order : Sort) →
+    let h = project (healthy (blocked c fs)) b in
+    let known = solve h budget in
+    let run = direct (some c) fs whole local again b budget solve order in
+    empty local ≡ false → again h ≡ false → idle h ≡ false →
+    (run.0 ≡ [ (h,budget) ]) × (run.1.used ≡ known.used) ×
+    (known.used ≤ budget → run.1.used ≤ budget) ×
+    (P.conflict run.1.state ≡ P.conflict known.state) ×
+    (P.verification run.1.state ≡ some false) × (run.1.details ≡ known.details) ×
+    (run.1.issues ≡ known.issues ++ local) ×
+    (run.1.rows ≡ order (Rows (blocked c fs) b.keys known.rows))
+once c fs whole local again b budget solve order found ok active =
+    rw (found,ok,active) (refl,refl,λ h. h,refl,refl,refl,refl,refl)
+
+-- End-to-end for the mixed branch. No totality, success, uniqueness,
+-- or independent budget for a surviving component is assumed. The
+-- healthy solver must respect ownership and the host sort must return
+-- a permutation. Membership is tested on the actual merged return.
+pub delivery : {n : ℕ} {g : R.Graph} (c : Checked n g) (fs : List ℕ)
+    (whole local : List Issue) (again : Batch → Bool) (b : Batch) (budget : ℕ)
+    (solve : Solve) (order : Sort) (x : Cell) →
+    let hold = blocked c fs in
+    let h = project (healthy hold) b in
+    let known = solve h budget in
+    let result = (direct (some c) fs whole local again b budget solve order).1 in
+    empty local ≡ false → again h ≡ false → idle h ≡ false →
+    InRange n fs → x.0.0 < n →
+    ((r : Cell) → Memᴰ r known.rows → Memᴰ r.0 h.keys) →
+    ((xs : List Cell) → Permᴰ xs (order xs)) →
+    (result.state ≡ (P.conflict known.state,some false)) ×
+    (Tainted g fs x.0.0 → Memᴰ x result.rows ↔ (Memᴰ x.0 b.keys × (x ≡ blank x.0))) ×
+    (¬ Tainted g fs x.0.0 → Memᴰ x result.rows ↔ Memᴰ x known.rows)
+delivery c fs whole local again b budget solve order x found ok active safe small scoped perm =
+    let h = project (healthy (blocked c fs)) b in
+    let known = solve h budget in
+    let sorted = perm (Rows (blocked c fs) b.keys known.rows) in
+    let rows = publication c fs b.keys known.rows _ x safe small scoped sorted in
+    rw (found,ok,active) (refl,rows.0,rows.1)

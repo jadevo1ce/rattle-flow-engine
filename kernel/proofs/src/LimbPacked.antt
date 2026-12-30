@@ -1,0 +1,729 @@
+-- div_limbs. Both inputs and both outputs are little-endian u32 slices.
+-- The high suffix initializes the remainder. Only the remaining low
+-- positions enter word_step, in strictly descending index order.
+from Prim.Native.Nat use ℕ, zero, suc, min, bit_or, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+from native.Bits use mul-two-pow-bit_or
+from native.List use get_or-take, get_or-append_right, get_or-append, get_or-drop, get_or-eq_default
+use Flow.MultiDivision as M
+use Flow.WideDivision as W
+use native.Int as Z
+from native.List use length, get_or, take, drop, set, length-set, length-append, length-drop,
+    length-take_of_le, drop_left, drop-eq-get_or-cons, set-eq-take-append-cons-drop,
+    take-append-drop, take-length
+from native.Decide use dec_lt, dec_le, ℕ_discrete
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, decide, decide_iff
+from std.Logic.Dec use and
+from std.Logic use ◌↔◌
+from std.Path use ap, ap₂, refl, sym, subst, ◌≡◌, ◌∙◌
+from Flow.MultiDivision use Words, B, value, space, Fits, room, signed
+from Flow.WideDivision use opposite
+use Flow.LimbDigit as D
+use Flow.LimbEstimate as E
+use Flow.LimbReduction as R
+
+-- A nonzero last word, including at m = 512, is exactly the normalized
+-- divisor test. The numerator may have any number of high zero words.
+pub full : (ds : List ℕ) → Words ds → 0 < length ds →
+    (0 < get_or ds (length ds - 1) 0) ↔ (B ^ (length ds - 1) ≤ value ds)
+full ds h size =
+    let y = get_or ds (length ds - 1) 0 in
+    let p = B ^ (length ds - 1) in
+    let e = E.leading ds h size in
+    ((λ nz. omega only (e.2, N.le-mul_of_pos_right p nz, N.mul_comm p y)),
+     λ bound. let bad : y ≡ 0 → ⊥ = λ eq.
+       omega only (bound, e.3, ap (λ t. (t + 1) * p) eq, N.one-mul p,
+                   N.mul_comm p (y + 1)) in omega only bad)
+
+abbrev pub Shape : List ℕ → List ℕ → ℕ → ℕ → Type 0
+Shape xs ds q r =
+    ((0 < length xs) × ((length xs ≤ 512) × (q ≡ length xs))) ×
+    (((0 < length ds) × ((length ds ≤ 512) × (r ≡ length ds))) ×
+     (B ^ (length ds - 1) ≤ value ds))
+
+abbrev sizes : (n q : ℕ) → Dec ((0 < n) × ((n ≤ 512) × (q ≡ n)))
+sizes n q = and (dec_lt 0 n) (and (dec_le n 512) (ℕ_discrete q n))
+
+abbrev pub accept : List ℕ → List ℕ → ℕ → ℕ → Bool
+accept xs ds q r = decide (and (sizes (length xs) q) (and (sizes (length ds) r)
+    (dec_lt 0 (get_or ds (length ds - 1) 0))))
+
+pub rattle-iff : (xs ds : List ℕ) (q r : ℕ) → Words ds →
+    (accept xs ds q r ≡ true) ↔ Shape xs ds q r
+rattle-iff xs ds q r hd =
+    let t = decide_iff (and (sizes (length xs) q) (and (sizes (length ds) r)
+             (dec_lt 0 (get_or ds (length ds - 1) 0)))) in
+    ((λ ok. let z = t.0 ok in (z.0, (z.1.0, (full ds hd z.1.0.0).0 z.1.1))),
+     λ z. t.1 (z.0, (z.1.0, (full ds hd z.1.0.0).1 z.1.1)))
+
+abbrev pub pending : ℕ → ℕ → ℕ
+pending n m = n - min n (m - 1)
+
+pub indices : (n m : ℕ) → 0 < n → n ≤ 512 → 0 < m → m ≤ 512 →
+    let k = pending n m in
+    (k ≤ n) × (n - k < m) × (n - k ≡ min n (m - 1)) ×
+    ((k ≡ 0) ↔ (n < m)) × (m ≡ 1 → k ≡ n) ×
+    ((i : ℕ) → i < n - k → (i < m) × (k + i < n) × (k + i < 512)) ×
+    ((i : ℕ) → i < k → (i < n) × (i < 512))
+indices n m pn sn pm sm = (omega, omega, omega, ((λ eq. omega), λ lt. omega),
+    (λ eq. omega), (λ i h. (omega, omega, omega)), λ i h. (omega, omega))
+
+abbrev zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+empty : (n : ℕ) → Words (zeros n) × (length (zeros n) ≡ n) × (value (zeros n) ≡ 0)
+empty zero = (tt, refl, refl)
+empty (suc n) =
+    let h = empty n in ((omega, h.0), ap suc h.1, omega only h.2)
+
+cut : (i : ℕ) (xs : List ℕ) → Words xs → Words (take i xs) × Words (drop i xs)
+cut zero xs h = (tt, h)
+cut (suc i) [] h = (tt, tt)
+cut (suc i) (x ∷ xs) h =
+    let z = cut i xs h.1 in ((h.0, z.0), z.1)
+
+-- k positions are still pending. No assumption is made about any of
+-- the low k slots in the quotient buffer, or the incoming remainder.
+abbrev pub State : List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Type 0
+State xs ds k qs rs =
+    (k ≤ length xs) × (length qs ≡ length xs) × Words (drop k qs) × Fits ds rs ×
+    (value rs < value ds) × (value ds * value (drop k qs) + value rs ≡ value (drop k xs))
+
+abbrev pub seed : List ℕ → ℕ → ℕ → List ℕ
+seed xs k m = let high = drop k xs in high ++ zeros (m - length high)
+
+abbrev pub clear : List ℕ → ℕ → List ℕ
+clear qs k = take k qs ++ zeros (length qs - k)
+
+suffix : (qs : List ℕ) (k : ℕ) (hi : List ℕ) → k ≤ length qs →
+    drop k (take k qs ++ hi) ≡ hi
+suffix qs k hi valid = ap (λ n. drop n (take k qs ++ hi))
+    (sym (length-take_of_le k qs valid)) ∙ drop_left (take k qs) hi
+
+pub initialize : (xs ds qs : List ℕ) (r : ℕ) → Words xs → Shape xs ds (length qs) r →
+    let k = pending (length xs) (length ds) in
+    State xs ds k (clear qs k) (seed xs k (length ds))
+initialize xs ds qs r hx shape =
+    let n = length xs in
+    let m = length ds in
+    let k = pending n m in
+    let top = drop k xs in
+    let p = indices n m shape.0.0 shape.0.1.0 shape.1.0.0 shape.1.0.1.0 in
+    let len : length top ≤ m - 1 = omega only (p.1, length-drop k xs, shape.1.0.0) in
+    let ht = (cut k xs hx).1 in
+    let below : value top < value ds = omega only (room top ht, E.space-power top,
+        N.pow-le-pow_right {n = B} omega len, shape.1.1) in
+    let pad = zeros (m - length top) in
+    let z = empty (m - length top) in
+    let eq = D.value-append top pad ∙ ap (λ t. value top + space top * t) z.2
+        ∙ ap (value top +◌) (N.mul-zero _) ∙ N.add-zero _ in
+    let fit : k ≤ length qs = omega only (p.0, shape.0.1.1) in
+    let blank = zeros (length qs - k) in
+    let e = suffix qs k blank fit in
+    let q = empty (length qs - k) in
+    (p.0, omega only (length-append (take k qs) blank, length-take_of_le k qs fit,
+                      q.1, fit, shape.0.1.1),
+     subst Words (sym e) q.0, (D.words-append top pad ht z.0,
+       omega only (length-append top pad, z.1, len, shape.1.0.0)),
+     omega only (eq, below), omega only (eq, ap (value ds *◌) (ap value e ∙ q.2),
+                                        N.mul-zero (value ds)))
+
+-- set writes exactly the next quotient word. The high suffix survives
+-- the write, so its place value changes from Q to B*Q + q.
+pub write-back : (qs : List ℕ) (i q : ℕ) → i < length qs →
+    drop i (set qs i q) ≡ q ∷ drop (suc i) qs
+write-back qs i q fit = ap (drop i) (set-eq-take-append-cons-drop qs i q fit)
+    ∙ suffix qs i (q ∷ drop (suc i) qs) omega
+
+pub advance : (xs ds qs rs : List ℕ) (i q : ℕ) (out : List ℕ) →
+    State xs ds (suc i) qs rs → q < B → Fits ds out → value out < value ds →
+    value ds * q + value out ≡ B * value rs + get_or xs i 0 →
+    State xs ds i (set qs i q) out
+advance xs ds qs rs i q out h hq fit bound step =
+    let e = write-back qs i q (omega only (h.0, h.1)) in
+    let head = drop-eq-get_or-cons xs i 0 h.0 in
+    let d = value ds in
+    let p = value (drop (suc i) qs) in
+    (omega only h.0, length-set qs i q ∙ h.1,
+     subst Words (sym e) (hq, h.2), fit, bound,
+     ap (λ t. d * value t + value out) e ∙
+       (omega only (h.5, step, N.mul-add d q (B * p), N.mul_left_comm d B p))
+       ∙ sym (ap value head))
+
+-- With one divisor limb, the inner loop becomes one u64 division.
+-- Count zero records the absence of trial subtractions on this path.
+pub direct : (d r w : ℕ) (hd : Words [ d ]) (pos : 0 < value [ d ]) → r < d → w < B →
+    let current = r * B + w in
+    (current < 2 ^ 64) × R.Word [ d ] hd pos (B * value [ r ] + w) 0
+direct d r w hd pos hr hw =
+    let current = r * B + w in
+    let q = current / d in
+    let t = current % d in
+    let h = W.word-step d r w (omega only pos) hd.0 hr hw in
+    let e : value [ d ] ≡ d = omega in
+    (h.0, (q, [ t ], 0, ((omega only (h.2, hd.0), tt), refl), h.1,
+     omega only (e, h.2), omega only (ap (◌* q) e, h.3, N.mul_comm r B), omega))
+
+pub word-step : (ds : List ℕ) (hd : Words ds) (pos : 0 < value ds) →
+    (rs : List ℕ) (w : ℕ) → Fits ds rs → value rs < value ds → w < B →
+    R.Word ds hd pos (B * value rs + w) 0
+word-step [] h pos rs w hr small hw = absurd omega
+word-step [ d ] h pos [] w hr small hw = absurd (omega only hr.1)
+word-step [ d ] h pos [ r ] w hr small hw =
+    (direct d r w h pos (omega only small) hw).1
+word-step [ d ] h pos (r ∷ x ∷ rs) w hr small hw = absurd (omega only hr.1)
+word-step (d ∷ e ∷ ds) h pos rs w hr small hw =
+    R.word-step (d ∷ e ∷ ds) h pos rs w hr small hw
+
+
+-- Use the already checked subtraction loop, including its estimate,
+-- borrow and carry proofs. Its count bound is charged on every word.
+abbrev pub Result : List ℕ → List ℕ → ℕ → Type 0
+Result xs ds k = (qs : List ℕ) × (rs : List ℕ) × (count : ℕ) ×
+    State xs ds 0 qs rs × (count ≤ k * (B - 1))
+
+pub scan : (xs ds : List ℕ) → Words xs → Words ds → 0 < value ds →
+    (k : ℕ) (qs rs : List ℕ) → State xs ds k qs rs → Result xs ds k
+scan xs ds hx hd pos zero qs rs h = (qs, rs, 0, h, omega)
+scan xs ds hx hd pos (suc i) qs rs h =
+    let word = get_or xs i 0 in
+    let in-range = subst Words (drop-eq-get_or-cons xs i 0 h.0) (cut i xs hx).1 in
+    let z = word-step ds hd pos rs word h.3 h.4 in-range.0 in
+    let next = advance xs ds qs rs i z.0 z.1 h z.4 z.3 z.5 z.6 in
+    let ih = scan xs ds hx hd pos i (set qs i z.0) z.1 next in
+    (ih.0, ih.1, z.2 + ih.2, ih.3, omega only (ih.4, z.4, z.7, N.suc-mul i (B - 1)))
+
+pub divide : (xs ds scratch : List ℕ) (r : ℕ) → Words xs → Words ds →
+    Shape xs ds (length scratch) r → Result xs ds (pending (length xs) (length ds))
+divide xs ds scratch r hx hd h =
+    let k = pending (length xs) (length ds) in
+    let pos : 0 < value ds = omega only (h.1.1, R.positive (length ds - 1)) in
+    scan xs ds hx hd pos k (clear scratch k) (seed xs k (length ds))
+        (initialize xs ds scratch r hx h)
+
+-- This is also the host guard. It accepts a candidate pair iff both
+-- magnitudes are correct, including a nonzero remainder.
+pub replay : (n d q r : ℕ) → 0 < d →
+    ((r < d) × (q * d + r ≡ n)) ↔ ((q ≡ n / d) × (r ≡ n % d))
+replay n d q r pos =
+    ((λ h.
+       let e = sym h.1 ∙ ap (◌+ r) (N.mul_comm q d) in
+       (sym (ap (◌/ d) e ∙ N.mul-add-div pos q r
+           ∙ ap (q +◌) (N.div-eq_of_lt h.0) ∙ N.add-zero q),
+        sym (ap (◌% d) e ∙ N.mul-add-mod_self_left d q r ∙ N.mod-eq_of_lt h.0))),
+     λ h. (omega only (h.1, N.mod-lt n pos),
+           ap (◌+ r) (N.mul_comm q d) ∙ ap₂ (λ s t. d * s + t) h.0 h.1 ∙ N.div-add-mod n d))
+
+pub unsigned : (xs ds : List ℕ) (k : ℕ) (out : Result xs ds k) →
+    let q = value out.0 in
+    let r = value out.1 in
+    let n = value xs in
+    let d = value ds in
+    Fits xs out.0 × Fits ds out.1 × (r < d) × (q ≡ n / d) × (r ≡ n % d)
+unsigned xs ds k out =
+    let h = out.3 in
+    let e = (replay (value xs) (value ds) (value out.0) (value out.1)
+        (omega only h.4)).0 (h.4, ap (◌+ value out.1) (N.mul_comm _ _) ∙ h.5) in
+    ((h.2, h.1), h.3, h.4, e.0, e.1)
+
+-- In specs.sweep, both q and x include all k stale low digits.
+-- Expanding value as low + power * suffix cancels them on both sides.
+pub split : (xs : List ℕ) (i : ℕ) → i ≤ length xs →
+    value xs ≡ D.low xs i + B ^ i * value (drop i xs)
+split xs i fit =
+    let lo = take i xs in
+    let hi = drop i xs in
+    let p = E.space-power lo ∙ ap (B ^◌) (length-take_of_le i xs fit) in
+    ap value (sym (take-append-drop i xs)) ∙ D.value-append lo hi
+        ∙ ap₂ ◌+◌ (sym (D.low-take xs i fit)) (ap (◌* value hi) p)
+
+pub power : (i : ℕ) → D.power i ≡ B ^ i
+power zero = refl
+power (suc i) = ap (◌* B) (power i) ∙ sym (N.pow-suc B i)
+
+pub low-value : (xs : List ℕ) → D.low xs (length xs) ≡ value xs
+low-value xs = D.low-take xs _ omega ∙ ap value (take-length xs)
+
+pub sweep-iff : (xs qs ds rs : List ℕ) (k : ℕ) → k ≤ length xs → k ≤ length qs →
+    (value xs + value ds * D.low qs k ≡
+        D.low xs k + D.power k * value rs + value ds * value qs)
+    ↔ (value ds * value (drop k qs) + value rs ≡ value (drop k xs))
+sweep-iff xs qs ds rs k valid fit =
+    let d = value ds in
+    let p = B ^ k in
+    let u = value (drop k xs) in
+    let v = value (drop k qs) in
+    let r = value rs in
+    let a = split xs k valid in
+    let b = ap (d *◌) (split qs k fit) ∙ N.mul-add d (D.low qs k) (p * v)
+          ∙ ap (d * D.low qs k +◌) (N.mul_left_comm d p v) in
+    let c = N.mul-add p (d * v) r in
+    let e = ap (◌* r) (power k) in
+    ((λ h. N.eq_of_mul-eq-mul_left p (R.positive k) _ _ (omega only (a, b, c, e, h))),
+     λ h. omega only (a, b, c, e, ap (p *◌) h))
+
+pub seed-contract : (xs : List ℕ) (k m : ℕ) → Words xs → k ≤ length xs → length xs < k + m →
+    let rs = seed xs k m in
+    (value rs < D.power (m - 1)) × (value xs ≡ D.low xs k + D.power k * value rs)
+seed-contract xs k m hx fit enough =
+    let hi = drop k xs in
+    let pad = zeros (m - length hi) in
+    let v = D.value-append hi pad
+          ∙ ap (λ t. value hi + space hi * t) (empty (m - length hi)).2
+          ∙ ap (value hi +◌) (N.mul-zero _) ∙ N.add-zero _ in
+    let len : length hi ≤ m - 1 = omega only (length-drop k xs, enough) in
+    (omega only (v, room hi (cut k xs hx).1, E.space-power hi,
+        N.pow-le-pow_right {n = B} omega len, power (m - 1)),
+     split xs k fit ∙ ap (D.low xs k +◌) (ap₂ ◌*◌ (sym (power k)) (sym v)))
+
+pub clear-contract : (qs : List ℕ) (k : ℕ) → k ≤ length qs →
+    value (clear qs k) ≡ D.low (clear qs k) k
+clear-contract qs k fit =
+    let high = zeros (length qs - k) in
+    let z = empty (length qs - k) in
+    let e = ap value (suffix qs k high fit) ∙ z.2 in
+    let bound : k ≤ length (clear qs k) = omega only (length-append (take k qs) high,
+        length-take_of_le k qs fit) in
+    split (clear qs k) k bound ∙ ap (D.low (clear qs k) k +◌)
+        (ap (B ^ k *◌) e ∙ N.mul-zero _) ∙ N.add-zero _
+
+-- Padded reads in seed and zero_tail writes. This also covers the
+-- final explicit zero of seed when every source limb has been consumed.
+at-zero : (n i : ℕ) → get_or (zeros n) i 0 ≡ 0
+at-zero zero i = refl
+at-zero (suc n) zero = refl
+at-zero (suc n) (suc i) = at-zero n i
+
+pub seed-index : (xs : List ℕ) (k m i : ℕ) →
+    get_or (seed xs k m) i 0 ≡ get_or xs (k + i) 0
+seed-index xs k m i =
+    let hi = drop k xs in
+    let n = m - length hi in
+    let z = zeros n in
+    elim (dec_lt i (length hi)) [
+      yes small ↦ get_or-append hi z 0 i small ∙ get_or-drop k xs i 0
+    | no big ↦ get_or-append_right hi z 0 i omega ∙ at-zero n _
+            ∙ sym (get_or-eq_default xs 0 (omega only (length-drop k xs, big))) ]
+
+pub seed-top : (xs : List ℕ) (k m : ℕ) → length xs < k + m →
+    get_or (seed xs k m) (m - 1) 0 ≡ 0
+seed-top xs k m h = seed-index xs k m (m - 1) ∙ get_or-eq_default xs 0 omega
+
+pub clear-index : (qs : List ℕ) (k i : ℕ) → k ≤ length qs →
+    (i < k → get_or (clear qs k) i 0 ≡ get_or qs i 0) ×
+    (k ≤ i → get_or (clear qs k) i 0 ≡ 0)
+clear-index qs k i fit =
+    let lo = take k qs in
+    let n = length qs - k in
+    let hi = zeros n in
+    let len = length-take_of_le k qs fit in
+    ((λ lt. get_or-append lo hi 0 i omega ∙ get_or-take k qs i 0 lt),
+     λ ge. get_or-append_right lo hi 0 i omega ∙ at-zero n _)
+
+-- A full-width write admits the lower part of every split as an
+-- unsigned bit slice. In particular k=2 and k=32 give the 64-bit
+-- stores and 1024-bit chunks without any rounding.
+pub bits : (i : ℕ) → 2 ^ (32 * i) ≡ B ^ i
+bits zero = refl
+bits (suc i) = ap (2 ^◌) (N.mul-suc 32 i) ∙ N.pow-add 2 (32 * i) 32
+    ∙ ap (◌* B) (bits i) ∙ sym (N.pow-suc B i)
+
+pub chunks : (xs : List ℕ) (i : ℕ) → Words xs → i ≤ length xs →
+    let p = 2 ^ (32 * i) in
+    (value (drop i xs) ≡ value xs / p) × (value (take i xs) ≡ value xs % p)
+chunks xs i h valid =
+    let p = 2 ^ (32 * i) in
+    let top = value (drop i xs) in
+    let low = value (take i xs) in
+    let l = length-take_of_le i xs valid in
+    let fit : low < p = omega only (room (take i xs) (cut i xs h).0,
+        E.space-power (take i xs), ap (B ^◌) l, bits i) in
+    let e = split xs i valid ∙ ap₂ ◌+◌ (D.low-take xs i valid) (ap (◌* top) (sym (bits i))) in
+    (replay (value xs) p top low (omega only fit)).0
+        (fit, omega only (e, N.mul_comm top p))
+
+-- OR is addition only because the low block occupies fewer than
+-- 2^(32*width) units. The split is valid at any whole word boundary.
+pub join-law : (xs ys : List ℕ) → Words xs →
+    bit_or (value ys * 2 ^ (32 * length xs)) (value xs) ≡ value (xs ++ ys)
+join-law xs ys h =
+    let p = 2 ^ (32 * length xs) in
+    let e = bits (length xs) ∙ sym (E.space-power xs) in
+    mul-two-pow-bit_or (32 * length xs) (value ys) (value xs)
+         (omega only (room xs h, e))
+       ∙ (omega only (N.mul_comm (value ys) p, ap (◌* value ys) e))
+       ∙ sym (D.value-append xs ys)
+
+abbrev pub leaf : List ℕ → ℕ
+leaf [] = 0
+leaf (x ∷ []) = x
+leaf (x ∷ y ∷ xs) = bit_or (leaf xs * 2 ^ 64) (x + B * y)
+
+pub pairs : (xs : List ℕ) → Words xs → leaf xs ≡ value xs
+pairs [] h = refl
+pairs (x ∷ []) h = omega
+pairs (x ∷ y ∷ xs) h =
+    let eq : x + B * y ≡ value [ x, y ] = omega in
+    ap₂ bit_or (ap (◌* 2 ^ 64) (pairs xs h.1.1)) eq
+        ∙ join-law [ x, y ] xs (h.0, (h.1.0, tt))
+
+-- (words >> 1) & ~1 is the even split 2*floor(words/4).
+pub cut-width : (n : ℕ) → 36 < n →
+    (0 < 2 * (n / 4)) × (2 * (n / 4) < n) ×
+    (2 * (n / 4) ≡ n / 2 - (n / 2) % 2)
+cut-width n large = (omega, omega, omega)
+
+pub tree : (fuel : ℕ) (xs : List ℕ) → Words xs → length xs ≤ fuel →
+    (v : ℕ) × (v ≡ value xs)
+tree zero xs h bound = (leaf xs, pairs xs h)
+tree (suc fuel) xs h bound =
+    elim (dec_lt 36 (length xs)) [
+      no small ↦ (leaf xs, pairs xs h)
+    | yes large ↦
+       let k = 2 * (length xs / 4) in
+       let ok = cut-width (length xs) large in
+       let lo = take k xs in
+       let hi = drop k xs in
+       let len = length-take_of_le k xs (omega only ok.1) in
+       let w = cut k xs h in
+       let a = tree fuel hi w.1 (omega only (length-drop k xs, ok.0, bound)) in
+       let b = tree fuel lo w.0 (omega only (len, ok.1, bound)) in
+       (bit_or (a.0 * 2 ^ (32 * k)) b.0,
+         ap₂ bit_or (ap₂ ◌*◌ a.1 (ap (λ t. 2 ^ (32 * t)) (sym len))) b.1
+           ∙ join-law lo hi w.0 ∙ ap value (take-append-drop k xs)) ]
+
+pub read : (xs : List ℕ) → Words xs → (v : ℕ) × (v ≡ value xs)
+read xs h =
+    let k = R.trim xs (length xs) in
+    let t = R.trim-law xs (length xs) in
+    let z = tree k (take k xs) (cut k xs h).0 (omega only (length-take_of_le k xs t.0)) in
+    (z.0, z.1 ∙ sym (D.low-take xs k t.0) ∙ t.1 ∙ low-value xs)
+
+-- The host writes one limb for zero. Every nonzero magnitude is
+-- represented with its highest nonzero limb present and no spare limbs.
+abbrev pub Canonical : ℕ → List ℕ → Type 0
+Canonical n xs =
+    Words xs × (value xs ≡ n) × (0 < length xs) × (length xs ≤ 512) ×
+    (n ≡ 0 → xs ≡ [ 0 ]) × (0 < n → 0 < get_or xs (length xs - 1) 0)
+
+abbrev pack : ℕ → ℕ → List ℕ
+pack zero n = []
+pack (suc k) n = n % B ∷ pack k (n / B)
+
+packed : (k n : ℕ) → n < B ^ k →
+    Words (pack k n) × (length (pack k n) ≡ k) × (value (pack k n) ≡ n)
+packed zero n small = (tt, refl, omega)
+packed (suc k) n small =
+    let p = subst (λ v. n < v) (N.pow-suc B k) small in
+    let h = packed k (n / B) ((N.div-lt_iff_lt-mul {k = B} omega).1 p) in
+    ((N.mod-lt n omega, h.0), ap suc h.1,
+        ap (λ t. n % B + B * t) h.2 ∙ N.add_comm _ _ ∙ N.div-add-mod n B)
+
+normalize : (n : ℕ) (xs : List ℕ) → Words xs → value xs ≡ n → length xs ≤ 512 →
+    0 < n → (ys : List ℕ) × Canonical n ys
+normalize n xs h v bound pos =
+    let k = R.trim xs (length xs) in
+    let z = R.trim-law xs (length xs) in
+    let e = z.1 ∙ low-value xs ∙ v in
+    let nonzero : ¬ (k ≡ 0) = λ eq.
+        let b = sym (ap (D.low xs) eq) ∙ e in omega only (b, pos) in
+    let size : 0 < k = omega only nonzero in
+    let l = length-take_of_le k xs z.0 in
+    let t : 0 < get_or (take k xs) (k - 1) 0 =
+        omega only (get_or-take k xs (k - 1) 0 (omega only size), z.2 size) in
+    (take k xs, ((cut k xs h).0, sym (D.low-take xs k z.0) ∙ e, omega only (size, l),
+       omega only (bound, l, z.0), (λ eq. absurd (omega only (eq, pos))),
+       λ _. subst (λ j. 0 < get_or (take k xs) (j - 1) 0) (sym l) t))
+
+pub bound : (xs : List ℕ) → Words xs → length xs ≤ 512 → value xs < 2 ^ 16384
+bound xs h width =
+    omega only (room xs h, E.space-power xs, N.pow-le-pow_right {n = B} omega width)
+
+pub budget : (n : ℕ) → (n < 2 ^ 16384) ↔ ((xs : List ℕ) × Canonical n xs)
+budget zero = ((λ _. ([ 0 ], ((omega, tt), refl, omega, omega, (λ _. refl),
+    λ h. absurd omega))), λ _. omega)
+budget (suc n) =
+    ((λ small. let x = packed 512 (suc n) small in
+        normalize (suc n) (pack 512 (suc n)) x.0 x.2 (omega only x.1) omega),
+     λ z. omega only (bound z.0 z.1.0 z.1.3, z.1.1))
+
+pub wide : (n : ℕ) (xs : List ℕ) → Canonical n xs →
+    (length xs ≡ 512) ↔ (2 ^ 16352 ≤ n)
+wide n xs h =
+    ((λ size.
+        let shape : 0 < n = elim (dec_lt 0 n) [
+            yes pos ↦ pos
+          | no small ↦ absurd (omega only (size, ap length (h.4 (omega only small)))) ] in
+        let e = (full xs h.0 h.2).0 (h.5 shape) in
+        omega only (e, h.1, ap (λ k. B ^ (k - 1)) size)),
+     λ large.
+        let bad : length xs ≤ 511 → ⊥ = λ le.
+            omega only (large, room xs h.0, E.space-power xs, h.1,
+                        N.pow-le-pow_right {n = B} omega le) in
+        omega only (bad, h.3))
+
+pub host-shape : (n d : ℕ) (xs ds : List ℕ) → Canonical n xs → Canonical d ds →
+    (accept xs ds (length xs) (length ds) ≡ true) ↔ (0 < d)
+host-shape n d xs ds hx hd =
+    let h = rattle-iff xs ds (length xs) (length ds) hd.0 in
+    ((λ ok. omega only ((h.0 ok).1.1, R.positive (length ds - 1), hd.1)),
+     λ pos. h.1 ((hx.2, (hx.3, refl)), ((hd.2, (hd.3, refl)),
+                                        (full ds hd.0 hd.2).0 (hd.5 pos))))
+
+mag : (a : Bool) (n : ℕ) → Z.nat_abs (signed a n) ≡ n
+mag false n = Z.nat_abs-of_nat n
+mag true n = Z.nat_abs-neg _ ∙ Z.nat_abs-of_nat n
+
+flags : (a b : Bool) (q : ℕ) → M.quotient a b q ≡ signed (opposite a b) q
+flags false false q = refl
+flags false true q = refl
+flags true false q = refl
+flags true true q = refl
+
+pub sign-limit : (a : Bool) (n : ℕ) →
+    let top = Z.of_nat (2 ^ 16384) in
+    (Z.neg top Z.< signed a n) × (signed a n Z.< top) ↔ (n < 2 ^ 16384)
+sign-limit false n = ((λ h. omega Z.linear), λ h. (omega Z.linear, omega Z.linear))
+sign-limit true n = ((λ h. omega Z.linear), λ h. (omega Z.linear, omega Z.linear))
+
+-- A competing signed quotient may have either sign. Its remainder
+-- must have the dividend sign (or be zero) and magnitude below |d|.
+same-side : (a : Bool) (r t d : ℕ) → r < d → t < d →
+    Z.nat_abs (signed a r Z.- signed a t) < d
+same-side false r t d u v = omega Z.linear
+same-side true r t d u v = omega Z.linear
+
+pub unique : (a b : Bool) (n d r t : ℕ) (q z : Z.ℤ) →
+    r < d → t < d →
+    signed b d Z.* q Z.+ signed a r ≡ signed a n →
+    signed b d Z.* z Z.+ signed a t ≡ signed a n →
+    (z ≡ q) × (t ≡ r)
+unique a b n d r t q z hr ht eq other =
+    let delta = z Z.- q in
+    let y = signed b d in
+    let e : y Z.* delta ≡ signed a r Z.- signed a t =
+        Z.mul-sub y z q ∙ (omega Z.linear) in
+    let p = ap (◌* Z.nat_abs delta) (sym (mag b d))
+          ∙ sym (Z.nat_abs-mul y delta) ∙ ap Z.nat_abs e in
+    let bad : 0 < Z.nat_abs delta → ⊥ = λ nz.
+         omega only (p, same-side a r t d hr ht, N.le-mul_of_pos_right d nz) in
+    let same : z ≡ q = Z.eq_of_sub-eq-zero
+       (Z.eq-zero_of_nat_abs-eq-zero (omega only bad)) in
+    let last : signed a t ≡ signed a r = Z.add_left_cancel (y Z.* q)
+       (ap (λ u. y Z.* u Z.+ signed a t) (sym same) ∙ other ∙ sym eq) in
+    (same, sym (mag a t) ∙ ap Z.nat_abs last ∙ mag a r)
+
+abbrev pub SignedResult : Bool → Bool → ℕ → ℕ → ℕ → ℕ → Type 0
+SignedResult a b n d q r =
+    let u = signed (opposite a b) q in
+    let v = signed a r in
+    let y = signed b d in
+    (r < d) × (q * d + r ≡ n) ×
+    (u ≡ signed (opposite a b) (n / d)) × (v ≡ signed a (n % d)) ×
+    (y Z.* u Z.+ v ≡ signed a n) × (Z.nat_abs v < Z.nat_abs y) ×
+    ((z : Z.ℤ) (t : ℕ) → t < d → y Z.* z Z.+ signed a t ≡ signed a n →
+        (z ≡ u) × (t ≡ r))
+
+-- A successful replay determines the truncating pair uniquely. A
+-- nonzero remainder is a valid result, even for two negative operands.
+pub signed-replay : (a b : Bool) (n d q r : ℕ) → r < d → q * d + r ≡ n →
+    SignedResult a b n d q r
+signed-replay a b n d q r small eq =
+    let h = (replay n d q r (omega only small)).0 (small, eq) in
+    let cert = E.signed a b n d q r h.0 h.1 small in
+    let u = signed (opposite a b) q in
+    let identity = ap (λ z. signed b d Z.* z Z.+ signed a r)
+        (sym (flags a b q)) ∙ cert.0 in
+    (small, eq, ap (signed (opposite a b)) h.0, ap (signed a) h.1,
+     identity, cert.1, λ z t ht other. unique a b n d r t u z small ht identity other)
+
+-- The exact-only caller may discard a nonzero remainder. Conversely
+-- no signed integral quotient can exist in that case.
+pub exact : (a b : Bool) (n d q r : ℕ) → SignedResult a b n d q r →
+    (r ≡ 0) ↔ ((z : Z.ℤ) × (signed b d Z.* z ≡ signed a n))
+exact a b n d q r h =
+    let u = signed (opposite a b) q in
+    let zero-sign = Z.eq-zero_of_nat_abs-eq-zero (mag a 0) in
+    ((λ e.
+       let p = signed b d Z.* u in
+       (u, sym (Z.add-zero p) ∙ ap (λ z. p Z.+ z) (sym (ap (signed a) e ∙ zero-sign))
+         ∙ h.4)),
+     λ v. sym (h.6 v.0 0 (omega only h.0)
+       (ap (λ z. signed b d Z.* v.0 Z.+ z) zero-sign ∙ Z.add-zero _ ∙ v.1)).1)
+
+pub publish : (a b : Bool) (n d : ℕ) (xs ds : List ℕ) (k : ℕ) (out : Result xs ds k) →
+    value xs ≡ n → value ds ≡ d →
+    let q = (read out.0 out.3.2).0 in
+    let r = (read out.1 out.3.3.0).0 in
+    SignedResult a b n d q r
+publish a b n d xs ds k out hx hd =
+    let q = read out.0 out.3.2 in
+    let r = read out.1 out.3.3.0 in
+    let h = out.3 in
+    let eq = ap₂ ◌+◌ (ap₂ ◌*◌ q.1 (sym hd) ∙ N.mul_comm _ _) r.1 ∙ h.5 ∙ hx in
+    signed-replay a b n d q.0 r.0 (omega only (r.1, hd, h.4)) eq
+
+-- Connect the canonical inputs, arbitrary scratch, descending sweep,
+-- balanced read-back, host identity guard and both sign bits. The count
+-- bounds all inner subtraction trials as well as the outer word count.
+pub div-limbs : (a b : Bool) (n d : ℕ) (xs ds scratch : List ℕ) →
+    Canonical n xs → Canonical d ds → 0 < d → length scratch ≡ length xs →
+    let k = pending (length xs) (length ds) in
+    (out : Result xs ds k) × (k ≤ 512) × (out.2 < 2 ^ 41) ×
+    (value out.0 < 2 ^ 16384) × (value out.1 < 2 ^ 16384) ×
+    SignedResult a b n d (read out.0 out.3.2).0 (read out.1 out.3.3.0).0
+div-limbs a b n d xs ds scratch hx hd pos size =
+    let k = pending (length xs) (length ds) in
+    let shape : Shape xs ds (length scratch) (length ds) =
+        ((hx.2, (hx.3, size)), ((hd.2, (hd.3, refl)), (full ds hd.0 hd.2).0 (hd.5 pos))) in
+    let out = divide xs ds scratch (length ds) hx.0 hd.0 shape in
+    let slots : k ≤ 512 = omega only (hx.3, (indices _ _ hx.2 hx.3 hd.2 hd.3).0) in
+    (out, slots, omega only (out.4, slots),
+     bound out.0 out.3.2 (omega only (hx.3, out.3.1)),
+     bound out.1 out.3.3.0 (omega only (hd.3, out.3.3.1)),
+     publish a b n d xs ds k out hx.1 hd.1)
+
+-- Once both signed width checks and d != 0 hold, there exist valid
+-- slices and a correct answer with at most 512 words in each slice.
+pub complete : (a b : Bool) (n d : ℕ) → n < 2 ^ 16384 → d < 2 ^ 16384 → 0 < d →
+    (xs : List ℕ) × (ds : List ℕ) × Canonical n xs × Canonical d ds ×
+    (accept xs ds (length xs) (length ds) ≡ true) ×
+    ((q : ℕ) × (r : ℕ) × (q < 2 ^ 16384) × (r < 2 ^ 16384) × SignedResult a b n d q r)
+complete a b n d hn hd pos =
+    let x = (budget n).0 hn in
+    let y = (budget d).0 hd in
+    let z = div-limbs a b n d x.0 y.0 x.0 x.1 y.1 pos refl in
+    let q = read z.0.0 z.0.3.2 in
+    let r = read z.0.1 z.0.3.3.0 in
+    (x.0, y.0, x.1, y.1, (host-shape n d x.0 y.0 x.1 y.1).1 pos,
+     (q.0, r.0, omega only (z.3, q.1), omega only (z.4, r.1), z.5))
+
+-- A canonical input makes the host branch thresholds exact. Thus
+-- writeShort cannot perform a 64-bit store into one free u32 slot.
+pub threshold : (n i : ℕ) (xs : List ℕ) → Canonical n xs → 0 < i →
+    (B ^ i ≤ n) ↔ (i < length xs)
+threshold n i xs h pos =
+    ((λ high. let bad : length xs ≤ i → ⊥ = λ le.
+        omega only (room xs h.0, E.space-power xs, h.1, high,
+                    N.pow-le-pow_right {n = B} omega le) in
+       omega only bad),
+     λ long.
+       let nz : 0 < n = elim (dec_lt 0 n) [
+          yes p ↦ p
+        | no z ↦ absurd (omega only (ap length (h.4 (omega only z)), long, pos)) ] in
+       let le : i ≤ length xs - 1 = omega only long in
+       omega only ((full xs h.0 h.2).0 (h.5 nz), h.1,
+           N.pow-le-pow_right {n = B} omega le))
+
+pub next-chunk : (n i : ℕ) (xs : List ℕ) → Canonical n xs → 0 < i → i < length xs →
+    let p = 2 ^ (32 * i) in
+    (value (take i xs) ≡ n % p) × (0 < n / p) × Canonical (n / p) (drop i xs)
+next-chunk n i xs h pos more =
+    let p = 2 ^ (32 * i) in
+    let hi = drop i xs in
+    let e = chunks xs i h.0 (omega only more) in
+    let high : p ≤ n = omega only (bits i, (threshold n i xs h pos).1 more) in
+    let pp : 0 < p = omega only (bits i, R.positive i) in
+    let bad : n / p < 1 → ⊥ = λ lt.
+        omega only ((N.div-lt_iff_lt-mul pp).0 lt, N.one-mul p, high) in
+    let nz : 0 < n / p = omega only bad in
+    let len = length-drop i xs in
+    let top = get_or-drop i xs (length hi - 1) 0 ∙
+        ap (λ t. get_or xs t 0) (show-last (length xs) i (length hi) more len) in
+    (e.1 ∙ ap (◌% p) h.1, nz,
+     ((cut i xs h.0).1, e.0 ∙ ap (◌/ p) h.1,
+      omega only (len, more), omega only (len, h.3),
+      (λ zero. absurd (omega only (zero, nz))),
+      λ _. omega only (top, h.5 (omega only (high, bits i, R.positive i)))))
+  where
+    show-last : (x k l : ℕ) → k < x → l ≡ x - k → k + (l - 1) ≡ x - 1
+    show-last x k l m e = omega
+
+-- One full block records all 16 DataView stores. Each 64-bit
+-- little-endian chunk is a pair of limbs, including zero pairs.
+pub block : (n : ℕ) (xs : List ℕ) → Words xs → length xs ≡ 32 → value xs ≡ n →
+    (j : ℕ) → j < 16 →
+    (length (take 2 (drop (2 * j) xs)) ≡ 2) ×
+    (value (take 2 (drop (2 * j) xs)) ≡ n / 2 ^ (64 * j) % 2 ^ 64)
+block n xs h size v j small =
+    let k = 2 * j in
+    let hi = drop k xs in
+    let len : 2 ≤ length hi = omega only (size, small, length-drop k xs) in
+    let p = (chunks xs k h (omega only (size, small))).0 in
+    let times : 32 * k ≡ 64 * j = omega in
+    let q = p ∙ ap₂ ◌/◌ v (ap (2 ^◌) times) in
+    (length-take_of_le 2 hi len, (chunks hi 2 (cut k xs h).1 len).1
+       ∙ ap (◌% 2 ^ 64) q)
+
+-- A trace follows writeMagnitude until its value drops below 2^2048,
+-- then writeShort until it emits the final pair or the final u32.
+pub data Stores : ℕ → List ℕ → Type 0 where
+  last : (n : ℕ) (xs : List ℕ) → n < B → length xs ≡ 1 → value xs ≡ n → Stores n xs
+  pair : (n : ℕ) (xs : List ℕ) → B ≤ n → n < 2 ^ 64 → length xs ≡ 2 →
+      value xs ≡ n → Stores n xs
+  pairs-left : (n : ℕ) (xs : List ℕ) → 2 ^ 64 ≤ n → n < 2 ^ 2048 →
+      value (take 2 xs) ≡ n % 2 ^ 64 → Stores (n / 2 ^ 64) (drop 2 xs) → Stores n xs
+  block-left : (n : ℕ) (xs : List ℕ) → 2 ^ 2048 ≤ n →
+      value (take 32 xs) ≡ n % 2 ^ 1024 → Stores (n / 2 ^ 1024) (drop 32 xs) → Stores n xs
+
+pub stores : (fuel n : ℕ) (xs : List ℕ) → Canonical n xs → length xs ≤ fuel → Stores n xs
+stores zero n xs h size = absurd (omega only (h.2, size))
+stores (suc fuel) n xs h size =
+    elim (dec_le (2 ^ 2048) n) [
+      yes large ↦
+        let plenty = (threshold n 64 xs h omega).0 large in
+        let z = next-chunk n 32 xs h omega (omega only plenty) in
+        block-left n xs large z.0
+            (stores fuel _ (drop 32 xs) z.2 (omega only (size, length-drop 32 xs)))
+    | no small ↦ elim (dec_le (2 ^ 64) n) [
+       yes more ↦
+          let fit = (threshold n 2 xs h omega).0 more in
+          let z = next-chunk n 2 xs h omega fit in
+          pairs-left n xs more (omega only small) z.0
+            (stores fuel _ (drop 2 xs) z.2 (omega only (size, length-drop 2 xs)))
+     | no end ↦
+          let short : ¬ (2 < length xs) = λ lt. end ((threshold n 2 xs h omega).1 lt) in
+          elim (dec_le B n) [
+            yes two ↦ pair n xs two (omega only end)
+                 (omega only (short, (threshold n 1 xs h omega).0 two)) h.1
+          | no one ↦
+             let stop : ¬ (1 < length xs) = λ lt. one ((threshold n 1 xs h omega).1 lt) in
+             last n xs (omega only one) (omega only (stop, h.2)) h.1 ] ] ]
+
+pub workspace : (n m : ℕ) → n ≤ 512 → m ≤ 512 →
+    (4 * n ≤ 2048) × (2048 + 4 * n ≤ 4096) × (4096 + 4 * m ≤ 6144) ×
+    (6144 + 4 * m ≤ 8192) ×
+    ((i : ℕ) → i + 2 ≤ n → 4 * i + 8 ≤ 2048) ×
+    ((i : ℕ) → i + 2 ≤ m → 4096 + 4 * i + 8 ≤ 6144)
+workspace n m left right = (omega, omega, omega, omega, (λ i h. omega), λ i h. omega)
+
+-- Both strict host limits include zero. The explicit d != 0 guard
+-- turns the normalized divisor condition into an equivalence.
+pub host : (a b : Bool) (n d : ℕ) →
+    let top = Z.of_nat (2 ^ 16384) in
+    ((Z.neg top Z.< signed a n) × (signed a n Z.< top) ×
+     (Z.neg top Z.< signed b d) × (signed b d Z.< top) × (0 < d)) ↔
+    ((xs : List ℕ) × (ds : List ℕ) × Canonical n xs × Canonical d ds ×
+      Stores n xs × Stores d ds × (accept xs ds (length xs) (length ds) ≡ true) ×
+      ((q : ℕ) × (r : ℕ) × (q < 2 ^ 16384) × (r < 2 ^ 16384) × SignedResult a b n d q r))
+host a b n d =
+    let x = sign-limit a n in
+    let y = sign-limit b d in
+    ((λ h. let z = complete a b n d (x.0 (h.0, h.1)) (y.0 (h.2, h.3)) h.4 in
+      (z.0, z.1, z.2, z.3, stores 512 n z.0 z.2 z.2.3, stores 512 d z.1 z.3 z.3.3, z.4, z.5)),
+     λ h.
+       let u = x.1 ((budget n).1 (h.0, h.2)) in
+       let v = y.1 ((budget d).1 (h.1, h.3)) in
+       (u.0, u.1, v.0, v.1, (host-shape n d h.0 h.1 h.2 h.3).0 h.6))
+
+pub examples :
+    (pending 512 512 ≡ 1) × (pending 1 512 ≡ 0) × (pending 512 1 ≡ 512) ×
+    (seed [ 3, 2 ] 1 2 ≡ [ 2, 0 ]) × (clear [ 9, 9 ] 1 ≡ [ 9, 0 ]) ×
+    (set (clear [ 9, 9 ] 1) 0 2 ≡ [ 2, 0 ]) × (seed [ 8 ] 0 2 ≡ [ 8, 0 ]) ×
+    (accept [ 3, 2 ] [ 1, 1 ] 2 2 ≡ true) × (accept [ 1, 0 ] [ 1, 0 ] 2 2 ≡ false) ×
+    (accept [ 0 ] [ 1 ] 0 1 ≡ false) × (accept [ 0 ] [ 1 ] 1 0 ≡ false) ×
+    (leaf [ 4294967295, 4294967295, 1 ] ≡ 36893488147419103231)
+unfolding decide and dec_lt dec_le ℕ_discrete
+examples = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)

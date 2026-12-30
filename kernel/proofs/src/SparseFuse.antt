@@ -1,0 +1,121 @@
+-- Asymmetric factors in a sparse pivot step. A call to checkedLimbFuse
+-- subtracts the second product. It may decline independently on each cell.
+use Flow.SparseSchedule as S
+use Flow.LimbFuseRun as F
+use Flow.SparsePlan as P
+from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌≤◌
+use native.Nat as N
+use native.Int as Z
+from native.Int use ℤ, nat_abs, of_nat, ◌*◌ as ◌*ᶻ◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, true, false, not, ◌&&◌, ◌||◌
+from std.Option use Option
+from std.Logic use ◌↔◌, ◌⊎◌, inl, inr
+from std.Path use ◌≡◌
+
+abbrev pub Inside : ℕ → ℤ → Type 0
+Inside n x = (Z.neg (of_nat (2 ^ n)) Z.< x) × (x Z.< of_nat (2 ^ n))
+
+abbrev pub Narrow : ℤ → ℤ → Type 0
+Narrow x y = (Inside 255 x × Inside 16129 y) ⊎ (Inside 255 y × Inside 16129 x)
+
+pub bounded : (x y : ℤ) → Inside 255 x → Inside 16129 y → S.Fits (2 ^ 16384) (x *ᶻ y)
+bounded x y a b =
+    let p = (F.cutoff x (2 ^ 255)).1 a in
+    let q = (F.cutoff y (2 ^ 16129)).1 b in
+    let m = N.mul-le-mul_right {m = nat_abs x} {n = 2 ^ 255} (nat_abs y) (omega only p) in
+    let n = N.mul-lt-mul_of_pos_left {k = 2 ^ 255} q (omega only p) in
+    rw (Z.nat_abs-mul x y) (omega only (m,n,N.pow-add 2 255 16129))
+
+pub product : (limit : ℕ) (x y : ℤ) → 2 ^ 16384 ≤ limit → Narrow x y → S.Fits limit (x *ᶻ y)
+product limit x y cap pair = elim pair [
+    inl a ↦ omega only (cap,bounded x y a.0 a.1)
+  | inr a ↦ rw (Z.mul_comm x y) (omega only (cap,bounded y x a.0 a.1)) ]
+
+-- The old half-width kernel keeps priority. Its refusal or a missing
+-- extension still permits the original product-by-product checks.
+abbrev pub Routed : ℕ → ℤ → ℤ → ℤ → ℤ → Type 0
+Routed limit u v x y = (2 ^ 16384 ≤ limit) × Narrow u x × Narrow v y × ¬ S.Fused limit u v x y
+
+-- The dispatcher tests for wide factors and nonzero arguments first.
+-- The following predicate is the part that guards product capacity.
+abbrev pub narrow : ℤ → ℤ → Bool
+narrow x y = (ltb (nat_abs x) (2 ^ 255) && ltb (nat_abs y) (2 ^ 16129)) ||
+             (ltb (nat_abs y) (2 ^ 255) && ltb (nat_abs x) (2 ^ 16129))
+
+abbrev pub gate : ℕ → ℤ → ℤ → ℤ → ℤ → Bool
+gate limit u v x y =
+    leb (2 ^ 16384) limit &&
+    not (ltb (nat_abs x) (2 ^ 8192) && ltb (nat_abs y) (2 ^ 8192) &&
+         ltb (nat_abs u) (2 ^ 8192) && ltb (nat_abs v) (2 ^ 8192)) &&
+    narrow u x && narrow v y
+
+pub priority : (limit : ℕ) (u v x y : ℤ) →
+    S.Fused limit u v x y → gate limit u v x y ≡ false
+priority limit u v x y half = grind only (half.1,half.2,half.3,half.4)
+
+pub narrow-bounds : (x y : ℤ) → narrow x y ≡ true → Narrow x y
+narrow-bounds x y pass =
+    let ok : (S.Fits (2 ^ 255) x × S.Fits (2 ^ 16129) y) ⊎
+             (S.Fits (2 ^ 255) y × S.Fits (2 ^ 16129) x) = grind only pass in
+    elim ok [
+        inl a ↦ inl ((F.cutoff x _).0 a.0,(F.cutoff y _).0 a.1)
+      | inr a ↦ inr ((F.cutoff y _).0 a.0,(F.cutoff x _).0 a.1) ]
+
+pub route : (limit : ℕ) (u v x y : ℤ) →
+    gate limit u v x y ≡ true → Routed limit u v x y
+route limit u v x y pass =
+    (grind only pass,narrow-bounds u x (grind only pass),narrow-bounds v y (grind only pass),
+     λ half. grind only (pass,priority limit u v x y half))
+
+pub products : (limit : ℕ) (u v x y : ℤ) → Routed limit u v x y → S.Products limit u v x y
+products limit u v x y h = (product limit u x h.0 h.1,product limit v y h.0 h.2)
+
+-- Match both the exact stored value and the original check of each
+-- separate product. Opposite signs may still overflow on subtraction.
+pub replay : (limit : ℕ) (u v x y : ℤ) (enabled live : Bool) (reply : Option F.Reply) →
+    Routed limit u v x y →
+    let r = F.run enabled live true u x v y reply in
+    (r ≡ S.combine u v x y) × (S.Fits limit r ↔ S.Check limit u v x y)
+replay limit u v x y enabled live reply h =
+    let eq : F.run enabled live true u x v y reply ≡ S.combine u v x y =
+        F.preserved enabled live true u x v y reply in
+    (eq,rw eq ((λ fit. (inr (products limit u v x y h),fit)),λ checked. checked.1))
+
+-- This is a necessary restriction, even when a huge cross-product
+-- cancels exactly against the other one.
+pub over : (limit : ℕ) (u v x y : ℤ) →
+    (limit ≤ nat_abs (u *ᶻ x)) ⊎ (limit ≤ nat_abs (v *ᶻ y)) → ¬ Routed limit u v x y
+over limit u v x y bad routed =
+    let p = products limit u v x y routed in
+    elim bad [ inl l ↦ omega only (l,p.0) | inr r ↦ omega only (r,p.1) ]
+
+-- The reply may differ between cells: the kernel can refuse, trap,
+-- return an invalid witness or be unavailable after a previous fault.
+abbrev pub Attempt : Type 0
+Attempt = Bool × Bool × Option F.Reply
+
+abbrev pub Checked : ℕ → ℤ → ℤ → ℤ → ℤ → Attempt → Type 0
+Checked limit u v x y a = S.Check limit u v x y ⊎
+    (gate limit u v x y ≡ true × S.Fits limit (F.run a.0 a.1 true u x v y a.2))
+
+pub checked : (limit : ℕ) (u v x y : ℤ) (a : Attempt) →
+    Checked limit u v x y a ↔ S.Check limit u v x y
+checked limit u v x y a =
+    ((λ h. elim h [
+        inl old ↦ old
+      | inr hit ↦ (replay limit u v x y a.0 a.1 a.2 (route limit u v x y hit.0)).1.0 hit.1 ]), inl)
+
+-- Quantify over the actual mask visits in one sparse job. The dense
+-- budget still checks both products and the difference for every column,
+-- including columns skipped because both terms are zero.
+pub budget : (limit n j : ℕ) (t : S.Job) (a : P.Matrix) (r : ℕ → ℕ → Attempt) →
+    S.Ready n j t a → 0 < limit →
+    ((i k : ℕ) → S.active n j t i ≡ true → S.visit n j t i k ≡ true →
+       Checked limit (t.u i) (t.v i) (S.swapped j t a i k) (a t.p k) (r i k)) ↔
+    S.DenseGuards limit n j t a
+budget limit n j t a r ready pos =
+    let original = S.budget limit n j t a ready pos in
+    let at = λ (i k : ℕ). checked limit (t.u i) (t.v i) (S.swapped j t a i k) (a t.p k) (r i k) in
+    ((λ sparse. original.0 (λ i k on hit. (at i k).0 (sparse i k on hit))),
+     λ dense i k on hit. (at i k).1 (original.1 dense i k on hit))

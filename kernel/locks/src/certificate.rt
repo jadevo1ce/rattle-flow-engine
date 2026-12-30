@@ -1,0 +1,142 @@
+use crate::{Scalar, finite};
+
+ghost { use Rattle.locks.specs.Certificate as C };
+ghost { from native.List use get_or };
+
+// Flag 1 marks a hard zero, flag 2 an unverified column, 3 both.
+// Test exact equality across *all* recipes, including hard zeros.
+type Scan = (bool, bool, bool);
+
+fn observe(s: Scan, first: Scalar, x: Scalar, flags: u8) -> Scan
+    ensures { result ≡ C.observe s first x flags }
+{
+    let used = x != 0.0;
+    let open = (flags == 0) | (flags == 2);
+    (s.0 & (first == x), s.1 | (used & open), s.2 | (used & (flags >= 2)))
+}
+
+fn scan(q: &[Scalar], flags: &[u8], first: Scalar) -> Scan
+    requires { length q.now ≡ length flags.now }
+    ensures { result ≡ C.scan q.now flags.now first (length q.now) }
+{
+    let mut state = (true, false, false);
+    let mut i = 0;
+    while i < q.len() {
+        state = observe(state, first, q[i], flags[i]);
+        i += 1;
+    }
+    state
+}
+
+type Acc = (bool, bool, Scalar);
+type Span = (u32, u32, u32);
+
+fn update(acc: Acc, found: Scan, first: Scalar, count: Scalar, fixed: bool) -> Acc
+    ensures { result ≡ C.update acc found first count fixed }
+{
+    let contributes = fixed & found.0 & (first != 0.0);
+    let known = acc.0 & (contributes | !found.1);
+    let tainted = acc.1 | found.2;
+    if contributes {
+        let product = first * count;
+        return (known, tainted, acc.2 + product);
+    }
+    (known, tainted, acc.2)
+}
+
+// The adapter partitions columns in order. The third field indexes a
+// declared count or, for a gap, lies just past the end of the count table.
+fn fold_span(acc: Acc, span: Span, q: &[Scalar], flags: &[u8], counts: &[Scalar]) -> Acc
+    requires { length q.now ≡ length flags.now }
+    ensures { result ≡ C.fold_span acc span q.now flags.now counts.now }
+{
+    let lo = span.0 as usize;
+    let hi = span.1 as usize;
+    if lo >= hi { return acc; }
+    if hi > q.len() { return acc; }
+    let first = q[lo];
+    let found = scan(&q[lo..hi], &flags[lo..hi], first);
+    let id = span.2 as usize;
+    if id < counts.len() {
+        return update(acc, found, first, counts[id], true);
+    }
+    update(acc, found, first, 0.0, false)
+}
+
+fn evaluate(q: &[Scalar], flags: &[u8], counts: &[Scalar], spans: &[Span]) -> Acc
+    requires { length q.now ≡ length flags.now }
+    ensures { result ≡ C.evaluate spans.now q.now flags.now counts.now C.initial }
+{
+    let mut acc: Acc = (true, false, 0.0);
+    for &span in spans {
+        acc = fold_span(acc, span, q, flags, counts);
+    }
+    acc
+}
+
+// 1 fixed by source facts, 2 affected by an unverified column, 0 needs
+// nullspace/range analysis. A finite hard value has priority over taint.
+pub fn quantity(q: &[Scalar], flags: &[u8], counts: &[Scalar], spans: &[Span],
+                out: &mut [Scalar]) -> u32
+    requires { length q.now ≡ length flags.now }
+    requires { length out.old ≡ 1 }
+    ensures mode { result ≡ C.mode (C.evaluate spans.now q.now flags.now counts.now C.initial) }
+    ensures amount {
+        get_or out.new 0 specs.zero64 ≡ (C.evaluate spans.now q.now flags.now counts.now C.initial).2
+    }
+{
+    let state = evaluate(q, flags, counts, spans);
+    out[0] = state.2;
+    if state.0 & finite(state.2) { return 1; }
+    if state.1 { 2 } else { 0 }
+}
+
+// 0 determined, 1 verified but not determined, 2 preserve specific issues,
+// 3 missing range verification without another issue to explain it.
+pub fn report(all_fixed: bool, issue: bool, pending: bool) -> u32
+    ensures { result ≡ C.report all_fixed issue pending }
+    ensures complete { (result < 2) ↔ (issue ≡ false × pending ≡ false) }
+    ensures determined { result ≡ 0 ↔ (all_fixed ≡ true × issue ≡ false × pending ≡ false) }
+{
+    if issue { return 2; }
+    if pending { return 3; }
+    if all_fixed { 0 } else { 1 }
+}
+
+// Write the diagonal ones of a batch of coordinate equations. Untouched
+// cells retain their exact values. The host zeroes the scratch slice first.
+pub fn pin_rows(indices: &[u32], width: usize, rows: &mut [Scalar])
+    requires { length indices.now * width ≤ length rows.old }
+    ensures { rows.new ≡ C.stamp indices.now 0 width rows.old }
+{
+    let mut base = 0usize;
+    for &column in indices {
+        let offset = column as usize;
+        if offset < width {
+            rows[base + offset] = 1.0;
+        }
+        base += width;
+    }
+}
+
+// Replay the original packet through separate entry points. The same
+// postconditions apply to both executions, including any mutable output.
+pub fn review_quantity(q: &[Scalar], flags: &[u8], counts: &[Scalar], spans: &[Span],
+                out: &mut [Scalar]) -> u32
+    requires { length q.now ≡ length flags.now }
+    requires { length out.old ≡ 1 }
+    ensures mode { result ≡ C.mode (C.evaluate spans.now q.now flags.now counts.now C.initial) }
+    ensures amount {
+        get_or out.new 0 specs.zero64 ≡ (C.evaluate spans.now q.now flags.now counts.now C.initial).2
+    }
+{
+    quantity(q,flags,counts,spans,out)
+}
+
+pub fn review_report(all_fixed: bool, issue: bool, pending: bool) -> u32
+    ensures { result ≡ C.report all_fixed issue pending }
+    ensures complete { (result < 2) ↔ (issue ≡ false × pending ≡ false) }
+    ensures determined { result ≡ 0 ↔ (all_fixed ≡ true × issue ≡ false × pending ≡ false) }
+{
+    report(all_fixed,issue,pending)
+}

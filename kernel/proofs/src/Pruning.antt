@@ -1,0 +1,389 @@
+-- Depth-first branch-and-bound over a finite tree. A is the complete plan
+-- (not its score). Scores are exact natural minimization keys, e.g. ranks
+-- for a fixed objective order. Bounds need only hold for feasible leaves.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Decide use dec_lt
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use ◌⊎◌, inl, inr, ⊎_elim, ◌↔◌
+from std.Path use ◌≡◌, refl, ap, subst, sym
+
+pub data Tree (A : Type 0) : Type 0 where
+  leaf : A → Tree A
+  split : ℕ → Tree A → Tree A → Tree A
+
+abbrev pub Either : {A : Type 0} → (A → Type 0) → (A → Type 0) → A → Type 0
+Either P Q x = P x ⊎ Q x
+
+abbrev pub Feasible : {A : Type 0} → (A → Type 0) → Tree A → A → Type 0
+Feasible F (leaf a) x = x ≡ a × F a
+Feasible F (split b l r) x = Feasible F l x ⊎ Feasible F r x
+
+-- Local invariant at *every* fork, including forks hidden by an earlier cut.
+abbrev pub Bounds : {A : Type 0} → (A → ℕ) → (A → Type 0) → Tree A → Type 0
+Bounds s F (leaf a) = Unit
+Bounds {A} s F (split b l r) =
+    ((x : A) → Feasible F (split b l r) x → b ≤ s x) × Bounds s F l × Bounds s F r
+
+abbrev pub nodes : {A : Type 0} → Tree A → ℕ
+nodes (leaf a) = 1
+nodes (split b l r) = suc (nodes l + nodes r)
+
+abbrev pub Listed : {A : Type 0} → A → List A → Type 0
+Listed x [] = ⊥
+Listed x (a ∷ xs) = x ≡ a ⊎ Listed x xs
+
+abbrev pub Minimum : {A : Type 0} → (A → ℕ) → (A → Type 0) → A → Type 0
+Minimum {A} s P x = P x × ((y : A) → P y → s x ≤ s y)
+
+abbrev pub Beaten : {A : Type 0} → (A → ℕ) → List A → A → Type 0
+Beaten {A} s xs x = (y : A) × Listed y xs × s y < s x
+
+-- Prefix invariant. Every omitted feasible plan has a strictly better
+-- retained witness. Even an empty answer must justify every omission.
+pub record Ranked {A : Type 0} (s : A → ℕ) (P : A → Type 0) (xs : List A) : Type 0 where
+  pub sound : (x : A) → Listed x xs → Minimum s P x
+  pub cover : (x : A) → P x → Listed x xs ⊎ Beaten s xs x
+
+abbrev pub Pool : {A : Type 0} → (A → ℕ) → (A → Type 0) → Type 0
+Pool {A} s P = (xs : List A) × Ranked s P xs
+
+pub allTies : {A : Type 0} {s : A → ℕ} {P : A → Type 0} →
+    (p : Pool s P) (x : A) → Listed x p.0 ↔ Minimum s P x
+allTies {A} {s} {P} p x = (p.1.sound x,
+    λ h. ⊎_elim (λ z. z) (impossible h) (p.1.cover x h.0))
+  where
+    impossible : Minimum s P x → Beaten s p.0 x → Listed x p.0
+    impossible h w = absurd (omega only (h.1 w.0 (p.1.sound w.0 w.1).0, w.2))
+
+pub noFeasible : {A : Type 0} {s : A → ℕ} {P : A → Type 0} →
+    Ranked s P [] → (x : A) → P x → ⊥
+noFeasible h x px = ⊎_elim (λ z. z) (λ w. w.1) (h.cover x px)
+
+mod _ {A : Type 0} (s : A → ℕ) (P Q : A → Type 0) where
+  -- Strict domination, also covers an empty Q (failed hard check).
+  discard : (p : Pool s P) → ((x : A) → Q x → Beaten s p.0 x) → Pool s (Either P Q)
+  discard p worse = (p.0, record {
+    sound = λ x hx. (inl (p.1.sound x hx).0,
+      λ y. ⊎_elim ((p.1.sound x hx).1 y) (λ qy. below x hx y (worse y qy)));
+    cover = λ x. ⊎_elim (p.1.cover x) (λ qx. inr (worse x qx));
+  })
+    where
+      below : (x : A) → Listed x p.0 → (y : A) → Beaten s p.0 y → s x ≤ s y
+      below x hx y w = omega only ((p.1.sound x hx).1 w.0 (p.1.sound w.0 w.1).0, w.2)
+
+  -- A new strictly better singleton (also handles the first feasible leaf).
+  replace : (a : A) → Q a → ((x : A) → Q x → x ≡ a) →
+      ((x : A) → P x → s a < s x) → Pool s (Either P Q)
+  replace a qa same better = (a ∷ [], record {
+    sound = λ x. ⊎_elim (one x) absurd;
+    cover = λ x. ⊎_elim (λ px. inr (a, inl refl, better x px))
+                        (λ qx. inl (inl (same x qx)));
+  })
+    where
+      one : (x : A) → x ≡ a → Minimum s (Either P Q) x
+      one x e = (inr (rw e qa), λ y. ⊎_elim
+          (λ py. omega only (ap s e, better y py))
+          (λ qy. omega only (ap s e, ap s (same y qy))))
+
+  -- An equal score extends the output list, preserving distinct plans.
+  tie : (p : Pool s P) (a : A) → Q a → ((x : A) → Q x → x ≡ a) →
+      (z : A) → Listed z p.0 → s a ≡ s z → Pool s (Either P Q)
+  tie p a qa same z hz eq = (a ∷ p.0, record {
+    sound = λ x. ⊎_elim (new x) (old x);
+    cover = λ x. ⊎_elim (λ px. lift x (p.1.cover x px)) (λ qx. inl (inl (same x qx)));
+  })
+    where
+      new : (x : A) → x ≡ a → Minimum s (Either P Q) x
+      new x e = (inr (rw e qa), λ y. ⊎_elim
+          (λ py. omega only (ap s e, eq, (p.1.sound z hz).1 y py))
+          (λ qy. omega only (ap s e, ap s (same y qy))))
+      old : (x : A) → Listed x p.0 → Minimum s (Either P Q) x
+      old x hx = (inl (p.1.sound x hx).0, λ y. ⊎_elim ((p.1.sound x hx).1 y)
+          (λ qy. omega only (ap s (same y qy), eq, (p.1.sound x hx).1 z (p.1.sound z hz).0)))
+      lift : (x : A) → Listed x p.0 ⊎ Beaten s p.0 x →
+          Listed x (a ∷ p.0) ⊎ Beaten s (a ∷ p.0) x
+      lift x (inl hx) = inl (inr hx)
+      lift x (inr w) = inr (w.0, inr w.1, w.2)
+
+mod _ {A : Type 0} (s : A → ℕ) (P : A → Type 0) (F : A → Type 0) (a : A) where
+  insert : (xs : List A) → Ranked s P xs → F a → Pool s (Either P (Feasible F (leaf a)))
+  insert [] h ok = replace s P (Feasible F (leaf a)) a (refl, ok)
+      (λ x q. q.0) (λ x px. absurd (noFeasible h x px))
+  insert (z ∷ zs) h ok = decide (dec_lt (s a) (s z)) (dec_lt (s z) (s a))
+    where
+      decide : Dec (s a < s z) → Dec (s z < s a) → Pool s (Either P (Feasible F (leaf a)))
+      decide (yes better) d = replace s P (Feasible F (leaf a)) a (refl, ok)
+          (λ x q. q.0) (λ x px. omega only (better, (h.sound z (inl refl)).1 x px))
+      decide (no _) (yes worse) = discard s P (Feasible F (leaf a)) (z ∷ zs, h)
+          (λ x q. (z, inl refl, omega only (worse, ap s q.0)))
+      decide (no ge) (no le) = tie s P (Feasible F (leaf a)) (z ∷ zs, h)
+          a (refl, ok) (λ x q. q.0) z (inl refl) omega
+
+  check : (p : Pool s P) → Dec (F a) → Pool s (Either P (Feasible F (leaf a)))
+  check p (yes ok) = insert p.0 p.1 ok
+  check p (no bad) = discard s P (Feasible F (leaf a)) p (λ x q. absurd (bad q.1))
+
+-- A bound equal to the incumbent never cuts a branch.
+mod _ {A : Type 0} (s : A → ℕ) (P Q : A → Type 0) (b : ℕ) where
+  cut : ((x : A) → Q x → b ≤ s x) → (xs : List A) → Ranked s P xs →
+      Option (Pool s (Either P Q))
+  cut lower [] h = none
+  cut lower (z ∷ zs) h = go (dec_lt (s z) b)
+    where
+      go : Dec (s z < b) → Option (Pool s (Either P Q))
+      go (no _) = none
+      go (yes strict) = some (discard s P Q (z ∷ zs, h)
+          (λ x q. (z, inl refl, omega only (strict, lower x q))))
+
+-- Changing the grouping of disjunctions never changes the winners.
+relabel : {A : Type 0} {s : A → ℕ} (P Q : A → Type 0) →
+    ((x : A) → P x ↔ Q x) → Pool s P → Pool s Q
+relabel P Q iso p = (p.0, record {
+  sound = λ x hx. ((iso x).0 (p.1.sound x hx).0,
+      λ y qy. (p.1.sound x hx).1 y ((iso y).1 qy));
+  cover = λ x qx. p.1.cover x ((iso x).1 qx);
+})
+
+-- A visit (including a cut) costs one unit. An unfinished run can expose
+-- feasible candidates but has no optimality or infeasibility certificate.
+-- The two inequalities imply that n units always suffice and that a
+-- pending visit with zero budget can never return a completed result.
+pub data Report {A : Type 0} (s : A → ℕ) (P : A → Type 0) (fuel n : ℕ) : Type 0 where
+  finished : (rest : ℕ) → rest < fuel → fuel ≤ n + rest → Pool s P → Report s P fuel n
+  exhausted : fuel < n → (xs : List A) → ((x : A) → Listed x xs → P x) → Report s P fuel n
+
+regroup : {A : Type 0} (P L R : A → Type 0) (x : A) →
+    Either (Either P L) R x ↔ Either P (Either L R) x
+regroup P L R x = (⊎_elim (⊎_elim inl (λ l. inr (inl l))) (λ r. inr (inr r)),
+                   ⊎_elim (λ p. inl (inl p)) (⊎_elim (λ l. inl (inr l)) inr))
+
+mod _ {A : Type 0} (s : A → ℕ) (P L R : A → Type 0) (fuel nl nr : ℕ) where
+  joinRight : (mid : ℕ) → mid < fuel → fuel ≤ nl + mid →
+      Report s (Either (Either P L) R) mid nr →
+      Report s (Either P (Either L R)) (suc fuel) (suc (nl + nr))
+  joinRight mid smaller spent (finished rest shrink cap p) =
+      finished rest omega omega (relabel (Either (Either P L) R) (Either P (Either L R)) (regroup P L R) p)
+  joinRight mid smaller spent (exhausted short xs ok) =
+      exhausted omega xs (λ x hx. (regroup P L R x).0 (ok x hx))
+
+  joinLeft : Report s (Either P L) fuel nl →
+      ((mid : ℕ) → Pool s (Either P L) → Report s (Either (Either P L) R) mid nr) →
+      Report s (Either P (Either L R)) (suc fuel) (suc (nl + nr))
+  joinLeft (finished mid smaller spent p) next = joinRight mid smaller spent (next mid p)
+  joinLeft (exhausted short xs ok) next =
+      exhausted omega xs (λ x hx. (regroup P L R x).0 (inl (ok x hx)))
+
+positive : {A : Type 0} (t : Tree A) → 0 < nodes t
+positive (leaf a) = omega
+positive (split b l r) = omega
+
+mod _ {A : Type 0} (s : A → ℕ) (F : A → Type 0) (test : (x : A) → Dec (F x)) where
+  -- Structural induction, threading the updated incumbent and *remaining*
+  -- budget from left to right. P is the prefix before visiting this tree.
+  visit : (t : Tree A) → Bounds s F t → (fuel : ℕ) → (P : A → Type 0) →
+      Pool s P → Report s (Either P (Feasible F t)) fuel (nodes t)
+  visit t h zero P p =
+      exhausted (positive t) p.0 (λ x hx. inl (p.1.sound x hx).0)
+  visit (leaf a) h (suc k) P p =
+      finished k omega omega (check s P F a p (test a))
+  visit (split b l r) h (suc k) P p =
+      elim (cut s P (Feasible F (split b l r)) b h.0 p.0 p.1) [
+        | some q ↦ finished k omega omega q
+        | none ↦ joinLeft s P (Feasible F l) (Feasible F r) k (nodes l) (nodes r)
+            (visit l h.1 k P p)
+            (λ mid q. visit r h.2 mid (Either P (Feasible F l)) q)
+      ]
+
+  -- Begin without an incumbent. In particular there is no sentinel score
+  -- with which to cut before the first feasible leaf.
+  pub searchTree : (t : Tree A) → Bounds s F t → (fuel : ℕ) →
+      Report s (Feasible F t) fuel (nodes t)
+  searchTree t h fuel = finish (visit t h fuel (λ x. ⊥) ([], record {
+    sound = λ x hx. absurd hx;
+    cover = λ x px. absurd px;
+  }))
+    where
+      finish : Report s (Either (λ x. ⊥) (Feasible F t)) fuel (nodes t) →
+          Report s (Feasible F t) fuel (nodes t)
+      finish (finished rest smaller cap p) = finished rest smaller cap
+          (relabel (Either (λ x. ⊥) (Feasible F t)) (Feasible F t)
+            (λ x. (⊎_elim absurd (λ q. q), inr)) p)
+      finish (exhausted short xs ok) = exhausted short xs
+          (λ x hx. ⊎_elim absurd (λ q. q) (ok x hx))
+
+-- Full traversal is a sufficient, not a required, budget.
+pub complete : {A : Type 0} {s : A → ℕ} {P : A → Type 0} {fuel n : ℕ} →
+    n ≤ fuel → Report s P fuel n → Pool s P
+complete enough (finished rest smaller cap p) = p
+complete enough (exhausted short xs ok) = absurd omega
+
+-- Pointwise equivalence to exhaustive minimization, even if the tree
+-- repeats a feasible plan or the pruning bound is not attained.
+pub solve : {A : Type 0} (s : A → ℕ) (F : A → Type 0) (test : (x : A) → Dec (F x)) →
+    (t : Tree A) → Bounds s F t → Pool s (Feasible F t)
+solve s F test t h = complete {fuel = nodes t} {n = nodes t} omega
+    (searchTree s F test t h (nodes t))
+
+pub equivalent : {A : Type 0} (s : A → ℕ) (P Q : A → Type 0) →
+    ((x : A) → P x ↔ Q x) → (p : Pool s P) (q : Pool s Q) (x : A) →
+    Listed x p.0 ↔ Listed x q.0
+unfolding relabel
+equivalent s P Q iso p q x =
+    (λ hx. (allTies q x).1 ((allTies (relabel P Q iso p) x).0 hx),
+     λ hx. (allTies (relabel P Q iso p) x).1 ((allTies q x).0 hx))
+
+-- Exhaustive reference: visit every leaf, ignoring all bounds.
+mod _ {A : Type 0} (s : A → ℕ) (F : A → Type 0) (test : (x : A) → Dec (F x)) where
+  enumerate : (t : Tree A) → (P : A → Type 0) → Pool s P → Pool s (Either P (Feasible F t))
+  enumerate (leaf a) P p = check s P F a p (test a)
+  enumerate (split b l r) P p =
+      relabel (Either (Either P (Feasible F l)) (Feasible F r))
+          (Either P (Feasible F (split b l r))) (regroup P (Feasible F l) (Feasible F r))
+          (enumerate r (Either P (Feasible F l)) (enumerate l P p))
+
+  pub exhaustive : (t : Tree A) → Pool s (Feasible F t)
+  exhaustive t = relabel (Either (λ x. ⊥) (Feasible F t)) (Feasible F t)
+      (λ x. (⊎_elim absurd (λ q. q), inr))
+      (enumerate t (λ x. ⊥) ([], record {
+        sound = λ x hx. absurd hx;
+        cover = λ x px. absurd px;
+      }))
+
+  pub sameAsExhaustive : (t : Tree A) → (h : Bounds s F t) → (x : A) →
+      Listed x (solve s F test t h).0 ↔ Listed x (exhaustive t).0
+  sameAsExhaustive t h = equivalent s (Feasible F t) (Feasible F t)
+      (λ x. ((λ q. q), λ q. q)) (solve s F test t h) (exhaustive t)
+
+-- The model-to-tree obligation is structural leaf coverage, independent
+-- of the score, the actual pruning decisions, and the search result.
+abbrev pub Occurs : {A : Type 0} → Tree A → A → Type 0
+Occurs (leaf a) x = x ≡ a
+Occurs (split b l r) x = Occurs l x ⊎ Occurs r x
+
+pub leafDomain : {A : Type 0} (F : A → Type 0) (t : Tree A) (x : A) →
+    Feasible F t x ↔ (Occurs t x × F x)
+leafDomain F (leaf a) x =
+    (λ h. (h.0, subst F (sym h.0) h.1), λ h. (h.0, subst F h.0 h.1))
+leafDomain F (split b l r) x = combine (leafDomain F l x) (leafDomain F r x)
+  where
+    combine : (Feasible F l x ↔ (Occurs l x × F x)) →
+        (Feasible F r x ↔ (Occurs r x × F x)) →
+        (Feasible F (split b l r) x ↔ (Occurs (split b l r) x × F x))
+    combine left right =
+        (⊎_elim (λ h. (inl (left.0 h).0, (left.0 h).1))
+                (λ h. (inr (right.0 h).0, (right.0 h).1)),
+         λ h. ⊎_elim (λ lhit. inl (left.1 (lhit, h.1)))
+                     (λ rhit. inr (right.1 (rhit, h.1))) h.0)
+
+pub optimize : {A : Type 0} (s : A → ℕ) (F : A → Type 0) (test : (x : A) → Dec (F x)) →
+    (t : Tree A) → Bounds s F t → ((x : A) → F x → Occurs t x) → Pool s F
+optimize s F test t h covers = relabel (Feasible F t) F
+    (λ x. ((λ hit. ((leafDomain F t x).0 hit).1),
+           (λ fx. (leafDomain F t x).1 (covers x fx, fx))))
+    (solve s F test t h)
+
+-- One concrete way to establish Bounds, using just edge comparisons.
+-- This sufficient condition also bounds infeasible leaves.
+abbrev pub floorKey : {A : Type 0} → (A → ℕ) → Tree A → ℕ
+floorKey s (leaf a) = s a
+floorKey s (split b l r) = b
+
+abbrev pub Nested : {A : Type 0} → (A → ℕ) → Tree A → Type 0
+Nested s (leaf a) = Unit
+Nested s (split b l r) = (b ≤ floorKey s l) × (b ≤ floorKey s r) × Nested s l × Nested s r
+
+mod _ {A : Type 0} (s : A → ℕ) (F : A → Type 0) where
+  lowerKey : (t : Tree A) → Nested s t → (x : A) → Feasible F t x → floorKey s t ≤ s x
+  lowerKey (leaf a) h x hit = omega only (ap s hit.0)
+  lowerKey (split b l r) h x both = ⊎_elim
+      (λ hit. omega only (h.0, lowerKey l h.2 x hit))
+      (λ hit. omega only (h.1, lowerKey r h.3 x hit)) both
+
+  pub certifyBounds : (t : Tree A) → Nested s t → Bounds s F t
+  certifyBounds (leaf a) h = tt
+  certifyBounds (split b l r) h =
+      (lowerKey (split b l r) h, certifyBounds l h.2, certifyBounds r h.3)
+
+pub data Snapshot (A : Type 0) : Type 0 where
+  pending : List A → Snapshot A
+  done : ℕ → List A → Snapshot A
+
+unfoldable pub snapshot : {A : Type 0} {s : A → ℕ} {P : A → Type 0} {fuel n : ℕ} →
+    Report s P fuel n → Snapshot A
+snapshot (finished rest smaller cap p) = done rest p.0
+snapshot (exhausted short xs ok) = pending xs
+
+pub zeroBudget : {A : Type 0} {s : A → ℕ} {P : A → Type 0} {n : ℕ} →
+    (r : Report s P 0 n) → (xs : List A) × snapshot r ≡ pending xs
+unfolding snapshot
+zeroBudget (finished rest smaller cap p) = absurd omega
+zeroBudget (exhausted short xs ok) = (xs, refl)
+
+-- Observable contract at *any* budget. On completion the displayed list
+-- agrees with exhaustive minimization pointwise, including every tie.
+abbrev pub Guarantees : {A : Type 0} → (A → ℕ) → (A → Type 0) → ℕ → ℕ →
+    List A → Snapshot A → Type 0
+Guarantees {A} s P fuel n ref (pending xs) = (fuel < n) × ((x : A) → Listed x xs → P x)
+Guarantees {A} s P fuel n ref (done rest xs) =
+    (rest < fuel) × (fuel ≤ n + rest) × Ranked s P xs ×
+    ((x : A) → Listed x xs ↔ Listed x ref)
+
+pub budgetContract : {A : Type 0} (s : A → ℕ) (F : A → Type 0)
+    (test : (x : A) → Dec (F x)) (t : Tree A) (h : Bounds s F t) (fuel : ℕ) →
+    Guarantees s (Feasible F t) fuel (nodes t) (exhaustive s F test t).0
+        (snapshot (searchTree s F test t h fuel))
+unfolding snapshot
+budgetContract {A} s F test t h fuel = inspect (searchTree s F test t h fuel)
+  where
+    inspect : (r : Report s (Feasible F t) fuel (nodes t)) →
+        Guarantees s (Feasible F t) fuel (nodes t) (exhaustive s F test t).0 (snapshot r)
+    inspect (exhausted short xs ok) = (short, ok)
+    inspect (finished rest smaller cap p) = (smaller, cap, p.1,
+        equivalent s (Feasible F t) (Feasible F t) (λ x. ((λ q. q), λ q. q))
+          p (exhaustive s F test t))
+
+-- Fifteen nodes. Reject 0, improve from 8 to 2, cut both (6,7) and
+-- (4,5), descend at an equal bound, and preserve the tie between 2 and 3.
+abbrev demo : Tree ℕ
+demo = split 0 (split 0 (leaf 0) (split 1 (leaf 8) (leaf 2)))
+               (split 1 (split 3 (leaf 6) (leaf 7))
+                        (split 1 (leaf 3) (split 2 (leaf 4) (leaf 5))))
+
+demoBounds : Bounds (λ n. n / 2) (λ n. 0 < n) demo
+demoBounds = certifyBounds (λ n. n / 2) (λ n. 0 < n) demo
+    (omega, omega, (omega, omega, tt, (omega, omega, tt, tt)),
+       (omega, omega, (omega, omega, tt, tt), (omega, omega, tt, (omega, omega, tt, tt))))
+
+demoRun : ℕ → Snapshot ℕ
+demoRun k = snapshot (searchTree (λ n. n / 2) (λ n. 0 < n) (dec_lt 0) demo demoBounds k)
+
+cutsAndTies : demoRun 11 ≡ done 0 [ 3, 2 ]
+unfolding demoRun snapshot searchTree visit cut check insert discard replace tie relabel joinLeft joinRight dec_lt
+cutsAndTies = refl
+
+-- The same candidates one visit earlier still cannot certify completion.
+oneShort : demoRun 10 ≡ pending [ 3, 2 ]
+unfolding demoRun snapshot searchTree visit cut check insert discard replace tie relabel joinLeft joinRight dec_lt
+oneShort = refl
+
+-- Every leaf is infeasible. The bound is deliberately larger than both
+-- raw scores, so only the feasible-leaf formulation of Bounds applies.
+abbrev rejectedTree : Tree ℕ
+rejectedTree = split 4 (leaf 0) (leaf 0)
+
+rejectedBounds : Bounds (λ x. x) (λ x. 0 < x) rejectedTree
+rejectedBounds = ((λ x. ⊎_elim (λ q. absurd (omega only q.1))
+                               (λ q. absurd (omega only q.1))), tt, tt)
+
+rejectedRun : ℕ → Snapshot ℕ
+rejectedRun k =
+    snapshot (searchTree (λ x. x) (λ x. 0 < x) (dec_lt 0) rejectedTree rejectedBounds k)
+
+emptyPending : rejectedRun 2 ≡ pending []
+unfolding rejectedRun snapshot searchTree visit cut check discard relabel joinLeft joinRight dec_lt
+emptyPending = refl
+
+emptyCertified : rejectedRun 3 ≡ done 0 []
+unfolding rejectedRun snapshot searchTree visit cut check discard relabel joinLeft joinRight dec_lt
+emptyCertified = refl

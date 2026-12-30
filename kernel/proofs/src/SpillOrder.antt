@@ -1,0 +1,794 @@
+-- Fixed-supply integer leaves. The callback supplies the LP response
+-- for the active outlets and the actual inclusive import ceilings.
+-- This refines SpillCandidate's previously unconstrained trial order.
+use SpillSpec as S
+from Flow.ProductCapacity use Listed
+use Flow.SpillCandidate as C
+use Flow.SupplyTrial as T
+use Flow.SpillOptimalFace as O
+use Flow.LexStages as L
+use Flow.MixedSearch as M
+use Flow.LpCostReceipt as F
+use LpControlSpec as P
+use native.Nat as N
+use RattleIntegers.Integer as I
+from RattleIntegers.Integer use pos, negsuc
+from Prim.Native.Nat use ◌/◌, ◌*◌, ℕ, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from native.Bool use eqb
+from native.List use length
+from native.Decide use dec_lt, ℕ_discrete
+from native.Rat use ℚ, 𝟘
+use native.Rat as Q
+from RattleIeee.Float use up, down, Float, fin, inf, nan
+from RattleIeee.Compare use le, lt
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, not, cond, ◌&&◌, ◌||◌
+from std.Option use none, some
+from std.Logic use ◌⊎◌, inl, inr, ◌↔◌, ◌≢◌
+from std.Path use fun_ext, ◌≡◌, refl, ap, ap₂, sym, subst, ◌∙◌
+
+zero64 : F.value S.zero64 ≡ 𝟘
+zero64 = (F.classify S.zero64).3 refl
+
+
+-- The comparison occurs before any rational use. Both zero signs
+-- become +0. A positive subnormal is copied without a tolerance.
+nonzero : (m : ℕ) (e : I.ℤ) → 0 < suc m * up e
+nonzero m (pos k) = N.mul-pos {m = suc m} omega (N.one-le-pow k 2 omega)
+nonzero m (negsuc k) = omega
+
+abbrev pub clipped : Float → Float
+clipped x = cond (le x S.zero64) S.zero64 x
+
+pub maximum : (x : Float) → F.Decodes x (F.value x) →
+    F.Decodes (clipped x) (Q.max 𝟘 (F.value x))
+maximum (nan a b c) finite = absurd finite
+maximum (inf a) finite = absurd finite
+maximum (fin s zero e) finite =
+    let x = fin s 0 e in
+    let z : le x S.zero64 ≡ true =
+        elim s [ false ↦ grind only (N.zero-mul (up e),N.zero-mul (down e))
+                | true ↦ grind only (N.zero-mul (up e),N.zero-mul (down e)) ] in
+    let tag : P.cost_tag x ≡ 2 =
+        elim s [ false ↦ grind only (N.zero-mul (up e),N.zero-mul (down e))
+                | true ↦ grind only (N.zero-mul (up e),N.zero-mul (down e)) ] in
+    let zeroValue = (F.classify x).3 tag in
+    rw z (zero64 ∙ sym (Q.max-eq_left 𝟘 (F.value x) (Q.≤_of_≡ _ _ zeroValue)))
+maximum (fin true (suc m) e) finite =
+    let x = fin true (suc m) e in
+    let z : le x S.zero64 ≡ true = grind only (nonzero m e,N.zero-mul (down e)) in
+    let tag : P.cost_tag x ≡ 1 = grind only (nonzero m e,N.zero-mul (down e)) in
+    rw z (zero64 ∙ sym (Q.max-eq_left 𝟘 (F.value x) (Q.total _ _ ((F.classify x).2 tag))))
+maximum (fin false (suc m) e) finite =
+    let x = fin false (suc m) e in
+    let z : le x S.zero64 ≡ false = grind only (nonzero m e,N.zero-mul (down e)) in
+    let tag : 2 ≤ P.cost_tag x = grind only (nonzero m e,N.zero-mul (down e)) in
+    rw z (sym (Q.max-eq_right 𝟘 (F.value x) (F.nonnegative x tag)))
+
+
+-- The callback's external readings may contain duplicates. The last
+-- reading wins, with eligibility fixed by material. Zero, missing and
+-- a negative reading are three distinct inputs.
+abbrev pub Reading : Type 0
+Reading = ℕ × Float
+abbrev pub valid : List Reading → Type 0
+valid [] = Unit
+valid (p ∷ ps) = F.Decodes p.1 (F.value p.1) × valid ps
+
+abbrev pub store : C.Values → ℕ → ℚ → C.Values
+store f i v j = cond (eqb i j) (some v) (f j)
+abbrev pub external : C.Values → List Reading → C.Values
+external f [] = f
+external f (p ∷ ps) = external (store f p.0 (F.value p.1)) ps
+abbrev pub limit : C.Supply → C.Values → List Reading → C.Values
+limit g f [] = f
+limit g f (p ∷ ps) =
+    let r = S.cap (g.importable p.0) (g.target p.0) p.1 in
+    limit g (cond r.0 (store f p.0 (F.value r.1)) f) ps
+
+abbrev pub rule : C.Supply → C.Values → C.Values
+rule g f j = cond (g.importable j && not (g.target j)) (C.cap (f j)) none
+
+pub ceiling : (x : Float) (a b : Bool) → F.Decodes x (F.value x) →
+    let r = S.cap a b x in
+    ((r.0 ≡ true) ↔ ((a ≡ true) × (b ≡ false))) ×
+    (F.value r.1 ≡ Q.max 𝟘 (F.value x))
+ceiling x a b finite =
+    (grind_qf,decode (clipped x) _ (maximum x finite))
+  where
+    decode : (v : Float) (q : ℚ) → F.Decodes v q → F.value v ≡ q
+    decode (fin s m e) q h = h
+    decode (inf s) q h = absurd h
+    decode (nan s c p) q h = absurd h
+
+pub special : (a b s c : Bool) (p : ℕ) (e : I.ℤ) →
+    ((S.cap a b (nan s c p)).1 ≡ nan s c p) ×
+    ((S.cap a b (inf true)).1 ≡ S.zero64) × ((S.cap a b (inf false)).1 ≡ inf false) ×
+    ((S.cap a b (fin s 0 e)).1 ≡ S.zero64)
+special a b s c p e =
+    let z : le (fin s 0 e) S.zero64 ≡ true =
+        elim s [ false ↦ grind only (N.zero-mul (up e),N.zero-mul (down e))
+                | true ↦ grind only (N.zero-mul (up e),N.zero-mul (down e)) ] in
+    (refl,refl,refl,rw z refl)
+
+-- Move the filter and the cap across a last-value map update. No
+-- uniqueness assumption on external material IDs is required.
+pub caps : (g : C.Supply) (f h : C.Values) (ps : List Reading) →
+    h ≡ rule g f → valid ps → limit g h ps ≡ rule g (external f ps)
+caps g f h [] same ok = same
+caps g f h ((i,x) ∷ ps) same ok =
+    let r = S.cap (g.importable i) (g.target i) x in
+    let value = (ceiling x (g.importable i) (g.target i) ok.0).1 in
+    let move = cond r.0 (store h i (F.value r.1)) h in
+    let step : move ≡ rule g (store f i (F.value x)) = fun_ext (λ j. at j value) in
+    caps g (store f i (F.value x)) move ps step ok.1
+  where
+    at : (j : ℕ) → F.value (clipped x) ≡ Q.max 𝟘 (F.value x) →
+        let r = S.cap (g.importable i) (g.target i) x in
+        (cond r.0 (store h i (F.value r.1)) h) j ≡ rule g (store f i (F.value x)) j
+    at j eq =
+        let before = ap (λ (u : C.Values). u j) same in
+        elim (ℕ_discrete i j) [
+          yes e ↦ grind_qf only (eq,e,before)
+        | no ne ↦ grind_qf only (ne,before) ]
+
+-- One row encodes depth, one-based material rank and the two flags.
+-- The rank key is in the same order as UTF-16 code units, not locale.
+abbrev pub Board : Type 0
+Board = List S.Cleanup
+abbrev pub Before : S.Key → S.Key → Type 0
+Before a b = S.ahead a b ≡ true
+abbrev pub Available : Board → S.Key → S.Key → Type 0
+Available rs cur q = Listed (q.0,q.1,1) rs × (0 < q.1) × Before cur q
+
+pub lex : (a b : S.Key) → Before a b ↔
+    ((a.0 < b.0) ⊎ ((a.0 ≡ b.0) × (a.1 < b.1)))
+lex a b = grind_qf
+
+before-trans : (a b c : S.Key) → Before a b → Before b c → Before a c
+before-trans a b c l r = grind_qf
+
+abbrev pub Bound : S.Key → S.Key → Type 0
+Bound a b = (0 < a.1) × ((a ≡ b) ⊎ Before a b)
+
+bound : (a b : S.Key) → 0 < a.1 → ¬ Before b a → Bound a b
+bound (i,j) (k,l) ok h =
+    let cases : ((i ≡ k) × (j ≡ l)) ⊎ Before (i,j) (k,l) = grind_qf only h in
+    (ok,elim cases [ inl e ↦ inl (rw (e.0,e.1) refl) | inr lt ↦ inr lt ])
+
+-- A returned key can be traced to an eligible row. The sentinel can
+-- survive only when no input row lies strictly beyond the cursor.
+origin : (cur best : S.Key) (rs : Board) →
+    let k = S.follow cur best rs in
+    (k ≡ best) ⊎ Available rs cur k
+origin cur best [] = inl refl
+origin cur best (r ∷ rs) =
+    let step = S.offer cur best r in
+    let k = S.follow cur step rs in
+    let take = eqb r.2 1 && not (eqb r.1 0) && S.ahead cur (r.0,r.1) &&
+               (eqb best.1 0 || S.ahead (r.0,r.1) best) in
+    let cases : (take ≡ true) ⊎ (take ≡ false) = grind_qf in
+    elim (origin cur step rs) [
+       inr tail ↦ inr (inr tail.0,tail.1,tail.2)
+     | inl old ↦ elim cases [
+         inr skip ↦ inl (old ∙ rw skip refl)
+       | inl hit ↦
+           let here : Available (r ∷ rs) cur (r.0,r.1) =
+              let one : r.2 ≡ 1 = grind_qf only hit in (inl (rw one refl),grind_qf only hit,grind_qf only hit) in
+           inr (subst (Available (r ∷ rs) cur) (sym (old ∙ rw hit refl)) here) ] ]
+
+
+-- Once a bound is seen, later offers can only improve it.
+improve : (cur best q : S.Key) (r : S.Cleanup) →
+    Bound best q → Bound (S.offer cur best r) q
+improve cur best q r b =
+    let take = eqb r.2 1 && not (eqb r.1 0) && S.ahead cur (r.0,r.1) &&
+               (eqb best.1 0 || S.ahead (r.0,r.1) best) in
+    let cases : (take ≡ true) ⊎ (take ≡ false) = grind_qf in
+    elim cases [
+      inr miss ↦ rw miss b
+    | inl hit ↦
+        let less : Before (r.0,r.1) best = grind_qf only (hit,b.0) in
+        let next : Before (r.0,r.1) q = elim b.1 [
+           inl eq ↦ rw (← eq) less | inr lt ↦ before-trans (r.0,r.1) best q less lt ] in
+        rw hit (grind_qf only hit,inr next) ]
+
+prefer : (cur best q : S.Key) (rs : Board) →
+    Bound best q ⊎ Available rs cur q → Bound (S.follow cur best rs) q
+prefer cur best q [] h = elim h [ inl known ↦ known | inr noRow ↦ absurd noRow.0 ]
+prefer cur best q (r ∷ rs) h =
+    let run = prefer cur (S.offer cur best r) q rs in
+    elim h [
+      inl known ↦ run (inl (improve cur best q r known))
+    | inr yesQ ↦ elim yesQ.0 [
+       inr rest ↦ run (inr (rest,yesQ.1,yesQ.2))
+     | inl eq ↦ run (inl (rw (← eq) (this-row yesQ.1 yesQ.2))) ] ]
+  where
+    this-row : 0 < q.1 → Before cur q → Bound (S.offer cur best (q.0,q.1,1)) q
+    this-row hi next =
+        let offer = eqb 1 1 && not (eqb q.1 0) && S.ahead cur q &&
+                    (eqb best.1 0 || S.ahead q best) in
+        let cases : (offer ≡ true) ⊎ (offer ≡ false) = grind_qf in
+        elim cases [
+          inl hit ↦ rw hit (hi,inl refl)
+        | inr skip ↦ rw skip (bound best q (grind_qf only (hi,next,skip))
+              (λ lt. absurd (grind_qf only (hi,next,skip,lt)))) ]
+
+abbrev pub next : Board → S.Key → S.Key
+next rs cur = S.follow cur (0,0) rs
+
+pub least : (rs : Board) (cur : S.Key) →
+    let k = next rs cur in
+    ((k ≡ (0,0)) ⊎ Available rs cur k) ×
+    ((q : S.Key) → Available rs cur q → Bound k q) ×
+    ((k ≡ (0,0)) ↔ ((q : S.Key) → ¬ Available rs cur q))
+least rs cur =
+    let h = origin cur (0,0) rs in
+    let better = λ (q : S.Key) (p : Available rs cur q). prefer cur (0,0) q rs (inr p) in
+    (h,better,(λ stop q p. omega only (ap (λ (k : S.Key). k.1) stop,(better q p).0),
+       λ done. elim h [ inl noneLeft ↦ noneLeft | inr someLeft ↦ absurd (done (next rs cur) someLeft) ]))
+
+-- Count eligible rows remaining. Advancing the cursor removes at
+-- least the row just visited, including when its depth is zero.
+abbrev takes : S.Key → S.Cleanup → Bool
+takes cur r = eqb r.2 1 && not (eqb r.1 0) && S.ahead cur (r.0,r.1)
+
+abbrev pub left : Board → S.Key → ℕ
+left [] cur = 0
+left (r ∷ rs) cur = cond (takes cur r) 1 0 + left rs cur
+
+size : (rs : Board) (cur : S.Key) → left rs cur ≤ length rs
+size [] cur = omega
+size (r ∷ rs) cur = grind_qf only (size rs cur)
+
+decline : (rs : Board) (a b : S.Key) → Before a b →
+    (left rs b ≤ left rs a) × (Available rs a b → left rs b < left rs a)
+decline [] a b lt = (omega,λ h. absurd h.0)
+decline (r ∷ rs) a b lt =
+    let ih = decline rs a b lt in
+    let step : takes b r ≡ true → takes a r ≡ true = λ yesB.
+        let more = before-trans a b (r.0,r.1) lt (grind_qf only yesB) in
+        grind_qf only (more,yesB) in
+    let monotone : cond (takes b r) 1 0 ≤ cond (takes a r) 1 0 = grind_qf only step in
+    (omega only (ih.0,monotone),λ h. elim h.0 [
+      inr tail ↦ omega only (monotone,ih.1 (tail,h.1,h.2))
+    | inl eq ↦
+       let entered : takes a r ≡ true = rw (← eq) (grind_qf only (lt,h.1)) in
+       let gone : takes b r ≡ false = rw (← eq) (grind_qf) in
+       rw (entered,gone) (omega only ih.0) ])
+
+abbrev pub order : Board → S.Key → ℕ → List S.Key
+order rs cur zero = []
+order rs cur (suc fuel) =
+    let k = next rs cur in
+    cond (eqb k.1 0) [] (k ∷ order rs k fuel)
+
+abbrev pub Ordered : List S.Key → Type 0
+Ordered [] = Unit
+Ordered (k ∷ ks) = ((q : S.Key) → Listed q ks → Before k q) × Ordered ks
+
+abbrev pub Complete : Board → S.Key → List S.Key → Type 0
+Complete rs cur ks = Ordered ks × ((q : S.Key) → Listed q ks ↔ Available rs cur q)
+
+
+pub complete : (rs : Board) (cur : S.Key) (fuel : ℕ) → left rs cur ≤ fuel →
+    Complete rs cur (order rs cur fuel)
+complete rs cur zero room =
+    (tt,λ q. ((λ p. absurd p),λ h. absurd (omega only ((decline rs cur q h.2).1 h,room))))
+complete rs cur (suc fuel) room =
+    let h = least rs cur in
+    let k = next rs cur in
+    elim h.0 [
+       inl stop ↦
+        let flag : eqb k.1 0 ≡ true = rw stop refl in
+        rw flag (tt,λ q. ((λ p. absurd p),λ p. absurd (h.2.0 stop q p)))
+     | inr more ↦
+        let flag : eqb k.1 0 ≡ false = grind_qf only more.1 in
+        let dec = (decline rs cur k more.2).1 more in
+        let tail = complete rs k fuel (omega only (room,dec)) in
+        rw flag ((λ q mem. ((tail.1 q).0 mem).2,tail.0),
+             λ q. ((λ mem. elim mem [
+                 inl head ↦ subst (Available rs cur) (sym head) more
+               | inr rest ↦ let a = (tail.1 q).0 rest in
+                    (a.0,a.1,before-trans cur k q more.2 a.2) ]),
+               λ a. elim (h.1 q a).1 [
+                 inl same ↦ inl (sym same)
+               | inr later ↦ inr ((tail.1 q).1 (a.0,a.1,later)) ])) ]
+
+-- A global receipt may also be checked by strict sortedness and
+-- coverage. Two such certificates necessarily give the same sequence.
+unique : (xs ys : List S.Key) → Ordered xs → Ordered ys →
+    ((q : S.Key) → Listed q xs ↔ Listed q ys) → xs ≡ ys
+unique [] [] l r mem = refl
+unique [] (y ∷ ys) l r mem = absurd ((mem y).1 (inl refl))
+unique (x ∷ xs) [] l r mem = absurd ((mem x).0 (inl refl))
+unique (x ∷ xs) (y ∷ ys) l r mem =
+    let head : x ≡ y = elim ((mem x).0 (inl refl)) [
+       inl eq ↦ eq
+     | inr xLater ↦ elim ((mem y).1 (inl refl)) [
+         inl eq ↦ sym eq
+       | inr yLater ↦ absurd (grind_qf only (l.0 y yLater,r.0 x xLater)) ] ] in
+    let tail : (q : S.Key) → Listed q xs ↔ Listed q ys =
+        λ q. ((λ a. elim ((mem q).0 (inr a)) [
+                inl eq ↦ absurd (grind_qf only (eq,head,l.0 q a)) | inr b ↦ b ]),
+              λ b. elim ((mem q).1 (inr b)) [
+                inl eq ↦ absurd (grind_qf only (eq,head,r.0 q b)) | inr a ↦ a ]) in
+    ap₂ ◌∷◌ head (unique xs ys l.1 r.1 tail)
+
+abbrev pub sorted : Board → List S.Key
+sorted rs = order rs (0,0) (length rs)
+
+pub canonical : (rs : Board) (ks : List S.Key) → Complete rs (0,0) ks → sorted rs ≡ ks
+canonical rs ks old =
+    let fresh = complete rs (0,0) (length rs) (size rs (0,0)) in
+    unique (sorted rs) ks fresh.0 old.0 (λ q.
+      ((λ h. (old.1 q).1 ((fresh.1 q).0 h)),λ h. (fresh.1 q).1 ((old.1 q).0 h)))
+
+
+-- Readback at each invocation checks membership, strict progress and
+-- absence of an earlier offer. The input board here is the read-only
+-- host snapshot (the returned staging words must equal that snapshot).
+abbrev pub Receipt : Board → S.Key → S.Key → Type 0
+Receipt rs cur k = ((k ≡ (0,0)) ⊎ Available rs cur k) ×
+    ((q : S.Key) → Available rs cur q → (0 < k.1) × (¬ Before q k))
+
+pub exact : (rs : Board) (cur k : S.Key) → Receipt rs cur k ↔ (k ≡ next rs cur)
+exact rs cur k = (forward,back)
+  where
+    h : ((next rs cur ≡ (0,0)) ⊎ Available rs cur (next rs cur)) ×
+        ((q : S.Key) → Available rs cur q → Bound (next rs cur) q) ×
+        ((next rs cur ≡ (0,0)) ↔ ((q : S.Key) → ¬ Available rs cur q))
+    h = least rs cur
+    forward : Receipt rs cur k → k ≡ next rs cur
+    forward pass = elim pass.0 [
+        inl stop ↦ stop ∙ sym (h.2.1 (λ q p.
+            omega only ((pass.1 q p).0,ap (λ (a : S.Key). a.1) stop)))
+      | inr active ↦ elim h.0 [
+          inl stop ↦ absurd (h.2.0 stop k active)
+        | inr ok ↦ elim (h.1 k active).1 [
+            inl eq ↦ sym eq | inr lt ↦ absurd ((pass.1 _ ok).1 lt) ] ] ]
+    back : k ≡ next rs cur → Receipt rs cur k
+    back eq = rw eq (h.0,λ q p.
+        let lower = h.1 q p in
+        (lower.0,λ lt. elim lower.1 [
+           inl same ↦ absurd (grind_qf only (same,lt))
+         | inr less ↦ absurd (grind_qf only (less,lt)) ]))
+
+-- The fan-out changes neither the order nor the number of outputs.
+-- A run is the remaining sorted suffix of one child. Runs use the
+-- same global ranks and are disjoint because children partition the
+-- initial material IDs. No consecutive-rank assumption is needed.
+abbrev pub Keys : Type 0
+Keys = List S.Key
+abbrev pub Runs : Type 0
+Runs = List Keys
+
+abbrev pub member : S.Key → Runs → Type 0
+member q [] = ⊥
+member q (ks ∷ runs) = Listed q ks ⊎ member q runs
+
+abbrev pub Good : Runs → Type 0
+Good [] = Unit
+Good (ks ∷ runs) = Ordered ks × ((q : S.Key) → Listed q ks → ¬ member q runs) × Good runs
+
+abbrev pub Live : Board → S.Key → Runs → Type 0
+Live rs cur runs = Good runs × ((q : S.Key) → member q runs ↔ Available rs cur q)
+
+abbrev pub head : Keys → S.Cleanup
+head [] = (0,0,0)
+head (q ∷ qs) = (q.0,q.1,1)
+abbrev pub stage : Runs → Board
+stage [] = []
+stage (ks ∷ runs) = head ks ∷ stage runs
+
+abbrev heads : S.Key → Runs → Type 0
+heads q runs = Listed (q.0,q.1,1) (stage runs)
+
+from-head : (q : S.Key) (runs : Runs) → heads q runs → member q runs
+from-head q [] h = absurd h
+from-head q ([] ∷ runs) h = elim h [
+    inl eq ↦ absurd (omega only (ap (λ (a : S.Cleanup). a.2) eq))
+  | inr rest ↦ inr (from-head q runs rest) ]
+from-head q ((k ∷ ks) ∷ runs) h = elim h [
+    inl eq ↦ inl (inl (ap (λ (a : S.Cleanup). (a.0,a.1)) eq))
+  | inr rest ↦ inr (from-head q runs rest) ]
+
+earliest : (q : S.Key) (runs : Runs) → Good runs → member q runs →
+    (k : S.Key) × heads k runs × ((k ≡ q) ⊎ Before k q)
+earliest q [] good h = absurd h
+earliest q ([] ∷ runs) good h = elim h [
+    inl noKey ↦ absurd noKey
+  | inr later ↦ let ih = earliest q runs good.2 later in (ih.0,inr ih.1,ih.2) ]
+earliest q ((k ∷ ks) ∷ runs) good h = elim h [
+    inl hit ↦ (k,inl refl,elim hit [
+       inl eq ↦ inl (sym eq) | inr later ↦ inr (good.0.0 q later) ])
+  | inr later ↦ let ih = earliest q runs good.2 later in (ih.0,inr ih.1,ih.2) ]
+
+-- Every remaining key is preceded by its own competing head. Thus a
+-- premature sentinel or skipping even one material fails at that level.
+pub competition : (rs : Board) (cur : S.Key) (runs : Runs) → Live rs cur runs →
+    (k : S.Key) → Receipt (stage runs) cur k → k ≡ next rs cur
+competition rs cur runs live k ok =
+    (exact rs cur k).0 ((elim ok.0 [
+        inl stop ↦ inl stop | inr yesK ↦ inr ((live.1 k).0 (from-head k runs yesK.0)) ]),λ q h.
+        let e = earliest q runs live.0 ((live.1 q).1 h) in
+        let a = (live.1 e.0).0 (from-head e.0 runs e.1) in
+        let test = ok.1 e.0 (e.1,a.1,a.2) in
+        (test.0,λ lt. test.1 (elim e.2 [
+          inl eq ↦ rw eq lt | inr less ↦ before-trans e.0 q k less lt ])))
+
+
+-- Only the selected run advances. Empty runs remain in the table as
+-- (0,0,0), so child indices keep their meanings at every iteration.
+pub data Advance (k : S.Key) : Runs → Runs → Type 0 where
+  consume : {ks : Keys} {runs : Runs} → Advance k ((k ∷ ks) ∷ runs) (ks ∷ runs)
+  keep : {xs : Keys} {a b : Runs} → Advance k a b → Advance k (xs ∷ a) (xs ∷ b)
+
+peel : {k : S.Key} {xs ys : Runs} → Advance k xs ys → Good xs →
+    Good ys × member k xs × ((q : S.Key) → member q ys ↔ (member q xs × (q ≢ k)))
+peel {k} (consume {ks} {runs}) h =
+    ((h.0.1,λ q hit. h.1 q (inr hit),h.2),inl (inl refl),λ q.
+     ((λ after. elim after [
+          inl tail ↦ (inl (inr tail),λ eq. absurd (grind_qf only (eq,h.0.0 q tail)))
+        | inr more ↦ (inr more,λ eq. h.1 q (inl eq) more) ]),
+      λ has. elim has.0 [
+        inl here ↦ elim here [ inl eq ↦ absurd (has.1 eq) | inr tail ↦ inl tail ]
+      | inr more ↦ inr more ]))
+peel {k} (keep {xs = ks} {a} {b} adv) h =
+    let ih = peel adv h.2 in
+    ((h.0,λ q here tail. h.1 q here ((ih.2 q).0 tail).0,ih.0),inr ih.1,λ q.
+     ((λ after. elim after [
+          inl here ↦ (inl here,λ eq. h.1 k (subst (λ p. Listed p ks) eq here) ih.1)
+        | inr tail ↦ let lift = (ih.2 q).0 tail in (inr lift.0,lift.1) ]),
+      λ has. elim has.0 [
+         inl here ↦ inl here
+       | inr tail ↦ inr ((ih.2 q).1 (tail,has.1)) ]))
+
+pub advance : (rs : Board) (cur k : S.Key) (xs ys : Runs) → Live rs cur xs →
+    Receipt (stage xs) cur k → Advance k xs ys →
+    Available rs cur k × Live rs k ys
+advance rs cur k xs ys live check adv =
+    let winner = (exact rs cur k).1 (competition rs cur xs live k check) in
+    let ih = peel adv live.0 in
+    let hit = (live.1 k).0 ih.1 in
+    (hit,(ih.0,λ q.
+       ((λ after.
+          let old = (ih.2 q).0 after in
+          let a = (live.1 q).0 old.0 in
+          let less = bound k q hit.1 (winner.1 q a).1 in
+          (a.0,a.1,elim less.1 [ inl eq ↦ absurd (old.1 (sym eq)) | inr lt ↦ lt ])),
+        λ later. (ih.2 q).1 ((live.1 q).1
+           (later.0,later.1,before-trans cur k q hit.2 later.2),
+           λ eq. absurd (grind_qf only (eq,later.2))))))
+
+pub data Merge : S.Key → Runs → Keys → Type 0 where
+  stop : {cur : S.Key} {runs : Runs} → Receipt (stage runs) cur (0,0) → Merge cur runs []
+  emit : {cur k : S.Key} {a b : Runs} {ks : Keys} →
+      Receipt (stage a) cur k → Advance k a b → Merge k b ks → Merge cur a (k ∷ ks)
+
+pub merged : (rs : Board) {cur : S.Key} {runs : Runs} {out : Keys} →
+    Live rs cur runs → Merge cur runs out → Complete rs cur out
+merged rs {cur} {runs} live (stop check) =
+    let end = competition rs cur runs live (0,0) check in
+    (tt,λ q. ((λ x. absurd x),λ hit. absurd ((least rs cur).2.0 (sym end) q hit)))
+merged rs {cur} {runs = a} live (emit {k = k} {b = b} check adv rest) =
+    let step = advance rs cur k a b live check adv in
+    let tail = merged rs step.1 rest in
+    let win = (exact rs cur k).1 (competition rs cur a live k check) in
+    ((λ q x. ((tail.1 q).0 x).2,tail.0),
+      λ q. ((λ has. elim has [
+         inl eq ↦ subst (Available rs cur) (sym eq) step.0
+       | inr later ↦ let z = (tail.1 q).0 later in
+             (z.0,z.1,before-trans cur k q step.0.2 z.2) ]),
+       λ active. elim (bound k q step.0.1 (win.1 q active).1).1 [
+         inl eq ↦ inl (sym eq)
+       | inr lt ↦ inr ((tail.1 q).1 (active.0,active.1,lt)) ]))
+
+pub merge-order : (rs : Board) (runs : Runs) (ks : Keys) → Live rs (0,0) runs →
+    Merge (0,0) runs ks → sorted rs ≡ ks
+merge-order rs runs ks live trace = canonical rs ks (merged rs live trace)
+
+
+-- Build the initial invariant bottom-up. The only structural facts
+-- required about the partition are concatenation and disjoint ranks.
+pub empty : Live [] (0,0) []
+empty = (tt,λ q. ((λ h. absurd h),λ h. absurd h.0))
+
+append-law : (l r : Board) (q : S.Cleanup) →
+    Listed q (l ++ r) ↔ (Listed q l ⊎ Listed q r)
+append-law [] r q = (inr,λ h. elim h [ inl impossible ↦ absurd impossible | inr hit ↦ hit ])
+append-law (u ∷ l) r q =
+    let split = append-law l r q in
+    ((λ h. elim h [
+       inl eq ↦ inl (inl eq)
+     | inr tail ↦ elim (split.0 tail) [ inl a ↦ inl (inr a) | inr b ↦ inr b ] ]),
+     λ h. elim h [
+       inl before ↦ elim before [ inl eq ↦ inl eq | inr a ↦ inr (split.1 (inl a)) ]
+     | inr b ↦ inr (split.1 (inr b)) ])
+
+pub join : (a b : Board) (xs : Keys) (runs : Runs) →
+    ((p q : S.Cleanup) → Listed p a → Listed q b → p.1 ≢ q.1) →
+    Complete a (0,0) xs → Live b (0,0) runs → Live (a ++ b) (0,0) (xs ∷ runs)
+join a b xs runs separate first later =
+    ((first.0,λ q x y. separate (q.0,q.1,1) (q.0,q.1,1)
+            ((first.1 q).0 x).0 ((later.1 q).0 y).0 refl,later.0),
+     λ q. let h = append-law a b (q.0,q.1,1) in
+        ((λ p. elim p [
+           inl hit ↦ let x = (first.1 q).0 hit in (h.1 (inl x.0),x.1,x.2)
+         | inr hit ↦ let y = (later.1 q).0 hit in (h.1 (inr y.0),y.1,y.2) ]),
+          λ z. elim (h.0 z.0) [
+            inl x ↦ inl ((first.1 q).1 (x,z.1,z.2))
+          | inr y ↦ inr ((later.1 q).1 (y,z.1,z.2)) ]))
+
+-- Receipt stream for leaves: the same table, only the cursor changes.
+-- The last (0,0) must actually be checked, even on an empty leaf.
+abbrev pub Leaf : Board → S.Key → Keys → Type 0
+Leaf rs cur [] = Receipt rs cur (0,0)
+Leaf rs cur (k ∷ ks) = Receipt rs cur k × (0 < k.1) × Leaf rs k ks
+
+pub leaf : (rs : Board) (cur : S.Key) (xs : Keys) → Leaf rs cur xs → Complete rs cur xs
+leaf rs cur [] end =
+    let stopK = sym ((exact rs cur (0,0)).0 end) in
+    (tt,λ q. ((λ x. absurd x),λ h. absurd ((least rs cur).2.0 stopK q h)))
+leaf rs cur (k ∷ ks) h =
+    let a : Available rs cur k = elim h.0.0 [
+       inl stopK ↦ absurd (omega only (ap (λ (p : S.Key). p.1) stopK,h.1)) | inr hit ↦ hit ] in
+    let tail = leaf rs k ks h.2 in
+    ((λ q hit. ((tail.1 q).0 hit).2,tail.0),
+      λ q. ((λ p. elim p [
+        inl eq ↦ subst (Available rs cur) (sym eq) a
+      | inr later ↦ let z = (tail.1 q).0 later in
+          (z.0,z.1,before-trans cur k q a.2 z.2) ]),
+        λ z. elim (bound k q h.1 (h.0.1 q z).1).1 [
+           inl eq ↦ inl (sym eq)
+         | inr lt ↦ inr ((tail.1 q).1 (z.0,z.1,lt)) ]))
+
+-- Model IDs by their positive ranks in the very same initial set.
+-- The ordering of the ranks is that of the actual JS strings with
+-- < and >, including a shorter prefix before its extension.
+abbrev pub flags : C.Supply → ℕ → ℕ
+flags g i = cond (g.downstream i) 1 0 + cond (g.selected i) 2 0
+abbrev pub row : C.Supply → (ℕ → ℕ) → ℕ → S.Cleanup
+row g depth i = (depth i,i,flags g i)
+
+abbrev pub Snapshot : Board → C.Set → C.Supply → (ℕ → ℕ) → Type 0
+Snapshot rs active g depth =
+    ((r : S.Cleanup) → Listed r rs →
+        (0 < r.1) × (active r.1 ≡ true) × (r.0 ≡ depth r.1) × (r.2 ≡ flags g r.1)) ×
+    ((i : ℕ) → active i ≡ true → Listed (row g depth i) rs)
+
+pub filtered : (rs : Board) (active : C.Set) (g : C.Supply) (depth : ℕ → ℕ) →
+    Snapshot rs active g depth → (ks : Keys) → Complete rs (0,0) ks → (q : S.Key) →
+    (Listed q ks ↔ ((q.0 ≡ depth q.1) × (active q.1 ≡ true) ×
+      (g.selected q.1 ≡ false) × (g.downstream q.1 ≡ true)))
+filtered rs active g depth snapshot ks live (d,i) =
+    ((λ mem.
+        let p = (live.1 (d,i)).0 mem in
+        let q = snapshot.0 (d,i,1) p.0 in
+        (q.2,q.1,grind_qf only q.3,grind_qf only q.3)),
+     λ h.
+        let hit = snapshot.1 i h.1 in
+        let good = snapshot.0 (row g depth i) hit in
+        let f : flags g i ≡ 1 = grind_qf only (h.2,h.3) in
+        let eq : row g depth i ≡ (d,i,1) = rw (h.0,f) refl in
+        (live.1 (d,i)).1 (subst (λ p. Listed p rs) eq hit,good.0,grind_qf only good.0))
+
+-- Sorting after filtering and reading a staged stream both have this
+-- specification. Equality is of the whole ordered list, not just a set.
+abbrev pub Host : C.Set → C.Supply → (ℕ → ℕ) → Keys → Type 0
+Host active g depth ks = Ordered ks × ((q : S.Key) → Listed q ks ↔
+    ((q.0 ≡ depth q.1) × (active q.1 ≡ true) ×
+      (g.selected q.1 ≡ false) × (g.downstream q.1 ≡ true)))
+
+pub same : (rs : Board) (a : C.Set) (g : C.Supply) (d : ℕ → ℕ) (xs ys : Keys) →
+    Snapshot rs a g d → Complete rs (0,0) xs → Host a g d ys → xs ≡ ys
+same rs a g d xs ys snapshot checked old =
+    let found = filtered rs a g d snapshot xs checked in
+    unique xs ys checked.0 old.0 (λ q.
+      ((λ h. (old.1 q).1 ((found q).0 h)),λ h. (found q).1 ((old.1 q).0 h)))
+
+
+-- Replay the actual trial callback with a newly built map on each
+-- iteration. Only the current result may supply the external readings.
+abbrev empty-map : C.Values
+empty-map = λ _. none
+
+abbrev pub Decoded : C.Response → List Reading → Type 0
+Decoded r xs = valid xs × (external empty-map xs ≡ r.external)
+
+abbrev pub proposed : C.Supply → C.State → ℕ → List Reading → C.Domain
+proposed g s i xs = (C.remove s.0 i,limit g empty-map xs)
+
+pub hard : (g : C.Supply) (s : C.State) (i : ℕ) (xs : List Reading) →
+    Decoded s.1 xs → proposed g s i xs ≡ C.attempt g s i
+hard g s i xs values =
+    let clear : empty-map ≡ rule g empty-map = fun_ext (λ j. grind_qf) in
+    let h = caps g empty-map empty-map xs clear values.0 ∙ ap (rule g) values.1 in
+    ap (λ v. (C.remove s.0 i,v)) h
+
+abbrev pub perform : C.Solve → C.Supply → C.State → ℕ → List Reading → C.State
+perform lp g s i xs = let d = proposed g s i xs in C.decide s (d,lp d)
+
+pub data Replay (lp : C.Solve) (g : C.Supply) : C.State → Keys → C.State → Type 0 where
+  done : {s : C.State} → Replay lp g s [] s
+  trial : {s t : C.State} {k : S.Key} {ks : Keys} (xs : List Reading) →
+      Decoded s.1 xs → Replay lp g (perform lp g s k.1 xs) ks t →
+      Replay lp g s (k ∷ ks) t
+
+abbrev pub ids : Keys → List ℕ
+ids [] = []
+ids (k ∷ ks) = k.1 ∷ ids ks
+
+abbrev ready : C.State → C.Supply → (ℕ → ℕ) → Keys → Type 0
+ready s g d ks = Ordered ks × ((p : S.Key) → Listed p ks →
+    (p.0 ≡ d p.1) × (s.0.0 p.1 ≡ true) × (C.eligible g p.1 ≡ true))
+
+-- Updating an earlier active bit cannot suppress a later trial.
+-- This is where the injective depth/name order is needed.
+pub replay : (lp : C.Solve) (g : C.Supply) (d : ℕ → ℕ) {s t : C.State} {ks : Keys} →
+    Replay lp g s ks t → ready s g d ks → C.trials lp g s (ids ks) ≡ t
+replay lp g d done ok = refl
+replay lp g d (trial {s} {t} {k} {ks} xs values trace) ok =
+    let first = ok.1 k (inl refl) in
+    let one : C.test lp g s k.1 ≡ perform lp g s k.1 xs =
+        rw (first.1,first.2,hard g s k.1 xs values) refl in
+    let later : ready (C.test lp g s k.1) g d ks =
+        (ok.0.1,λ p mem.
+            let item = ok.1 p (inr mem) in
+            let ne : k.1 ≢ p.1 = λ eq. absurd (grind_qf only (first.0,item.0,eq,ok.0.0 p mem)) in
+            (item.0,C.point lp g s k.1 p.1 ∙ (grind_qf only (ne,item.1)),item.2)) in
+    rw one (replay lp g d trace (subst (λ state. ready state g d ks) one later))
+
+-- End-to-end equivalence with the old sorted/filter loop. Here ys
+-- is the host's order. The checked list xs can come from either a
+-- leaf or a merge. The LP callbacks are otherwise unrestricted.
+pub equivalent : (rs : Board) (d : ℕ → ℕ) (lp : C.Solve) (g : C.Supply)
+    (s t : C.State) (xs ys : Keys) → Snapshot rs s.0.0 g d →
+    Complete rs (0,0) xs → Host s.0.0 g d ys → Replay lp g s xs t →
+    (xs ≡ ys) × (C.trials lp g s (ids ys) ≡ t) ×
+    ((j : ℕ) → ((g.selected j ≡ true) ⊎ (g.downstream j ≡ false)) →
+        t.0.0 j ≡ s.0.0 j) ×
+    ((j : ℕ) → s.0.0 j ≡ true →
+        (t.0.0 j ≡ false ↔ C.Closed lp g s (ids ys) j))
+equivalent rs d lp g s t xs ys snapshot checked old log =
+    let key = same rs s.0.0 g d xs ys snapshot checked old in
+    let doneNow = replay lp g d log (checked.0,λ q mem.
+        let p = (filtered rs s.0.0 g d snapshot xs checked q).0 mem in
+        (p.0,p.1,rw (p.2,p.3) refl)) in
+    let run : C.trials lp g s (ids ys) ≡ t = rw (← key) doneNow in
+    (key,run,
+     λ j safe. rw (← run) ((C.retained lp g s (ids ys) j).1 safe),
+     λ j active. rw (← run) (grind_qf only (active,C.lost lp g s (ids ys) j)))
+
+
+-- Only Candidate.Restrict enters this loop. Derive the actual
+-- verification call and publication rule, including failure outcomes,
+-- with no assumption that a successful probe was already certified.
+pub record Fixed (lp : C.Solve) (r : C.Request) (t : C.State) : Type 0 where
+  pub board : Board
+  pub depth : ℕ → ℕ
+  pub output : Keys
+  pub isolated : r.shared ≡ false
+  pub nonempty : 0 < r.active-count
+  pub passed : (lp r.start).conflict ≡ false
+  pub staged : Snapshot board r.start.0 r.supply depth
+  pub receipt : Complete board (0,0) output
+  pub selected : r.order ≡ ids output
+  pub steps : Replay lp r.supply (C.initial lp r) output t
+
+pub decision : (lp : C.Solve) (r : C.Request) (t : C.State) → Fixed lp r t →
+    (C.restricted lp r ≡ t) × (C.accepted lp r ≡ some t) ×
+    ((j : ℕ) → r.supply.selected j ≡ true → t.0.0 j ≡ r.start.0 j)
+decision lp r t h =
+    let f = filtered h.board r.start.0 r.supply h.depth h.staged h.output h.receipt in
+    let link = equivalent h.board h.depth lp r.supply (C.initial lp r) t h.output h.output
+        h.staged h.receipt (h.receipt.0,f) h.steps in
+    let sameState : C.restricted lp r ≡ t = rw h.selected link.1 in
+    (sameState,C.fixed-domain lp r h.isolated h.nonempty h.passed ∙ ap some sameState,
+       λ j protect. link.2 j (inl protect))
+
+pub verified : (lp solve : C.Solve) (r : C.Request) (t : C.State) →
+    Fixed lp r t → (audit : C.Set → Bool) (better : C.Better) (inc : Bool) →
+    let trace = C.run lp solve r false false false in
+    let final = solve t.0 in let outcome = C.leaf inc (C.observe audit better trace) in
+    (trace ≡ (C.verdict final,(t.0,final),[ t.0 ])) ×
+    ((j : ℕ) → r.supply.selected j ≡ true → trace.1.0.0 j ≡ r.start.0 j) ×
+    ((outcome ≡ 8) ↔ ((final.conflict ≡ false) × (final.complete ≡ true) ×
+         ((inc ≡ false) ⊎ (better final.objective final.counts ≡ true)))) ×
+    ((outcome ≡ 7) ↔ ((final.conflict ≡ false) × (final.complete ≡ false) ×
+         (audit t.0.0 ≡ false)))
+verified lp solve r t h audit better inc =
+    let p = decision lp r t h in
+    let once = C.exact lp solve r t p.1 false false in
+    let election = C.integer lp solve r t p.1 audit better inc in
+    (once,λ j protect. rw once (p.2 j protect),election.1,election.2)
+
+-- Compare all eleven conditional objectives, with arbitrary domain
+-- predicates depending on both the outlets and the import caps. The
+-- checked objective locks are preserved as well as the optimal scores.
+pub eleven : {A : Type 0} (lp solve : C.Solve) (r : C.Request) (t : C.State) →
+    Fixed lp r t → (p : C.Domain → A → Type 0) (g : L.Features) (price : ℕ → A → ℚ)
+    (hold : ℕ → A → A → Type 0) (log : List (ℕ × A)) →
+    let staged = p (C.run lp solve r false false false).1.0 in
+    let current = p t.0 in
+    L.labels log ≡ L.schedule (L.mask-of g) → L.Verified price hold log current →
+    L.Verified price hold log staged ×
+    O.Same (L.Locked hold log current) (L.Locked hold log staged) ×
+    ((x : A) → O.Face g price current x ↔ M.Best (price 10) (L.Locked hold log staged) x) ×
+    ((x y : A) → O.Face g price current x → O.Face g price staged y →
+       O.vector (L.eleven g price) x ≡ O.vector (L.eleven g price) y)
+eleven lp solve r t h p g price hold log labels cert =
+    let pass = (decision lp r t h).1 in
+    let staged = p (C.run lp solve r false false false).1.0 in
+    let eq = C.domain p lp solve r t pass false false in
+    let proof = O.checked price hold log (p t.0) staged eq cert in
+    let face = C.face p lp solve r t pass false false g price in
+    let stages = L.eleven-stages g price hold log staged labels proof.0 in
+    (proof.0,proof.1,λ x. ((λ a. (stages x).0 ((face x).0 a)),
+       λ b. (face x).1 ((stages x).1 b)), C.scores p lp solve r t pass false false g price)
+
+
+-- Map.set retains the first insertion position on repeated names.
+-- Filtering before insertion therefore preserves iteration order too.
+abbrev admit : C.Supply → ℕ → Bool
+admit g i = g.importable i && not (g.target i)
+abbrev selected : C.Supply → List ℕ → List ℕ
+selected g [] = []
+selected g (i ∷ is) = cond (admit g i) (i ∷ selected g is) (selected g is)
+
+inserted : (g : C.Supply) (is : List ℕ) (i : ℕ) →
+    selected g (T.include is i) ≡
+    cond (admit g i) (T.include (selected g is) i) (selected g is)
+inserted g [] i = refl
+inserted g (j ∷ js) i =
+    let ih = inserted g js i in
+    elim (ℕ_discrete i j) [
+       yes eq ↦ grind_qf only eq
+     | no ne ↦ grind_qf only (ne,ih) ]
+
+abbrev collect : List ℕ → List Reading → List ℕ
+collect is [] = is
+collect is (p ∷ ps) = collect (T.include is p.0) ps
+abbrev retained : C.Supply → List ℕ → List Reading → List ℕ
+retained g is [] = is
+retained g is (p ∷ ps) =
+    let keep = (S.cap (g.importable p.0) (g.target p.0) p.1).0 in
+    retained g (cond keep (T.include is p.0) is) ps
+
+pub insertion-order : (g : C.Supply) (is : List ℕ) (ps : List Reading) →
+    retained g (selected g is) ps ≡ selected g (collect is ps)
+insertion-order g is [] = refl
+insertion-order g is (p ∷ ps) =
+    rw (← inserted g is p.0) (insertion-order g (T.include is p.0) ps)
+
+-- Ceiling division by 32 bounds the number of staged heads and
+-- makes every recursive child strictly smaller than its parent.
+pub fanout : (n : ℕ) →
+    let w = (n + 31) / 32 in
+    ((w ≡ 0) ↔ (n ≡ 0)) × ((w ≡ 1) ↔ ((0 < n) × (n ≤ 32))) ×
+    ((i : ℕ) → i * w < n → i < 32) × (1 < w → w < n)
+fanout n =
+    let w = (n + 31) / 32 in
+    (grind_qf,grind_qf,λ i lt. elim (dec_lt i 32) [
+       yes small ↦ small
+     | no tooLarge ↦
+        let h = N.mul-le-mul_right {m = 32} {n = i} w (omega only tooLarge) in
+        absurd (omega only (h,lt)) ],λ high. omega only high)
+
+-- Rank four has depth zero. Rank two would precede it at equal
+-- depth but is the selected supply. Rank three has no known depth.
+abbrev demo : Board
+demo = [ (0,4,1),(1,1,1),(0,2,3),(0,3,0) ]
+
+pub example :
+    (sorted demo ≡ [ (0,4),(1,1) ]) ×
+    (¬ Receipt demo (0,0) (0,0)) × (¬ Receipt demo (0,0) (1,1)) ×
+    (¬ Receipt demo (0,0) (0,2)) × (¬ Receipt demo (0,0) (0,3)) ×
+    (next demo (1,1) ≡ (0,0))
+example =
+    let wrong = λ (x : S.Key) (h : Receipt demo (0,0) x). (exact demo (0,0) x).0 h in
+    (refl,
+     λ h. absurd (omega only (ap (λ (x : S.Key). x.1) (wrong (0,0) h))),
+     λ h. absurd (omega only (ap (λ (x : S.Key). x.1) (wrong (1,1) h))),
+     λ h. absurd (omega only (ap (λ (x : S.Key). x.1) (wrong (0,2) h))),
+     λ h. absurd (omega only (ap (λ (x : S.Key). x.1) (wrong (0,3) h))),refl)

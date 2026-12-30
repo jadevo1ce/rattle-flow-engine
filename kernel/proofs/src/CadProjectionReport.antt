@@ -1,0 +1,937 @@
+-- Finite receipts for real projection. A failed match, charged refusal,
+-- or unsupported minor stops this replay. The mathematical backup is
+-- a separate run with its own budget.
+use Flow.CadProjectionRun as P
+use Flow.CadPrefixReceipt as Key
+use Flow.CadFiberReceipt as Fiber
+use Flow.CadIntegerReceipt as Integer
+use Flow.CadProjectionRoots as R
+use Flow.CadProjectionEmission as E
+use Flow.CadProjectionReceipt as Wire
+use Flow.CadHeadEmission as Head
+use Flow.CadHeadReceipt as Receipt
+use Flow.CadHeadRun as Top
+use Flow.CadEmitGenerate as D
+use Flow.CadSectionChecked as Section
+use Flow.CadSourceModel as M
+use Flow.CadSourceBoxes as Boxes
+use Flow.CadSourceReport as Report
+use Flow.CadSourceAnswer as Source
+use Flow.CadAutoReport as Public
+use Flow.CadReplay as J
+use Flow.CadEmitUnits as Units
+use Flow.CadEmitBudget as Costs
+use Flow.CadReportThreshold as Cut
+use Flow.PscNormalize as Sort
+use native.Rat as Q
+from std.HLevel use ×_discrete
+use Flow.CadMinorRun as Minor
+use Flow.CadSectionAnswer as Sec
+use Flow.CadEmitAnswer as L
+use Flow.CadHeadRoots as Isolation
+use Flow.Interpolation as I
+use Flow.FiberHorner as Engine
+use Flow.RootArithmetic as Arithmetic
+from Flow.CadSections use Ascending, Hit
+use Flow.CadCompiled as Compiled
+use Flow.FixedCoordinates as Fixed
+use Flow.AlgebraicCompiled as Algebraic
+use Flow.AlgebraicAxisScale as Axis
+use Flow.RationalBudget as BudgetTag
+use Flow.CadObjectiveBounds as O
+use Flow.CadObjectiveGraph as Obj
+use Flow.CadBox as B
+use Flow.CadPivot as C
+use Flow.CadSpecialization as S
+use Flow.CadTicket as T
+use Flow.PscHeads as Heads
+use Flow.PscQuadratic as Quad
+use native.Int as Z
+from Flow.CompactBase use ExcludedMiddle
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, length-map, get_or, length-append, replicate
+from native.Gcd use gcd
+from native.Decide use dec_le, dec_lt, ℕ_discrete
+from native.Rat use ℚ, of_int-≤
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, 𝟘, ◌+◌ as ◌+ᵣ◌
+from reals.Field.FieldLaws use rat_mono, add-zero, mul-zero
+from std.Bool use Bool, true, false, decide, decide_iff, Bool-discrete, cond
+from std.List use List, [], ◌∷◌, map, ◌++◌, append_assoc, List-discrete
+from std.Option use Option, none, some, none-ne-some, some-injective
+from std.Logic use inl, inr, ◌↔◌
+from std.Path use path_j, ap₂, ◌≡◌, refl, sym, ap, subst, subst₂, ◌∙◌
+
+-- Reconstruct the sparse fallback (cadProjection.linear and the
+-- three quadratic minors) directly from a scheduled job. The
+-- orientation, literal unit, exact output order and work are retained.
+abbrev singleton : (w : ℕ) (u : S.Sparse) → Dec (u ≡ E.unit w)
+singleton w u = Key.sparse u (E.unit w)
+
+abbrev pub Action : (w f : ℕ) → E.Instruction → Type 1
+Action w f cmd = Option ((r : E.Record) × E.Step w f cmd r)
+
+abbrev pub execute : (w f : ℕ) (cmd : E.Instruction) → Action w f cmd
+execute w f (E.spend n) = some (([],n),E.header n)
+execute w f (E.call (Wire.coefficients p)) = some ((Heads.coefficients p,0),E.coeff p)
+execute w f (E.call (Wire.principals p q m n zero)) = some (([],0),E.skip p q m n)
+execute w f (E.call (Wire.principals [ v,u ] p (suc zero) d (suc zero))) = elim (ℕ_discrete (length p) (suc d)) [
+    no _ ↦ none
+  | yes eq ↦
+      let k = singleton w u in let t = E.linear w (decide k) v u p in
+      some ((t.0,1 + t.1),E.short (E.line v u p d (decide k) eq (decide_iff k).0) tt) ]
+execute w f (E.call (Wire.principals p [ v,u ] d (suc zero) (suc (suc zero)))) = elim (ℕ_discrete (length p) (suc d)) [
+    no _ ↦ none
+  | yes eq ↦ elim (dec_lt 1 d) [
+      no _ ↦ none
+    | yes high ↦
+        let k = singleton w u in let t = E.linear w (decide k) v u p in
+        some ((t.0,1 + t.1),E.short (E.reverse v u p d (decide k) eq high (decide_iff k).0) tt) ] ]
+execute w f (E.call (Wire.principals [ a,b,c ] [ d,e,g ] (suc (suc zero)) (suc (suc zero)) (suc (suc (suc zero))))) =
+    let x : Quad.Triple = (a,b,c) in let y : Quad.Triple = (d,e,g) in
+    let t = E.quadratic x y in some ((t.0,1 + t.1),E.short (E.square x y) tt)
+execute w f (E.call (Wire.principals p q m n k)) = none
+
+abbrev pub sweep : (w : ℕ) (jobs : List E.Instruction) (f : ℕ) →
+    Option ((rs : List E.Record) × E.Log w jobs f rs)
+sweep w [] f = some ([],tt)
+sweep w (job ∷ jobs) f = elim (execute w f job) [
+    none ↦ none
+  | some here ↦ elim (dec_le (E.amount here.0) f) [
+      no _ ↦ none
+    | yes _ ↦ elim (sweep w jobs (f - E.amount here.0)) [
+        none ↦ none
+      | some tail ↦ some (here.0 ∷ tail.0,(here.1,tail.1)) ] ] ]
+
+
+-- Every successful execution computes its log and the emitted buffer;
+-- neither is supplied as evidence by the caller. Re-check the physical
+-- shape and all per-level limits before installing the output.
+abbrev pub Finished : ℕ → P.Rows → Type 1
+Finished d raw = (out : P.Rows) × (g : ℕ) × P.Call d raw out g
+
+issue : (d : ℕ) (raw : P.Rows) → suc d ≤ 80 → length raw ≤ 8192 → Head.Raw d raw →
+    (steps : List E.Record) → E.Log d (E.plan d E.quiet raw) P.limit steps →
+    (r : Head.Reply) → E.publish steps P.limit ≡ r → Option (Finished d raw)
+issue d raw width n shape steps eq none ok = none
+issue d raw width n shape steps eq (some t) ok =
+    some (t.0,t.1,record {
+      axes = width; count = n; wire = E.quiet; shape = shape;
+      log = steps; steps = eq; reply = ok
+    })
+
+pub scheduled : (d : ℕ) (raw : P.Rows) (jobs : List E.Instruction) →
+    E.plan d E.quiet raw ≡ jobs → Option (Finished d raw)
+scheduled d raw jobs schedule = elim (dec_le (suc d) 80) [
+    no _ ↦ none
+  | yes width ↦ elim (dec_le (length raw) 8192) [
+      no _ ↦ none
+    | yes n ↦ elim (Key.raw d raw) [
+        no _ ↦ none
+      | yes shape ↦ elim (sweep d jobs P.limit) [
+          none ↦ none
+        | some run ↦ issue d raw width n shape run.0
+           (subst (λ c. E.Log d c P.limit run.0) (sym schedule) run.1) _ refl ] ] ] ]
+
+pub project : (d : ℕ) (raw : P.Rows) → Option (Finished d raw)
+project d raw = scheduled d raw (E.plan d E.quiet raw) refl
+
+pub replacement : (d : ℕ) (raw : P.Rows) (jobs : List E.Instruction)
+    (schedule : E.plan d E.quiet raw ≡ jobs) → project d raw ≡ scheduled d raw jobs schedule
+unfolding project
+replacement d raw jobs schedule =
+    path_j (λ js h. project d raw ≡ scheduled d raw js h) refl schedule
+
+pub charged : (d : ℕ) (raw : P.Rows) (t : Finished d raw) →
+    (t.1 + E.total t.2.log ≡ P.limit) × (length t.0 ≤ 8192)
+charged d raw t =
+    let h = t.2 in
+    (((E.success h.log P.limit t.0 t.1).0 h.reply).3,
+     (P.closed d raw t.0 t.1 h).1)
+
+abbrev pub Chain : ℕ → B.Boxes → B.Boxes → C.Rows → P.Rows → Type 1
+Chain d pending ds rs input =
+    Option ((out : P.Rows) × (fees : List ℕ) × P.History d pending ds rs input out fees)
+
+-- Recover the chain backwards from the requested suffix, so that its
+-- first computational action checks the actual starting constraints.
+abbrev pub raise : (d : ℕ) (b : B.Box) (pending rest ds : B.Boxes) (rs : C.Rows)
+    (input : P.Rows) → P.Axis d b pending rest ds rs →
+    Chain (suc d) pending ds rs input → Chain d rest (b ∷ ds) rs input
+raise d b pending rest ds rs input axis none = none
+raise d b pending rest ds rs input axis (some h) = elim (project d h.0) [
+    none ↦ none
+  | some t ↦ some (t.0,E.total t.2.log ∷ h.1,
+      P.project d b pending rest ds rs input h.0 t.0 t.1 h.1 h.2 axis t.2) ]
+
+pub variables : (d : ℕ) (pending ds : B.Boxes) (rs : C.Rows) (input : P.Rows) →
+    Chain d pending ds rs input
+variables zero pending [] rs input = none
+variables (suc d) pending [] rs input = elim (dec_le (length pending) (suc d)) [
+    no _ ↦ none
+  | yes room ↦ elim (Bool-discrete (P.agrees (suc d) (P.initial d pending rs) input) true) [
+      no _ ↦ none
+    | yes ok ↦ some (input,[],P.entry (suc d) pending [] rs input (P.full d pending rs input room ok)) ] ]
+variables d pending (b ∷ ds) rs input =
+    raise d b (b ∷ pending) pending ds rs input (P.explicit d b pending ds rs)
+       (variables (suc d) (b ∷ pending) ds rs input)
+
+
+-- An objective is an implicit axis. It may not acquire ordinary
+-- variable bounds. Inspect the rows in the original objective order.
+pub prices : (bs : B.Boxes) (before after : P.Rows) (rs : C.Rows) (input : P.Rows) →
+    Chain (length before) [] (Obj.goalBoxes bs after ++ bs)
+      (Obj.goalRows bs (before ++ after) rs) input
+prices bs before [] rs input =
+    variables (length before) [] bs (Obj.goalRows bs (before ++ []) rs) input
+prices bs before (p ∷ after) rs input =
+    let row = Obj.goalRows bs (before ++ (p ∷ after)) rs in
+    let ds = Obj.goalBoxes bs after ++ bs in
+    let h = prices bs (before ++ [ p ]) after rs input in
+    let size : length (before ++ [ p ]) ≡ suc (length before) =
+          omega only (length-append before [ p ]) in
+    let prev = subst₂ (λ d ps. Chain d [] ds (Obj.goalRows bs ps rs) input)
+          size (append_assoc before [ p ] after) h in
+    raise (length before) (O.bound bs p) [] [] ds row input
+          (P.objective bs before p after rs) prev
+
+-- A proof carrying result of the discrete schedule, addressed by the
+-- exact search request. The raw version below never accepts a history,
+-- shape certificate or a supplied fee.
+pub record Layer (b : B.Box) (ds : B.Boxes) (rs : C.Rows) (pre : List ℝ) : Type 1 where
+  pub input : P.Rows
+  pub out : P.Rows
+  pub fees : List ℕ
+  pub trace : P.History (suc (length pre)) [] ds rs input out fees
+  pub shape : D.Shaped (suc (length pre)) out
+  pub boundary : P.Fence b ds rs pre input fees
+
+pub enclosed : (b : B.Box) (ds : B.Boxes) (rs : C.Rows) (pre : List ℝ) (input : P.Rows) →
+    Option (Layer b ds rs pre)
+enclosed b ds rs pre input =
+    let d = suc (length pre) in
+    elim (variables d [] ds rs input) [
+       none ↦ none
+     | some h ↦ elim (Key.ishaped d h.0) [
+         no _ ↦ none
+       | yes shape ↦ elim (Z.dec_le b.0 b.1) [
+           no _ ↦ none
+         | yes ordered ↦ elim (Key.boundary (Top.side (length pre) (length h.1) b.0) input) [
+             no _ ↦ none
+           | yes lo ↦ elim (Key.boundary (Top.side (length pre) (length h.1) b.1) input) [
+               no _ ↦ none
+             | yes hi ↦ some (record {
+                 input = input; out = h.0; fees = h.1; trace = h.2; shape = shape;
+                 boundary = P.box b ds rs pre input h.1
+                    (rat_mono ℝ _ _ (of_int-≤.1 ordered)) lo hi
+               }) ] ] ] ] ]
+
+pub objective : (bs : B.Boxes) (before : P.Rows) (p : S.Sparse)
+    (after : P.Rows) (rs : C.Rows) (pre : List ℝ) (input : P.Rows) →
+    Option (Layer (O.bound bs p) (Obj.goalBoxes bs after ++ bs)
+       (Obj.goalRows bs (before ++ (p ∷ after)) rs) pre)
+objective bs before p after rs pre input =
+    let ds = Obj.goalBoxes bs after ++ bs in
+    let rows = Obj.goalRows bs (before ++ (p ∷ after)) rs in
+    elim (ℕ_discrete (length before) (length pre)) [
+       no _ ↦ none
+     | yes dim ↦ elim (prices bs (before ++ [ p ]) after rs input) [
+         none ↦ none
+       | some h ↦ elim (Key.ishaped (suc (length pre)) h.0) [
+            no _ ↦ none
+          | yes shape ↦
+            let eq : length (before ++ [ p ]) ≡ suc (length pre) =
+                omega only (dim,length-append before [ p ]) in
+            let tr = subst₂ (λ d ps. P.History d [] ds (Obj.goalRows bs ps rs) input h.0 h.1)
+                eq (append_assoc before [ p ] after) h.2 in
+            some (record {
+                input = input; out = h.0; fees = h.1; trace = tr; shape = shape;
+                boundary = P.price bs before p after rs pre input h.1 dim
+              }) ] ] ]
+
+
+pub data Position : Type 0 where
+  ordinary : Position
+  price : (bs : B.Boxes) (before : P.Rows) (p : S.Sparse) (after : P.Rows)
+      (constraints : C.Rows) → Position
+
+pub locate : (b : B.Box) (ds : B.Boxes) (rs : C.Rows) (pre : List ℝ) (input : P.Rows) →
+    Position → Option (Layer b ds rs pre)
+locate b ds rs pre input ordinary = enclosed b ds rs pre input
+locate b ds rs pre input (price bs before p after cs) =
+    elim (Key.box (O.bound bs p) b) [
+      no _ ↦ none
+    | yes box ↦ elim (List-discrete Key.box (Obj.goalBoxes bs after ++ bs) ds) [
+        no _ ↦ none
+      | yes boxes ↦ elim (Key.rows (Obj.goalRows bs (before ++ (p ∷ after)) cs) rs) [
+          no _ ↦ none
+        | yes rows ↦ subst (λ x. Option (Layer x ds rs pre)) box
+            (subst₂ (λ xs ys. Option (Layer (O.bound bs p) xs ys pre)) boxes rows
+                      (objective bs before p after cs pre input)) ] ] ]
+
+-- The callbacks are a list of ordinary payload. Failure to supply a
+-- requested field is distinct from supplying a vanishing polynomial.
+pub data Probe : Type 0 where
+  absent : Probe
+  scalar : Probe
+  line : ℚ → Probe
+  isolate : Integer.Packet → Probe
+
+abbrev pub Checked : Fiber.Plan → Type 1
+Checked plan = Option ((r : R.Result) × Fiber.Verified plan r)
+
+abbrev pub evaluate : ExcludedMiddle → (plan : Fiber.Plan) → Probe → Checked plan
+evaluate em Fiber.null scalar = some (none,refl)
+evaluate em Fiber.constant scalar = some (some [],refl)
+evaluate em (Fiber.solve q) (isolate payload) =
+    elim (Bool-discrete (Integer.verify q payload) true) [
+      no _ ↦ none
+    | yes ok ↦
+        let a = R.recover em q payload.bs payload.a (Integer.test q payload ok) in
+        some (some a.0,(a.0,refl,a.1)) ]
+evaluate em _ _ = none
+
+-- Only fresh reads are permitted here. Consequently no previous
+-- prefix or cache ticket can authorize the current root list.
+abbrev pub state : List ℚ → T.State
+state qs = (0,[],map rat qs)
+
+abbrev pub confirm : (qs : List ℚ) (p : S.Sparse) →
+    Checked (Fiber.plan qs p) → Option ((r : R.Result) × R.Read (state qs) p r)
+confirm qs p none = none
+confirm qs p (some a) = some (a.0,R.miss (Fiber.computed (state qs) qs p a.0 refl a.1))
+
+abbrev pub probe : (em : ExcludedMiddle) (qs : List ℚ) (p : S.Sparse) → Probe →
+    Option ((r : R.Result) × R.Read (state qs) p r)
+probe em qs p (line y) = elim (Bool-discrete (Fiber.line qs p y) true) [
+    yes ok ↦ some (some [ rat y ],R.miss (Fiber.checked-line (state qs) qs p y refl ok))
+  | no _ ↦ none ]
+probe em qs p r = confirm qs p (evaluate em (Fiber.plan qs p) r)
+
+abbrev pub feed : (em : ExcludedMiddle) (qs : List ℚ) (rows : P.Rows) →
+    List Probe → R.Feed (state qs) rows
+feed em qs rows payload i = probe em qs (get_or rows i []) (get_or payload i absent)
+
+pub record Request : Type 0 where
+  pub position : Position
+  pub input : P.Rows
+  pub schedule : Option Section.Plan
+  pub used : ℕ
+  pub probes : List Probe
+
+abbrev pub Raw : Type 0
+Raw = Key.Raw Request
+
+abbrev pub batch : (em : ExcludedMiddle) (b : B.Box) (ds : B.Boxes) (rs : C.Rows)
+    (pre : List ℝ) (a : Key.Result Request pre) (z : Layer b ds rs pre) → R.Batch b ds rs pre
+batch em b ds rs pre a z = record {
+    input = z.input; out = z.out; fees = z.fees; history = z.trace;
+    shape = z.shape; fence = z.boundary; state = state a.0; link = sym a.1;
+    raw = a.2.schedule; used = a.2.used; feed = feed em a.0 z.out a.2.probes
+  }
+
+abbrev pub restore : (em : ExcludedMiddle) (b : B.Box) (ds : B.Boxes) (rs : C.Rows)
+    (pre : List ℝ) (a : Key.Result Request pre) → Option (Layer b ds rs pre) →
+    R.Frame b ds rs pre
+restore em b ds rs pre a none = R.declined J.capacity
+restore em b ds rs pre a (some z) = R.projected (batch em b ds rs pre a z)
+
+abbrev pub respond : (em : ExcludedMiddle) (b : B.Box) (ds : B.Boxes) (rs : C.Rows)
+    (pre : List ℝ) → Option (Key.Result Request pre) → R.Frame b ds rs pre
+respond em b ds rs pre none = R.declined J.capacity
+respond em b ds rs pre (some a) =
+    restore em b ds rs pre a (locate b ds rs pre a.2.input a.2.position)
+
+abbrev pub program : ExcludedMiddle → Raw → R.Program
+program em payload b ds rs pre =
+    respond em b ds rs pre (Key.packet em Request payload b ds rs pre)
+
+-- A second entry accepts typed algebraic frames, still with finite
+-- address lookup. It also accepts the equality-first and memoized
+-- routes that are intentionally absent from the rational wire.
+abbrev pub algebraic : (em : ExcludedMiddle) → Key.Tape em R.Frame → R.Program
+algebraic em payload b ds rs pre = elim (Key.lookup em R.Frame payload b ds rs pre) [
+   none ↦ R.declined J.capacity
+ | some frame ↦ frame ]
+
+pub missed : (em : ExcludedMiddle) (payload : Raw) (b : B.Box) (ds : B.Boxes) (rs : C.Rows)
+    (pre : List ℝ) → Key.packet em Request payload b ds rs pre ≡ none →
+    R.compile em (program em payload) b ds rs pre ≡ P.stopped J.capacity
+missed em payload b ds rs pre h =
+    ap (λ a. R.select em b ds rs pre (respond em b ds rs pre a)) h
+
+-- Restore units exactly once. Feasibility, objective priority and
+-- all reported algebraic names refer to the submitted source terms.
+mod _ (em : ExcludedMiddle) (m : M.Model) (h : M.Valid m) where
+  abbrev pub decode : Algebraic.Answer (M.axes m) (M.triples m) (M.costs-of m) → Source.Answer m
+  decode w =
+      let valid = M.checked m h in
+      Source.publish m h (Units.publish (M.boxes m) (M.flags m) (M.rows m) (M.prices m)
+         valid.0 valid.2 valid.3 em w)
+
+abbrev pub refute : (m : M.Model) → M.Valid m →
+    ¬ Fixed.Solution (M.axes m) (M.triples m) → ¬ Source.Solution m
+refute m h bad w = bad ((M.solutions m h).0 w)
+
+abbrev pub status : Bool → J.Status → ℕ
+status true J.accepted = 1
+status false J.accepted = 2
+status _ J.exhausted = 0
+status _ (J.undecided why) = 2
+status _ J.out-of-fuel = 2
+
+pub tag : (m : M.Model) (f : ℕ) (ok : Bool) (r : Report.Outcome m f) →
+    (Report.pack m f ok r).0 ≡ status ok (J.status r)
+tag m f true (J.found k paid a) = refl
+tag m f false (J.found k paid a) = refl
+tag m f ok (J.ruled-out k paid bad) = refl
+tag m f ok (J.blocked why k paid) = refl
+tag m f ok J.budget = refl
+
+mod _ (em : ExcludedMiddle) (p : P.Program em) (mode : Bool) where
+  mod _ (m : M.Model) (h : M.Valid m) where
+    abbrev pub search : (f : ℕ) →
+        J.Result (Algebraic.Answer (M.axes m) (M.triples m) (M.costs-of m))
+                  (¬ Fixed.Solution (M.axes m) (M.triples m)) f
+    search = P.solve em p mode (M.axes m) (M.normalized m h).7 (M.triples m) (M.costs-of m)
+
+    abbrev pub outcome : (f : ℕ) → Report.Outcome m f
+    outcome f = J.map (decode em m h) (refute m h) (search f)
+
+    pub unchanged : (f : ℕ) → (J.status (outcome f) ≡ J.status (search f)) ×
+        (J.used (outcome f) ≡ J.used (search f))
+    unchanged f =
+        (J.map-status (decode em m h) (refute m h) (search f),
+         J.map-cost (decode em m h) (refute m h) (search f))
+
+  mod _ (input : Option M.Raw) (f d : ℕ) (fits ok : Bool) where
+    abbrev pub report : Report.Report
+    report = Public.dispatch input f d fits ok (λ h. outcome (M.decode input) h f)
+
+    pub sound : Report.Sound (M.decode input) f d report
+    sound = Public.dispatch-sound input f d fits ok (λ h. outcome (M.decode input) h f)
+
+    pub winner : report.0 ≡ 1 →
+        let m = M.decode input in
+        (a : Source.Answer m) × (report ≡ Report.best m a report.1) ×
+        (length (Source.output m a).point ≡ length m.variables) ×
+        (length (Source.output m a).values ≡ length (M.goals m))
+    winner hit =
+        let w = sound.3 hit in
+        let z = Source.sizes (M.decode input) w.1 w.0 in
+        (w.1,w.2,z.0,z.1)
+
+    pub values : (xs ys : List ℚ) → (Public.accepts report xs ys ≡ true) ↔
+        Public.Selected (M.decode input) report xs ys
+    values = Public.read (M.decode input) f d report sound
+
+    pub selected : (xs ys : List ℚ) → Public.accepts report xs ys ≡ true →
+        let m = M.decode input in
+        Axis.Best (M.feasible m) (M.scores m) (map rat xs) × (map rat ys ≡ M.scores m (map rat xs))
+    selected xs ys hit =
+        let m = M.decode input in
+        let a = (values xs ys).0 hit in
+        (subst (Axis.Best (M.feasible m) (M.scores m)) (sym a.2) a.0.1,
+            a.3 ∙ ap (M.scores m) (sym a.2))
+
+  mod _ (input : Option M.Raw) (f d : ℕ) (ok : Bool) (parsed : M.Parsed input)
+      (options : Report.Options f d) (fuel : 1 ≤ f)
+      (live : ¬ Boxes.Empty (M.decode input).variables) where
+    pub active : report input f d true ok ≡
+        Report.pack (M.decode input) f ok (outcome (M.decode input) (Public.valid input parsed) f)
+    active = Public.dispatch-active input f d ok (λ h. outcome (M.decode input) h f)
+        parsed options fuel live
+
+    pub ledger :
+        let t = report input f d true ok in
+        let r = search (M.decode input) (Public.valid input parsed) f in
+        (t.0 ≡ status ok (J.status r)) × (t.1 ≡ J.used r) × (t.1 + J.remaining r ≡ f)
+    ledger =
+        let m = M.decode input in let h = Public.valid input parsed in
+        let r = search m h f in let z = outcome m h f in
+        let t = ap (λ a. a.0) active ∙ tag m f ok z ∙ ap (status ok) (unchanged m h f).0 in
+        let eq = ap (λ a. a.1) active ∙ Report.amount m f ok z ∙ (unchanged m h f).1 in
+        (t,eq,ap (◌+ J.remaining r) eq ∙ (J.accounting r).0)
+
+-- No additional semantic or budget hypothesis is supplied by the
+-- caller. In particular the stream may be empty or malformed.
+mod _ (em : ExcludedMiddle) (payload : Raw) (mode : Bool) where
+  abbrev pub run : Option M.Raw → ℕ → ℕ → Bool → Bool → Report.Report
+  run = report em (R.compile em (program em payload)) mode
+
+  pub checked : (input : Option M.Raw) (f d : ℕ) (fits ok : Bool) →
+      Report.Sound (M.decode input) f d (run input f d fits ok)
+  checked = sound em (R.compile em (program em payload)) mode
+
+  pub original : (input : Option M.Raw) (f d : ℕ) (fits ok : Bool) (xs ys : List ℚ) →
+      Public.accepts (run input f d fits ok) xs ys ≡ true →
+      let m = M.decode input in
+      Axis.Best (M.feasible m) (M.scores m) (map rat xs) × (map rat ys ≡ M.scores m (map rat xs))
+  original = selected em (R.compile em (program em payload)) mode
+
+  pub billed : (input : Option M.Raw) (f d : ℕ) (ok : Bool) (parsed : M.Parsed input) →
+      Report.Options f d → 1 ≤ f → ¬ Boxes.Empty (M.decode input).variables →
+      let m = M.decode input in let h = Public.valid input parsed in
+      let r = R.solve em (program em payload) mode (M.axes m) (M.normalized m h).7
+                (M.triples m) (M.costs-of m) f in
+      let t = run input f d true ok in
+      (t.0 ≡ status ok (J.status r)) × (t.1 ≡ J.used r) × (t.1 + J.remaining r ≡ f)
+  billed = ledger em (R.compile em (program em payload)) mode
+
+-- A different traversal is obtained by replacing only the stopped
+-- frames. Its threshold is exact, including the one-node charge for
+-- an empty integer box and the zero-fuel public guard.
+mod _ (em : ExcludedMiddle) (p : P.Program em) (mode : Bool) where
+  pub meter : (m : M.Model) (h : M.Valid m) →
+      Costs.Meter (outcome em (P.complete em p) mode m h)
+  meter m h =
+      let vs = M.axes m in let rows = M.triples m in let ps = M.costs-of m in
+      let cap = (M.normalized m h).7 in let q = P.complete em p in
+      Costs.mapped (decode em m h) (refute m h) (search em q mode m h)
+        (Costs.threshold em (P.graph em q) (P.run em q) (P.ready em p)
+          mode vs cap rows ps (Compiled.automatic em vs cap rows ps))
+
+  mod _ (input : Option M.Raw) (parsed : M.Parsed input) where
+    abbrev submitted : M.Model
+    submitted = M.decode input
+
+    abbrev measurement : Costs.Meter (outcome em (P.complete em p) mode submitted (Public.valid input parsed))
+    measurement = meter submitted (Public.valid input parsed)
+
+    abbrev pub fee : ℕ
+    fee = cond (decide (Boxes.detect submitted.variables)) 1 measurement.fee
+
+    abbrev pub won : Bool
+    won = cond (decide (Boxes.detect submitted.variables)) false measurement.win
+
+    abbrev job : (f : ℕ) → Public.Job input f
+    job f h = outcome em (P.complete em p) mode submitted h f
+
+    abbrev pub backup : ℕ → ℕ → Bool → Report.Report
+    backup f d ok = report em (P.complete em p) mode input f d true ok
+
+    pub account : (f d : ℕ) (ok : Bool) → Report.Options f d →
+        Cut.Account f fee won ok (backup f d ok)
+    account zero d ok opts =
+        rw (Public.dispatch-zero input d true ok (job 0) parsed opts.1) (Cut.no-credit fee won ok)
+    account (suc k) d ok opts =
+        let f = suc k in
+        elim (Boxes.detect submitted.variables) [
+            yes gap ↦
+              let eq = Public.dispatch-empty input f d true ok (job f) parsed opts omega gap in
+              rw (eq,(Cut.gap-iff submitted).1 gap) (Cut.empty f ok omega)
+          | no live ↦
+              let eq = Public.dispatch-active input f d ok (job f) parsed opts omega live in
+              rw (eq,Cut.no-gap submitted live)
+                (Cut.packed submitted f measurement.fee measurement.win ok
+                  (job f (Public.valid input parsed)) omega (measurement.exact f)) ]
+
+    pub threshold : (f d : ℕ) → Report.Options f d →
+        ((backup f d true).0 ≤ 1) ↔ (Cut.need fee ≤ f)
+    threshold f d opts = Cut.class f fee won (backup f d true) (account f d true opts)
+
+    pub complete : (f d : ℕ) → Report.Options f d → Cut.need fee ≤ f →
+        Public.Published submitted fee (backup f d true)
+    complete f d opts enough =
+        let t = backup f d true in
+        let soundness = sound em (P.complete em p) mode input f d true true in
+        let done = (threshold f d opts).1 enough in
+        let eq = ((account f d true opts).1 enough).1 in
+        elim (ℕ_discrete t.0 1) [
+           yes hit ↦ let win = soundness.3 hit in
+                inr (win.1,win.2 ∙ ap (Report.best submitted win.1) eq)
+         | no miss ↦ let empty : t.0 ≡ 0 = omega only (done,miss) in
+             inl ((soundness.2 empty).1,soundness.4 miss ∙
+                  ap (λ k. BudgetTag.blank k t.1) empty ∙ ap (BudgetTag.blank 0) eq) ]
+
+mod _ (em : ExcludedMiddle) (payload : Raw) (mode : Bool) (input : Option M.Raw)
+      (parsed : M.Parsed input) where
+  abbrev raw-plan : P.Program em
+  raw-plan = R.compile em (program em payload)
+
+  pub retry : (f d : ℕ) → Report.Options f d →
+      let amount = fee em raw-plan mode input parsed in
+      let t = report em (P.complete em raw-plan) mode input f d true true in
+      ((t.0 ≤ 1) ↔ (Cut.need amount ≤ f)) ×
+      (f < Cut.need amount → t ≡ BudgetTag.blank 2 f) ×
+      (Cut.need amount ≤ f → Public.Published (M.decode input) amount t)
+  retry f d opts =
+      (threshold em raw-plan mode input parsed f d opts,
+       (account em raw-plan mode input parsed f d true opts).0,
+       complete em raw-plan mode input parsed f d opts)
+
+-- Two axes in the unit square. Use only the input rows, with no
+-- externally asserted history, labels, signs or axis coverage.
+abbrev pub square : Option (Layer P.interval [ P.interval ] [] [])
+square = enclosed P.interval [ P.interval ] [] [] P.input
+
+abbrev pub summary : Option (Layer P.interval [ P.interval ] [] []) →
+    Option (P.Rows × List ℕ)
+summary none = none
+summary (some z) = some (z.out,z.fees)
+
+pub emitted : summary square ≡ some (P.output,[ 15 ])
+unfolding enclosed variables scheduled issue Sort.computes ×_discrete dec_le dec_lt replicate
+emitted =
+    let unit : S.Sparse = [ (Z.𝟙,[ 0 ]) ] in
+    let a = [ get_or P.output 0 [] ] in let b = [ get_or P.output 1 [] ] in
+    let c = [ [],unit ] in let d = [ [ (Z.neg Z.𝟙,[ 0 ]) ],unit ] in
+    let terms = [ a,b,c,d ] in
+    let shape : Head.Raw 1 P.input =
+       ((refl,(omega,(omega,tt)),tt),(omega,tt),
+        ((refl,(omega,(omega,tt)),(refl,(omega,(omega,tt)),tt)),(omega,(omega,tt)),
+         ((refl,(omega,(omega,tt)),tt),(omega,tt),
+          ((refl,(omega,(omega,tt)),(refl,(omega,(omega,tt)),tt)),(omega,(omega,tt)),tt)))) in
+    let valid : Wire.Rows 1 terms = Wire.prepared 1 (E.family P.input) (Head.raw 1 P.input shape) in
+    let ka : Wire.keys 1 terms E.quiet 0 a ≡ [] = Wire.row 1 terms a Receipt.disabled valid.0 in
+    let kc : Wire.keys 1 terms E.quiet 2 c ≡ [ 0 ] = Wire.row 1 terms c Receipt.disabled valid.1.1.0 in
+    let kd : Wire.keys 1 terms E.quiet 3 d ≡ [ 1 ] = Wire.row 1 terms d Receipt.disabled valid.1.1.1.0 in
+    let commands = [ E.spend 2,E.call (Wire.coefficients a),E.spend 4,E.call (Wire.coefficients b),
+          E.spend 2,E.call (Wire.coefficients c),E.spend 0,E.call (Wire.principals c [ unit ] 1 0 0),
+          E.spend 4,E.call (Wire.coefficients d),E.spend 0,E.call (Wire.principals d [ unit ] 1 0 0),E.spend 0 ] in
+    let schedule : E.plan 1 E.quiet P.input ≡ commands = rw (ka,kc,kd) refl in
+    rw (replacement 1 P.input commands schedule) refl
+
+abbrev pub probes : List Probe
+probes = [ line Q.𝟘,line Q.𝟙 ]
+
+pub lines : (Fiber.line [] (get_or P.output 0 []) Q.𝟘 ≡ true) ×
+            (Fiber.line [] (get_or P.output 1 []) Q.𝟙 ≡ true) ×
+            (Fiber.line [] (get_or P.output 1 []) Q.𝟘 ≡ false)
+unfolding Q.computes Z.computes gcd replicate
+lines = (refl,refl,refl)
+
+abbrev pub entry : ℕ → List Probe → Request
+entry used fields = record {
+    position = ordinary; input = P.input; schedule = none; used = used; probes = fields
+  }
+
+abbrev pub first : ℕ → List Probe → Key.Request Request
+first used fields = (P.interval,[ P.interval ],[],[],entry used fields)
+
+pub numeric : (em : ExcludedMiddle) (payload : Raw) (b : B.Box) (ds : B.Boxes)
+    (rs : C.Rows) (qs : List ℚ) →
+    program em payload b ds rs (Key.rev qs) ≡ respond em b ds rs (Key.rev qs)
+      (Key.attach Request qs (Key.find Request payload (b,(ds,(rs,qs)))))
+numeric em payload b ds rs qs =
+    ap (respond em b ds rs (Key.rev qs)) (Key.arithmetic em Request payload b ds rs qs)
+
+pub witness : (z : Layer P.interval [ P.interval ] [] []) ×
+    (square ≡ some z) × (z.out ≡ P.output) × (z.fees ≡ [ 15 ])
+witness = see square emitted
+  where
+    see : (w : Option (Layer P.interval [ P.interval ] [] [])) →
+        summary w ≡ some (P.output,[ 15 ]) →
+        (z : Layer P.interval [ P.interval ] [] []) ×
+        (w ≡ some z) × (z.out ≡ P.output) × (z.fees ≡ [ 15 ])
+    see none e = absurd (none-ne-some _ e)
+    see (some z) e =
+        let a = some-injective (z.out,z.fees) (P.output,[ 15 ]) e in
+        (z,refl,ap (λ p. p.0) a,ap (λ p. p.1) a)
+
+abbrev pub example : (em : ExcludedMiddle) → ℕ → List Probe →
+    R.Batch P.interval [ P.interval ] [] []
+example em used fields =
+    batch em P.interval [ P.interval ] [] [] ([],refl,entry used fields) witness.0
+
+pub retrieved : (em : ExcludedMiddle) (used : ℕ) (fields : List Probe) (tail : Raw) →
+    program em (first used fields ∷ tail) P.interval [ P.interval ] [] [] ≡
+         R.projected (example em used fields)
+unfolding locate
+retrieved em used fields tail =
+    ap (respond em P.interval [ P.interval ] [] [])
+       (Key.priority em Request tail P.interval [ P.interval ] [] [] (entry used fields)) ∙
+    ap (restore em P.interval [ P.interval ] [] [] ([],refl,entry used fields)) witness.1
+
+one-cut : (em : ExcludedMiddle) (clip : Bool) (x : ℝ) →
+    length (L.restrict em P.interval clip [ x ]) ≤ 1
+one-cut em false x = omega
+one-cut em true x = take (Sec.inside em (λ _ _ _ _. []) P.interval x)
+  where
+    take : (d : Dec (B.Inside P.interval x)) → length (elim d [ yes _ ↦ [ x ] | no _ ↦ [] ]) ≤ 1
+    take (yes h) = omega
+    take (no h) = omega
+
+abbrev Limits : ExcludedMiddle → Bool → P.Rows → Type 0
+Limits em clip ps =
+    let ids = Minor.plain (state []) ps in
+    let check = feed em [] ps probes in
+    let events = R.events (state []) ps check ids in
+    (Minor.total-cost (Minor.costs (state []) ps ids) ≡ 3) ×
+    R.Available (state []) ps check ids ×
+    (length (Minor.collect em P.interval clip events) ≤ 2)
+
+two-cuts : (em : ExcludedMiddle) (clip : Bool) → Limits em clip P.output
+unfolding Q.computes Z.computes gcd replicate
+two-cuts em clip =
+    let a = L.restrict em P.interval clip [ rat Q.𝟘 ] in
+    let b = L.restrict em P.interval clip [ rat Q.𝟙 ] in
+    let h : length (a ++ (b ++ [])) ≤ 2 =
+        omega only (length-append a (b ++ []),length-append b [],
+             one-cut em clip (rat Q.𝟘),one-cut em clip (rat Q.𝟙)) in
+    (refl,(tt,(tt,tt)),h)
+
+pub exact-work : (em : ExcludedMiddle) (used : ℕ) →
+    let q = example em used probes in
+    (q.fees ≡ [ 15 ]) × (R.debit em P.interval [ P.interval ] [] [] q ≡ 3) ×
+      (R.Ready em P.interval [ P.interval ] [] [] q ↔ (used ≤ 1999997))
+exact-work em used =
+    let q = example em used probes in
+    let clip = R.clip em P.interval [ P.interval ] [] [] q in
+    let h = subst (Limits em clip) (sym witness.2) (two-cuts em clip) in
+    let law = R.threshold em P.interval [ P.interval ] [] [] q in
+    (witness.3,h.0,((λ ok. omega only ((law.0 ok).0,h.0)),λ room.
+       law.1 (omega only (room,h.0),h.1,omega only h.2)))
+
+-- At the exact work boundary the actual response drives the section
+-- solver. Every minimum is represented among the ordered cuts. A
+-- duplicate for the same key later in the stream is immaterial.
+pub installed : (em : ExcludedMiddle) (used : ℕ) (tail : Raw) → used ≤ 1999997 →
+    let p = R.compile em (program em (first used probes ∷ tail)) in
+    let step = p P.interval [ P.interval ] [] [] in
+    let cuts = P.read-back em P.interval [ P.interval ] [] [] step in
+    (q : P.Packet P.interval [ P.interval ] [] []) × (step ≡ P.computed q) ×
+       Ascending cuts × ((m : B.Minimum P.interval [ P.interval ] [] []) → Hit cuts m.0) ×
+       (P.graph em (P.complete em p) P.interval [ P.interval ] [] [] ≡ cuts)
+installed em used tail room =
+    let p = R.compile em (program em (first used probes ∷ tail)) in
+    let q = example em used probes in
+    let capacity = (exact-work em used).2.1 room in
+    let h = R.delivered em P.interval [ P.interval ] [] [] q capacity in
+    let e = ap (R.select em P.interval [ P.interval ] [] []) (retrieved em used probes tail) in
+    let c = ap (P.read-back em P.interval [ P.interval ] [] []) e ∙ h.2 in
+    let issued = R.packet em P.interval [ P.interval ] [] [] q h.0 in
+    let same = P.retained em p P.interval [ P.interval ] [] [] issued (e ∙ h.1) in
+    (issued,e ∙ h.1,subst Ascending (sym c) h.3,
+       λ m. subst (λ xs. Hit xs m.0) (sym c) (h.4 m),
+       same ∙ sym (ap (P.read-back em P.interval [ P.interval ] [] []) (e ∙ h.1)))
+
+pub stopped : (em : ExcludedMiddle) (used : ℕ) (fields : List Probe) (tail : Raw) →
+    ¬ R.Ready em P.interval [ P.interval ] [] [] (example em used fields) →
+    R.compile em (program em (first used fields ∷ tail)) P.interval [ P.interval ] [] [] ≡
+        P.stopped J.capacity
+stopped em used fields tail bad =
+    ap (R.select em P.interval [ P.interval ] [] []) (retrieved em used fields tail) ∙
+      R.blocked em P.interval [ P.interval ] [] [] (example em used fields) bad
+
+pub overrun : (em : ExcludedMiddle) (tail : Raw) →
+    R.compile em (program em (first 1999998 probes ∷ tail)) P.interval [ P.interval ] [] [] ≡
+        P.stopped J.capacity
+overrun em tail = stopped em 1999998 probes tail
+    (λ h. absurd (omega only ((exact-work em 1999998).2.0 h)))
+
+abbrev wrong : List Probe
+wrong = [ line Q.𝟘,line Q.𝟘 ]
+
+pub corrupted : (em : ExcludedMiddle) (tail : Raw) →
+    R.compile em (program em (first 0 wrong ∷ tail)) P.interval [ P.interval ] [] [] ≡
+        P.stopped J.capacity
+unfolding Q.computes Z.computes gcd replicate
+corrupted em tail =
+    let q = example em 0 wrong in
+    let all : P.Rows → Type 0 = λ ps. R.Available (state []) ps (feed em [] ps wrong) (Minor.plain (state []) ps) in
+    let failed : ¬ all P.output = λ ok. ok.1.0 in
+    stopped em 0 wrong tail (λ h. failed (subst all witness.2
+                                  ((R.threshold em P.interval [ P.interval ] [] [] q).0 h).1))
+
+-- Specialize the actual sparse row at 1/2. The degree-five terms
+-- cancel. The normalized cubic gets a dyadic Sturm packet, never an
+-- input list of three real numbers.
+abbrev pub sample : S.Sparse
+sample = [ (Z.of_nat 4,[ 1,1 ]),(Z.neg Z.𝟙,[ 0,3 ]),
+           (Z.of_nat 2,[ 1,5 ]),(Z.neg Z.𝟙,[ 0,5 ]) ]
+
+abbrev pub callback : (em : ExcludedMiddle) → Option ((r : R.Result) ×
+      R.Read (state [ Q.fraction Z.𝟙 2 ]) sample r)
+callback em = probe em [ Q.fraction Z.𝟙 2 ] sample
+    (isolate (Integer.data-for Integer.dyadic Integer.cubic-rows))
+
+pub cubic : (em : ExcludedMiddle) →
+    (xs : List ℝ) × Isolation.Certificate Isolation.cubic xs ×
+    Isolation.Resolved Isolation.cubic Integer.dyadic xs ×
+    (h : R.Read (state [ Q.fraction Z.𝟙 2 ]) sample (some xs)) ×
+    (callback em ≡ some (some xs,h))
+unfolding Q.computes Z.computes gcd replicate
+cubic em =
+    let d = Integer.data-for Integer.dyadic Integer.cubic-rows in
+    let q = Isolation.cubic in
+    let pre = [ Q.fraction Z.𝟙 2 ] in
+    let checked = (λ (h : Integer.verify q d ≡ true).
+        R.recover em q d.bs d.a (Integer.test q d h)) in
+    let a = checked refl in
+    let v : Fiber.Verified (Fiber.plan pre sample) (some a.0) = (a.0,refl,a.1) in
+    let h : R.Read (state pre) sample (some a.0) =
+           R.miss (Fiber.computed (state pre) pre sample (some a.0) refl v) in
+    (a.0,a.1,a.2,h,refl)
+
+-- Algebraic prefixes with one common generator. Its defining row,
+-- ordered isolators, chosen index, and every prefix coordinate (as
+-- a rational polynomial in the generator) are discrete. A missing
+-- inverse, failed reduction or spurious singleton makes the request
+-- unusable. The unscreened path may retain extraneous conjugates.
+pub record Seed : Type 0 where
+  pub cs : I.Poly
+  pub lead : Z.ℤ
+  pub cert : Integer.Packet
+  pub index : ℕ
+  pub coordinates : Fiber.Entries
+
+pub data Field : Type 0 where
+  unavailable : Field
+  simple : List ℚ → Fiber.Entries → Probe → Field
+  norm : Fiber.Force → Integer.Packet → Field
+
+abbrev pub defining : Seed → I.Poly
+defining s = Engine.row s.cs s.lead
+
+abbrev pub encoded : Seed → ℝ → T.State
+encoded s t = (0,[],Fiber.points s.coordinates t)
+
+abbrev constants : List ℚ → Fiber.Entries
+constants xs = map (λ x. [ x ]) xs
+
+pub values-at : (xs : List ℚ) (t : ℝ) → Fiber.points (constants xs) t ≡ Fiber.lift xs
+values-at [] t = refl
+values-at (x ∷ xs) t = ap₂ ◌∷◌ (ap (λ a. rat x +ᵣ a) (mul-zero t) ∙ add-zero _) (values-at xs t)
+
+abbrev rational-row : (em : ExcludedMiddle) (xs : List ℚ) → Probe →
+    Option ((r : R.Result) × R.Receipt (Fiber.lift xs) r)
+rational-row em xs (line y) = elim (Bool-discrete (Fiber.test (Fiber.trim xs) y) true) [
+    no _ ↦ none
+  | yes ok ↦ some (some [ rat y ],Fiber.checked xs (Fiber.trim xs) y (Fiber.ready xs) ok) ]
+rational-row em xs u = elim (evaluate em (Fiber.dispatch (Fiber.trim xs)) u) [
+    none ↦ none
+  | some h ↦ some (h.0,Fiber.issued xs (Fiber.trim xs) (Fiber.ready xs) h.0 h.1) ]
+
+mod _ (em : ExcludedMiddle) (s : Seed) (t : ℝ) (root : I.real (defining s) t ≡ 𝟘) where
+  abbrev pub field : (p : S.Sparse) → Field →
+      Option ((r : R.Result) × R.Read (encoded s t) p r)
+  field p unavailable = none
+  field p (simple xs quotients z) =
+      let g = Isolation.rational (defining s) in
+      let u = Fiber.table s.coordinates p in
+      elim (Bool-discrete (Fiber.compare g u (constants xs) quotients) true) [
+        no _ ↦ none
+      | yes valid ↦ elim (rational-row em xs z) [
+          none ↦ none
+        | some row ↦
+            let size = length-map s.coordinates (λ p. Arithmetic.at p t) in
+            let eq = ap (λ n. T.section n p (encoded s t).2) size ∙
+                sym (Fiber.sections s.coordinates p t) ∙
+                Fiber.concord g u (constants xs) quotients t
+                  (Isolation.cast _ t ∙ Isolation.value _ t ∙ root) valid ∙ values-at xs t in
+            some (row.0,R.miss (R.direct,subst (λ us. R.Receipt us row.0) (sym eq) row.1)) ] ]
+  field p (norm f d) = elim (Bool-discrete (Fiber.verify s.cs s.lead s.coordinates p f) true) [
+      no _ ↦ none
+    | yes ok ↦ elim (Bool-discrete (Integer.verify (Fiber.cuts f) d) true) [
+        no _ ↦ none
+      | yes h ↦ let a = Fiber.forced em (encoded s t) s.cs s.lead s.coordinates p R.direct f t
+                   d.bs d.a refl ok root (Integer.test (Fiber.cuts f) d h) R.unfiltered in
+          some (some a.0,R.miss a.1) ] ]
+
+  abbrev pub fields : (ps : P.Rows) → List Field → R.Feed (encoded s t) ps
+  fields ps us i = field (get_or ps i []) (get_or us i unavailable)
+
+pub record Extension : Type 0 where
+  pub seed : Seed
+  pub position : Position
+  pub input : P.Rows
+  pub schedule : Option Section.Plan
+  pub used : ℕ
+  pub probes : List Field
+
+abbrev pub Large : Type 0
+Large = List (B.Box × B.Boxes × C.Rows × Extension)
+
+abbrev pub expand : (em : ExcludedMiddle) (b : B.Box) (ds : B.Boxes) (rs : C.Rows)
+    (pre : List ℝ) (e : Extension) (t : ℝ) → I.real (defining e.seed) t ≡ 𝟘 →
+    O.rev (encoded e.seed t).2 ≡ pre → R.Frame b ds rs pre
+expand em b ds rs pre e t root link = elim (locate b ds rs pre e.input e.position) [
+    none ↦ R.declined J.capacity
+  | some z ↦ R.projected (record {
+       input = z.input; out = z.out; fees = z.fees; history = z.trace;
+       shape = z.shape; fence = z.boundary; state = encoded e.seed t; link = link;
+       raw = e.schedule; used = e.used; feed = fields em e.seed t root z.out e.probes
+     }) ]
+
+abbrev pub inside : (em : ExcludedMiddle) (b : B.Box) (ds : B.Boxes) (rs : C.Rows)
+    (pre : List ℝ) (e : Extension) (later : R.Frame b ds rs pre)
+    (axis : Option Key.Axis) → Key.decode-root (defining e.seed) e.seed.cert e.seed.index ≡ axis →
+    R.Frame b ds rs pre
+inside em b ds rs pre e later none h = R.declined J.capacity
+inside em b ds rs pre e later (some x) h =
+    let s = e.seed in let t = Key.read em x in
+    let root = (Key.decoded em (defining s) s.cert s.index x h).2 in
+    elim (List-discrete (Key.real em) (O.rev (encoded s t).2) pre) [
+       no _ ↦ later
+     | yes eq ↦ expand em b ds rs pre e t root eq ]
+
+-- A malformed generator for this box and ordered constraint list
+-- stops the scan. No search for a better certificate past that error.
+abbrev pub additional : (em : ExcludedMiddle) → Large → R.Program
+additional em [] b ds rs pre = R.declined J.capacity
+additional em (e ∷ tail) b ds rs pre =
+    let later = additional em tail b ds rs pre in
+    elim (Key.box b e.0) [
+       no _ ↦ later
+     | yes _ ↦ elim (List-discrete Key.box ds e.1) [
+         no _ ↦ later
+       | yes _ ↦ elim (Key.rows rs e.2) [
+           no _ ↦ later
+         | yes _ ↦ inside em b ds rs pre e.3 later _ refl ] ] ]
+
+abbrev pub mixed : (em : ExcludedMiddle) → Raw → Large → R.Program
+mixed em payload ext b ds rs pre = elim (Key.packet em Request payload b ds rs pre) [
+    none ↦ additional em ext b ds rs pre
+  | some r ↦ respond em b ds rs pre (some r) ]
+
+pub combined : (em : ExcludedMiddle) (payload : Raw) (ext : Large) (mode : Bool)
+    (input : Option M.Raw) (f d : ℕ) (fits ok : Bool) →
+    let p = R.compile em (mixed em payload ext) in let m = M.decode input in
+    let r = report em p mode input f d fits ok in
+    Report.Sound m f d r ×
+      ((xs ys : List ℚ) → Public.accepts r xs ys ≡ true →
+        Axis.Best (M.feasible m) (M.scores m) (map rat xs) × (map rat ys ≡ M.scores m (map rat xs)))
+combined em payload ext mode input f d fits ok =
+    let p = R.compile em (mixed em payload ext) in
+    (sound em p mode input f d fits ok,selected em p mode input f d fits ok)
+
+-- A positive conjugate of T²−2, selected by index, and the section
+-- X(T+X). The real root list is recovered from a second packet.
+abbrev pub generator : Seed
+generator =
+    let cs = [ Z.neg (Z.of_nat 2),Z.𝟘 ] in
+    let proof : Integer.Packet = record {
+        a = Engine.row cs Z.𝟙; bs = [ (Q.neg (Q.nat 2),Q.neg Q.𝟙),(Q.𝟙,Q.nat 2) ];
+        rows = [ [ Z.𝟘,Z.𝟙 ],[ Z.𝟙 ] ]; r = Q.nat 4; scale = Q.𝟙; same = none
+      } in
+    record { cs = cs; lead = Z.𝟙; cert = proof; index = 1; coordinates = [ [ Q.𝟘,Q.𝟙 ] ] }
+
+pub isolated : Integer.verify (defining generator) generator.cert ≡ true
+unfolding Q.computes gcd
+isolated = refl
+
+abbrev pub request : Fiber.Force
+request = Fiber.packet (Fiber.fused ([ Z.𝟙,Z.𝟙,Z.𝟙 ],[ Z.𝟙,Z.𝟙,Z.𝟙 ]))
+
+pub indexed : (em : ExcludedMiddle) →
+    (axis : Key.Axis) ×
+    (Key.decode-root (defining generator) generator.cert generator.index ≡ some axis) ×
+    let t = Key.read em axis in
+    (z : I.real (defining generator) t ≡ 𝟘) ×
+    Isolation.Pick (defining generator) (Q.𝟙,Q.nat 2) t ×
+    (ys : List ℝ) × (h : R.Read (encoded generator t) Fiber.sparse-example (some ys)) ×
+    (field em generator t z Fiber.sparse-example (norm request Integer.cubic) ≡ some (some ys,h)) ×
+    Ascending ys × ((x : ℝ) → Hit ys x → I.real Isolation.cubic x ≡ 𝟘)
+unfolding Q.computes Z.computes gcd replicate List-discrete dec_lt
+indexed em =
+    let s = generator in
+    let a = (Key.available (defining s) s.cert s.index).1 (isolated,omega) in
+    let t = Key.read em a.0 in
+    let h = Key.decoded em (defining s) s.cert s.index a.0 a.1 in
+    let d = Integer.cubic in
+    let u = Fiber.forced em (encoded s t) s.cs s.lead s.coordinates Fiber.sparse-example
+             R.direct request t d.bs d.a refl refl h.2 (Integer.test (Fiber.cuts request) d refl)
+             R.unfiltered in
+    (a.0,a.1,(h.2,h.3,u.0,R.miss u.1,refl,u.2,u.3))

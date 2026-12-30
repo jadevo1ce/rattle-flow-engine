@@ -1,0 +1,281 @@
+-- Big-endian exact division by one u32 word, as in widediv.
+-- Lists retain leading zeros. Big integer values occur in the
+-- specification only. Each transition uses one u64 and one u32 divisor.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Nat use
+    add-mul, mul-add, mul_assoc, mul_comm, mul-zero, add-zero, one-mul, mul-one, suc-mul,
+    mul-le-mul_right, div-add-mod, div-lt_iff_lt-mul, div-eq_of_lt,
+    mul-add-div, mod-lt, mod-eq_of_lt, mul-add-mod_self_left, mul-mod_right,
+    pow-suc, pow-le-pow_right
+from native.Decide use ℕ_discrete, dec_lt, dec_le
+from native.List use get_or, length as width
+use native.Int as Z
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, decide, decide_iff, false≢true
+from std.Logic.Dec use and
+from std.Logic use ◌↔◌
+from std.Path use ap, sym, subst, refl, ◌≡◌, ◌∙◌
+
+abbrev pub B : ℕ
+B = 4294967296
+
+abbrev pub Words : List ℕ → Type 0
+Words [] = Unit
+Words (w ∷ ws) = (w < B) × Words ws
+
+-- Append a big-endian word sequence to an already decoded prefix.
+abbrev pub read : ℕ → List ℕ → ℕ
+read p [] = p
+read p (w ∷ ws) = read (p * B + w) ws
+
+-- The Rattle spec uses indexed prefixes starting at zero. The
+-- accumulator form below also admits an arbitrary incoming prefix.
+abbrev pub prefix : ℕ → List ℕ → ℕ → ℕ
+prefix p xs zero = p
+prefix p xs (suc i) = prefix p xs i * B + get_or xs i 0
+
+shift : (p w : ℕ) (xs : List ℕ) (i : ℕ) →
+    prefix p (w ∷ xs) (suc i) ≡ prefix (p * B + w) xs i
+shift p w xs zero = refl
+shift p w xs (suc i) = ap (λ z. z * B + get_or xs i 0) (shift p w xs i)
+
+pub prefix-value : (p : ℕ) (xs : List ℕ) → prefix p xs (width xs) ≡ read p xs
+prefix-value p [] = refl
+prefix-value p (w ∷ xs) = shift p w xs (width xs) ∙ prefix-value (p * B + w) xs
+
+abbrev pub divide : ℕ → ℕ → List ℕ → (List ℕ × ℕ)
+divide d r [] = ([], r)
+divide d r (w ∷ ws) =
+    let v = r * B + w in
+    let rest = divide d (v % d) ws in
+    (v / d ∷ rest.0, rest.1)
+
+-- At a proper carry the high word of v is below d. Thus v < d B,
+-- the temporary fits u64, and the quotient digit fits u32.
+append-bound : (r w d : ℕ) → r < d → w < B → r * B + w < d * B
+append-bound r w d small digit =
+    omega only (mul-le-mul_right B small, suc-mul r B, digit)
+
+pub word-step : (d r w : ℕ) → 0 < d → d < B → r < d → w < B →
+    let v = r * B + w in
+    (v < 18446744073709551616) × (v / d < B) × (v % d < d) ×
+    (d * (v / d) + v % d ≡ v)
+word-step d r w pos size carry digit =
+    let below = append-bound r w d carry digit in
+    (append-bound r w B (omega only (carry, size)) digit,
+     (div-lt_iff_lt-mul pos).1 (subst (λ k. r * B + w < k) (mul_comm d B) below),
+     mod-lt _ pos, div-add-mod _ d)
+
+-- Invariant before an input word: the prefix is d*q+r. The emitted
+-- word extends q, and v%d replaces r.
+pub extend : (d q r w : ℕ) →
+    let v = r * B + w in
+    d * (q * B + v / d) + v % d ≡ (d * q + r) * B + w
+extend d q r w =
+    let v = r * B + w in
+    omega only (mul-add d (q * B) (v / d), mul_assoc d q B,
+                add-mul (d * q) r B, div-add-mod v d)
+
+-- Safety for every intermediate numerator, quotient word and remainder.
+abbrev pub Safe : ℕ → ℕ → List ℕ → Type 0
+Safe d r [] = r < d
+Safe d r (w ∷ ws) =
+    let v = r * B + w in
+    (r < d) × (v < 18446744073709551616) × (v / d < B) × Safe d (v % d) ws
+
+pub scan : (d : ℕ) → 0 < d → d < B → (r : ℕ) → r < d → (xs : List ℕ) → Words xs →
+    let out = divide d r xs in
+    Safe d r xs × Words out.0 × (width out.0 ≡ width xs) × (out.1 < d) ×
+    ((q : ℕ) → d * read q out.0 + out.1 ≡ read (d * q + r) xs)
+scan d pos size r small [] valid = (small, tt, refl, small, λ q. refl)
+scan d pos size r small (w ∷ ws) valid =
+    let step = word-step d r w pos size small valid.0 in
+    let v = r * B + w in
+    let rest = scan d pos size (v % d) step.2 ws valid.1 in
+    ((small, step.0, step.1, rest.0), (step.1, rest.1), ap suc rest.2, rest.3,
+     λ q. rest.4 (q * B + v / d) ∙ ap (λ p. read p ws) (extend d q r w))
+
+pub division : (d : ℕ) → 0 < d → d < B → (xs : List ℕ) → Words xs →
+    let out = divide d 0 xs in
+    (read 0 out.0 ≡ read 0 xs / d) × (out.1 ≡ read 0 xs % d)
+division d pos size xs valid =
+    let out = divide d 0 xs in
+    let q = read 0 out.0 in
+    let h = scan d pos size 0 pos xs valid in
+    let eq = h.4 0 ∙ ap (λ p. read p xs) (add-zero (d * 0) ∙ mul-zero d) in
+    (sym (ap (λ v. v / d) (sym eq) ∙ mul-add-div pos q out.1
+         ∙ ap (λ t. q + t) (div-eq_of_lt h.3) ∙ add-zero q),
+     sym (ap (λ v. v % d) (sym eq) ∙ mul-add-mod_self_left d q out.1
+         ∙ mod-eq_of_lt h.3))
+
+-- The ABI already supplies u32 words. Explicitly include the host's
+-- divisor-width check because d is the absolute BigInt before narrowing.
+abbrev pub Shape : ℕ → List ℕ → ℕ → Type 0
+Shape d xs slots = (0 < d) × ((d < B) × ((0 < width xs) × ((width xs ≤ 512) × (slots ≡ width xs))))
+
+abbrev shape : (d : ℕ) (xs : List ℕ) (slots : ℕ) → Dec (Shape d xs slots)
+shape d xs slots = and (dec_lt 0 d) (and (dec_lt d B)
+   (and (dec_lt 0 (width xs)) (and (dec_le (width xs) 512) (ℕ_discrete slots (width xs)))))
+
+abbrev pub accept : ℕ → List ℕ → ℕ → Bool
+accept d xs slots = decide (and (shape d xs slots) (ℕ_discrete (divide d 0 xs).1 0))
+
+accepted : (d : ℕ) (xs : List ℕ) (slots : ℕ) →
+    (accept d xs slots ≡ true) ↔ (Shape d xs slots × ((divide d 0 xs).1 ≡ 0))
+accepted d xs slots = decide_iff (and (shape d xs slots) (ℕ_discrete (divide d 0 xs).1 0))
+
+-- For u32 inputs this is the exact_divide acceptance condition, in
+-- terms of the input number, independent of any scratch quotient.
+pub rattle-iff : (d : ℕ) (xs ys : List ℕ) → d < B → Words xs →
+    (accept d xs (width ys) ≡ true) ↔
+      ((0 < d) × (0 < width xs) × (width xs ≤ 512) × (width ys ≡ width xs) ×
+        (prefix 0 xs (width xs) % d ≡ 0))
+rattle-iff d xs ys size valid =
+    let test = accepted d xs (width ys) in
+    let eq = ap (λ v. v % d) (prefix-value 0 xs) in
+    ((λ h. let ok = test.0 h in
+        (ok.0.0, ok.0.1.1.0, ok.0.1.1.1.0, ok.0.1.1.1.1,
+         eq ∙ sym (division d ok.0.0 size xs valid).1 ∙ ok.1)),
+     λ p. test.1 ((p.0, (size, (p.1, (p.2, p.3)))),
+         (division d p.0 size xs valid).1 ∙ sym eq ∙ p.4))
+
+abbrev pub quotient : ℕ → List ℕ → ℕ
+quotient d xs = read 0 (divide d 0 xs).0
+
+-- Any exact factorization forces zero final remainder. No certificate
+-- can be produced from the truncated quotient of an inexact division.
+pub exact : (d : ℕ) (xs : List ℕ) (slots : ℕ) → Words xs →
+    (accept d xs slots ≡ true) ↔ (Shape d xs slots × (d * quotient d xs ≡ read 0 xs))
+exact d xs slots valid =
+    let test = accepted d xs slots in
+    ((λ valid-shape.
+       let p = test.0 valid-shape in
+       let eq = (scan d p.0.0 p.0.1.0 0 p.0.0 xs valid).4 0 in
+       (p.0, sym (add-zero (d * quotient d xs)) ∙ ap (λ r. d * quotient d xs + r) (sym p.1)
+            ∙ eq ∙ ap (λ z. read z xs) (add-zero (d * 0) ∙ mul-zero d))),
+     λ e. test.1 (e.0, (division d e.0.0 e.0.1.0 xs valid).1
+         ∙ ap (λ z. z % d) (sym e.1) ∙ mul-mod_right d (quotient d xs)))
+
+-- Signs are reapplied once after magnitude division. Both signs of a
+-- zero magnitude denote the same integer.
+abbrev pub signed : Bool → ℕ → Z.ℤ
+signed false n = Z.of_nat n
+signed true n = Z.neg (Z.of_nat n)
+
+abbrev pub opposite : Bool → Bool → Bool
+opposite false b = b
+opposite true false = true
+opposite true true = false
+
+magnitude : (a : Bool) (n : ℕ) → Z.nat_abs (signed a n) ≡ n
+magnitude false n = Z.nat_abs-of_nat n
+magnitude true n = Z.nat_abs-neg (Z.of_nat n) ∙ Z.nat_abs-of_nat n
+
+pub apply-sign : (a b : Bool) (d q : ℕ) →
+    signed b d Z.* signed (opposite a b) q ≡ signed a (d * q)
+apply-sign false false d q = sym (Z.of_nat-mul d q)
+apply-sign false true d q =
+    Z.neg-mul _ _ ∙ ap Z.neg (Z.mul-neg _ _) ∙ Z.neg-neg _ ∙ sym (Z.of_nat-mul d q)
+apply-sign true false d q = Z.mul-neg _ _ ∙ ap Z.neg (sym (Z.of_nat-mul d q))
+apply-sign true true d q = Z.neg-mul _ _ ∙ ap Z.neg (sym (Z.of_nat-mul d q))
+
+abbrev pub Solution : Bool → Bool → ℕ → List ℕ → Type 0
+Solution a b d xs = (z : Z.ℤ) × (signed b d Z.* z ≡ signed a (read 0 xs))
+
+pub signed-exact : (a b : Bool) (d : ℕ) (xs : List ℕ) (slots : ℕ) → Words xs →
+    (accept d xs slots ≡ true) ↔
+    (Shape d xs slots × (signed b d Z.* signed (opposite a b) (quotient d xs) ≡ signed a (read 0 xs)))
+signed-exact a b d xs slots valid =
+    let test = exact d xs slots valid in
+    let eq = apply-sign a b d (quotient d xs) in
+    ((λ h. let p = test.0 h in (p.0, eq ∙ ap (signed a) p.1)),
+     λ p. test.1 (p.0, sym (magnitude a (d * quotient d xs))
+       ∙ ap Z.nat_abs (sym eq ∙ p.1) ∙ magnitude a (read 0 xs)))
+
+-- The reverse implication quantifies over every possible signed
+-- quotient, independently of the returned digits.
+pub complete : (a b : Bool) (d : ℕ) (xs : List ℕ) (slots : ℕ) → Words xs →
+    (accept d xs slots ≡ true) ↔ (Shape d xs slots × Solution a b d xs)
+complete a b d xs slots valid =
+    ((λ h. let p = (signed-exact a b d xs slots valid).0 h in
+       (p.0, (signed (opposite a b) (quotient d xs), p.1))),
+     λ p.
+       let z = p.1.0 in
+       let eq = ap (λ m. m * Z.nat_abs z) (sym (magnitude b d))
+            ∙ sym (Z.nat_abs-mul (signed b d) z)
+            ∙ ap Z.nat_abs p.1.1 ∙ magnitude a (read 0 xs) in
+       (accepted d xs slots).1 (p.0, (division d p.0.0 p.0.1.0 xs valid).1
+            ∙ ap (λ v. v % d) (sym eq) ∙ mul-mod_right d (Z.nat_abs z)))
+
+negative : (v : Bool) → (¬ (v ≡ true)) → v ≡ false
+negative true contra = absurd (contra refl)
+negative false contra = refl
+
+-- Invalid dimensions or divisor width require fallback, even on an
+-- exact input. Only within the ABI domain does refusal rule out all
+-- integer quotients.
+pub reject : (a b : Bool) (d : ℕ) (xs : List ℕ) (slots : ℕ) → Words xs →
+    (accept d xs slots ≡ false) ↔ (Shape d xs slots → ¬ (Solution a b d xs))
+reject a b d xs slots valid =
+    let test = complete a b d xs slots valid in
+    ((λ e ok sol. false≢true (sym e ∙ test.1 (ok, sol))),
+     λ contra. negative (accept d xs slots) (λ h. let p = test.0 h in contra p.0 p.1))
+
+-- Relate the host bit-width budget to the limb ABI in both directions.
+-- Leading zero limbs are legal. The reverse proof constructs a padded
+-- encoding of exactly the specified width, including for zero.
+read-bound : (xs : List ℕ) → Words xs → (p k : ℕ) → p < k →
+    read p xs < k * B ^ width xs
+read-bound [] valid p k less = omega only (less, mul-one k)
+read-bound (w ∷ ws) valid p k less =
+    let ih = read-bound ws valid.1 (p * B + w) (k * B)
+       (append-bound p w k less valid.0) in
+    let eq = mul_assoc k B (B ^ width ws) ∙ ap (λ v. k * v)
+        (mul_comm B (B ^ width ws) ∙ sym (pow-suc B (width ws))) in
+    subst (λ t. read (p * B + w) ws < t) eq ih
+
+abbrev push : List ℕ → ℕ → List ℕ
+push [] w = [ w ]
+push (x ∷ xs) w = x ∷ push xs w
+
+push-valid : (xs : List ℕ) → Words xs → (w : ℕ) → w < B →
+    Words (push xs w) × (width (push xs w) ≡ suc (width xs)) ×
+    ((p : ℕ) → read p (push xs w) ≡ read p xs * B + w)
+push-valid [] valid w digit = ((digit, tt), refl, λ p. refl)
+push-valid (x ∷ xs) valid w digit =
+    let ih = push-valid xs valid.1 w digit in
+    ((valid.0, ih.0), ap suc ih.1, λ p. ih.2 (p * B + x))
+
+abbrev pub encode : ℕ → ℕ → List ℕ
+encode zero n = []
+encode (suc k) n = push (encode k (n / B)) (n % B)
+
+pub encode-exact : (k n : ℕ) → n < B ^ k →
+    Words (encode k n) × (width (encode k n) ≡ k) × (read 0 (encode k n) ≡ n)
+encode-exact zero n small = (tt, refl, omega)
+encode-exact (suc k) n small =
+    let cut = subst (λ t. n < t) (pow-suc B k) small in
+    let ih = encode-exact k (n / B) ((div-lt_iff_lt-mul {k = B} omega).1 cut) in
+    let out = push-valid (encode k (n / B)) ih.0 (n % B) (mod-lt n omega) in
+    (out.0, out.1 ∙ ap suc ih.1, out.2 0 ∙ ap (λ z. z * B + n % B) ih.2
+       ∙ ap (λ z. z + n % B) (mul_comm (n / B) B) ∙ div-add-mod n B)
+
+pub budget : (n : ℕ) → (n < 2 ^ 16384) ↔
+    ((xs : List ℕ) × Words xs × (0 < width xs) × (width xs ≤ 512) × (read 0 xs ≡ n))
+budget n =
+    ((λ small. let e = encode-exact 512 n small in
+       (encode 512 n, e.0, omega only e.1, omega only e.1, e.2)),
+     λ h.
+       let x = read-bound h.0 h.1 0 1 omega in
+       let y = pow-le-pow_right {n = B} omega h.3 in
+       omega only (x, one-mul (B ^ width h.0), h.4, y))
+
+-- Same two-word branch examples as the Rattle program. A failure must
+-- discard any quotient accumulated before seeing the final remainder.
+pub examples :
+    (divide 3 0 [ 1, 2 ] ≡ ([ 0, 1431655766 ], 0)) ×
+    (accept 3 [ 1, 2 ] 2 ≡ true) × (accept 3 [ 1, 0 ] 2 ≡ false) ×
+    (accept 0 [ 0, 1 ] 2 ≡ false) × (accept 1 [] 0 ≡ false) ×
+    (accept 1 [ 0 ] 2 ≡ false) × (accept B [ 0 ] 1 ≡ false)
+unfolding decide and dec_lt ℕ_discrete
+examples = (refl, refl, refl, refl, refl, refl, refl)

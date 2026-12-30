@@ -1,0 +1,376 @@
+-- Budgeted replay of an ordered section tree. Every identified coordinate
+-- costs one dispatch. A root precheck and the final row replay are free.
+-- Failure to verify an intermediate result must stop the scan.
+from Flow.CompactBase use ExcludedMiddle
+from Flow.GlobalAttainment use Vector, Formula, Rows, Listed, eval
+use Flow.CadSections as C
+from Flow.CadSections use Hit, Ascending
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌ as ◌≤ₙ◌
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use ◌≤◌, ◌<◌
+from reals.Field.FieldLaws use ≤_prop, ≤_trans, ≤_refl, not-≤_of_<
+from std.Logic use inl, inr, ◌⊎◌, ⊎_elim
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, sym, subst, refl, ◌∙◌
+
+-- A sorted certificate can be checked with adjacent root comparisons.
+-- Equal roots are legal, even though the runtime normally deduplicates.
+pub check-order : (em : ExcludedMiddle) (rs : List ℝ) → Dec (Ascending rs)
+check-order em [] = yes tt
+check-order em (x ∷ []) = yes ((λ s h. absurd h.1), tt)
+check-order em (x ∷ y ∷ rs) = elim (em (x ≤ y) (≤_prop _ _)) [
+    no bad ↦ no (λ h. bad (h.0 y (inl refl)))
+  | yes le ↦ elim (check-order em (y ∷ rs)) [
+      no bad ↦ no (λ h. bad h.1)
+    | yes tail ↦ yes ((λ z h. ⊎_elim (λ eq. subst (λ v. x ≤ v) (sym eq) le)
+          (λ p. ≤_trans _ _ _ le (tail.0 z p)) h), tail) ] ]
+
+-- A preceding section must have been refuted in its entirety. This
+-- inductive evidence stops at the selected root with no right obligations.
+pub data Before (W : ℝ → Type 1) : List ℝ → ℝ → Type 1 where
+  first : {r : ℝ} {rs : List ℝ} → Before W (r ∷ rs) r
+  skipped : {r s : ℝ} {rs : List ℝ} → ¬ W r → Before W rs s → Before W (r ∷ rs) s
+
+pub listed : {W : ℝ → Type 1} {rs : List ℝ} {r : ℝ} → Before W rs r → Hit rs r
+listed first = inl refl
+listed (skipped bad h) = inr (listed h)
+
+pub earliest : {W : ℝ → Type 1} {rs : List ℝ} {r : ℝ} → Ascending rs → Before W rs r →
+    (s : ℝ) → Hit rs s → W s → r ≤ s
+earliest {r = r} sorted first s h w = ⊎_elim
+    (λ eq. subst (λ t. r ≤ t) (sym eq) (≤_refl _)) (sorted.0 s) h
+earliest {W} sorted (skipped bad p) s h w = ⊎_elim
+    (λ eq. absurd (bad (subst W eq w))) (λ k. earliest sorted.1 p s k w) h
+
+pub data Reason : Type 0 where
+  capacity : Reason
+  replay-failed : Reason
+
+-- The result type accounts for all remaining fuel. Only dispatch
+-- consumes a node. A budget stop has no remaining fuel, while an
+-- arithmetic or replay stop may leave fuel unused.
+pub data Result (Win Empty : Type 1) (fuel : ℕ) : Type 1 where
+  found : (rest : ℕ) → rest ≤ₙ fuel → Win → Result Win Empty fuel
+  ruled-out : (rest : ℕ) → rest ≤ₙ fuel → Empty → Result Win Empty fuel
+  blocked : (reason : Reason) (rest : ℕ) → rest ≤ₙ fuel → Result Win Empty fuel
+  budget : Result Win Empty fuel
+
+abbrev pub remaining : {A N : Type 1} {f : ℕ} → Result A N f → ℕ
+remaining (found k h ok) = k
+remaining (ruled-out k h bad) = k
+remaining (blocked reason k h) = k
+remaining budget = 0
+
+abbrev pub used : {A N : Type 1} {f : ℕ} → Result A N f → ℕ
+used {f = f} r = f - remaining r
+
+pub accounting : {A N : Type 1} {f : ℕ} (r : Result A N f) →
+    (used r + remaining r ≡ f) × (used r ≤ₙ f)
+accounting (found k h ok) = (omega, omega)
+accounting (ruled-out k h bad) = (omega, omega)
+accounting (blocked reason k h) = (omega, omega)
+accounting budget = (omega, omega)
+
+pub data Status : Type 0 where
+  accepted : Status
+  exhausted : Status
+  undecided : Reason → Status
+  out-of-fuel : Status
+
+abbrev pub status : {A N : Type 1} {f : ℕ} → Result A N f → Status
+status (found k h ok) = accepted
+status (ruled-out k h bad) = exhausted
+status (blocked why k h) = undecided why
+status budget = out-of-fuel
+
+-- Attaching logical conclusions has no effect on the dispatch ledger.
+mod _ {A B N M : Type 1} (win : A → B) (lose : N → M) where
+  abbrev pub map : {f : ℕ} → Result A N f → Result B M f
+  map (found k h yesA) = found k h (win yesA)
+  map (ruled-out k h noA) = ruled-out k h (lose noA)
+  map (blocked why k h) = blocked why k h
+  map budget = budget
+
+  pub map-status : {f : ℕ} (r : Result A N f) → status (map r) ≡ status r
+  map-status (found k h ok) = refl
+  map-status (ruled-out k h bad) = refl
+  map-status (blocked why k h) = refl
+  map-status budget = refl
+
+  pub map-cost : {f : ℕ} (r : Result A N f) → used (map r) ≡ used r
+  map-cost (found k h ok) = refl
+  map-cost (ruled-out k h bad) = refl
+  map-cost (blocked why k h) = refl
+  map-cost budget = refl
+
+-- The child callback gets exactly the fuel left after dispatch. A
+-- verified negative is the sole transition that resumes at a sibling.
+mod _ (W S : ℝ → Type 1) where
+  abbrev pub Chosen : List ℝ → Type 1
+  Chosen rs = (r : ℝ) × Before W rs r × S r
+
+  abbrev pub Excluded : List ℝ → Type 1
+  Excluded rs = (r : ℝ) → Hit rs r → ¬ W r
+
+  abbrev pub Forest : List ℝ → ℕ → Type 1
+  Forest rs fuel = Result (Chosen rs) (Excluded rs) fuel
+
+  unfoldable pub prepend : (r : ℝ) (rs : List ℝ) → ¬ W r → (fuel k : ℕ) → k ≤ₙ fuel →
+      Forest rs k → Forest (r ∷ rs) (suc fuel)
+  prepend r rs bad fuel k h (found left small v) =
+      found left omega (v.0, skipped bad v.1, v.2)
+  prepend r rs bad fuel k h (ruled-out left small fail) =
+      ruled-out left omega (λ s hit w. ⊎_elim
+        (λ eq. bad (subst W eq w)) (λ p. fail s p w) hit)
+  prepend r rs bad fuel k h (blocked why left small) = blocked why left omega
+  prepend r rs bad fuel k h budget = budget
+
+  -- First root costs one, its rejected subtree spent fuel-k, and
+  -- only the unspent k units are available to the remaining children.
+  pub sibling-cost : (r : ℝ) (rs : List ℝ) (bad : ¬ W r) (fuel k : ℕ) (h : k ≤ₙ fuel)
+      (tail : Forest rs k) → used (prepend r rs bad fuel k h tail) ≡ suc ((fuel - k) + used tail)
+  unfolding prepend
+  sibling-cost r rs bad fuel k h (found left small v) = omega
+  sibling-cost r rs bad fuel k h (ruled-out left small fail) = omega
+  sibling-cost r rs bad fuel k h (blocked why left small) = omega
+  sibling-cost r rs bad fuel k h budget = omega
+
+  abbrev pub Callback : List ℝ → Type 1
+  Callback rs = (r : ℝ) → Hit rs r → (fuel : ℕ) → Result (S r) (¬ W r) fuel
+
+  abbrev pub resume : (r : ℝ) (rs : List ℝ) (fuel : ℕ) →
+      Result (S r) (¬ W r) fuel → ((k : ℕ) → Forest rs k) → Forest (r ∷ rs) (suc fuel)
+  resume r rs fuel trial tail = elim trial [
+      found k h v ↦ found k omega (r, first, v)
+    | ruled-out k h fail ↦ prepend r rs fail fuel k h (tail k)
+    | blocked why k h ↦ blocked why k omega
+    | budget ↦ budget ]
+
+  unfoldable pub walk : (rs : List ℝ) (fuel : ℕ) → Callback rs → Forest rs fuel
+  walk [] fuel visit = ruled-out fuel omega (λ r hit. absurd hit.1)
+  walk (r ∷ rs) zero visit = budget
+  walk (r ∷ rs) (suc fuel) visit = resume r rs fuel (visit r (inl refl) fuel)
+      (λ k. walk rs k (λ s hit. visit s (inr hit)))
+
+  pub ordered : (rs : List ℝ) → Ascending rs → (picked : Chosen rs) →
+      Hit rs picked.0 × ((s : ℝ) → Hit rs s → W s → picked.0 ≤ s)
+  ordered rs sorted picked = (listed picked.1, earliest sorted picked.1)
+
+-- Prefix checks may fail to finish. Pruning needs a refutation of
+-- the current pin constraints on every original feasible plan.
+pub data Gate {X : Type 0} (P : X → Type 1) : Type 1 where
+  descend : Gate P
+  stop : Reason → Gate P
+  refute : ((x : X) → P x → ⊥) → Gate P
+
+mod _ (em : ExcludedMiddle) (top : ℝ) (n : ℕ) {B : Type 0} (bs : List B)
+    (floor : Vector em top n) (rows : B → List (Formula n × Formula n)) where
+  abbrev Plan : Type 0
+  Plan = C.X em top n bs floor rows
+
+  abbrev Goal : Type 1
+  Goal = B → Formula n
+
+  abbrev pin : (Plan → Type 1) → Goal → ℝ → Plan → Type 1
+  pin = C.Pin em top n bs floor rows
+
+  abbrev order : List Goal → Plan → Plan → Type 1
+  order = C.Order em top n bs floor rows
+
+  -- Extract the literal inequalities, including any finite integer
+  -- branch selection. No leaf is accepted on projected signs alone.
+  pub original-rows : (x : Plan) →
+      Listed bs x.0 × Rows em top n (rows x.0) x.2
+  original-rows x = (x.1, x.3)
+
+  mod _ (roots : List ℝ → List ℝ) where
+    abbrev path : List ℝ → (Plan → Type 1) → List Goal → Plan → Type 1
+    path = C.Path em top n bs floor rows roots
+    abbrev leaf : List ℝ → (Plan → Type 1) → List Goal → Type 1
+    leaf = C.Leaf em top n bs floor rows roots
+    abbrev best : List ℝ → (Plan → Type 1) → List Goal → Type 1
+    best = C.Best em top n bs floor rows roots
+    abbrev certified : List ℝ → (Plan → Type 1) → List Goal → Type 1
+    certified = C.Certified em top n bs floor rows roots
+    abbrev valid : (pre : List ℝ) (P : Plan → Type 1) (gs : List Goal) (x : Plan) →
+        path pre P gs x → P x
+    valid = C.valid em top n bs floor rows roots
+
+    abbrev pub Outcome : List ℝ → (Plan → Type 1) → List Goal → ℕ → Type 1
+    Outcome pre P gs fuel = Result (best pre P gs) (¬ leaf pre P gs) fuel
+
+    -- Convert a selected subtree into the winner for this node.
+    -- Equal head scores transport the other path into the very same
+    -- pinned problem. This handles duplicate and coincident roots.
+    mod _ (pre : List ℝ) (P : Plan → Type 1) (g : Goal) (gs : List Goal) where
+      abbrev Has : ℝ → Type 1
+      Has r = leaf (r ∷ pre) (pin P g r) gs
+
+      abbrev Won : ℝ → Type 1
+      Won r = best (r ∷ pre) (pin P g r) gs
+
+      pub lift-choice : Ascending (roots pre) → Chosen Has Won (roots pre) →
+          best pre P (g ∷ gs)
+      lift-choice sorted picked =
+          let r = picked.0 in
+          let win = picked.2 in
+          let x = win.0 in
+          let left = (valid (r ∷ pre) (pin P g r) gs x win.1).1 in
+          let h = ordered Has Won (roots pre) sorted picked in
+          (x, (r, h.0, win.1), λ y route.
+              let s = route.0 in
+              let right = (valid (s ∷ pre) (pin P g s) gs y route.2).1 in
+              let cmp = h.1 s route.1 (y, route.2) in
+              (subst (λ v. C.cost em top n bs floor rows g x ≤ v) (sym right)
+                  (subst (λ v. v ≤ s) (sym left) cmp),
+               λ eq. win.2 y (subst (λ t. path (t ∷ pre) (pin P g t) gs y)
+                    (sym right ∙ sym eq ∙ left) route.2)))
+
+      pub lift-refutation : Excluded Has Won (roots pre) → ¬ leaf pre P (g ∷ gs)
+      lift-refutation none w = none w.1.0 w.1.1 (w.0, w.1.2)
+
+    -- Replaying a stop never skips a sibling. A prefix refutation
+    -- needs only a local contradiction, not a suffix existence test.
+    abbrev pub Policy : Type 2
+    Policy = (pre : List ℝ) (P : Plan → Type 1) → Gate P
+
+    abbrev pub plain : Policy
+    plain pre P = descend
+
+    unfoldable pub replay : Policy → (pre : List ℝ) (P : Plan → Type 1) (gs : List Goal) →
+        certified pre P gs → (fuel : ℕ) → Outcome pre P gs fuel
+    replay policy pre P [] check fuel = elim (policy pre P) [
+        stop why ↦ blocked why fuel omega
+      | refute bad ↦ ruled-out fuel omega (λ w. bad w.0 w.1)
+      | descend ↦ elim check [
+          yes w ↦ found fuel omega (w.0, w.1, λ y h. tt)
+        | no fail ↦ ruled-out fuel omega fail ] ]
+    replay policy pre P (g ∷ gs) check fuel = elim (policy pre P) [
+        stop why ↦ blocked why fuel omega
+      | refute bad ↦ ruled-out fuel omega
+            (λ w. bad w.0 (valid pre P (g ∷ gs) w.0 w.1))
+      | descend ↦ map (lift-choice pre P g gs check.0) (lift-refutation pre P g gs)
+          (walk (Has pre P g gs) (Won pre P g gs) (roots pre) fuel
+             (λ r hit. replay policy (r ∷ pre) (pin P g r) gs (check.2 r hit))) ]
+
+    -- The input projection supplies order and open-sector invariance.
+    -- There is no decision oracle for leaf feasibility. Decoding all
+    -- axes and rechecking the original rows builds those decisions.
+    abbrev all : Plan → Type 1
+    all = C.All em top n bs floor rows roots
+
+    abbrev graph : List Goal → List Goal
+    graph = C.graph em top n bs floor rows roots
+
+    abbrev pub Law : List Goal → Type 1
+    Law gs = C.Projection em top n bs floor rows roots [] all (graph gs)
+
+    pub original-check : (gs : List Goal) → Law gs → certified [] all (graph gs)
+    original-check gs law = C.certify em top n bs floor rows roots gs [] all
+        ((λ x. yes tt), λ _ _ _ _ _. tt) law
+
+    abbrev pub Winner : List Goal → Type 1
+    Winner gs = (x : Plan) × Listed bs x.0 × Rows em top n (rows x.0) x.2 ×
+        path [] all (graph gs) x × ((y : Plan) → order gs x y)
+
+    abbrev pub NoPlan : Type 1
+    NoPlan = Unit {1} × (¬ Plan)
+
+    pub optimal : (gs : List Goal) → certified [] all (graph gs) →
+        best [] all (graph gs) → Winner gs
+    optimal gs check win =
+        let m = C.first-global em top n bs floor rows roots (graph gs) check win in
+        let ok = original-rows m.0 in
+        (m.0, ok.0, ok.1, m.1, λ y. C.prefix em top n bs floor rows roots gs _ m.0 y (m.2 y))
+
+    pub empty : (gs : List Goal) → certified [] all (graph gs) →
+        ¬ leaf [] all (graph gs) → NoPlan
+    empty gs check missing =
+        (tt, C.no-leaf em top n bs floor rows roots (graph gs) check missing)
+
+    unfoldable pub solve : Policy → (gs : List Goal) → Law gs → (fuel : ℕ) → Result (Winner gs) NoPlan fuel
+    solve policy gs law fuel =
+        let check = original-check gs law in
+        map (optimal gs check) (empty gs check)
+            (replay policy [] all (graph gs) check fuel)
+
+    pub solve-status : (policy : Policy) (gs : List Goal) (law : Law gs) (fuel : ℕ) →
+        status (solve policy gs law fuel) ≡
+        status (replay policy [] all (graph gs) (original-check gs law) fuel)
+    unfolding solve
+    solve-status policy gs law fuel =
+        let check = original-check gs law in
+        map-status (optimal gs check) (empty gs check)
+            (replay policy [] all (graph gs) check fuel)
+
+    pub solve-cost : (policy : Policy) (gs : List Goal) (law : Law gs) (fuel : ℕ) →
+        used (solve policy gs law fuel) ≡
+        used (replay policy [] all (graph gs) (original-check gs law) fuel)
+    unfolding solve
+    solve-cost policy gs law fuel =
+        let check = original-check gs law in
+        map-cost (optimal gs check) (empty gs check)
+            (replay policy [] all (graph gs) check fuel)
+
+  abbrev Row : Type 1
+  Row = Formula n × Formula n
+
+  abbrev pub Contains : Row → List Row → Type 1
+  Contains row [] = Unit {1} × ⊥
+  Contains row (p ∷ ps) = (row ≡ p) ⊎ Contains row ps
+
+  pub row-satisfied : (row : Row) (rs : List Row) (v : Vector em top n) →
+      Rows em top n rs v → Contains row rs → eval em top n row.0 v ≤ eval em top n row.1 v
+  row-satisfied row [] v sat h = absurd h.1
+  row-satisfied row (p ∷ ps) v sat h = ⊎_elim
+      (λ eq. subst (λ r. eval em top n r.0 v ≤ eval em top n r.1 v) (sym eq) sat.0)
+      (row-satisfied row ps v sat.1) h
+
+  -- The containing region need not enforce the original rows. Every
+  -- listed branch needs a violated original row throughout its region.
+  pub row-cut : (P : Plan → Type 1) (region : B → Vector em top n → Type 1) →
+      ((x : Plan) → P x → region x.0 x.2) →
+      ((b : B) → Listed bs b → (v : Vector em top n) → region b v →
+          (r : Row) × Contains r (rows b) × (eval em top n r.1 v < eval em top n r.0 v)) →
+      Gate P
+  row-cut P region cover conflict = refute (λ x h.
+      let bad = conflict x.0 x.1 x.2 (cover x h) in
+      not-≤_of_< _ _ bad.2 (row-satisfied bad.0 (rows x.0) x.2 x.3 bad.1))
+
+-- Reduction checks with arbitrary remaining siblings. The zero-fuel
+-- case is final only when the forest really has been exhausted.
+abbrev Live : ℝ → Type 1
+Live r = Unit
+
+abbrev Dead : ℝ → Type 1
+Dead r = Unit {1} × ⊥
+
+abbrev accept : (rs : List ℝ) → Callback Live Live rs
+accept rs r hit fuel = found fuel omega tt
+
+abbrev postpone : Reason → (rs : List ℝ) → Callback Live Live rs
+postpone why rs r hit fuel = blocked why fuel omega
+
+abbrev reject : (rs : List ℝ) → Callback Dead Dead rs
+reject rs r hit fuel = ruled-out fuel omega (λ w. w.1)
+
+pub first-only : (r : ℝ) (rs : List ℝ) (fuel : ℕ) →
+    (status (walk Live Live (r ∷ rs) (suc fuel) (accept (r ∷ rs))) ≡ accepted) ×
+    (remaining (walk Live Live (r ∷ rs) (suc fuel) (accept (r ∷ rs))) ≡ fuel)
+unfolding walk
+first-only r rs fuel = (refl, refl)
+
+pub blocked-left : (r : ℝ) (rs : List ℝ) (fuel : ℕ) (why : Reason) →
+    (status (walk Live Live (r ∷ rs) (suc fuel) (postpone why (r ∷ rs))) ≡ undecided why) ×
+    (remaining (walk Live Live (r ∷ rs) (suc fuel) (postpone why (r ∷ rs))) ≡ fuel)
+unfolding walk
+blocked-left r rs fuel why = (refl, refl)
+
+pub budget-edge : (r s : ℝ) (rs : List ℝ) →
+    (status (walk Live Live (r ∷ rs) 0 (accept (r ∷ rs))) ≡ out-of-fuel) ×
+    (status (walk Dead Dead [] 0 (reject [])) ≡ exhausted) ×
+    (status (walk Dead Dead [ r ] 1 (reject [ r ])) ≡ exhausted) ×
+    (status (walk Dead Dead (r ∷ s ∷ rs) 1 (reject (r ∷ s ∷ rs))) ≡ out-of-fuel)
+unfolding walk prepend
+budget-edge r s rs = (refl, refl, refl, refl)
