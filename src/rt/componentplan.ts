@@ -14,6 +14,7 @@ type Publication = 'source' | 'overlay' | 'detail';
 type Decision = readonly [action: number, remaining: number, other: number];
 type Entry = {
   policy: number;
+  wide?: boolean;
   allowance: number;
   integerBudgetCost: number;
   fallbackBudgetCost: number;
@@ -59,12 +60,27 @@ function flag(name: Flag, a: number, b: number, c: number, d = 0) {
   });
 }
 
+// Both budgets must leave every price reuse, branch history and scratch
+// depth guard on the same side. A disagreement never grants a cache hit.
+export function wideReplay(original: number, current: number, charge: number) {
+  if (!rattleOnly || ![original, current, charge].every(natural)) return false;
+  return rt.call(({ fn }) => {
+    const args = [BigInt(original), BigInt(current), BigInt(charge)] as const;
+    const ok = fn.wide_window(...args);
+    if ((ok !== 0 && ok !== 1) || !Object.is(ok, fn.review_wide_window(...args))) return false;
+    return ok === 1;
+  }) === true;
+}
+
 export const componentAction = { skip: 1, solve: 2, replay: 3 } as const;
 export function componentRoute(skip: boolean, nodes: number, probes: number, cached?: Entry): Decision {
-  const policy = cached?.policy ?? 0;
+  let policy = cached?.policy ?? 0;
   const cost = cached?.integerBudgetCost ?? 0;
   const extra = cached?.fallbackBudgetCost ?? 0;
   const allowance = cached?.allowance ?? 0;
+  if (!skip && cached?.wide && policy === 3 && allowance !== nodes && wideReplay(allowance, nodes, cost)) {
+    policy = 1;
+  }
   return decision('route', +skip, policy, [nodes, probes, cost, extra, allowance])
     ?? legacyCalculation('component_route', (): Decision => {
       if (skip) return [1, nodes, probes];

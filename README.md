@@ -1,6 +1,6 @@
 # Rattle Flow Engine
 
-[中文](README.zh-CN.md) · [Build and verify](BUILDING.md) · [API examples](API.zh-CN.md) · [Release 0.6.2](https://github.com/jadevo1ce/rattle-flow-engine/releases/tag/v0.6.2)
+[中文](README.zh-CN.md) · [Build and verify](BUILDING.md) · [API examples](API.zh-CN.md) · [Release 0.6.3](https://github.com/jadevo1ce/rattle-flow-engine/releases/tag/v0.6.3)
 
 Turn recipes, fixed quantities and delivery constraints into a process plan. The engine handles continuous flows, whole-machine counts, surpluses, recirculation and properties that depend on flows. It runs in a browser, Web Worker or Node.js. Your application supplies the graph, units and domain data.
 
@@ -11,7 +11,7 @@ Turn recipes, fixed quantities and delivery constraints into a process plan. The
 One machine produces two units per cycle. An order needs at least three. When a spare unit is acceptable, the smallest whole-machine plan uses two machines.
 
 ```sh
-npm install https://github.com/jadevo1ce/rattle-flow-engine/releases/download/v0.6.2/rattle-flow-engine-0.6.2.tgz
+npm install https://github.com/jadevo1ce/rattle-flow-engine/releases/download/v0.6.3/rattle-flow-engine-0.6.3.tgz
 ```
 
 ```js
@@ -24,7 +24,7 @@ const graph = {
   }],
   boundaries: [{ material: 'product', minExport: 3, exportOnly: true, surplusPolicy: 'hold' }],
 };
-const answer = solve(graph, { exactVerification: true });
+const answer = solve(graph);
 if (answer.state === 'result' && answer.result.verification?.complete &&
     !answer.unavailable.size && !answer.conflicts.length) {
   console.log(answer.result.scales[0].value); // 2
@@ -41,13 +41,13 @@ The release includes the ES module, type declarations, runtime sources and notic
 - Boundaries express import limits, deliveries and surplus rules. A balance breakpoint changes how the engine settles the balance at a material. Requiring all incoming material to be processed is a separate constraint. See the [graph types](src/contract.ts) and [executable examples](test.mjs).
 - `solveProperties` relates values at ports through mixing, offsets, lower bounds and other equations. `runPropertyModel` lets the host rebuild a model in response to measurements, with bounded retries.
 - Search has a budget. A `budget` or `unavailable` reply leaves the question open. Check conflicts, unavailable components, verification and per-value determination before using a result. Independent parts of the graph may still have valid results.
-- For exact inputs, carry the source rational alongside the numerical rate. With `exactVerification` enabled, inspect the receipts on the returned measurements. The [tests](test.mjs) include a one-third example, integer search and property feedback.
+- For exact inputs, carry the source rational alongside the numerical rate. The engine automatically checks quantities before publication. Inspect `verification`, each field’s `determined` status and its receipt. The version 1 flag `exactVerification` still accepts either boolean. Both use the same checks. The [tests](test.mjs) include a one-third example, integer search and property feedback.
 
 ## Source and verification
 
 The repository contains the [Rattle programs and proofs](kernel/), [TypeScript host](src/) and reproducible build tools. The host handles graph organization, some solve scheduling, receipts and the public API. The Rattle programs implement numerical operations and decision procedures. The application and its game data live separately.
 
-Generated modules travel in the [release archive](https://github.com/jadevo1ce/rattle-flow-engine/releases/download/v0.6.2/rattle-flow-engine-0.6.2.tgz). To work on the host with Node 24.12.0 and pnpm 11.5.3, run the following in a fresh checkout.
+Generated modules travel in the [release archive](https://github.com/jadevo1ce/rattle-flow-engine/releases/download/v0.6.3/rattle-flow-engine-0.6.3.tgz). To work on the host with Node 24.12.0 and pnpm 11.5.3, run the following in a fresh checkout.
 
 ```sh
 pnpm install --frozen-lockfile

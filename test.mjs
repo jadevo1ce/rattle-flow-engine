@@ -396,6 +396,68 @@ assert.throws(() => advanceFeedback({...state, maxIterations:2 ** 32}), TypeErro
   assert.throws(() => solveGraph(paired.graph, {}, {}), TypeError);
 }
 
+// Same material use and equipment cost. The public count order still
+// decides ties, even when an intermediate mixed price was certified.
+for (const reversed of [false, true]) {
+  const ids = ['A', 'B', 'C'];
+  const drivers = ids.flatMap(m => [
+    driver('fixed' + m, { [m]: 1 }, { fixedCount: 1 }),
+    driver('use' + m, { [m]: -1, stock: -1, ['product' + m]: 1 }, { discrete: true }),
+  ]);
+  const graph = {
+    drivers: reversed ? drivers.reverse() : drivers,
+    boundaries: [
+      ...ids.map(material => ({ material, balanceBreakpoint: true, exportOnly: true })),
+      { material: 'stock', maxImport: 1, importOnly: true },
+      ...ids.map(m => ({ material: 'product' + m, exportOnly: true })),
+    ],
+  };
+  const answer = solveGraph(graph);
+  assert.equal(answer.state, 'result');
+  assert.equal(answer.result.verification?.complete, true);
+  const counts = ids.map(m => answer.result.scales.find(row => row.driver === 'use' + m).value);
+  assert.deepEqual(counts, [0, 0, 1]);
+  assert.deepEqual(solveGraph(graph, { exactVerification: false }), answer);
+}
+
+// One publication policy, including the version 1 boolean. A change smaller
+// than a binary64 unit in the *authored* rate still costs a second machine.
+{
+  const original = request({
+    drivers: [driver('unit', { A: 1 }, { discrete: true })],
+    boundaries: [order('A', 1, 1)],
+  });
+  const rate = fraction(10n ** 20n - 1n, 10n ** 20n);
+  const justShort = structuredClone(original);
+  justShort.graph.drivers[0].recipes[0].exactRates = { A: rate };
+  const session = createFlowRuntime();
+  const first = solveGraph(justShort.graph, {}, session);
+  assert.equal(first.state, 'result');
+  assert.equal(first.result.verification?.complete, true);
+  assert.equal(first.result.scales[0].value, 2);
+  assert.deepEqual(first.receipts.get(first.result.externals[0]).quantity,
+    fraction(1n - 10n ** 20n, 5n * 10n ** 19n));
+  for (const exactVerification of [false, true]) {
+    const flag = { exactVerification };
+    assert.deepEqual(solveGraph(justShort.graph, flag), first);
+    assert.deepEqual(solveFlowGraph({ ...justShort, ...flag }), first);
+    const cached = solveGraph(justShort.graph, flag, session);
+    assert.equal(cached.trace[0].cache, 'hit');
+    assert.deepEqual(cached.result, first.result);
+    assert.deepEqual(cached.receipts.get(cached.result.scales[0]).quantity, fraction(2, 1));
+    assert.deepEqual(solve({ ...justShort, ...flag }), solve(justShort));
+    assert.deepEqual(solve({ ...missing, ...flag }), pending);
+    assert.equal(solveGraph(justShort.graph, { ...flag, maxSearchNodes: 0 }, session).state, 'budget');
+  }
+  const changed = solveGraph(original.graph, {}, session);
+  assert.equal(changed.trace[0].cache, 'miss');
+  assert.equal(changed.result.scales[0].value, 1);
+  for (const invalid of [0, null, undefined, 'false']) {
+    assert.throws(() => solveComponent({ ...original, exactVerification: invalid }), TypeError);
+    assert.throws(() => solveFlowGraph({ ...original, exactVerification: invalid }, session), TypeError);
+  }
+}
+
 // Simultaneous affine equations, lower bounds, observations, isolated conflict.
 const eq = (constant, pairs = []) => ({ constant, coeffs: new Map(pairs) });
 const measuredSystem = {

@@ -140,7 +140,7 @@ export function readFlowSources(graph: Graph, options: FixedFlowOptions) {
       typeof options?.canvasMaterialIds?.has !== 'function' || typeof options.canvasProcessIds?.has !== 'function' ||
       (options.excludedMaterials !== undefined && typeof options.excludedMaterials?.has !== 'function') ||
       (options.exactVerification !== undefined && typeof options.exactVerification !== 'boolean')) return;
-  const exact = options.exactVerification !== false || (flowKernelEnabled &&
+  const exact = rattleOnly || options.exactVerification !== false || (flowKernelEnabled &&
     (graph.boundaries.some(b => b?.authoredLimit === true) ||
       graph.drivers.some(d => d?.exactFixedCount != null && d.fixedCountOrigin !== 'solver')));
   const strict = new Set(Array.isArray(graph.strictClosedMaterials) ? graph.strictClosedMaterials : []);

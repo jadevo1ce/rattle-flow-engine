@@ -6,6 +6,7 @@ import { extendMixedRow, mixedRightSides } from './rt/mixedLocks';
 
 export interface NativeIntegerFrame {
   spent: number;
+  readonly wide?: boolean;
   solve(A: number[][], b: number[], c: number[], groups: number[][], relaxation: () => LpResult, lockOnly?: boolean): LpResult;
 }
 type FrameFactory = (budget: number) => NativeIntegerFrame;
@@ -124,7 +125,7 @@ export function nativeIntegerStage(
 }
 
 /** The ordinary search retains its full budget if a native proposal is unproved. */
-export function nativeIntegerProposal<T>(callback: () => T, budget: number, canvas = false): { result: T; spent: number } | undefined {
+export function nativeIntegerProposal<T>(callback: () => T, budget: number, canvas = false): { result: T; spent: number; wide?: true } | undefined {
   if (!factory) return undefined;
   const previous = active, previousTrial = canvasTrial;
   if (canvas) counters.attempts++;
@@ -144,6 +145,11 @@ export function nativeIntegerProposal<T>(callback: () => T, budget: number, canv
     const result = callback(), spent = frame.spent;
     if (!Number.isSafeInteger(spent) || spent < 0 || spent > budget) throw new Error('Invalid integer proposal charge');
     if (owner && owner.direct !== frame && (owner.failed || owner.used !== spent)) return reject(owner);
+    // Only accept structural evidence from the in-module factory itself.
+    // Observers, external providers and partial requests stay budget-specific.
+    if (canvas && owner?.direct === frame && !owner.failed && frame.wide === true) {
+      return { result, spent, wide: true };
+    }
     return { result, spent };
   } finally {
     request = parent;

@@ -72,6 +72,15 @@ function receipt(key: string, value: unknown, review: unknown, max: number) {
   return value;
 }
 
+export function preferMixed(groups: number, shared: boolean, ready: boolean, cut: boolean) {
+  if (!u32(groups)) return refuseLegacy('outer.groupCount');
+  const args = [groups, +shared, +ready, +cut] as const;
+  const decision = rt.call(({fn}) => receipt('preferMixed', fn.prefer_mixed(...args),
+    fn.review_prefer_mixed(...args), 1));
+  if (decision === undefined) return refuseLegacy('outer.preferMixed');
+  return decision === 1;
+}
+
 export function searchStart(eligible: boolean, tracked: boolean, shared: boolean) {
   return rt.call(({fn}) => {
     const answer = fn.search_start(+eligible,+tracked,+shared);

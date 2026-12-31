@@ -22,9 +22,10 @@ EOF
 # declarations, even when no application module consumes their results.
 cat > src/Lib.antt <<'EOF'
 use Flow.OuterReceipt as O
+use Flow.RepairTrials as T
 EOF
 antt check -j 1 src/Lib.antt
-goals=(Flow.OuterReceipt.{fix,reserve,resume,accept,quarantine,exclusive,missing,measured,settle,repeat,rebuild,hold,forward,floors,unseeded})
+goals=(Flow.OuterReceipt.{prefer,original-domain,fix,reserve,resume,accept,quarantine,exclusive,missing,measured,settle,repeat,rebuild,hold,forward,floors,unseeded} Flow.RepairTrials.{one,preserved})
 flags=()
 for goal in "${goals[@]}"; do flags+=(--show "$goal"); done
 if ! antt-core --kernel both --allow-native-ext nat -j 1 "${flags[@]}" "$ANTT_CACHE_DIR" >"$temp/results"; then

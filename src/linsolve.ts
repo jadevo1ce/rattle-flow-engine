@@ -970,8 +970,7 @@ export interface SolveMinMaxOptions {
   /** 供反事实候选筛选使用：只返回最优点，不计算昂贵的最优面区间与 determined。 */
   fastProbe?: boolean;
   /**
-   * 运行 BigInt 精确证书并允许其影响发布状态。画布产品路径关闭；默认开启仅供
-   * 求解器专项检查继续覆盖精确认证实现。
+   * 仅用于内部探测与对照测试。公开图和分量的最终结果均要求认证。
    */
   exactVerification?: boolean;
   /** 整数分支定界内部使用；约束的是一个离散驱动全部配方规模之和。 */
@@ -3691,15 +3690,14 @@ export interface SolveIntMinMaxOptions {
   /** 分支节点上限；用于同步求解的确定性运算预算，而非依赖机器速度的墙钟超时。 */
   maxSearchNodes?: number;
   /**
-   * 运行 BigInt 精确证书并允许其影响发布状态。画布产品路径关闭；默认开启仅供
-   * 求解器专项检查继续覆盖精确认证实现。
+   * 仅用于内部探测与对照测试。公开图和分量的最终结果均要求认证。
    */
   exactVerification?: boolean;
 }
 
 export interface SolveIntCoreOptions extends SolveIntMinMaxOptions {
   /** Private observation for component reuse. Never changes a solver decision. */
-  onReplayConstraint?: (rule: 'reserve' | 'same-budget') => void;
+  onReplayConstraint?: (rule: 'reserve' | 'same-budget' | 'wide-budget') => void;
   /** 第二轮局部加工只允许使用基准解已经使用的图外输入。 */
   residualImportCaps?: ReadonlyMap<Mat, number>;
   /** 第二轮局部加工严格最大化的末端断点；首版只允许一个，避免跨量纲合并。 */
@@ -3712,6 +3710,16 @@ export interface SolveIntCoreOptions extends SolveIntMinMaxOptions {
 
 export function solveIntMinMax(g: Graph, options: SolveIntMinMaxOptions = {}): SolveResult {
   return solveIntegerGraph(g, options, false);
+}
+
+/** @internal The repair planner observes only successful, checked candidates.
+ * A rejected trial never supplies constraints for the original explanation. */
+export function solveRepairCandidate(g: Graph, options: SolveIntMinMaxOptions): SolveResult | undefined {
+  const result = solveIntegerGraph(g, rattleOnly ? { ...options, exactVerification: true } : options,
+    false, rattleOnly);
+  if (result.status === 'conflict' || result.integerSearch?.complete === false
+      || result.verification?.complete === false || (rattleOnly && !result.verification?.complete)) return;
+  return result;
 }
 
 /** @internal Only for the records assembled by the store, never arbitrary caller objects. */
@@ -3731,11 +3739,12 @@ export function solveProjectedIntMinMax(
   return result;
 }
 
-function solveIntegerGraph(g: Graph, options: SolveIntCoreOptions, projected: boolean): SolveResult {
+function solveIntegerGraph(g: Graph, options: SolveIntCoreOptions, projected: boolean, repairTrial = false): SolveResult {
   const missing = missingSource(g, graph => solveIntegerGraph(graph, options, projected));
   if (missing) return missing;
   const prepared = prepareBreakpointSupplies(g, (graph) => solveIntMinMaxCore(graph, options, true, projected));
-  const base = withBreakpointSupplyVerification(prepared, solveIntMinMaxCore(prepared, options, false, projected));
+  const base = withBreakpointSupplyVerification(prepared,
+    solveIntMinMaxCore(prepared, options, false, projected, repairTrial));
   return withMaterialSurplusBalances(prepared, base);
 }
 
@@ -3743,7 +3752,7 @@ import * as tree from './rt/treecontrol';
 import * as outer from './rt/outer';
 
 function solveIntMinMaxCore(
-  g: Graph, options: SolveIntCoreOptions = {}, continuousOnly = false, projected = false,
+  g: Graph, options: SolveIntCoreOptions = {}, continuousOnly = false, projected = false, repairTrial = false,
 ): SolveResult {
   assertStrictClosedMaterials(g);
   // A reversed breakpoint trial or a residual graph builds its own schedule.
@@ -3875,6 +3884,11 @@ function solveIntMinMaxCore(
     return solveMinMaxCore(graphWithSpillsOpen(gg, mats), {
       exactVerification: options.exactVerification,
       ...localOptions,
+      // Defer just the user-facing conflict subset, after conflictPlan has
+      // certified the original hard domain. A fresh sink can never replace a
+      // retained root report. The planner discards every failed trial, so it
+      // never has to evaluate this continuation. Keep full candidate checks.
+      ...(repairTrial ? { [ROOT_IIS]: { finish: undefined } } : {}),
       ...(options.residualExportTargets ? { residualExportTargets: options.residualExportTargets } : {}),
       ...(driverBounds.size ? { driverBounds } : {}),
       ...(externalImportCaps.size ? { externalImportCaps } : {}),
@@ -3910,13 +3924,26 @@ function solveIntMinMaxCore(
   let cachedIncidence: ReturnType<typeof spillKernel.spillIncidence> | undefined;
   const incidence = () => cachedIncidence ??= spillKernel.spillIncidence(g.drivers);
 
+  // A probe may finish without a report, or explicitly decline a proof.
+  // In the latter case retry this very domain before using its price or
+  // import caps. Never convert an inconclusive trial to an exclusion.
+  const supplyProbe = (graph: Graph, spills: Mat[], externalImportCaps?: ReadonlyMap<Mat, number>) => {
+    const trial = solveWithSpillsOpen(graph, spills, { fastProbe: true, externalImportCaps });
+    if (trial.verification?.complete !== false) return trial;
+    return solveWithSpillsOpen(graph, spills, {
+      exactVerification: true, disableFixedCountConditioning: true, externalImportCaps,
+    });
+  };
+  const pendingSupply = () => pendingSources(g, ['supply-optimization-incomplete']);
+
   // 固定输入若在严格连续图中未用满，只探测同一供给链上的中间物“仅输出”余量。
   // 探测本身不跑整数取整/区间判定；候选必须在供给利用、末端产出、链路深度上唯一占优，
   // 否则保持严格图并交给可见诊断，绝不静默猜测或开放隐式进口。
-  const chooseSupplySpill = (strict: SolveResult): Mat | undefined => {
+  const chooseSupplySpill = (strict: SolveResult): Mat | SolveResult | undefined => {
     if (supplyTargets.length === 0) return undefined;
+    const unresolved = strict.verification?.complete === false;
     const conflict = strict.status === 'conflict';
-    if (spillKernel.spillProbe(0, supplyTargets.length, 0, conflict, !conflict && supplySatisfied(strict)) !== 1) {
+    if (!unresolved && spillKernel.spillProbe(0, supplyTargets.length, 0, conflict, !conflict && supplySatisfied(strict)) !== 1) {
       return undefined;
     }
 
@@ -3928,13 +3955,17 @@ function solveIntMinMaxCore(
     let cursor = 0;
     let command = spillKernel.spillProbe(1, eligible.length, cursor, false, false);
     if (command !== 2) return undefined;
+    // No reachable optional outlet means no price comparison. The integer
+    // tree may still prove infeasibility on the original domain.
+    if (unresolved) return strict;
 
     const candidates = spillKernel.spillSchedule(eligible, depth);
     type SpillProbe = { material: Mat; depth: number; result: SolveResult };
     const probes: SpillProbe[] = [];
     while (command === 2) {
       const material = candidates[cursor];
-      const result = solveWithSpillsOpen(g, [material], { fastProbe: true });
+      const result = supplyProbe(g, [material]);
+      if (result.verification?.complete === false) return pendingSupply();
       const spill = -(result.externals.find((external) => external.material === material)?.value ?? 0);
       const failed = result.status === 'conflict';
       const positive = !failed && scalarOrder(spill, TOL) > 0;
@@ -3982,7 +4013,13 @@ function solveIntMinMaxCore(
   // Keep the continuation local to this solve, never the opened replay.
   const pending: RootDiagnosis | undefined = mayOpenAllSearchSpills && ventCand.size > 0
     ? { finish: undefined } : undefined;
-  const report: RootReport | undefined = rattleOnly && options.exactVerification === false
+  // A proposal is a private search strategy. It cannot choose the
+  // certification policy of the root, fixed integer leaf or residual.
+  const allowProposal = rattleOnly && projected
+    ? !continuousOnly && outer.preferMixed(g.drivers.filter(d => d.discrete && d.fixedCount == null).length,
+      mayOpenAllSearchSpills, nativeProposalGeneration() !== undefined, g.boundaries.some(b => b.balanceBreakpoint === true))
+    : options.exactVerification === false;
+  const report: RootReport | undefined = rattleOnly && allowProposal
     && nativeProposalGeneration() !== undefined && !continuousOnly && mayOpenAllSearchSpills
     ? { ordinary: true, shared: true, discrete: g.drivers.some(d => d.discrete && d.fixedCount == null),
         provider: true, retry: false, continuations: new WeakMap() }
@@ -3993,6 +4030,7 @@ function solveIntMinMaxCore(
     onStrictInfeasible: () => { strictInfeasible = true; },
   });
   const supplySpill = chooseSupplySpill(strictIdeal);
+  if (typeof supplySpill === 'object') return supplySpill;
   // 标记固定供给可达的内部材料。整数候选固定全部离散台数后，会逐一尝试关闭这些临时口：
   // 能关闭则让未消耗的供给保持闲置；若上游由用户固定台数强制生产、关闭即冲突，则保留真实余量。
   const supplyTargetMaterials = new Set<Mat>(supplyTargets.map(({ material }) => material));
@@ -4334,17 +4372,13 @@ function solveIntMinMaxCore(
     // deviation 辅助行带入最终展示 LP，避免无意义的退化基污染 optimal-face 认证。
     // 固定供给关口只做轻量可行性探测。最终在保留全部有效出口的域上求解，
     // 保证整数候选比较与展示区间使用同一个最优面。
-    const probeOptions: SolveMinMaxOptions = { fastProbe: true };
     // The preliminary solve supplies only status when all outlets are
     // already open. A private mixed proposal on this same graph supplies
     // that status. Rebuild and verify the fixed LP before any publication.
     const useSubmitted = rattleOnly && submitted && reuseProbe(submitted.has(probe), mayOpenAllSearchSpills,
       spills === sharedSearchSpills && active.size === ventCand.size && [...active].every(m => ventCand.has(m)),
       !!cleanupImportCaps || !!options.residualImportCaps || !!options.residualDriverBounds, fastProbe);
-    let result = useSubmitted ? probe : solveWithSpillsOpen(graph, [...active], {
-      ...probeOptions,
-      externalImportCaps: cleanupImportCaps,
-    });
+    let result = useSubmitted ? probe : supplyProbe(graph, [...active], cleanupImportCaps);
     const failedProbe = result.status === 'conflict';
     const reopen = spillKernel.spillReopen(failedProbe, mayOpenAllSearchSpills, active.size, ventCand.size)
       ?? legacyCalculation('integer.candidateReopen', () =>
@@ -4354,14 +4388,12 @@ function solveIntMinMaxCore(
     });
     if (phase === Candidate.Reopen) {
       active = new Set(ventCand);
-      result = solveWithSpillsOpen(graph, [...active], {
-        ...probeOptions,
-        externalImportCaps: cleanupImportCaps,
-      });
+      result = supplyProbe(graph, [...active], cleanupImportCaps);
       phase = candidateStep(phase, { conflict: result.status === 'conflict', fast: fastProbe });
     }
     if (phase === Candidate.Reject) return undefined;
     if (phase === Candidate.Restrict) {
+      if (result.verification?.complete === false) return { result: pendingSupply(), spills: active };
       // branch spill 只负责让整数候选显式可行，不应反过来创造“必须用满固定供给”的去处。
       // 固定台数后逐口关闭：可行且不增加任何其他外部输入就接受；否则它是无法消除的真实余量。
       // 先关更靠近供给源的口，真实余量尽量保留在下游。
@@ -4375,10 +4407,8 @@ function solveIntMinMaxCore(
         // 不能先让无约束目标选出“外补以继续用满固定供给”的点，再据此
         // 判断关口不可行。先硬封顶所有非供给目标外补，求解器才能找到“少用供给、
         // 不新增外补、同时关闭临时余量口”的反事实解。
-        const trial = solveWithSpillsOpen(graph, [...trialActive], {
-          ...probeOptions,
-          externalImportCaps,
-        });
+        const trial = supplyProbe(graph, [...trialActive], externalImportCaps);
+        if (trial.verification?.complete === false) return { result: pendingSupply(), spills: active };
         if (candidateStep(Candidate.Trial, { conflict: trial.status === 'conflict' }) !== Candidate.TakeTrial) continue;
         active = trialActive;
         result = trial;
@@ -4462,7 +4492,7 @@ function solveIntMinMaxCore(
   // 固定供给图则只保留 chooseSupplySpill 选出的唯一最深余量点，避免重新开放上游截流口；
   // 若没有唯一候选，必须维持严格闭合图，不能把“未选中”误当成普通需求图。后续分支仍只按
   // 本次取整直接影响的材料增补余量口。
-  const allowance = nativeAllowance(nodeBudget, options.exactVerification === false, mayOpenAllSearchSpills);
+  const allowance = nativeAllowance(nodeBudget, allowProposal, mayOpenAllSearchSpills);
   const start = outer.searchStart(allowance !== undefined,
     allowance !== undefined && nativeProposalGeneration() !== undefined, mayOpenAllSearchSpills);
   const sharedSearchSpills = new Set(start.shared ? ventCand : activeSpills);
@@ -4629,10 +4659,13 @@ function solveIntMinMaxCore(
   const tryNative = (allowance: number): SolveResult | undefined => {
     const submitted = new WeakSet<SolveResult>();
     const native = nativeIntegerProposal(() => solveWithSpillsOpen(integerBaseGraph, [...sharedSearchSpills], {
-      fastProbe: true, driverReference, [PROPOSAL_PROBE]: submitted,
+      fastProbe: true, exactVerification: false, driverReference, [PROPOSAL_PROBE]: submitted,
     }), allowance, true);
     let phase = publicationStep(Publication.Ordinary, !!native, native?.result.status !== 'conflict');
+    // An internal LP retry, a skipped stage or a non-native supply face
+    // must never turn a feasible vector into a proof for the whole tree.
     const covered = phase === Publication.Verify && !!native
+      && (!rattleOnly || (native.spent > 0 && submitted.has(native.result)))
       && coversFrontier(roundable, new Map(), countVector(native.result));
     if (outer.proposalRoute(0, phase, covered) !== outer.Proposal.Fix || !native) return;
     const candidate = exactCandidate(native.result, sharedSearchSpills, false, undefined, submitted);
@@ -4647,7 +4680,12 @@ function solveIntMinMaxCore(
       integerSearch: { complete: true, exploredNodes: visit.used, nodeBudget },
     });
     phase = publicationStep(phase, !!plan.integerSearch?.complete, !!plan.verification?.complete);
-    if (outer.proposalRoute(2, phase, true) === outer.Proposal.Accept) recordNativeAcceptance();
+    if (outer.proposalRoute(2, phase, true) === outer.Proposal.Accept) {
+      recordNativeAcceptance();
+      if (native.wide && plan.integerSearch?.exploredNodes === native.spent + 1) {
+        options.onReplayConstraint?.('wide-budget');
+      }
+    }
     return plan;
   };
   if (start.mode !== 0 && allowance !== undefined) {

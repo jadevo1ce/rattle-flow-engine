@@ -46,10 +46,12 @@ function attemptSolve<T>(graph: KernelRequest['graph'], lin: ComponentResult, wo
 
 // Both hosts use this decision path. The caller supplies the remaining
 // allowance for this component, never callbacks or internal planning state.
-export function evaluateComponent(request: KernelRequest, cache?: { skip: boolean }): KernelResponse {
+export function evaluateComponent(request: KernelRequest, cache?: { skip: boolean; wide?: boolean }): KernelResponse {
   const { graph, maxSearchNodes: componentNodeBudget, exactVerification } = request;
   let reserve = false;
   let sameBudget = false;
+  let attempts = 0, wide = false;
+  const initialEpoch = kernelFailureEpoch();
   const strictClosedMaterials = new Set(graph.strictClosedMaterials ?? []);
   const conditionalInputMaterials = new Set(graph.boundaries
     .filter(b => b.minimizeImport && !strictClosedMaterials.has(b.material))
@@ -141,12 +143,12 @@ export function evaluateComponent(request: KernelRequest, cache?: { skip: boolea
   let fallbackAmbiguousBoundaries = new Set<string>();
   let lin = solveProjectedIntMinMax(graph, {
     maxSearchNodes: componentNodeBudget,
-    // 一般画布优先走数值路径。微量固定值、越界或可能被截零的解由
-    // 连续内核在同一整数候选内复核，未通过核验时不发布实际量。
+    // 探测仅参与搜索。发布和条件补入口判定共用同一份连续认证。
     exactVerification,
   }, rule => {
     if (rule === 'reserve') reserve = true;
-    if (rule === 'same-budget') sameBudget = true;
+    if (rule === 'same-budget') { sameBudget = true; attempts++; }
+    if (rule === 'wide-budget') wide = true;
   });
   const search = lin.integerSearch;
   const status = componentSearchStatus(!!search, !!search?.complete, search?.reason === 'node-budget');
@@ -324,6 +326,12 @@ export function evaluateComponent(request: KernelRequest, cache?: { skip: boolea
             indeterminateReason: mergeIndeterminateReasons([external.indeterminateReason, 'multiple-solutions']) }
         : external),
     };
+  }
+  // Never promote a declined proposal or a search with a residual pass.
+  // This private cache hint does not change the public v1 budget contract.
+  if (cache && wide && attempts === 1 && !reserve && initialEpoch === kernelFailureEpoch()
+      && search?.complete && used === search.exploredNodes && lin.verification?.complete) {
+    cache.wide = true;
   }
   return {
     version: 1, state: 'result', remaining, used, result: lin, reserve, sameBudget,

@@ -9,7 +9,7 @@ export type SolveOptions = Omit<FlowRequest, 'graph' | 'version' | 'maxSearchNod
  * application default. Preserve an explicit zero and let the wire validator
  * reject malformed values before any component cache can be consulted. */
 export function solve(graph: ComputationGraph, options: SolveOptions = {}, runtime?: FlowRuntime): FlowResponse {
-  const { maxSearchNodes = 512, exactVerification = false, sideLinks, links,
+  const { maxSearchNodes = 512, exactVerification = true, sideLinks, links,
     visibleDrivers, visibleMaterials, configurationErrors, deferred } = options;
   return solveFlowGraph({ version: 1, graph, maxSearchNodes, exactVerification,
     sideLinks, links, visibleDrivers, visibleMaterials, configurationErrors, deferred }, runtime);

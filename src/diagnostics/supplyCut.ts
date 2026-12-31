@@ -58,7 +58,7 @@ export function materials(graph: Graph, options: Options, network = false) {
       || typeof options?.canvasMaterialIds?.has !== 'function' || typeof options.canvasProcessIds?.has !== 'function'
       || (options.excludedMaterials != null && typeof options.excludedMaterials.has !== 'function')
       || (options.exactVerification != null && typeof options.exactVerification !== 'boolean')) return;
-  const exact = options.exactVerification !== false || (flowKernelEnabled &&
+  const exact = rattleOnly || options.exactVerification !== false || (flowKernelEnabled &&
     (graph.boundaries.some(b => b?.authoredLimit)
       || graph.drivers.some(d => d?.exactFixedCount != null && d.fixedCountOrigin !== 'solver')));
   const blocked = new Set(['Heat']), closed = new Set<string>(), internal = new Set<string>();

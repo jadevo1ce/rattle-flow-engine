@@ -3,17 +3,19 @@ import { sparseTrial } from './certcontrol';
 import { kernelFailureEpoch } from './runtime';
 import { sparseWide } from './sparsewide';
 
-const bound = 1n << 96n, lower = -bound;
-const fits = (value: bigint) => typeof value === 'bigint' && lower < value && value < bound;
+const regular = 1n << 96n, extended = 1n << 78n;
 type Budget = { operations: number; exhausted?: boolean; limits: { operations: number }; mixedRhs?: unknown };
 
 // Only rational consumers opt in. The raw determinant API and partial
-// elimination prefixes keep their existing order. For n <= 64, entries
-// below 2^96 bound every augmented minor by 64^64 * 2^(96*64) = 2^6528.
-// Even 65 products of two such minors fit the 16384-bit intermediate cap.
+// elimination prefixes keep their existing order. A minor of dimension
+// k <= n < 128 has at most k^k terms, each smaller than bound^k.
+// Even n+1 products of two minors fit the 16384-bit intermediate cap
+// in both width bands (OrdinaryBasis.narrow-width and extended-width).
 export function ordinaryBasis(matrix: bigint[][], rhs: bigint[], budget: Budget, audit: boolean) {
   const n = matrix.length;
-  if (budget.mixedRhs || budget.exhausted || n < 24 || n > 64 || rhs.length !== n) return;
+  if (budget.mixedRhs || budget.exhausted || n < 24 || n > 96 || rhs.length !== n) return;
+  const bound = n <= 79 ? regular : extended, lower = -bound;
+  const fits = (value: bigint) => typeof value === 'bigint' && lower < value && value < bound;
   const epoch = kernelFailureEpoch();
   const start = budget.operations, limit = budget.limits.operations;
   const end: number[] = [], index: number[] = [], values: bigint[] = [];

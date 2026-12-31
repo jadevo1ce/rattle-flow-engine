@@ -1,6 +1,6 @@
 # Building and checking the engine
 
-The Git tree contains source, contracts, proofs, tool scripts and checksums. The [release](https://github.com/jadevo1ce/rattle-flow-engine/releases/tag/v0.6.2) provides a ready-to-use npm-compatible tarball. Its embedded WebAssembly runs without a compiler or network connection. The project does not install a compiler in an npm hook.
+The Git tree contains source, contracts, proofs, tool scripts and checksums. The [release](https://github.com/jadevo1ce/rattle-flow-engine/releases/tag/v0.6.3) provides a ready-to-use npm-compatible tarball. Its embedded WebAssembly runs without a compiler or network connection. The project does not install a compiler in an npm hook.
 
 ## Build the TypeScript host
 
@@ -11,15 +11,16 @@ pnpm install --frozen-lockfile
 node scripts/restore-wasm.mjs
 pnpm build
 pnpm test
+node scripts/check-accelerators.mjs
 node kernel/tools/check-engine-wasm.mjs .
 node kernel/tools/search-oracle.mjs .
 ```
 
-For an offline build with a warm pnpm store, use `pnpm install --offline --frozen-lockfile` and `node scripts/restore-wasm.mjs /path/to/rattle-flow-engine-0.6.2.tgz`. The script verifies the archive against [release.json](release.json), reads only the runtime modules and checks them against [wasm.lock](kernel/tools/wasm.lock) before installing them. Handwritten source files stay untouched. Downloads use curl 7.71 or later with up to two retries and a two-minute limit. The local archive option also works without curl.
+For an offline build with a warm pnpm store, use `pnpm install --offline --frozen-lockfile` and `node scripts/restore-wasm.mjs /path/to/rattle-flow-engine-0.6.3.tgz`. The script verifies the archive against [release.json](release.json), reads only the runtime modules and checks them against [wasm.lock](kernel/tools/wasm.lock) before installing them. Handwritten source files stay untouched. Downloads use curl 7.71 or later with up to two retries and a two-minute limit. The local archive option also works without curl.
 
 ## Build everything from source
 
-This route does not need an engine release. Use Linux x86-64 with AVX2, Bash, GNU coreutils, GNU tar, zstd, Git, Node and pnpm. Use trusted toolchain inputs. The following versions are for 0.6.2.
+This route does not need an engine release. Use Linux x86-64 with AVX2, Bash, GNU coreutils, GNU tar, zstd, Git, Node and pnpm. Use trusted toolchain inputs. The following versions are for 0.6.3.
 
 | Component | Source |
 | --- | --- |
@@ -30,7 +31,7 @@ This route does not need an engine release. Use Linux x86-64 with AVX2, Bash, GN
 Choose a fresh directory outside the repository. The examples use the same shell throughout. If the sources and compiler are already available, set the two directory variables to those locations.
 
 ```sh
-tools="$HOME/.cache/flow-tools-0.6.2"
+tools="$HOME/.cache/flow-tools-0.6.3"
 mkdir -p "$tools"
 export RATTLE_UPSTREAM="$tools/rattle"
 export RATTLE_HOME="$tools/rattle-x86_64-linux"
@@ -74,7 +75,7 @@ With a fresh build, use Linux, GNU tar, npm and Node 24.12.0. The packaging step
 ```sh
 node kernel/tools/search-oracle.mjs .
 node scripts/pack.mjs
-bash kernel/tools/check-packed-engine.sh artifacts/rattle-flow-engine-0.6.2.tgz
+bash kernel/tools/check-packed-engine.sh artifacts/rattle-flow-engine-0.6.3.tgz
 ```
 
 The package has 124 generated TypeScript modules and 123 WebAssembly programs in the public entry point. The standalone bounds helper stays outside the entry point. Other programs in the source tree support specifications, independent checks and additional algorithms.
@@ -84,7 +85,7 @@ The package has 124 generated TypeScript modules and 123 WebAssembly programs in
 1. [verify.sh](kernel/verify.sh) checks the AnTT library and named conclusions, including their axiom reports, then builds the native Rattle programs with contract checks and runs their tests. Each theorem applies under its stated hypotheses. The checks allow the upstream native extension for natural numbers.
 2. [check-embedding.sh](kernel/tools/check-embedding.sh) rebuilds 209 programs. The compiler, library files, native verdict, per-crate MIR, backend output, public export table and embedded source have separate checks. Unsupported statements compiled to traps cause the build to stop.
 3. The [release lock](kernel/tools/wasm.lock) records a module name and five SHA-256 hashes per line, in order for whole-program verdict MIR, crate MIR, raw Wasm, exported Wasm and the TypeScript wrapper. For 0.6.2, we compared the pinned backend's per-crate output with the whole-program input mode at [the original PR head](https://github.com/mikamika06/rattle-wasm/commit/4d14d69d61895386b4bee18cbd0f469046034a9b). All 209 raw modules matched byte for byte.
-4. The public tests exercise the host, exact quantities, budgets, properties and worker protocol. The backend, export changes, host and callers remain outside the scope of the mathematical proofs. Agreement of the two compilation routes is evidence for these pinned inputs only.
+4. [Accelerator tests](scripts/check-accelerators.mjs) check price ties, retained integer choices, sparse rank, width and budget boundaries in the source checkout. The public tests exercise the host, exact quantities, budgets, properties and worker protocol. The backend, export changes, host and callers remain outside the scope of the mathematical proofs. Agreement of the two compilation routes is evidence for these pinned inputs only.
 
 ### Reproducing 0.6.2 after the upstream merge
 

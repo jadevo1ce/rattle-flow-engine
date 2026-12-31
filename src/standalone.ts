@@ -27,7 +27,7 @@ export function solveComponent(input: KernelRequest): KernelResponse {
   prepareFlowEngine();
   try {
     return withSolverScope(() => evaluateComponent({
-      version, maxSearchNodes, exactVerification,
+      version, maxSearchNodes, exactVerification: true,
       graph: { drivers, boundaries, strictClosedMaterials, mustProcessMaterials },
     }));
   } catch (error) {

@@ -40,7 +40,7 @@ export interface LinearComponentSolveCache<T> {
 }
 
 /** 求解流程、目标顺序或数值语义变化时必须递增。 */
-export const LINEAR_COMPONENT_CACHE_SCHEMA = 21;
+export const LINEAR_COMPONENT_CACHE_SCHEMA = 22;
 
 /** 创建最多保留 `maxEntries` 项的分量结果缓存。 */
 export function createLinearComponentSolveCache<T>(
@@ -84,7 +84,7 @@ export interface LinearComponentSolveCacheKeyContext {
   conditionalInputMaterials: readonly Mat[];
   /** 已筛选为当前分量涉及、且来自当前画布的“可条件外补”物质。 */
   canvasConditionalInputMaterials: readonly Mat[];
-  /** 精确证书会改变可发布状态与最优面，必须与线上数值模式分开缓存。 */
+  /** 仅隔离的对照测试可选认证策略。正式请求在校验后已统一。 */
   exactVerification?: boolean;
   /** 当前数值提案的版本。无工厂时省略。 */
   proposalGeneration?: number;
@@ -128,7 +128,7 @@ export function linearComponentSolveCacheKey(
   context: LinearComponentSolveCacheKeyContext,
 ): string {
   const normalizeMaterials = (materials: readonly Mat[]) => [...new Set(materials)].sort();
-  const proposal = context.exactVerification === true ? undefined : context.proposalGeneration;
+  const proposal = context.proposalGeneration;
   const integer = graph.drivers.some(d => d.discrete && d.fixedCount == null);
   return stableCacheValue({
     schema: LINEAR_COMPONENT_CACHE_SCHEMA,

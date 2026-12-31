@@ -17,7 +17,7 @@ import {
 } from './component-solve';
 import {
   componentAccount, componentAction, componentEntry, componentFinish, componentLimits, componentPolicy,
-  componentPosting, componentProof, componentRoute, componentShape, componentStatus, componentStore, componentSummary,
+  componentPosting, componentProof, componentRoute, componentShape, componentStatus, componentStore, componentSummary, wideReplay,
   diagnosisPlan, groupBlocked, groupDetail, groupEvent, groupFold, groupOverlay, groupRelease, groupSource, proofShape,
 } from './rt/componentplan';
 
@@ -230,6 +230,10 @@ export function solveFlowGraph(input: FlowRequest, session?: FlowRuntime): FlowR
   if (session !== undefined && !runtime) throw new TypeError('Unknown flow runtime');
   const request = structuredClone(input);
   validateRequest(request);
+  // Keep the version 1 wire validation (including historical false).
+  // All published results, diagnostics and cache entries use one policy.
+  // Only the isolated comparison harness can select a reference path.
+  if (rattleOnly) request.exactVerification = true;
   for (const ids of [request.visibleDrivers, request.visibleMaterials, request.configurationErrors, request.deferred]) {
     identifiers(ids);
   }
@@ -336,6 +340,7 @@ function solvePass(request: FlowRequest, componentEvents: FlowTrace[], runtime?:
   type CachedProjectedComponentSolve = {
     outcome: CompletedProjectedComponentSolve;
     policy: number;
+    wide?: boolean;
     allowance: number;
     amounts: Amounts;
     integerBudgetCost: number;
@@ -392,7 +397,7 @@ function solvePass(request: FlowRequest, componentEvents: FlowTrace[], runtime?:
     const [route, nextNodes, nextProbes] = componentRoute(!!skip, componentNodeBudget, fallbackProbeBudget.remaining, cached);
     const canReplay = route === componentAction.replay;
     const amounts = cached && canReplay ? cached.amounts : new Map<Measurement, FlowReceipt>();
-    const cache = { skip: false };
+    const cache: { skip: boolean; wide?: boolean } = { skip: false };
     let outcome: ProjectedComponentSolve;
     let integerBudgetCost = 0;
     let fallbackBudgetCost = 0;
@@ -466,8 +471,13 @@ function solvePass(request: FlowRequest, componentEvents: FlowTrace[], runtime?:
         const policy = componentStore(!!outcome.zeroCycleDiagnostics, outcome.result.verification?.complete !== false,
           outcome.reserve, outcome.sameBudget);
         if (policy !== componentPolicy.discard) {
-          componentCache.set(policy === componentPolicy.exact ? budgetKey : cacheKey,
-            { outcome, policy, allowance: componentNodeBudget, amounts, integerBudgetCost, fallbackBudgetCost });
+          // Keep the original allowance as the reference, including on
+          // successive hits. The current bill still pays both counters.
+          const allowance = cached && canReplay ? cached.allowance : componentNodeBudget;
+          const wide = cached && canReplay ? cached.wide : cache.wide && policy === componentPolicy.exact
+            && wideReplay(allowance, allowance, integerBudgetCost);
+          componentCache.set(policy === componentPolicy.exact && !wide ? budgetKey : cacheKey,
+            { outcome, policy, wide, allowance, amounts, integerBudgetCost, fallbackBudgetCost });
         }
       }
     }

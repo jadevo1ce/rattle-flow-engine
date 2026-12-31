@@ -6,7 +6,7 @@ import type {
   SolveResult,
   SolverConstraintRef,
 } from '../linsolve';
-import { solveIntMinMax } from '../linsolve';
+import { solveRepairCandidate } from '../linsolve';
 import { capacityTrial, diagnosticLedger, probePlan, probeStep, usableExchange, type ProbeEdge } from '../rt/rankdiag';
 import { isLegacySolveBlocked } from '../rt/execution';
 import { readReceipt } from '../flowReceipt';
@@ -303,12 +303,10 @@ export function analyzeSolverConflict(
     if (options.stats) options.stats.counterfactualSolves++;
     if (repairExcluded(patched,options)) return;
     try {
-      const patchedResult = solveIntMinMax(patched, {
+      return solveRepairCandidate(patched, {
         maxSearchNodes: options.maxIntegerSearchNodes,
         exactVerification: options.exactVerification === true,
       });
-      return patchedResult.integerSearch?.complete === false || patchedResult.verification?.complete === false
-        ? undefined : patchedResult;
     } catch (error) {
       if (isLegacySolveBlocked(error)) throw error;
       return undefined;

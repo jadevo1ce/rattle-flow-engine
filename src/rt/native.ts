@@ -1,5 +1,6 @@
 import type { NativeIntegerFrame } from '../nativeIntegerBackend';
 import { finiteProposal } from '../finite-proposal';
+import { exceedsFiniteColumns } from './frontier';
 import { bindRattleFrame, isCanvasTrial } from '../nativeIntegerBackend';
 import { mixedProposal, mixedCanvasProposal, mixedCanvasSession } from './mixed';
 import { hasMixedLock } from './mixedLocks';
@@ -26,8 +27,9 @@ function propose(A: number[][], b: number[], c: number[], groups: number[][], bu
   }
   if (route === 2) point = mixedProposal(A, b, c, groups, plan.left);
   if (route === 3 || route === 4) point = canvas(A, b, c, groups, plan.left, route === 4);
-  // A returned point consumes the choice, even if validation fails.
-  if (!point) return;
+  // A surviving price tie can certify an equality but cannot choose the
+  // public count vector. Keep the original ordered tree in charge of ties.
+  if (!point || ('tiedPrice' in point && point.tiedPrice)) return;
   const verified = feasible(A, b, point.x, c.length, groups);
   const commit = nativeCommit(route, budget, spent, point.spent, verified);
   if (!commit) return;
@@ -44,9 +46,11 @@ export function issuingRattleFrame(frame: NativeIntegerFrame, budget: number, cr
 
 export function beginRattleFrame(budget: number): NativeIntegerFrame {
   let canvas = mixedCanvasSession();
+  let wide = true;
   let used = 0;
   const frame: NativeIntegerFrame = {
     get spent() { return used; },
+    get wide() { return wide && used > 0; },
     solve(A, b, c, groups, _relaxation, lockOnly = false) {
       const stage = canvas, spent = used;
       canvas = mixedCanvasSession();
@@ -54,6 +58,7 @@ export function beginRattleFrame(budget: number): NativeIntegerFrame {
       // Escape the entire speculative sequence. Returning a fractional LP
       // instead would silently relax an earlier integer objective lock.
       if (!result || used !== spent) throw new Error('Unproved Rattle integer stage');
+      wide = wide && result.keep && exceedsFiniteColumns(c.length);
       if (result.keep) canvas = stage;
       used = result.total;
       return { status: 'optimal', value: result.point.value, x: result.point.x };

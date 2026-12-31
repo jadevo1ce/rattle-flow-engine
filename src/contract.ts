@@ -237,6 +237,7 @@ export interface KernelRequest {
   version: 1;
   graph: ComputationGraph;
   maxSearchNodes: number;
+  /** @deprecated Version 1 requires a boolean. Both values use the same verified solver. */
   exactVerification: boolean;
 }
 

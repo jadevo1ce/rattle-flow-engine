@@ -458,8 +458,8 @@ export function mixedProposal(
   return search(A, b, c, groups, budget, solve, false);
 }
 
-// This path only supplies a proposal to the public numerical canvas.
-// No cycle proof or stand-alone strict integer query can opt in by accident.
+// This path supplies a private proposal only. Cycle proofs and direct
+// integer queries never opt in by accident.
 export function mixedCanvasProposal(A: number[][], b: number[], c: number[], groups: number[][], budget: number, _lockOnly = false) {
   return search(A, b, c, groups, budget, lpMin, true);
 }
@@ -553,7 +553,7 @@ function orderedGroups(api: KernelApi, A: number[][], cost: number[], groups: nu
 }
 
 function search(A: number[][], b: number[], c: number[], groups: number[][], budget: number,
-  solve: typeof lpMin, canvas: boolean, frame?: Frame): { x: number[]; value: number; spent: number } | undefined {
+  solve: typeof lpMin, canvas: boolean, frame?: Frame): { x: number[]; value: number; spent: number; tiedPrice?: true } | undefined {
   const n = c.length;
   if (!rt.enabled || !groups.length || !n || !A.length || b.length !== A.length
     || !Number.isSafeInteger(budget) || budget <= 0 || budget > 0xffff_ffff
@@ -578,6 +578,9 @@ function search(A: number[][], b: number[], c: number[], groups: number[][], bud
     const mem = stage(api, groups, n, A.length, budget, paths);
     if (!mem) return;
     let best: Candidate | undefined, rootBound: SourceRational | undefined;
+    // A later strict improvement excludes every branch tied at the old
+    // price. A tie still on the winning face is a price proof only.
+    let tied: SourceRational | undefined;
     let cursor = 1; // root, then depth + 1, or zero for an empty frontier
     // The mirror can veto a bad transition, never choose the next node.
     const cuts: Cut[] = [];
@@ -611,6 +614,9 @@ function search(A: number[][], b: number[], c: number[], groups: number[][], bud
           frame.price = prices && commitPrice(prices, spent, best.cost);
         }
         rememberMixedOptimum(best.x, c, best.cost);
+        if (tied && compareCosts(best.cost, tied) !== -1) {
+          return { x: best.x, value: best.value, spent, tiedPrice: true };
+        }
         return { x: best.x, value: best.value, spent };
       }
       if (command !== 1) return;
@@ -720,7 +726,21 @@ function search(A: number[][], b: number[], c: number[], groups: number[][], bud
       const ptr = mem.ratios;
       // 0 has no incumbent, 1 improves, 2 ties, 3 is worse, 4 is unknown.
       const order = comparison == null ? 4 : comparison + 2;
-      const action = classify(api, ptr, ratios, canvas, !!best, competing, order);
+      // An intermediate stage contributes only its exact objective lock.
+      // Equal lower bounds cannot improve that price, and the next search
+      // still sees every tied allocation. A rounded tie or the final stage
+      // must continue to defer to the full ordered count comparison.
+      let priceOnly = false;
+      if (competing && rival && frame?.lockOnly && frame.current()) {
+        const decision = api.fn.price_only(1, order);
+        if ((decision !== 0 && decision !== 1) || !Object.is(decision, api.fn.review_price_only(1, order))
+          || !frame.current()) return;
+        priceOnly = decision === 1;
+        if (priceOnly && comparison !== 0) return;
+        if (priceOnly) tied = rival.cost;
+      }
+      const action = classify(api, ptr, ratios, canvas, !!best, competing && !priceOnly, order);
+      if (priceOnly && action !== 1) return;
       if (action === undefined || action === 0) return;
       if (action === 2) {
         if (review !== undefined && review !== 'integral') return;

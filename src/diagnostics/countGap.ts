@@ -192,7 +192,7 @@ export function localRows<T extends Row>(graph: Graph, options: Options,
       typeof options.canvasProcessIds?.has !== 'function'
       || (options.excludedMaterials != null && typeof options.excludedMaterials.has !== 'function')
       || (options.exactVerification != null && typeof options.exactVerification !== 'boolean')) return;
-  const exact = options.exactVerification !== false || (flowKernelEnabled &&
+  const exact = rattleOnly || options.exactVerification !== false || (flowKernelEnabled &&
     (graph.boundaries.some(b => b?.authoredLimit)
       || graph.drivers.some(d => d?.exactFixedCount != null && d.fixedCountOrigin !== 'solver')));
   const raw = new Set<string>(), seen = new Set<string>(), rows = new Map<string,T>();

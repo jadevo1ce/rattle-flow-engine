@@ -31,6 +31,8 @@ test -x "$rt"
     LexOpt.eight-unique Pruning.sameAsExhaustive Certificates.optimal
     Simplex.phase-one-test Simplex.phase-two-cert Simplex.replay-optimal Simplex.terminal-certificate
     Simplex.phase-one-replay Simplex.phase-two-replay
+    IntermediatePrice.allowed IntermediatePrice.stop IntermediatePrice.last
+    IntermediatePrice.bound IntermediatePrice.excluded IntermediatePrice.locked IntermediatePrice.next
     MixedSearch.branch MixedSearch.prefixRowsExact MixedSearch.dualCut MixedSearch.mixedTies MixedSearch.budgetContract
     BreakpointStages.least_ancestry BreakpointStages.no_return BreakpointStages.shared_budget BreakpointStages.published_safe
     BasisReplay.fixed-basis BasisReplay.refactor-equivalent BasisReplay.cached-optima BasisReplay.cached-answer
@@ -3454,6 +3456,7 @@ test -x "$rt"
     BasisAudit.overflow BasisAudit.narrow-basis BasisAudit.zero-block
     BasisAudit.confirm
     OrdinaryBasis.scheduled OrdinaryBasis.short OrdinaryBasis.invoice
+    OrdinaryBasis.narrow-width OrdinaryBasis.extended-width
     OrdinaryBasis.rank OrdinaryBasis.cross OrdinaryBasis.checked
     BasisBudgetReceipt.integral BasisBudgetReceipt.dense BasisBudgetReceipt.ceiling
     BasisBudgetReceipt.checksum BasisBudgetReceipt.width BasisBudgetReceipt.reserve
@@ -3776,6 +3779,7 @@ test -x "$rt"
     RepairExclusion.no-cap RepairExclusion.no-gap RepairExclusion.undecided
     RepairExclusion.limit RepairExclusion.local RepairExclusion.subgraph
     RepairExclusion.trial RepairExclusion.tight RepairExclusion.surplus
+    RepairTrials.one RepairTrials.preserved
     CutCoverReplay.replace CutCoverReplay.tie CutCoverReplay.merge
     CutCoverReplay.init CutCoverReplay.size CutCoverReplay.untouched
     CutCoverReplay.updated CutCoverReplay.progress CutCoverReplay.sweep
@@ -3896,7 +3900,7 @@ test -x "$rt"
     ComponentPlanChecked.accepted ComponentPlanChecked.replay ComponentPlanChecked.atomic
     ComponentPlanChecked.cold ComponentPlanChecked.settlement ComponentPlanChecked.diagnostics
     ComponentPlanChecked.strongest ComponentPlanChecked.guarded ComponentPlanChecked.ledger
-    ComponentPlanChecked.shared
+    ComponentPlanChecked.shared ComponentPlanChecked.wide-prefix ComponentPlanChecked.wide-payment
     ConvexReplay.forward ConvexReplay.curvature ConvexReplay.lower
     ConvexReplay.tied ConvexReplay.stable
     ConvexSchedule.first ConvexSchedule.indexed ConvexSchedule.level
@@ -4803,6 +4807,7 @@ test -x "$rt"
     FullCheckReceipt.batch FullCheckReceipt.corrupted OrderedCredit.checked OrderedCredit.factor
     OrderedCredit.same OrderedCredit.ordered OrderedCredit.full OrderedCredit.replayed
     OrderedCredit.audited OrderedCredit.unique OrderedCredit.collision
+    OuterReceipt.prefer OuterReceipt.original-domain
     OuterReceipt.fix OuterReceipt.reserve OuterReceipt.resume OuterReceipt.accept
     OuterReceipt.quarantine OuterReceipt.exclusive OuterReceipt.missing OuterReceipt.measured
     OuterReceipt.settle OuterReceipt.repeat OuterReceipt.rebuild OuterReceipt.hold

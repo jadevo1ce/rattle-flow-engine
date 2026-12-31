@@ -9,6 +9,9 @@ type Direction = 'lower' | 'upper';
 type Split = { id: string; lowerValue: number; upperValue: number };
 
 const columns = 64, rows = 128, bias = 65535;
+// Share the structural exclusion with mixed search replay. A finite
+// enumerator can charge differently even for an identical optimum.
+export const exceedsFiniteColumns = (n: number) => n > columns;
 const rhsOffset = columns * rows, upperOffset = rhsOffset + rows, groupsOffset = upperOffset + columns;
 const small = (x: number) => Number.isInteger(x) && Math.abs(x) <= bias;
 const axisWord = (x: number) => Number.isInteger(x) && x >= 0 && x <= 0xffff_ffff && !Object.is(x, -0);
@@ -30,7 +33,7 @@ export function finitePolicy(
 ): { upper: number[]; spent: number } | null | undefined {
   if (!rt.enabled) return;
   const n = c.length, m = A.length;
-  if (!n || n > columns || !m || m > rows || b.length !== m
+  if (!n || exceedsFiniteColumns(n) || !m || m > rows || b.length !== m
     || !Number.isSafeInteger(budget) || budget <= 0 || !c.every(small)) return null;
   const words = groupsOffset + 2 * groups.length;
   if (words > 0x0800_0000) return;
